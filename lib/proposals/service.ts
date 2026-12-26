@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import {
   canWriteSpaceWithRole,
+  effectiveSpaceRole,
   hasScope,
   isPathAllowedInSpace,
   isValidProposalAction,
@@ -20,14 +21,18 @@ import {
   bumpSpaceStatsTx,
   ensureListedTx,
   getMemberRole,
+  getMemberRolesForUser,
   isSpaceVisibleToPrincipal,
   listVisibleSpaces,
   resolveAuthorizedSpace,
+  resolveAuthorizedSpaceWithRole,
 } from '../docs/service';
 import { assertNoNul, validateDocument } from '../docs/validate';
 import { DocsError } from '../errors';
 
 const NOT_FOUND_MESSAGE = 'Document or space not found';
+const PROPOSAL_MEMBER_FORBIDDEN_MESSAGE =
+  'Only space members or the site owner can view proposals for this space';
 
 const formatOf = (docPath: string): 'md' | 'mdx' => (docPath.endsWith('.md') ? 'md' : 'mdx');
 
@@ -85,7 +90,7 @@ export interface ProposalDetail extends ProposalSummary {
   currentContent: string | null;
   /** Current live document version (null if document does not exist yet or was deleted). */
   currentVersion: number | null;
-  /** Historical revision content matching `baseVersion` (null for `create` or if unavailable). */
+  /** Pre-merge baseline content: `''` for `create`, or historical revision content matching `baseVersion` (null if unavailable). */
   baseContent: string | null;
 }
 
@@ -201,9 +206,10 @@ async function buildProposalDetail(
       )
       .limit(1);
     liveDoc = byId;
-  }
-
-  if (!liveDoc) {
+  } else if (row.action === 'create') {
+    // Only create proposals without a bound documentId check stem collisions against live docs.
+    // Non-create proposals whose target document was soft-deleted or hard-deleted (documentId=null)
+    // must report currentContent=null, currentVersion=null.
     const stem = row.path.replace(/\.mdx?$/i, '').toLowerCase();
     const mdPath = `${stem}.md`;
     const mdxPath = `${stem}.mdx`;
@@ -225,19 +231,41 @@ async function buildProposalDetail(
   }
 
   let baseContent: string | null = null;
-  if (row.documentId !== null && row.baseVersion !== null) {
-    const [rev] = await db
-      .select({ content: schema.revisions.content })
-      .from(schema.revisions)
-      .where(
-        and(
-          eq(schema.revisions.spaceId, row.spaceId),
-          eq(schema.revisions.documentId, row.documentId),
-          eq(schema.revisions.version, row.baseVersion),
-        ),
-      )
-      .limit(1);
-    baseContent = rev?.content ?? null;
+  if (row.action === 'create') {
+    baseContent = '';
+  } else if (row.baseVersion !== null) {
+    if (row.documentId !== null) {
+      const [revByDoc] = await db
+        .select({ content: schema.revisions.content })
+        .from(schema.revisions)
+        .where(
+          and(
+            eq(schema.revisions.spaceId, row.spaceId),
+            eq(schema.revisions.documentId, row.documentId),
+            eq(schema.revisions.version, row.baseVersion),
+          ),
+        )
+        .limit(1);
+      if (revByDoc) {
+        baseContent = revByDoc.content;
+      }
+    }
+
+    if (baseContent === null) {
+      const [revByPath] = await db
+        .select({ content: schema.revisions.content })
+        .from(schema.revisions)
+        .where(
+          and(
+            eq(schema.revisions.spaceId, row.spaceId),
+            sql`lower(${schema.revisions.path}) = lower(${row.path})`,
+            eq(schema.revisions.version, row.baseVersion),
+          ),
+        )
+        .orderBy(desc(schema.revisions.createdAt))
+        .limit(1);
+      baseContent = revByPath?.content ?? null;
+    }
   }
 
   return {
@@ -282,37 +310,61 @@ export async function createProposal(
 
   const { data: fm } = validateDocument(input.proposedContent, formatOf(docPath));
 
-  const [existingKey] = await db
-    .select({ id: schema.apiKeys.id })
-    .from(schema.apiKeys)
-    .where(eq(schema.apiKeys.id, principal.keyId))
-    .limit(1);
-
   const id = `prop_${randomBytes(6).toString('hex')}`;
   const now = new Date();
   const isCreate = input.action === 'create';
 
-  const [inserted] = await db
-    .insert(schema.proposals)
-    .values({
-      id,
-      spaceId: space.id,
-      documentId: isCreate ? null : input.documentId,
-      path: docPath,
-      title: input.title?.trim() || fm.title,
-      targetHeading: input.action === 'patch_section' ? (input.targetHeading ?? null) : null,
-      action: input.action,
-      baseVersion: isCreate ? null : input.baseVersion,
-      proposedContent: input.proposedContent,
-      summary: (input.summary ?? '').trim().slice(0, 240),
-      status: 'pending',
-      authorKeyId: existingKey ? existingKey.id : null,
-      authorName: principal.keyName,
-      createdAt: now,
-    })
-    .returning();
+  let created: { row: ProposalRow; spaceSlug: string };
+  try {
+    created = await db.transaction(async (tx) => {
+      // Lock target space row first to prevent FK 23503 errors if the space is concurrently deleted.
+      const [lockedSpace] = await tx
+        .select({ id: schema.spaces.id, slug: schema.spaces.slug })
+        .from(schema.spaces)
+        .where(eq(schema.spaces.id, space.id))
+        .for('no key update')
+        .limit(1);
+      if (!lockedSpace) {
+        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      }
 
-  return toProposalSummary(inserted, space.slug);
+      const [existingKey] = await tx
+        .select({ id: schema.apiKeys.id })
+        .from(schema.apiKeys)
+        .where(eq(schema.apiKeys.id, principal.keyId))
+        .limit(1);
+
+      const [inserted] = await tx
+        .insert(schema.proposals)
+        .values({
+          id,
+          spaceId: lockedSpace.id,
+          documentId: isCreate ? null : input.documentId,
+          path: docPath,
+          title: input.title?.trim() || fm.title,
+          targetHeading: input.action === 'patch_section' ? (input.targetHeading ?? null) : null,
+          action: input.action,
+          baseVersion: isCreate ? null : input.baseVersion,
+          proposedContent: input.proposedContent,
+          summary: (input.summary ?? '').trim().slice(0, 240),
+          status: 'pending',
+          authorKeyId: existingKey ? existingKey.id : null,
+          authorName: principal.keyName,
+          createdAt: now,
+        })
+        .returning();
+
+      return { row: inserted, spaceSlug: lockedSpace.slug };
+    });
+  } catch (error) {
+    if (error instanceof DocsError) throw error;
+    if (isDeadlockError(error)) {
+      throw new DocsError('version_conflict', 'Concurrent modification conflict; please retry');
+    }
+    throw error;
+  }
+
+  return toProposalSummary(created.row, created.spaceSlug);
 }
 
 export async function listProposals(
@@ -333,12 +385,28 @@ export async function listProposals(
 
   const trimmedSpace = options?.spaceSlug?.trim();
   if (trimmedSpace) {
-    const space = await resolveAuthorizedSpace(db, actor, trimmedSpace, 'read');
+    const { space, effectiveRole } = await resolveAuthorizedSpaceWithRole(
+      db,
+      actor,
+      trimmedSpace,
+      'read',
+    );
+    if (effectiveRole === null) {
+      throw new DocsError('forbidden', PROPOSAL_MEMBER_FORBIDDEN_MESSAGE);
+    }
     targetSpaceIds = [space.id];
     spaceSlugById.set(space.id, space.slug);
   } else {
-    const visibleSpaces = await listVisibleSpaces(actor, db);
-    targetSpaceIds = visibleSpaces.map((space) => {
+    const [visibleSpaces, memberRoles] = await Promise.all([
+      listVisibleSpaces(actor, db),
+      actor.role === 'owner'
+        ? Promise.resolve(null)
+        : getMemberRolesForUser(db, actor.userId),
+    ]);
+    const memberSpaces = visibleSpaces.filter(
+      (space) => effectiveSpaceRole(actor.role, memberRoles?.get(space.id) ?? null) !== null,
+    );
+    targetSpaceIds = memberSpaces.map((space) => {
       spaceSlugById.set(space.id, space.slug);
       return space.id;
     });
@@ -388,18 +456,35 @@ export async function listProposalsForApiKey(
 
   const trimmedSpace = options?.spaceSlug?.trim();
   if (trimmedSpace) {
-    const space = await resolveAuthorizedSpace(db, principal, trimmedSpace, 'read');
+    const { space, effectiveRole } = await resolveAuthorizedSpaceWithRole(
+      db,
+      principal,
+      trimmedSpace,
+      'read',
+    );
+    if (effectiveRole === null) {
+      throw new DocsError('forbidden', PROPOSAL_MEMBER_FORBIDDEN_MESSAGE);
+    }
     targetSpaceIds = [space.id];
     spaceSlugById.set(space.id, space.slug);
     options?.onAuthorizedSpace?.(space.id);
   } else {
-    const visibleSpaces = await listVisibleSpaces(principal, db);
-    targetSpaceIds = visibleSpaces.map((space) => {
+    const [visibleSpaces, memberRoles] = await Promise.all([
+      listVisibleSpaces(principal, db),
+      principal.userRole === 'owner'
+        ? Promise.resolve(null)
+        : getMemberRolesForUser(db, principal.userId),
+    ]);
+    const memberSpaces = visibleSpaces.filter(
+      (space) =>
+        effectiveSpaceRole(principal.userRole, memberRoles?.get(space.id) ?? null) !== null,
+    );
+    targetSpaceIds = memberSpaces.map((space) => {
       spaceSlugById.set(space.id, space.slug);
       return space.id;
     });
-    if (visibleSpaces.length === 1) {
-      options?.onAuthorizedSpace?.(visibleSpaces[0].id);
+    if (memberSpaces.length === 1) {
+      options?.onAuthorizedSpace?.(memberSpaces[0].id);
     }
   }
 
@@ -456,6 +541,9 @@ export async function getProposal(
   const memberRole = await getMemberRole(db, found.space.id, actor.userId);
   if (!isSpaceVisibleToPrincipal(actor, found.space, memberRole)) {
     throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
+  if (effectiveSpaceRole(actor.role, memberRole) === null) {
+    throw new DocsError('forbidden', PROPOSAL_MEMBER_FORBIDDEN_MESSAGE);
   }
 
   return buildProposalDetail(db, found.proposal, found.space.slug);
@@ -1004,6 +1092,10 @@ export async function countPendingProposalsForSpace(
 
   const memberRole = await getMemberRole(db, space.id, principal.userId);
   if (!isSpaceVisibleToPrincipal(principal, space, memberRole)) {
+    return 0;
+  }
+  const actorRole = principal.kind === 'user' ? principal.role : principal.userRole;
+  if (effectiveSpaceRole(actorRole, memberRole) === null) {
     return 0;
   }
 
