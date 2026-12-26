@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
+import { getAssetStorageDriver } from '@/lib/assets/storage';
+import { sanitizeErrorForLog } from '@/lib/auth/guard';
 import { normalizeEmail } from '@/lib/auth/setup';
 import {
   ANONYMOUS_PRINCIPAL,
@@ -535,33 +537,19 @@ export async function createSpace(
         );
       }
 
-      // If `main` has not been seeded yet on a fresh instance, also guard against top-level
-      // starter files/folders in `content/docs` so creating e.g. `mcp` or `index` cannot clash later.
-      // When starter seeding is explicitly disabled (`NEXTSTIAN_SKIP_STARTER_SEED=1`) and `main`
-      // has no active documents, skip this guard so blank deployments can use those slugs.
-      const [mainSpace] = await tx
-        .select({ seededAt: schema.spaces.seededAt })
-        .from(schema.spaces)
-        .where(eq(schema.spaces.id, DEFAULT_SPACE_ID))
-        .limit(1);
+      // If `main` has not been seeded yet on a fresh instance and starter seeding is enabled,
+      // also guard against top-level starter files/folders in `content/docs` so creating e.g.
+      // `mcp` or `index` cannot clash later. When `NEXTSTIAN_SKIP_STARTER_SEED=1`, starter files
+      // will never be seeded, so skip this guard even if `main` already has other live documents
+      // (actual documents/folders already in `main` DB are still checked above).
+      if (process.env.NEXTSTIAN_SKIP_STARTER_SEED !== '1') {
+        const [mainSpace] = await tx
+          .select({ seededAt: schema.spaces.seededAt })
+          .from(schema.spaces)
+          .where(eq(schema.spaces.id, DEFAULT_SPACE_ID))
+          .limit(1);
 
-      if (mainSpace && mainSpace.seededAt === null) {
-        let skipStarterCheck = false;
-        if (process.env.NEXTSTIAN_SKIP_STARTER_SEED === '1') {
-          const [anyLiveMainDoc] = await tx
-            .select({ id: schema.documents.id })
-            .from(schema.documents)
-            .where(
-              and(
-                eq(schema.documents.spaceId, DEFAULT_SPACE_ID),
-                isNull(schema.documents.deletedAt),
-              ),
-            )
-            .limit(1);
-          skipStarterCheck = !anyLiveMainDoc;
-        }
-
-        if (!skipStarterCheck) {
+        if (mainSpace && mainSpace.seededAt === null) {
           const starterNames = await listStarterTopLevelNames();
           if (starterNames.has(slugLower)) {
             throw new DocsError(
@@ -712,8 +700,9 @@ export async function deleteSpace(
   const db = await ensureDbReady();
   const now = new Date();
 
+  let result: { deleted: true; slug: string; assetStorageKeys: string[] };
   try {
-    return await db.transaction(async (tx) => {
+    result = await db.transaction(async (tx) => {
       // Lock the space row FIRST with FOR UPDATE, then re-read live actor role.
       const { space, liveActor, memberRole } = await loadLockedSpaceAndActorRoleTx(
         tx,
@@ -730,6 +719,12 @@ export async function deleteSpace(
       if (effRole !== 'owner') {
         throw new DocsError('forbidden', 'Only the site owner or a space owner can delete a space');
       }
+
+      // Query all asset storage keys before cascading DELETE removes `assets` rows.
+      const assetRows = await tx
+        .select({ storageKey: schema.assets.storageKey })
+        .from(schema.assets)
+        .where(eq(schema.assets.spaceId, space.id));
 
       // Remove this space from all API keys & strip bound pathPrefixes.
       // Lock keys in deterministic ID order (`FOR UPDATE`) to prevent concurrent deletes of
@@ -780,14 +775,47 @@ export async function deleteSpace(
           .where(eq(schema.apiKeys.id, key.id));
       }
 
-      // Cascades to documents, revisions, folder_meta, space_members, and space_stats.
+      // Cascades to documents, revisions, folder_meta, space_members, space_stats, and assets.
       await tx.delete(schema.spaces).where(eq(schema.spaces.id, space.id));
 
-      return { deleted: true as const, slug: space.slug };
+      return {
+        deleted: true as const,
+        slug: space.slug,
+        assetStorageKeys: assetRows.map((row) => row.storageKey),
+      };
     });
   } catch (error) {
     mapSpaceDbError(error);
   }
+
+  // After transaction commit, clean up underlying local disk / S3 asset files.
+  // Best-effort: log sanitized errors per object and never fail the committed deletion or block remaining files.
+  if (result.assetStorageKeys.length > 0) {
+    let driver: ReturnType<typeof getAssetStorageDriver> | null = null;
+    try {
+      driver = getAssetStorageDriver();
+    } catch (error) {
+      console.error(
+        `Failed to initialize asset storage driver when cleaning up space "${result.slug}":`,
+        sanitizeErrorForLog(error),
+      );
+    }
+
+    if (driver) {
+      for (const storageKey of result.assetStorageKeys) {
+        try {
+          await driver.delete(storageKey);
+        } catch (error) {
+          console.error(
+            `Failed to delete asset object "${storageKey}" for deleted space "${result.slug}":`,
+            sanitizeErrorForLog(error),
+          );
+        }
+      }
+    }
+  }
+
+  return { deleted: true, slug: result.slug };
 }
 
 export async function listSpaceMembers(

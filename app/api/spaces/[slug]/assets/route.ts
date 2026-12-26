@@ -8,6 +8,7 @@ import {
 import {
   assertCanUploadAsset,
   listAssetsWithMeta,
+  redactAssetForAnonymous,
   uploadAsset,
 } from '@/lib/assets/service';
 import { errorResponse } from '@/lib/auth/guard';
@@ -29,6 +30,8 @@ export async function GET(request: Request, context: AssetsRouteContext): Promis
     const principal = await resolvePrincipal(request);
     const { slug } = await context.params;
     const { assets, visibility } = await listAssetsWithMeta(principal, slug);
+    const safeAssets =
+      principal.kind === 'anonymous' ? assets.map(redactAssetForAnonymous) : assets;
 
     const hasAuthHeader = request.headers.get('authorization') !== null;
     const cacheControl =
@@ -37,7 +40,7 @@ export async function GET(request: Request, context: AssetsRouteContext): Promis
         : 'no-store';
 
     return Response.json(
-      { assets },
+      { assets: safeAssets },
       {
         status: 200,
         headers: {

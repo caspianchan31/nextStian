@@ -21,6 +21,7 @@ export interface S3StorageConfig {
 
 const SAFE_KEY_SEGMENT = /^[a-zA-Z0-9._-]+$/;
 const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+const S3_REQUEST_TIMEOUT_MS = 30_000;
 
 /**
  * Validates an asset storage key to prevent path traversal, NUL injection, or illegal characters.
@@ -273,6 +274,7 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
       method: 'PUT',
       headers,
       body: Buffer.from(bytes),
+      signal: AbortSignal.timeout(S3_REQUEST_TIMEOUT_MS),
     });
     if (!res.ok) {
       throw new Error(`S3 PUT failed with HTTP ${res.status}`);
@@ -286,9 +288,19 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
     const res = await this.fetchImpl(url, {
       method: 'GET',
       headers,
+      signal: AbortSignal.timeout(S3_REQUEST_TIMEOUT_MS),
     });
     if (res.status === 404) {
       return null;
+    }
+    if (res.status === 403) {
+      const errorBody = await res.text().catch(() => '');
+      if (/<Code>\s*NoSuchKey\s*<\/Code>/i.test(errorBody) || /\bNoSuchKey\b/.test(errorBody)) {
+        return null;
+      }
+      const codeMatch = /<Code>\s*([A-Za-z0-9._-]+)\s*<\/Code>/i.exec(errorBody);
+      const s3Code = codeMatch?.[1] ?? 'AccessDenied';
+      throw new Error(`S3 GET forbidden (HTTP 403: ${s3Code})`);
     }
     if (!res.ok) {
       throw new Error(`S3 GET failed with HTTP ${res.status}`);
@@ -303,6 +315,7 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
     const res = await this.fetchImpl(url, {
       method: 'DELETE',
       headers,
+      signal: AbortSignal.timeout(S3_REQUEST_TIMEOUT_MS),
     });
     if (res.status === 404 || res.status === 204 || res.ok) {
       return;
