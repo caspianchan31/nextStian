@@ -7,7 +7,6 @@ const config = {
   serverExternalPackages: ['@electric-sql/pglite', 'pg', 'pg-native'],
   experimental: {
     agentUpgrade: false,
-    proxyClientMaxBodySize: '30mb',
   },
   async rewrites() {
     return [

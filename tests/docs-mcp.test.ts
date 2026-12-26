@@ -1,6 +1,11 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { and, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { GET as llmsFullGet } from '@/app/llms-full.txt/route';
+import { GET as llmsMdxGet } from '@/app/llms.mdx/[...path]/route';
+import { GET as llmsGet } from '@/app/llms.txt/route';
 import { POST as mcpPost } from '@/app/api/mcp/route';
 import { issueKey } from '@/lib/auth/keys';
 import {
@@ -713,9 +718,7 @@ describe('P0 security: mandatory principal & private/internal space isolation', 
 });
 
 describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, side-channel, monotonic version, NUL, MCP', () => {
-  it('blocks same-stem .md/.mdx conflicts in createDoc and moveDoc with 409 already_exists, and tolerates duplicate slugs in buildSource', async () => {
-    const db = await resetDbForTests({ dataDir: 'memory://' });
-
+  it('blocks same-stem .md/.mdx conflicts in createDoc and moveDoc with 409 already_exists, and preserves both foo.mdx and foo/index.mdx in buildSource', async () => {
     await docs.createDoc(adminUser, {
       path: 'dup/a.md',
       title: 'Dup MD',
@@ -760,66 +763,141 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
     );
     expect(moveErr.status).toBe(409);
 
-    // Simulate legacy dirty data (two different paths mapping to the same Fumadocs slug: dup/a.md vs dup/a/index.mdx)
-    await db.insert(schema.documents).values({
-      id: 'd_dirty_slug_dup',
-      spaceId: DEFAULT_SPACE_ID,
-      path: 'dup/a/index.mdx',
-      title: 'Dirty Duplicate Slug',
-      description: '',
-      content: docContent('Dirty Duplicate Slug', 'Should be skipped without crashing.'),
-      frontmatter: { title: 'Dirty Duplicate Slug' },
-      contentHash: 'dirty_hash',
-      version: 1,
+    // Fumadocs natively supports coexisting `foo.mdx` and `foo/index.mdx` without dropping either page
+    await docs.createDoc(adminUser, {
+      path: 'foo.mdx',
+      title: 'Foo Page',
+      content: '## Foo\n\nTop-level foo page.',
+    });
+    await docs.createDoc(adminUser, {
+      path: 'foo/index.mdx',
+      title: 'Foo Folder Index',
+      content: '## Foo Index\n\nNested foo/index page.',
     });
 
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    try {
-      const source = await buildSource(ANONYMOUS_PRINCIPAL, 'main');
-      expect(source.getPages().some((p) => p.url === '/docs/main/dup/a')).toBe(true);
-      expect(warnSpy).toHaveBeenCalled();
-    } finally {
-      warnSpy.mockRestore();
-    }
+    const source = await buildSource(ANONYMOUS_PRINCIPAL, 'main');
+    const pages = source.getPages();
+    const pagePaths = pages.map((p) => p.data.summary.path);
+    expect(pagePaths).toContain('foo.mdx');
+    expect(pagePaths).toContain('foo/index.mdx');
+
+    const fooPage = pages.find((p) => p.data.summary.path === 'foo.mdx');
+    const fooIndexPage = pages.find((p) => p.data.summary.path === 'foo/index.mdx');
+    expect(fooPage?.url).toBe('/docs/main/foo');
+    expect(fooIndexPage?.url).toBe('/docs/main/foo/index');
+
+    const llmsTxt = await (await serveLlmsText(ANONYMOUS_PRINCIPAL, 'index')).text();
+    expect(llmsTxt).toContain('Foo Page');
+    expect(llmsTxt).toContain('Foo Folder Index');
   });
 
-  it('validates folder_meta strictly with FolderMetaSchema and sanitizes corrupt DB meta in buildSource without 500', async () => {
+  it('validates folder_meta strictly with Fumadocs-compatible FolderMetaSchema and sanitizes corrupt DB meta in buildSource without 500', async () => {
     const db = await resetDbForTests({ dataDir: 'memory://' });
 
+    // Malformed types, unknown keys, bare URLs, NUL/control chars, and dangerous schemes must be rejected
+    expect(FolderMetaSchema.safeParse({ pages: [1] }).success).toBe(false);
     expect(FolderMetaSchema.safeParse({ pages: [123] }).success).toBe(false);
     expect(FolderMetaSchema.safeParse({ pages: 5 }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ title: 123 }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ root: 123 }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ collapsible: 'yes' }).success).toBe(false);
     expect(FolderMetaSchema.safeParse({ pages: ['[x](javascript:alert(1))'] }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ pages: ['[x](JaVaScRiPt:alert(1))'] }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ pages: ['[x](  java script:alert(1))'] }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ pages: ['external:[x](javascript:alert(1))'] }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ pages: ['[x](external:javascript:alert(1))'] }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ pages: ['[x](data:text/html,<script>alert(1)</script>)'] }).success).toBe(
+      false,
+    );
+    expect(FolderMetaSchema.safeParse({ pages: ['[x](external:data:text/html,hi)'] }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ pages: ['[x](vbscript:msgbox(1))'] }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ pages: ['[x](external:vbscript:msgbox(1))'] }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ pages: ['[x](//evil.example/x)'] }).success).toBe(false);
     expect(FolderMetaSchema.safeParse({ pages: ['http://evil.example/x'] }).success).toBe(false);
     expect(FolderMetaSchema.safeParse({ title: 'bad\0title' }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ title: 'bad\nline' }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ root: 'bad\0root' }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ pages: ['good\0bad'] }).success).toBe(false);
     expect(FolderMetaSchema.safeParse({ unknownKey: true }).success).toBe(false);
 
-    expect(
-      FolderMetaSchema.safeParse({
-        title: 'Docs',
-        description: 'Section',
-        icon: 'book',
-        root: false,
-        defaultOpen: true,
-        pages: ['index', 'sub/page', '---Guides---', '...', '...extra', '!draft'],
-      }).success,
-    ).toBe(true);
+    // All legal Fumadocs meta.json features must be accepted
+    const validFumadocsMeta = {
+      title: 'Docs',
+      description: 'Section',
+      icon: 'book',
+      root: 'Documentation',
+      defaultOpen: true,
+      collapsible: true,
+      pages: [
+        'index',
+        'sub/page',
+        '(guides)',
+        '(getting-started)/intro',
+        '---',
+        '---Guides---',
+        '---[Book]Guides---',
+        '---API (v2)---',
+        '---Guide: intro---',
+        '---指南 (v2): 快速开始---',
+        '[GitHub](https://github.com/caspianchan31/nextStian)',
+        '[Docs](http://localhost:3000/docs)',
+        '[Guide](/docs/main/intro)',
+        '[Book][GitHub](https://github.com/caspianchan31/nextStian)',
+        '[Book][Guide](/docs/main/intro)',
+        'external:[GitHub](https://github.com/caspianchan31/nextStian)',
+        'external:[Book][GitHub](https://github.com/caspianchan31/nextStian)',
+        '[GitHub](external:https://github.com/caspianchan31/nextStian)',
+        '...',
+        'z...a',
+        '...extra',
+        '...(guides)',
+        '!draft',
+        '!(internal)',
+      ],
+    };
+    expect(FolderMetaSchema.safeParse(validFumadocsMeta).success).toBe(true);
+    expect(validateFolderMeta(validFumadocsMeta)).toEqual(validFumadocsMeta);
+    expect(sanitizeFolderMeta(validFumadocsMeta)).toEqual(validFumadocsMeta);
+    expect(FolderMetaSchema.safeParse({ root: true, collapsible: false }).success).toBe(true);
 
     expect(() => validateFolderMeta({ pages: [123] })).toThrow(DocsError);
     expect(() => validateFolderMeta({ pages: ['[x](javascript:alert(1))'] })).toThrow(DocsError);
 
-    // sanitizeFolderMeta drops corrupt values without throwing
+    // sanitizeFolderMeta drops corrupt values without throwing and matches validateFolderMeta legality
     expect(
       sanitizeFolderMeta({
         title: { bad: true },
         description: 'ok\0bad',
-        root: 'yes',
-        pages: [123, 'good', '[x](javascript:alert(1))', 'http://evil', '---Section---', '...'],
+        root: 'DocsRoot',
+        collapsible: true,
+        pages: [
+          123,
+          'good',
+          '(group)',
+          '[GitHub](https://github.com/caspianchan31/nextStian)',
+          '[Guide](/docs/main/intro)',
+          '---[Book]API (v2): intro---',
+          '[x](javascript:alert(1))',
+          '[x](external:data:text/html,xss)',
+          '[x](vbscript:msgbox(1))',
+          'http://evil',
+          '...',
+        ],
         evil: 'drop-me',
       }),
     ).toEqual({
-      pages: ['good', '---Section---', '...'],
+      root: 'DocsRoot',
+      collapsible: true,
+      pages: [
+        'good',
+        '(group)',
+        '[GitHub](https://github.com/caspianchan31/nextStian)',
+        '[Guide](/docs/main/intro)',
+        '---[Book]API (v2): intro---',
+        '...',
+      ],
     });
-    expect(sanitizeFolderMeta({ pages: [123] })).toEqual({});
+    expect(sanitizeFolderMeta({ root: 123, collapsible: 'nope', pages: [123] })).toEqual({});
     expect(sanitizeFolderMeta({ pages: 5 })).toEqual({});
 
     // Insert corrupt folder_meta rows directly into DB and verify buildSource + llms + search succeed
@@ -1317,5 +1395,64 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
     expect(resCall.status).toBe(200);
     expect(resCall.headers.get('cache-control')).toBe('private, no-store');
     expect(await resCall.text()).toContain('MCP cache header test.');
+  });
+
+  it('sanitizes server error logs with sanitizeErrorForLog in MCP server and all llms* routes without leaking SQL params', async () => {
+    const root = process.cwd();
+    const filesToCheck = [
+      'lib/mcp/server.ts',
+      'app/llms.txt/route.ts',
+      'app/llms-full.txt/route.ts',
+      'app/llms.mdx/[...path]/route.ts',
+    ];
+    for (const relPath of filesToCheck) {
+      const src = readFileSync(path.join(root, relPath), 'utf8');
+      expect(src).toContain('sanitizeErrorForLog');
+      expect(src).not.toMatch(/console\.error\([^)]*,\s*error\s*\)/);
+    }
+
+    // Runtime verification: ensure unexpected DB errors with `params:` do not leak document content into console.error
+    const leakedSecret = 'TOP_SECRET_DOC_BODY_SHOULD_NEVER_BE_LOGGED';
+    const fakePgError = new Error(
+      `Failed query: insert into documents (content) values ($1)\nparams: ["${leakedSecret}"]`,
+    );
+    const readSpy = vi.spyOn(docs, 'readDoc').mockRejectedValueOnce(fakePgError);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const server = createDocsMcpServer(adminApiKey);
+    const client = new Client({ name: 'log-sanitize-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const res = await callMcpTool<{ error: string }>(client, 'read_doc', { path: 'mcp/overview' });
+      expect(res.isError).toBe(true);
+      expect(res.data.error).toBe('internal_error');
+      expect(errSpy).toHaveBeenCalledTimes(1);
+      const logged = errSpy.mock.calls[0].map((v) => String(v)).join(' ');
+      expect(logged).toContain('Database query failed');
+      expect(logged).not.toContain(leakedSecret);
+      expect(logged).not.toContain('params:');
+    } finally {
+      readSpy.mockRestore();
+      errSpy.mockRestore();
+      await client.close();
+      await server.close();
+    }
+
+    // Verify all llms route handlers are wired and return 200 on normal requests
+    await docs.createDoc(adminUser, {
+      path: 'index.mdx',
+      title: 'LLMs Home',
+      content: '## Welcome\n\nLLMs route check.',
+    });
+    const llmsRes = await llmsGet(new Request('http://127.0.0.1:3000/llms.txt'));
+    expect(llmsRes.status).toBe(200);
+    const llmsFullRes = await llmsFullGet(new Request('http://127.0.0.1:3000/llms-full.txt'));
+    expect(llmsFullRes.status).toBe(200);
+    const llmsMdxRes = await llmsMdxGet(new Request('http://127.0.0.1:3000/llms.mdx/docs.md'), {
+      params: Promise.resolve({ path: ['docs.md'] }),
+    } as never);
+    expect(llmsMdxRes.status).toBe(200);
   });
 });

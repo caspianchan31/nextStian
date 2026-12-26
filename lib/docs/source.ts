@@ -58,17 +58,6 @@ export function getSourceMeta(source: Loader): SourceMeta | undefined {
   return sourceMetaMap.get(source);
 }
 
-function canonicalSlugKey(docPath: string): string {
-  const segments = docPath
-    .replace(/\.mdx?$/i, '')
-    .split('/')
-    .filter((segment) => segment !== '' && !/^\(.+\)$/.test(segment));
-  if (segments.length > 0 && segments[segments.length - 1].toLowerCase() === 'index') {
-    segments.pop();
-  }
-  return segments.map((segment) => segment.toLowerCase()).join('/');
-}
-
 /**
  * Builds a Fumadocs loader over DB rows for a single space, strictly scoped to `principal`.
  * `principal` is MANDATORY (no default admin fallback) to guarantee private space isolation.
@@ -122,23 +111,9 @@ export async function buildSource(
       .orderBy(asc(schema.folderMeta.folder)),
   ]);
 
-  const seenSlugs = new Map<string, string>();
-  const visibleDocs: typeof docRows = [];
-  for (const row of docRows) {
-    if (!isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, visibleSpaces)) {
-      continue;
-    }
-    const slugKey = canonicalSlugKey(row.path);
-    const existingPath = seenSlugs.get(slugKey);
-    if (existingPath !== undefined) {
-      console.warn(
-        `[docs/source] Skipping duplicate slug "${slugKey || '(root)'}" in space "${space.slug}": "${row.path}" conflicts with "${existingPath}"`,
-      );
-      continue;
-    }
-    seenSlugs.set(slugKey, row.path);
-    visibleDocs.push(row);
-  }
+  const visibleDocs = docRows.filter((row) =>
+    isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, visibleSpaces),
+  );
 
   const visibleFolders = new Set<string>(['']);
   for (const doc of visibleDocs) {

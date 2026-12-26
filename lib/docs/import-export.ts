@@ -640,6 +640,33 @@ async function applyImport(
           importedDocs += 1;
           mutated = true;
         } else {
+          const stem = docStemLower(doc.path);
+          const mdPath = `${stem}.md`;
+          const mdxPath = `${stem}.mdx`;
+
+          const [docMaxRow] = await tx
+            .select({ maxVer: sql<number>`coalesce(max(${schema.documents.version}), 0)::int` })
+            .from(schema.documents)
+            .where(
+              and(
+                eq(schema.documents.spaceId, space.id),
+                sql`lower(${schema.documents.path}) IN (${mdPath}, ${mdxPath})`,
+              ),
+            );
+
+          const [revMaxRow] = await tx
+            .select({ maxVer: sql<number>`coalesce(max(${schema.revisions.version}), 0)::int` })
+            .from(schema.revisions)
+            .where(
+              and(
+                eq(schema.revisions.spaceId, space.id),
+                sql`lower(${schema.revisions.path}) IN (${mdPath}, ${mdxPath})`,
+              ),
+            );
+
+          const maxHistoricalVersion = Math.max(docMaxRow?.maxVer ?? 0, revMaxRow?.maxVer ?? 0);
+          const startVersion = maxHistoricalVersion > 0 ? maxHistoricalVersion + 1 : 1;
+
           const docId = newDocId();
           await tx.insert(schema.documents).values({
             id: docId,
@@ -650,7 +677,7 @@ async function applyImport(
             content: doc.content,
             frontmatter: doc.frontmatter,
             contentHash: doc.contentHash,
-            version: 1,
+            version: startVersion,
             updatedByType: actor.type,
             updatedById: actor.id,
             updatedByName: actor.name,
@@ -660,7 +687,7 @@ async function applyImport(
           });
 
           await tx.insert(schema.revisions).values({
-            id: `${docId}@1`,
+            id: `${docId}@${startVersion}`,
             spaceId: space.id,
             documentId: docId,
             path: doc.path,
@@ -669,7 +696,7 @@ async function applyImport(
             content: doc.content,
             frontmatter: doc.frontmatter,
             contentHash: doc.contentHash,
-            version: 1,
+            version: startVersion,
             action: 'import',
             summary: 'Imported document',
             actorType: actor.type,

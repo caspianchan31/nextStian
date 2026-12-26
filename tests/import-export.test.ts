@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { and, asc, eq, isNull } from 'drizzle-orm';
@@ -28,7 +28,9 @@ import {
   importFromZip,
 } from '@/lib/docs/import-export';
 import { docsDir } from '@/lib/docs/paths';
+import * as docsService from '@/lib/docs/service';
 import { DocsError } from '@/lib/errors';
+import { parseImportArgs, runDocsImportCli } from '@/scripts/docs-import';
 
 const ownerPrincipal = createUserPrincipal({
   id: 'u_owner',
@@ -795,5 +797,193 @@ describe('security — Zip Bomb limits', () => {
     expect(elapsedB).toBeLessThan(500);
 
     expect(await hasAnyDocuments(db, DEFAULT_SPACE_ID)).toBe(false);
+  });
+});
+
+describe('Wave F2 hardening — CLI --confirm-replace & monotonic version on re-import', () => {
+  it('parses --confirm-replace in docs:import CLI, rejects --mode replace without it, and replaces cleanly with it', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    expect(parseImportArgs(['--dir', './docs', '--mode', 'replace'])).toEqual({
+      dir: './docs',
+      space: DEFAULT_SPACE_SLUG,
+      mode: 'replace',
+      confirmReplace: false,
+      help: false,
+    });
+    expect(parseImportArgs(['--dir', './docs', '--mode', 'replace', '--confirm-replace'])).toEqual({
+      dir: './docs',
+      space: DEFAULT_SPACE_SLUG,
+      mode: 'replace',
+      confirmReplace: true,
+      help: false,
+    });
+
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'nextstian-cli-import-'));
+    try {
+      const seedDir = path.join(tempDir, 'seed');
+      const replaceDir = path.join(tempDir, 'replace');
+      mkdirSync(seedDir, { recursive: true });
+      mkdirSync(replaceDir, { recursive: true });
+
+      writeFileSync(path.join(seedDir, 'keep.mdx'), '---\ntitle: Keep V1\n---\n\nInitial.', 'utf8');
+      writeFileSync(path.join(seedDir, 'drop.mdx'), '---\ntitle: Drop Me\n---\n\nWill be removed.', 'utf8');
+      writeFileSync(path.join(replaceDir, 'keep.mdx'), '---\ntitle: Keep V2\n---\n\nReplaced.', 'utf8');
+
+      // Initial merge via CLI
+      const seedOut = await runDocsImportCli(['--dir', seedDir, '--mode', 'merge'], { db });
+      expect(seedOut.result?.errors).toEqual([]);
+      expect(seedOut.result?.importedDocs).toBe(2);
+
+      // Replace via CLI WITHOUT --confirm-replace must reject without mutating DB
+      await expect(
+        runDocsImportCli(['--dir', replaceDir, '--mode', 'replace'], { db }),
+      ).rejects.toMatchObject({
+        code: 'bad_request',
+        status: 400,
+      });
+
+      const liveBeforeConfirm = await db
+        .select()
+        .from(schema.documents)
+        .where(and(eq(schema.documents.spaceId, DEFAULT_SPACE_ID), isNull(schema.documents.deletedAt)));
+      expect(liveBeforeConfirm.map((d) => d.path).sort()).toEqual(['drop.mdx', 'keep.mdx']);
+
+      // Replace via CLI WITH --confirm-replace succeeds and soft-deletes omitted docs
+      const replaceOut = await runDocsImportCli(
+        ['--dir', replaceDir, '--mode', 'replace', '--confirm-replace'],
+        { db },
+      );
+      expect(replaceOut.result?.errors).toEqual([]);
+      expect(replaceOut.result?.importedDocs).toBe(1);
+
+      const liveAfterConfirm = await db
+        .select()
+        .from(schema.documents)
+        .where(and(eq(schema.documents.spaceId, DEFAULT_SPACE_ID), isNull(schema.documents.deletedAt)));
+      expect(liveAfterConfirm.map((d) => d.path)).toEqual(['keep.mdx']);
+      expect(liveAfterConfirm[0].title).toBe('Keep V2');
+      expect(liveAfterConfirm[0].version).toBe(2);
+
+      // Also verify --zip with --mode replace + --confirm-replace
+      const zipPath = path.join(tempDir, 'bundle.zip');
+      writeFileSync(
+        zipPath,
+        zipSync({ 'final.mdx': strToU8('---\ntitle: Final Zip\n---\n\nZip replaced.') }),
+      );
+      await expect(
+        runDocsImportCli(['--zip', zipPath, '--mode', 'replace'], { db }),
+      ).rejects.toMatchObject({ code: 'bad_request', status: 400 });
+
+      const zipReplaceOut = await runDocsImportCli(
+        ['--zip', zipPath, '--mode', 'replace', '--confirm-replace'],
+        { db },
+      );
+      expect(zipReplaceOut.result?.errors).toEqual([]);
+      const liveAfterZip = await db
+        .select()
+        .from(schema.documents)
+        .where(and(eq(schema.documents.spaceId, DEFAULT_SPACE_ID), isNull(schema.documents.deletedAt)));
+      expect(liveAfterZip.map((d) => d.path)).toEqual(['final.mdx']);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('starts re-imported previously-deleted paths at maxHistoricalVersion + 1 instead of resetting to 1', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    // Create -> update -> delete (reaches v3 on delete)
+    const created = await docsService.createDoc(ownerPrincipal, {
+      path: 'guide/reborn.mdx',
+      title: 'Reborn V1',
+      content: 'First version.',
+    });
+    expect(created.version).toBe(1);
+
+    const updated = await docsService.replaceDoc(ownerPrincipal, {
+      path: 'guide/reborn.mdx',
+      content: '---\ntitle: Reborn V2\n---\n\nSecond version.',
+      expectedVersion: 1,
+    });
+    expect(updated.version).toBe(2);
+
+    const deleted = await docsService.deleteDoc(ownerPrincipal, {
+      path: 'guide/reborn.mdx',
+      expectedVersion: 2,
+    });
+    expect(deleted.version).toBe(3);
+
+    // Re-import the deleted path via importFromZip -> must start at v4 (not v1!)
+    const reimportRes = await importFromZip(
+      zipSync({
+        'guide/reborn.mdx': strToU8('---\ntitle: Reborn Imported\n---\n\nFreshly imported.'),
+      }),
+      { mode: 'merge', actor: ownerPrincipal.actor },
+    );
+    expect(reimportRes.errors).toEqual([]);
+    expect(reimportRes.importedDocs).toBe(1);
+
+    const [liveDoc] = await db
+      .select()
+      .from(schema.documents)
+      .where(
+        and(
+          eq(schema.documents.spaceId, DEFAULT_SPACE_ID),
+          eq(schema.documents.path, 'guide/reborn.mdx'),
+          isNull(schema.documents.deletedAt),
+        ),
+      );
+    expect(liveDoc).toBeDefined();
+    expect(liveDoc.version).toBe(4);
+
+    const liveRevs = await db
+      .select()
+      .from(schema.revisions)
+      .where(eq(schema.revisions.documentId, liveDoc.id));
+    expect(liveRevs).toHaveLength(1);
+    expect(liveRevs[0].version).toBe(4);
+    expect(liveRevs[0].id).toBe(`${liveDoc.id}@4`);
+
+    // Stale expectedVersion: 1 must be rejected with version_conflict
+    await expect(
+      docsService.replaceDoc(ownerPrincipal, {
+        path: 'guide/reborn.mdx',
+        content: '---\ntitle: Stale Overwrite\n---\n\nShould fail.',
+        expectedVersion: 1,
+      }),
+    ).rejects.toMatchObject({
+      code: 'version_conflict',
+      status: 409,
+    });
+
+    // Also verify same-stem extension change after soft-delete (.mdx -> .md) stays monotonic (v5 -> v6)
+    const deleted2 = await docsService.deleteDoc(ownerPrincipal, {
+      path: 'guide/reborn.mdx',
+      expectedVersion: 4,
+    });
+    expect(deleted2.version).toBe(5);
+
+    const reimportMdRes = await importFromZip(
+      zipSync({
+        'guide/reborn.md': strToU8('---\ntitle: Reborn MD\n---\n\nImported as .md.'),
+      }),
+      { mode: 'merge', actor: ownerPrincipal.actor },
+    );
+    expect(reimportMdRes.errors).toEqual([]);
+
+    const [liveMdDoc] = await db
+      .select()
+      .from(schema.documents)
+      .where(
+        and(
+          eq(schema.documents.spaceId, DEFAULT_SPACE_ID),
+          eq(schema.documents.path, 'guide/reborn.md'),
+          isNull(schema.documents.deletedAt),
+        ),
+      );
+    expect(liveMdDoc?.version).toBe(6);
   });
 });
