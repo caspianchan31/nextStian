@@ -5,6 +5,7 @@ import {
   canWriteSpaceWithRole,
   createApiKeyPrincipal,
   createUserPrincipal,
+  isPathAllowedInSpace,
   isValidSpaceRole,
   isValidUserRole,
   type ActorType,
@@ -64,8 +65,46 @@ export interface IssuedUploadToken {
   markdownRef: string;
 }
 
+export interface PrecheckedUploadToken {
+  maxBytes: number;
+  expiresAt: string;
+}
+
 function notFoundError(): DocsError {
   return new DocsError('not_found', ASSET_NOT_FOUND_MESSAGE);
+}
+
+/**
+ * Enforces API-key-specific asset mutation restrictions:
+ * 1. Propose-only keys (`writeMode === 'propose'`) cannot upload, issue/consume upload tokens, or delete assets.
+ * 2. Path-prefix-restricted keys cannot upload, issue/consume upload tokens, or delete space-wide assets;
+ *    only full-space keys (`isPathAllowedInSpace(principal, spaceId, '') === true`) are allowed.
+ */
+function assertApiKeyAssetMutationAllowed(principal: Principal, spaceId: string): void {
+  if (principal.kind !== 'api_key') return;
+  if (principal.writeMode === 'propose') {
+    throw new DocsError('forbidden', 'Propose-only API keys cannot upload or delete assets');
+  }
+  if (!isPathAllowedInSpace(principal, spaceId, '')) {
+    throw new DocsError(
+      'forbidden',
+      'Path-restricted API keys cannot upload or delete space-wide assets',
+    );
+  }
+}
+
+function anonymousUploaderLabel(actorType: ActorType): string {
+  if (actorType === 'api_key') return 'Agent';
+  if (actorType === 'user') return 'Maintainer';
+  return 'System';
+}
+
+export function redactAssetForAnonymous(asset: AssetItem): AssetItem {
+  return {
+    ...asset,
+    uploadedById: null,
+    uploadedByName: anonymousUploaderLabel(asset.uploadedByType),
+  };
 }
 
 function sha256Hex(value: string | Uint8Array): string {
@@ -122,14 +161,22 @@ async function loadReadableSpace(
   return { space, memberRole };
 }
 
-function toAssetItem(row: AssetRow, spaceSlug: string, altOverride?: string): AssetItem {
+function toAssetItem(
+  row: AssetRow,
+  spaceSlug: string,
+  options?: { altOverride?: string; redactUploader?: boolean },
+): AssetItem {
   const mimeType: AllowedAssetMimeType = isAllowedAssetMimeType(row.mimeType)
     ? row.mimeType
     : 'image/png';
   const url = buildAssetUrl(spaceSlug, row.id);
-  const markdownRef = buildAssetMarkdownRef(spaceSlug, row.id, altOverride ?? row.filename);
+  const markdownRef = buildAssetMarkdownRef(
+    spaceSlug,
+    row.id,
+    options?.altOverride ?? row.filename,
+  );
 
-  return {
+  const item: AssetItem = {
     id: row.id,
     spaceId: row.spaceId,
     spaceSlug,
@@ -144,11 +191,14 @@ function toAssetItem(row: AssetRow, spaceSlug: string, altOverride?: string): As
     uploadedByName: row.uploadedByName,
     createdAt: row.createdAt.toISOString(),
   };
+
+  return options?.redactUploader ? redactAssetForAnonymous(item) : item;
 }
 
 /**
  * Pre-flight write authorization check used by HTTP routes BEFORE parsing multipart/form-data bodies.
- * Enforces unified 404 isolation for unreadable private spaces, 401 for anonymous, and 403 for read-only callers.
+ * Enforces unified 404 isolation for unreadable private spaces, 401 for anonymous, and 403 for read-only,
+ * propose-only, or path-prefix-restricted API keys.
  */
 export async function assertCanUploadAsset(
   principal: Principal,
@@ -159,6 +209,7 @@ export async function assertCanUploadAsset(
   if (principal.kind === 'anonymous') {
     throw new DocsError('unauthorized', 'Authentication required');
   }
+  assertApiKeyAssetMutationAllowed(principal, space.id);
   if (!canWriteSpaceWithRole(principal, space, 'write', memberRole)) {
     throw new DocsError('forbidden', 'Write permission required to upload assets');
   }
@@ -180,8 +231,9 @@ export async function listAssetsWithMeta(
     .where(eq(schema.assets.spaceId, space.id))
     .orderBy(desc(schema.assets.createdAt), desc(schema.assets.id));
 
+  const redactUploader = principal.kind === 'anonymous';
   return {
-    assets: rows.map((row) => toAssetItem(row, space.slug)),
+    assets: rows.map((row) => toAssetItem(row, space.slug, { redactUploader })),
     visibility: space.visibility,
   };
 }
@@ -206,6 +258,7 @@ export async function uploadAsset(
   if (principal.kind === 'anonymous') {
     throw new DocsError('unauthorized', 'Authentication required');
   }
+  assertApiKeyAssetMutationAllowed(principal, space.id);
   if (!canWriteSpaceWithRole(principal, space, 'write', memberRole)) {
     throw new DocsError('forbidden', 'Write permission required to upload assets');
   }
@@ -262,7 +315,7 @@ export async function uploadAsset(
     throw error;
   }
 
-  const asset = toAssetItem(inserted, space.slug, input.alt);
+  const asset = toAssetItem(inserted, space.slug, { altOverride: input.alt });
   return { asset, markdownRef: asset.markdownRef };
 }
 
@@ -295,7 +348,7 @@ export async function getAssetContent(
   }
 
   return {
-    asset: toAssetItem(row, space.slug),
+    asset: toAssetItem(row, space.slug, { redactUploader: principal.kind === 'anonymous' }),
     visibility: space.visibility,
     bytes,
   };
@@ -312,9 +365,7 @@ export async function deleteAsset(
   if (principal.kind === 'anonymous') {
     throw new DocsError('unauthorized', 'Authentication required');
   }
-  if (principal.kind === 'api_key' && principal.writeMode === 'propose') {
-    throw new DocsError('forbidden', 'API keys in propose mode cannot delete assets');
-  }
+  assertApiKeyAssetMutationAllowed(principal, space.id);
   if (!canWriteSpaceWithRole(principal, space, 'delete', memberRole)) {
     throw new DocsError('forbidden', 'Delete permission required to remove assets');
   }
@@ -376,6 +427,7 @@ export async function issueAssetUploadToken(
   if (principal.kind === 'anonymous') {
     throw new DocsError('unauthorized', 'Authentication required');
   }
+  assertApiKeyAssetMutationAllowed(principal, space.id);
   if (!canWriteSpaceWithRole(principal, space, 'write', memberRole)) {
     throw new DocsError('forbidden', 'Write permission required to issue upload tokens');
   }
@@ -515,6 +567,7 @@ async function verifyLiveTokenIssuer(
     if (!canReadSpaceWithRole(livePrincipal, space, memberRole)) {
       throw notFoundError();
     }
+    assertApiKeyAssetMutationAllowed(livePrincipal, space.id);
     if (!canWriteSpaceWithRole(livePrincipal, space, 'write', memberRole)) {
       throw new DocsError('forbidden', 'Upload token issuer no longer has write permission');
     }
@@ -556,6 +609,52 @@ async function verifyLiveTokenIssuer(
   }
 
   throw new DocsError('forbidden', 'Invalid upload token principal');
+}
+
+/**
+ * Read-only pre-flight check for single-use upload tokens, called BEFORE reading or buffering
+ * any request body bytes so bogus, used, or expired tokens cannot consume server memory.
+ */
+export async function precheckAssetUploadToken(
+  rawToken: string,
+): Promise<PrecheckedUploadToken> {
+  if (
+    typeof rawToken !== 'string' ||
+    rawToken.trim().length === 0 ||
+    rawToken.length > 256 ||
+    rawToken.includes('\0')
+  ) {
+    throw new DocsError('not_found', 'Upload token not found');
+  }
+
+  const db = await ensureDbReady();
+  const tokenHash = sha256Hex(rawToken.trim());
+
+  const [existing] = await db
+    .select({
+      usedAt: schema.assetUploadTokens.usedAt,
+      expiresAt: schema.assetUploadTokens.expiresAt,
+      maxBytes: schema.assetUploadTokens.maxBytes,
+      isExpired: sql<boolean>`${schema.assetUploadTokens.expiresAt} <= NOW()`,
+    })
+    .from(schema.assetUploadTokens)
+    .where(eq(schema.assetUploadTokens.tokenHash, tokenHash))
+    .limit(1);
+
+  if (!existing) {
+    throw new DocsError('not_found', 'Upload token not found');
+  }
+  if (existing.usedAt !== null) {
+    throw tokenGoneError('token_used', 'Upload token has already been used');
+  }
+  if (existing.isExpired) {
+    throw tokenGoneError('token_expired', 'Upload token has expired');
+  }
+
+  return {
+    maxBytes: existing.maxBytes,
+    expiresAt: existing.expiresAt.toISOString(),
+  };
 }
 
 export async function consumeAssetUploadToken(

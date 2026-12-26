@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { eq } from 'drizzle-orm';
@@ -9,6 +9,7 @@ import {
   PATCH as patchSpaceMemberRoute,
   POST as createSpaceMemberRoute,
 } from '@/app/api/admin/spaces/[slug]/members/route';
+import { DELETE as deleteSpaceRoute } from '@/app/api/admin/spaces/[slug]/route';
 import { POST as createSpaceRoute } from '@/app/api/admin/spaces/route';
 import { POST as postInviteRoute } from '@/app/api/auth/invite/route';
 import { POST as postSetupRoute } from '@/app/api/auth/setup/route';
@@ -455,6 +456,55 @@ describe('storage drivers (Local persistent volume + S3/R2 native SigV4)', () =>
     const missing = await driver.get(key);
     expect(missing).toBeNull();
   });
+
+  it('attaches AbortSignal timeout on S3 requests and handles 403 NoSuchKey vs 403 AccessDenied', async () => {
+    const seenSignals: Array<AbortSignal | null | undefined> = [];
+    let nextGetResponse: () => Response = () => new Response(null, { status: 404 });
+
+    const mockFetch: typeof fetch = vi.fn(async (_input, init) => {
+      seenSignals.push(init?.signal);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PUT') return new Response(null, { status: 200 });
+      if (method === 'DELETE') return new Response(null, { status: 204 });
+      return nextGetResponse();
+    });
+
+    const driver = createS3AssetStorageDriver({
+      bucket: 'nextstian-assets',
+      endpoint: 'https://r2-account.r2.cloudflarestorage.com',
+      accessKeyId: 'AKIAIOSFODNN7EXAMPLE',
+      secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+      region: 'auto',
+      fetchImpl: mockFetch,
+    });
+
+    await driver.put('space_main/ast_01.png', PNG_BYTES, 'image/png');
+    await driver.delete('space_main/ast_01.png');
+
+    // 403 with NoSuchKey XML (bucket without ListBucket permission) -> gracefully returns null
+    nextGetResponse = () =>
+      new Response(
+        '<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>',
+        { status: 403, headers: { 'content-type': 'application/xml' } },
+      );
+    expect(await driver.get('space_main/missing.png')).toBeNull();
+
+    // True 403 AccessDenied -> throws clear sanitized error
+    nextGetResponse = () =>
+      new Response(
+        '<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied secret-bucket-info</Message></Error>',
+        { status: 403, headers: { 'content-type': 'application/xml' } },
+      );
+    await expect(driver.get('space_main/forbidden.png')).rejects.toThrow(
+      /S3 GET forbidden \(HTTP 403: AccessDenied\)/,
+    );
+
+    // Every PUT/DELETE/GET call passed an AbortSignal instance
+    expect(seenSignals).toHaveLength(4);
+    for (const sig of seenSignals) {
+      expect(sig).toBeInstanceOf(AbortSignal);
+    }
+  });
 });
 
 describe('HTTP asset routes, strict 404 cross-space isolation, security headers & RBAC', () => {
@@ -570,7 +620,7 @@ describe('HTTP asset routes, strict 404 cross-space isolation, security headers 
     );
     expect(crossSpaceProbe.status).toBe(404);
 
-    // 3. Anonymous GET on public `main` asset -> 200 with strict security headers & public immutable cache
+    // 3. Anonymous GET on public `main` asset -> 200 with strict security headers, short revalidated cache & magic-normalized extension
     const anonMainGet = await getAssetRoute(
       makeJsonRequest(`/api/spaces/main/assets/${mainPayload.asset.id}`),
       { params: Promise.resolve({ slug: 'main', id: mainPayload.asset.id }) },
@@ -579,9 +629,40 @@ describe('HTTP asset routes, strict 404 cross-space isolation, security headers 
     expect(anonMainGet.headers.get('content-type')).toBe('image/png');
     expect(anonMainGet.headers.get('x-content-type-options')).toBe('nosniff');
     expect(anonMainGet.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
-    expect(anonMainGet.headers.get('content-disposition')).toMatch(/^inline; filename="[^"\r\n;]+"$/);
-    expect(anonMainGet.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+    const mainDisposition = anonMainGet.headers.get('content-disposition') ?? '';
+    expect(mainDisposition).toMatch(/^inline; filename="[^"\r\n;]+\.png"$/);
+    expect(mainDisposition).not.toContain('.svg');
+    expect(anonMainGet.headers.get('cache-control')).toBe('public, max-age=60, must-revalidate');
+    expect(anonMainGet.headers.get('cache-control')).not.toContain('immutable');
     expect(new Uint8Array(await anonMainGet.arrayBuffer())).toEqual(PNG_BYTES);
+
+    // Also verify anonymous GET /api/spaces/main/assets strips internal member ID & real name,
+    // while authenticated callers still receive full uploader metadata
+    const anonMainList = await listAssetsRoute(
+      makeJsonRequest('/api/spaces/main/assets'),
+      { params: Promise.resolve({ slug: 'main' }) },
+    );
+    expect(anonMainList.status).toBe(200);
+    const anonListRaw = await anonMainList.text();
+    expect(anonListRaw).not.toContain(owner.user.id);
+    expect(anonListRaw).not.toContain(owner.user.name);
+    const anonListParsed = JSON.parse(anonListRaw) as {
+      assets: Array<{ id: string; uploadedById: string | null; uploadedByName: string }>;
+    };
+    expect(anonListParsed.assets).toHaveLength(1);
+    expect(anonListParsed.assets[0].uploadedById).toBeNull();
+    expect(anonListParsed.assets[0].uploadedByName).toBe('Maintainer');
+
+    const authedMainList = await listAssetsRoute(
+      makeJsonRequest('/api/spaces/main/assets', { cookie: owner.cookie }),
+      { params: Promise.resolve({ slug: 'main' }) },
+    );
+    expect(authedMainList.status).toBe(200);
+    const authedListParsed = (await authedMainList.json()) as {
+      assets: Array<{ id: string; uploadedById: string | null; uploadedByName: string }>;
+    };
+    expect(authedListParsed.assets[0].uploadedById).toBe(owner.user.id);
+    expect(authedListParsed.assets[0].uploadedByName).toBe(owner.user.name);
 
     // 4. Logged-in user or any Authorization header on public space -> `private, no-store`
     const authedMainGet = await getAssetRoute(
@@ -999,5 +1080,361 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
 
     // Verify ZERO assets were persisted from any of the 3 blocked uploads
     expect(await listAssets(owner.principal, 'eng')).toHaveLength(0);
+  });
+
+  it('blocks path-prefix-restricted and propose-mode API keys across upload, delete, token issuance & token consumption (403)', async () => {
+    const owner = await setupOwner();
+
+    // Seed an existing asset via owner so deleteAsset can be tested against restricted keys
+    const existing = await uploadAsset(owner.principal, 'main', {
+      filename: 'existing.png',
+      bytes: PNG_BYTES,
+    });
+
+    // 1. Path-prefix-restricted key (`main/mcp`) -> 403 on uploadAsset, HTTP POST, deleteAsset, issueAssetUploadToken
+    const scopedKey = await issueKey(owner.principal, {
+      name: 'MCP Subtree Only Key',
+      scopes: ['read', 'write', 'delete'],
+      pathPrefixes: ['main/mcp/*'],
+      spaceSlugs: ['main'],
+    });
+    const scopedPrincipal = (await verifyToken(scopedKey.token))!;
+
+    await expect(
+      uploadAsset(scopedPrincipal, 'main', { filename: 'a.png', bytes: PNG_BYTES }),
+    ).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+
+    const scopedHttpUpload = await uploadAssetRoute(
+      makeMultipartUploadRequest('/api/spaces/main/assets', {
+        bytes: PNG_BYTES,
+        filename: 'a.png',
+        contentType: 'image/png',
+        bearer: scopedKey.token,
+      }),
+      { params: Promise.resolve({ slug: 'main' }) },
+    );
+    expect(scopedHttpUpload.status).toBe(403);
+
+    await expect(
+      deleteAsset(scopedPrincipal, 'main', existing.asset.id),
+    ).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+
+    await expect(
+      issueAssetUploadToken(scopedPrincipal, 'main', { filename: 'a.png' }),
+    ).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+
+    // 2. Full-space wildcard key (`*`) -> allowed for upload, token issuance, and delete
+    const fullKey = await issueKey(owner.principal, {
+      name: 'Full Main Key',
+      scopes: ['read', 'write', 'delete'],
+      pathPrefixes: ['*'],
+      spaceSlugs: ['main'],
+    });
+    const fullPrincipal = (await verifyToken(fullKey.token))!;
+
+    const fullUploaded = await uploadAsset(fullPrincipal, 'main', {
+      filename: 'allowed.png',
+      bytes: PNG_BYTES,
+    });
+    expect(fullUploaded.asset.id).toMatch(/^ast_/);
+
+    // Anonymous list should also redact API key ID and key name -> 'Agent'
+    const anonList = await listAssetsRoute(
+      makeJsonRequest('/api/spaces/main/assets'),
+      { params: Promise.resolve({ slug: 'main' }) },
+    );
+    const anonText = await anonList.text();
+    expect(anonText).not.toContain(fullKey.key.id);
+    expect(anonText).not.toContain('Full Main Key');
+    const anonItems = JSON.parse(anonText).assets as Array<{
+      id: string;
+      uploadedById: string | null;
+      uploadedByName: string;
+    }>;
+    const apiAssetItem = anonItems.find((item) => item.id === fullUploaded.asset.id);
+    expect(apiAssetItem?.uploadedById).toBeNull();
+    expect(apiAssetItem?.uploadedByName).toBe('Agent');
+
+    const fullToken = await issueAssetUploadToken(fullPrincipal, 'main', {
+      filename: 'from-full.png',
+    });
+    expect(fullToken.uploadToken).toBeTruthy();
+
+    await expect(deleteAsset(fullPrincipal, 'main', fullUploaded.asset.id)).resolves.toEqual({
+      deleted: true,
+      id: fullUploaded.asset.id,
+    });
+
+    // 3. Propose-mode API key -> 403 on uploadAsset, HTTP POST, issueAssetUploadToken, deleteAsset
+    const proposeIssued = await issueKey(owner.principal, {
+      name: 'Propose Mode Key',
+      scopes: ['read', 'write', 'delete'],
+      pathPrefixes: ['*'],
+      spaceSlugs: ['main'],
+      writeMode: 'propose',
+    });
+    const proposePrincipal = (await verifyToken(proposeIssued.token))!;
+    expect(proposePrincipal.writeMode).toBe('propose');
+
+    await expect(
+      uploadAsset(proposePrincipal, 'main', { filename: 'p.png', bytes: PNG_BYTES }),
+    ).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+
+    const proposeHttpUpload = await uploadAssetRoute(
+      makeMultipartUploadRequest('/api/spaces/main/assets', {
+        bytes: PNG_BYTES,
+        filename: 'p.png',
+        contentType: 'image/png',
+        bearer: proposeIssued.token,
+      }),
+      { params: Promise.resolve({ slug: 'main' }) },
+    );
+    expect(proposeHttpUpload.status).toBe(403);
+
+    await expect(
+      issueAssetUploadToken(proposePrincipal, 'main', { filename: 'p.png' }),
+    ).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+
+    await expect(
+      deleteAsset(proposePrincipal, 'main', existing.asset.id),
+    ).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+
+    // 4. Switching key to `propose` OR adding a path prefix AFTER issuing an upload token -> 403 on consumption
+    const db = getDb();
+    await db
+      .update(schema.apiKeys)
+      .set({ writeMode: 'propose' })
+      .where(eq(schema.apiKeys.id, fullKey.key.id));
+
+    const switchedToProposeRes = await putTokenUploadRoute(
+      new Request(`http://127.0.0.1:3000${fullToken.uploadUrl}`, {
+        method: 'PUT',
+        headers: { host: '127.0.0.1:3000', 'content-type': 'image/png' },
+        body: Buffer.from(PNG_BYTES),
+      }),
+      { params: Promise.resolve({ token: fullToken.uploadToken }) },
+    );
+    expect(switchedToProposeRes.status).toBe(403);
+
+    // Restore direct mode, issue another token, then narrow pathPrefixes to subtree before consumption -> 403
+    await db
+      .update(schema.apiKeys)
+      .set({ writeMode: 'direct' })
+      .where(eq(schema.apiKeys.id, fullKey.key.id));
+    const fullToken2 = await issueAssetUploadToken(fullPrincipal, 'main', {
+      filename: 'narrowed.png',
+    });
+    await db
+      .update(schema.apiKeys)
+      .set({ pathPrefixes: ['space:space_main:mcp'] })
+      .where(eq(schema.apiKeys.id, fullKey.key.id));
+
+    const narrowedRes = await putTokenUploadRoute(
+      new Request(`http://127.0.0.1:3000${fullToken2.uploadUrl}`, {
+        method: 'PUT',
+        headers: { host: '127.0.0.1:3000', 'content-type': 'image/png' },
+        body: Buffer.from(PNG_BYTES),
+      }),
+      { params: Promise.resolve({ token: fullToken2.uploadToken }) },
+    );
+    expect(narrowedRes.status).toBe(403);
+  });
+
+  it('rejects bogus, expired, and already-used upload tokens BEFORE reading request body bytes', async () => {
+    const owner = await setupOwner();
+
+    function makeUnreadableTrackingRequest(urlPath: string, method: 'PUT' | 'POST') {
+      const getReaderSpy = vi.fn(() => {
+        throw new Error('body.getReader() must NOT be called for invalid tokens');
+      });
+      const arrayBufferSpy = vi.fn(async () => {
+        throw new Error('request.arrayBuffer() must NOT be called for invalid tokens');
+      });
+      const fakeBody = { getReader: getReaderSpy } as unknown as ReadableStream<Uint8Array>;
+      const req = {
+        method,
+        url: `http://127.0.0.1:3000${urlPath}`,
+        headers: new Headers({
+          host: '127.0.0.1:3000',
+          'content-type': method === 'POST' ? 'multipart/form-data; boundary=---test' : 'image/png',
+        }),
+        body: fakeBody,
+        arrayBuffer: arrayBufferSpy,
+      } as unknown as Request;
+      return { req, getReaderSpy, arrayBufferSpy };
+    }
+
+    // 1. Bogus token on PUT and POST -> 404 without touching body
+    const bogusPut = makeUnreadableTrackingRequest('/api/assets/upload/bogus_token_123', 'PUT');
+    const bogusPutRes = await putTokenUploadRoute(bogusPut.req, {
+      params: Promise.resolve({ token: 'bogus_token_123' }),
+    });
+    expect(bogusPutRes.status).toBe(404);
+    expect(bogusPut.getReaderSpy).not.toHaveBeenCalled();
+    expect(bogusPut.arrayBufferSpy).not.toHaveBeenCalled();
+
+    const bogusPost = makeUnreadableTrackingRequest('/api/assets/upload/bogus_token_456', 'POST');
+    const bogusPostRes = await postTokenUploadRoute(bogusPost.req, {
+      params: Promise.resolve({ token: 'bogus_token_456' }),
+    });
+    expect(bogusPostRes.status).toBe(404);
+    expect(bogusPost.getReaderSpy).not.toHaveBeenCalled();
+    expect(bogusPost.arrayBufferSpy).not.toHaveBeenCalled();
+
+    // 2. Expired token -> 410 without touching body
+    const issuedExpired = await issueAssetUploadToken(owner.principal, 'main', {
+      filename: 'exp.png',
+    });
+    const db = getDb();
+    await db
+      .update(schema.assetUploadTokens)
+      .set({ expiresAt: new Date(Date.now() - 60_000) })
+      .where(eq(schema.assetUploadTokens.assetId, issuedExpired.assetId));
+
+    const expiredPut = makeUnreadableTrackingRequest(issuedExpired.uploadUrl, 'PUT');
+    const expiredRes = await putTokenUploadRoute(expiredPut.req, {
+      params: Promise.resolve({ token: issuedExpired.uploadToken }),
+    });
+    expect(expiredRes.status).toBe(410);
+    expect(expiredPut.getReaderSpy).not.toHaveBeenCalled();
+    expect(expiredPut.arrayBufferSpy).not.toHaveBeenCalled();
+
+    // 3. Already-used token -> 410 without touching body
+    const issuedUsed = await issueAssetUploadToken(owner.principal, 'main', {
+      filename: 'once.png',
+    });
+    const firstUse = await putTokenUploadRoute(
+      new Request(`http://127.0.0.1:3000${issuedUsed.uploadUrl}`, {
+        method: 'PUT',
+        headers: { host: '127.0.0.1:3000', 'content-type': 'image/png' },
+        body: Buffer.from(PNG_BYTES),
+      }),
+      { params: Promise.resolve({ token: issuedUsed.uploadToken }) },
+    );
+    expect(firstUse.status).toBe(201);
+
+    const replayPost = makeUnreadableTrackingRequest(issuedUsed.uploadUrl, 'POST');
+    const replayRes = await postTokenUploadRoute(replayPost.req, {
+      params: Promise.resolve({ token: issuedUsed.uploadToken }),
+    });
+    expect(replayRes.status).toBe(410);
+    expect(replayPost.getReaderSpy).not.toHaveBeenCalled();
+    expect(replayPost.arrayBufferSpy).not.toHaveBeenCalled();
+  });
+
+  it('physically deletes local disk asset files after deleting a space and isolates per-object cleanup errors', async () => {
+    const owner = await setupOwner();
+
+    const createRes = await createSpaceRoute(
+      makeJsonRequest('/api/admin/spaces', {
+        cookie: owner.cookie,
+        body: { slug: 'cleanup-space', name: 'Cleanup Space', visibility: 'private' },
+      }),
+    );
+    expect(createRes.status).toBe(201);
+    const space = (await createRes.json()).space as { id: string; slug: string };
+
+    // Upload two assets into cleanup-space and one control asset into main
+    const asset1 = await uploadAsset(owner.principal, 'cleanup-space', {
+      filename: 'one.png',
+      bytes: PNG_BYTES,
+    });
+    const asset2 = await uploadAsset(owner.principal, 'cleanup-space', {
+      filename: 'two.webp',
+      bytes: WEBP_BYTES,
+    });
+    const mainAsset = await uploadAsset(owner.principal, 'main', {
+      filename: 'keep.png',
+      bytes: PNG_BYTES,
+    });
+
+    const path1 = path.join(tempAssetsDir!, space.id, `${asset1.asset.id}.png`);
+    const path2 = path.join(tempAssetsDir!, space.id, `${asset2.asset.id}.webp`);
+    const mainPath = path.join(tempAssetsDir!, 'space_main', `${mainAsset.asset.id}.png`);
+
+    expect(existsSync(path1)).toBe(true);
+    expect(existsSync(path2)).toBe(true);
+    expect(existsSync(mainPath)).toBe(true);
+
+    // Delete the space -> both disk files for cleanup-space are physically removed; main's file remains intact
+    const delRes = await deleteSpaceRoute(
+      makeJsonRequest('/api/admin/spaces/cleanup-space', {
+        method: 'DELETE',
+        cookie: owner.cookie,
+      }),
+      { params: Promise.resolve({ slug: 'cleanup-space' }) },
+    );
+    expect(delRes.status).toBe(200);
+
+    expect(existsSync(path1)).toBe(false);
+    expect(existsSync(path2)).toBe(false);
+    expect(existsSync(mainPath)).toBe(true);
+
+    // Also verify evil.svg (real PNG bytes) normalizes Content-Disposition to `evil.png` (no `.svg`)
+    const evilUp = await uploadAssetRoute(
+      makeMultipartUploadRequest('/api/spaces/main/assets', {
+        bytes: PNG_BYTES,
+        filename: 'evil.svg',
+        contentType: 'image/svg+xml',
+        cookie: owner.cookie,
+      }),
+      { params: Promise.resolve({ slug: 'main' }) },
+    );
+    expect(evilUp.status).toBe(201);
+    const evilPayload = await evilUp.json();
+    const evilGet = await getAssetRoute(
+      makeJsonRequest(`/api/spaces/main/assets/${evilPayload.asset.id}`),
+      { params: Promise.resolve({ slug: 'main', id: evilPayload.asset.id }) },
+    );
+    expect(evilGet.status).toBe(200);
+    expect(evilGet.headers.get('content-disposition')).toBe('inline; filename="evil.png"');
+    expect(evilGet.headers.get('content-disposition')).not.toContain('.svg');
+
+    // Verify per-object storage delete failure during space deletion does not fail deletion or block remaining files
+    const createRes2 = await createSpaceRoute(
+      makeJsonRequest('/api/admin/spaces', {
+        cookie: owner.cookie,
+        body: { slug: 'partial-err-space', name: 'Partial Error Space', visibility: 'private' },
+      }),
+    );
+    expect(createRes2.status).toBe(201);
+    const errA1 = await uploadAsset(owner.principal, 'partial-err-space', {
+      filename: 'first.png',
+      bytes: PNG_BYTES,
+    });
+    const errA2 = await uploadAsset(owner.principal, 'partial-err-space', {
+      filename: 'second.png',
+      bytes: PNG_BYTES,
+    });
+
+    const deletedKeys: string[] = [];
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    setAssetStorageDriverForTests({
+      put: async () => undefined,
+      get: async () => null,
+      delete: async (storageKey) => {
+        deletedKeys.push(storageKey);
+        if (storageKey.includes(errA1.asset.id)) {
+          throw new Error('Transient S3 500 error');
+        }
+      },
+    });
+    try {
+      const delRes2 = await deleteSpaceRoute(
+        makeJsonRequest('/api/admin/spaces/partial-err-space', {
+          method: 'DELETE',
+          cookie: owner.cookie,
+        }),
+        { params: Promise.resolve({ slug: 'partial-err-space' }) },
+      );
+      expect(delRes2.status).toBe(200);
+      expect(deletedKeys).toHaveLength(2);
+      expect(deletedKeys.some((k) => k.includes(errA1.asset.id))).toBe(true);
+      expect(deletedKeys.some((k) => k.includes(errA2.asset.id))).toBe(true);
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+      setAssetStorageDriverForTests(null);
+    }
   });
 });

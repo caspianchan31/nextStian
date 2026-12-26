@@ -2054,8 +2054,25 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       );
       expect(okRes.status).toBe(201);
 
-      // 2. NEXTSTIAN_SKIP_STARTER_SEED=1 & space_main has no active documents -> skips starter guard and allows `mcp`
+      // 2. Even when `main` already contains unrelated live documents (`hello.mdx`),
+      // NEXTSTIAN_SKIP_STARTER_SEED=1 must skip the starter content/docs guard and allow creating `mcp`,
+      // while still blocking slugs that collide with an ACTUAL live document in `main` (`hello`).
       process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+      const now = new Date();
+      await db.insert(schema.documents).values({
+        id: 'doc_hello_unrelated',
+        spaceId: DEFAULT_SPACE_ID,
+        path: 'hello.mdx',
+        title: 'Hello',
+        description: '',
+        content: '---\ntitle: Hello\n---\n\n# Hello\n',
+        frontmatter: { title: 'Hello' },
+        contentHash: 'hash_hello_unrelated',
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      });
+
       const mcpSpaceRes = await createSpaceRoute(
         makeRequest('/api/admin/spaces', {
           cookie: owner.cookie,
@@ -2064,6 +2081,15 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       );
       expect(mcpSpaceRes.status).toBe(201);
       expect((await mcpSpaceRes.json()).space.slug).toBe('mcp');
+
+      // Actual live document `hello.mdx` in `main` still blocks creating space `hello` with 409
+      const helloConflictRes = await createSpaceRoute(
+        makeRequest('/api/admin/spaces', {
+          cookie: owner.cookie,
+          body: { slug: 'hello', name: 'Hello Conflict' },
+        }),
+      );
+      expect(helloConflictRes.status).toBe(409);
     } finally {
       if (prevSkip === undefined) {
         delete process.env.NEXTSTIAN_SKIP_STARTER_SEED;
