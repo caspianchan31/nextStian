@@ -28,6 +28,7 @@ import { createDocsMcpServer } from '@/lib/mcp/server';
 import {
   approveProposal,
   countPendingProposalsForSpace,
+  createProposal,
   getProposal,
   listProposals,
   listProposalsForApiKey,
@@ -313,7 +314,7 @@ describe('Propose-mode API key interception (REST, service & MCP)', () => {
     const proposePrincipal = (await verifyToken(proposeToken))!;
     expect(proposePrincipal.writeMode).toBe('propose');
 
-    // 1. REST POST /api/admin/doc -> creates pending proposal, live doc NOT created
+    // 1. REST POST /api/admin/doc -> blocked with 403 forbidden for propose keys (must use /api/mcp)
     const restCreateRes = await adminDocPost(
       makeTrustedRequest('http://127.0.0.1:3000/api/admin/doc', {
         method: 'POST',
@@ -326,25 +327,12 @@ describe('Propose-mode API key interception (REST, service & MCP)', () => {
         },
       }),
     );
-    expect(restCreateRes.status).toBe(201);
-    const restCreateBody = (await restCreateRes.json()) as {
-      proposed: boolean;
-      proposalId: string;
-      status: string;
-      baseVersion: number | null;
-      path: string;
-      space: string;
-    };
-    expect(restCreateBody).toMatchObject({
-      proposed: true,
-      status: 'pending',
-      baseVersion: null,
-      path: 'guides/new-page.mdx',
-      space: 'main',
-    });
-    expect(restCreateBody.proposalId).toMatch(/^prop_/);
+    expect(restCreateRes.status).toBe(403);
+    const restCreateBody = (await restCreateRes.json()) as { error: string; message: string };
+    expect(restCreateBody.error).toBe('forbidden');
+    expect(restCreateBody.message).toContain('/api/mcp');
 
-    // 2. REST PUT /api/admin/doc -> creates pending replace proposal
+    // 2. REST PUT /api/admin/doc -> blocked with 403 forbidden for propose keys
     const restReplaceRes = await adminDocPut(
       makeTrustedRequest('http://127.0.0.1:3000/api/admin/doc', {
         method: 'PUT',
@@ -358,22 +346,28 @@ describe('Propose-mode API key interception (REST, service & MCP)', () => {
         },
       }),
     );
-    expect(restReplaceRes.status).toBe(200);
-    const restReplaceBody = (await restReplaceRes.json()) as {
-      proposed: boolean;
-      proposalId: string;
-      status: string;
-      baseVersion: number | null;
-      path: string;
-      space: string;
-    };
-    expect(restReplaceBody).toMatchObject({
-      proposed: true,
-      status: 'pending',
-      baseVersion: 1,
-      path: 'guides/intro.mdx',
-      space: 'main',
-    });
+    expect(restReplaceRes.status).toBe(403);
+    const restReplaceBody = (await restReplaceRes.json()) as { error: string; message: string };
+    expect(restReplaceBody.error).toBe('forbidden');
+    expect(restReplaceBody.message).toContain('/api/mcp');
+
+    // REST DELETE /api/admin/doc -> blocked with 403 forbidden for propose keys
+    const restDeleteRes = await adminDocDelete(
+      makeTrustedRequest('http://127.0.0.1:3000/api/admin/doc', {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${proposeToken}` },
+        body: {
+          space: 'main',
+          path: 'guides/intro.mdx',
+          expectedVersion: 1,
+        },
+      }),
+    );
+    expect(restDeleteRes.status).toBe(403);
+    expect(((await restDeleteRes.json()) as { error: string }).error).toBe('forbidden');
+
+    // Verify REST 403 rejections created zero proposals
+    expect(await db.select().from(schema.proposals)).toHaveLength(0);
 
     // 3. MCP create_doc, patch_section, replace_doc, update_frontmatter
     const server = createDocsMcpServer(proposePrincipal);
@@ -403,6 +397,7 @@ describe('Propose-mode API key interception (REST, service & MCP)', () => {
         path: 'guides/mcp-draft.mdx',
         space: 'main',
       });
+      expect(mcpCreate.data.proposalId).toMatch(/^prop_/);
 
       const mcpPatch = await callMcpTool<{
         proposed: boolean;
@@ -433,6 +428,29 @@ describe('Propose-mode API key interception (REST, service & MCP)', () => {
       expect(patchDetail.targetHeading).toBe('Overview');
       expect(patchDetail.proposedContent).toContain('Patched overview via MCP.');
       expect(patchDetail.proposedContent).toContain('Original details.');
+
+      const mcpReplace = await callMcpTool<{
+        proposed: boolean;
+        proposalId: string;
+        status: string;
+        baseVersion: number | null;
+        path: string;
+        space: string;
+      }>(client, 'replace_doc', {
+        space: 'main',
+        path: 'guides/intro.mdx',
+        content: docContent('Intro Updated', '## Overview\n\nReplaced via MCP.'),
+        expectedVersion: 1,
+        summary: 'MCP replace proposal',
+      });
+      expect(mcpReplace.isError).toBe(false);
+      expect(mcpReplace.data).toMatchObject({
+        proposed: true,
+        status: 'pending',
+        baseVersion: 1,
+        path: 'guides/intro.mdx',
+        space: 'main',
+      });
 
       const mcpFm = await callMcpTool<{
         proposed: boolean;
@@ -879,7 +897,7 @@ describe('Atomic approval, concurrency, stale persistence, and dual-actor revisi
     const createDetail = await getProposal(editorUser, createProp.proposalId!);
     expect(createDetail.currentContent).toBeNull();
     expect(createDetail.currentVersion).toBeNull();
-    expect(createDetail.baseContent).toBeNull();
+    expect(createDetail.baseContent).toBe('');
 
     const approvedCreate = await approveProposal(editorUser, createProp.proposalId!, {
       reviewNote: 'Approved new guide',
@@ -889,7 +907,16 @@ describe('Atomic approval, concurrency, stale persistence, and dual-actor revisi
       expect(approvedCreate.document.version).toBe(1);
       expect(approvedCreate.proposal.status).toBe('approved');
       expect(approvedCreate.proposal.mergedVersion).toBe(1);
+      // Pre-merge baseline for `create` stays `''` even after merge (never equals live proposedContent)
+      expect(approvedCreate.proposal.baseContent).toBe('');
+      expect(approvedCreate.proposal.currentContent).toBe(approvedCreate.proposal.proposedContent);
+      expect(approvedCreate.proposal.currentVersion).toBe(1);
+      expect(approvedCreate.proposal.baseContent).not.toBe(approvedCreate.proposal.proposedContent);
     }
+
+    const createDetailAfter = await getProposal(editorUser, createProp.proposalId!);
+    expect(createDetailAfter.baseContent).toBe('');
+    expect(createDetailAfter.currentContent).toBe(createDetailAfter.proposedContent);
 
     // Verify folder_meta appended `brand-new`
     const [folderRow] = await db
@@ -914,6 +941,7 @@ describe('Atomic approval, concurrency, stale persistence, and dual-actor revisi
     expect(patchDetail.currentContent).toContain('Version 1 body.');
     expect(patchDetail.baseContent).toContain('Version 1 body.');
     expect(patchDetail.proposedContent).toContain('Version 2 from agent proposal.');
+    const expectedV1Baseline = patchDetail.baseContent;
 
     const [spaceBefore] = await db
       .select()
@@ -929,7 +957,18 @@ describe('Atomic approval, concurrency, stale persistence, and dual-actor revisi
       expect(approvedPatch.proposal.status).toBe('approved');
       expect(approvedPatch.proposal.reviewerName).toBe(editorUser.name);
       expect(approvedPatch.proposal.reviewNote).toBe('Verified accuracy');
+      // Pre-merge baseline remains v1 revision content, distinct from merged v2 proposedContent
+      expect(approvedPatch.proposal.baseContent).toBe(expectedV1Baseline);
+      expect(approvedPatch.proposal.baseContent).toContain('Version 1 body.');
+      expect(approvedPatch.proposal.baseContent).not.toBe(approvedPatch.proposal.proposedContent);
+      expect(approvedPatch.proposal.currentVersion).toBe(2);
+      expect(approvedPatch.proposal.currentContent).toBe(approvedPatch.proposal.proposedContent);
     }
+
+    const patchDetailAfter = await getProposal(editorUser, patchProp.proposalId!);
+    expect(patchDetailAfter.baseContent).toBe(expectedV1Baseline);
+    expect(patchDetailAfter.baseContent).not.toBe(patchDetailAfter.proposedContent);
+    expect(patchDetailAfter.currentVersion).toBe(2);
 
     // Verify live doc updated and revision records dual-actor + proposal ID + reviewNote
     const live = await docs.readDoc(ownerUser, 'guides/existing.mdx', 'main');
@@ -1329,5 +1368,429 @@ describe('MCP list_proposals space & prefix isolation and /api/stats pendingProp
       const userBodyAfter = (await userResAfter.json()) as { pendingProposals: number };
       expect(userBodyAfter.pendingProposals).toBe(1);
     });
+  });
+});
+
+describe('Wave R1B: member-only proposal visibility, space lock on write, and pre-merge baseContent', () => {
+  it('enforces member-only visibility on public & internal spaces (403), uniform 404 on private spaces, and allows all member roles + site owner', async () => {
+    const spaceAdminUser = createUserPrincipal({
+      id: 'u_prop_space_admin',
+      email: 'space-admin@example.com',
+      name: 'Ada SpaceAdmin',
+      role: 'member',
+    });
+    const spaceOwnerUser = createUserPrincipal({
+      id: 'u_prop_space_owner',
+      email: 'space-owner@example.com',
+      name: 'Owen SpaceOwner',
+      role: 'member',
+    });
+    const nonMemberSiteAdmin = createUserPrincipal({
+      id: 'u_prop_site_admin',
+      email: 'site-admin@example.com',
+      name: 'Sam SiteAdmin',
+      role: 'admin',
+    });
+    const globalOwnerNotInTable = createUserPrincipal({
+      id: 'u_prop_global_owner',
+      email: 'global-owner@example.com',
+      name: 'Grace GlobalOwner',
+      role: 'owner',
+    });
+
+    await db
+      .insert(schema.user)
+      .values([
+        {
+          id: spaceAdminUser.userId,
+          name: spaceAdminUser.name,
+          email: spaceAdminUser.email,
+          emailVerified: true,
+          role: 'member',
+        },
+        {
+          id: spaceOwnerUser.userId,
+          name: spaceOwnerUser.name,
+          email: spaceOwnerUser.email,
+          emailVerified: true,
+          role: 'member',
+        },
+        {
+          id: nonMemberSiteAdmin.userId,
+          name: nonMemberSiteAdmin.name,
+          email: nonMemberSiteAdmin.email,
+          emailVerified: true,
+          role: 'admin',
+        },
+        {
+          id: globalOwnerNotInTable.userId,
+          name: globalOwnerNotInTable.name,
+          email: globalOwnerNotInTable.email,
+          emailVerified: true,
+          role: 'owner',
+        },
+      ])
+      .onConflictDoNothing();
+
+    await db.insert(schema.spaces).values([
+      {
+        id: 'space_internal',
+        slug: 'internal-hub',
+        name: 'Internal Hub',
+        visibility: 'internal',
+        allowMcpWrite: true,
+        createdBy: ownerUser.userId,
+      },
+      {
+        id: 'space_priv_iso',
+        slug: 'priv-iso',
+        name: 'Private Iso',
+        visibility: 'private',
+        allowMcpWrite: true,
+        createdBy: ownerUser.userId,
+      },
+    ]);
+
+    // Add all 4 explicit space roles to both `main` (public) and `internal-hub` (internal)
+    await db
+      .insert(schema.spaceMembers)
+      .values([
+        { spaceId: DEFAULT_SPACE_ID, userId: spaceAdminUser.userId, role: 'admin' },
+        { spaceId: DEFAULT_SPACE_ID, userId: spaceOwnerUser.userId, role: 'owner' },
+        { spaceId: 'space_internal', userId: viewerUser.userId, role: 'viewer' },
+        { spaceId: 'space_internal', userId: editorUser.userId, role: 'editor' },
+        { spaceId: 'space_internal', userId: spaceAdminUser.userId, role: 'admin' },
+        { spaceId: 'space_internal', userId: spaceOwnerUser.userId, role: 'owner' },
+        { spaceId: 'space_priv_iso', userId: viewerUser.userId, role: 'viewer' },
+      ])
+      .onConflictDoNothing();
+
+    const { token: proposeToken } = await issueKey(ownerUser, {
+      name: 'Visibility Bot',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['*'],
+      spaceIds: [DEFAULT_SPACE_ID, 'space_internal', 'space_priv_iso'],
+      writeMode: 'propose',
+    });
+    const proposeKey = (await verifyToken(proposeToken))!;
+
+    const pubProp = await docs.createDoc(proposeKey, {
+      space: 'main',
+      path: 'pub-draft.mdx',
+      title: 'Public Draft',
+      content: '## Public\n\nUnpublished draft.',
+    });
+    const intProp = await docs.createDoc(proposeKey, {
+      space: 'internal-hub',
+      path: 'int-draft.mdx',
+      title: 'Internal Draft',
+      content: '## Internal\n\nInternal draft.',
+    });
+    const privProp = await docs.createDoc(proposeKey, {
+      space: 'priv-iso',
+      path: 'priv-draft.mdx',
+      title: 'Private Draft',
+      content: '## Private\n\nSecret draft.',
+    });
+
+    // Non-member logged-in users (regular member AND non-member site admin):
+    // - public & internal spaces -> 403 forbidden on explicit space list & detail
+    // - private space -> 404 not_found (no side channel)
+    // - global list (no space param) -> 200 with empty list (auto-filtered)
+    // - countPendingProposalsForSpace -> 0
+    for (const nonMember of [outsiderUser, nonMemberSiteAdmin]) {
+      await expectDocsError(listProposals(nonMember, { spaceSlug: 'main' }), 'forbidden');
+      await expectDocsError(listProposals(nonMember, { spaceSlug: 'internal-hub' }), 'forbidden');
+      await expectDocsError(listProposals(nonMember, { spaceSlug: 'priv-iso' }), 'not_found');
+
+      await expectDocsError(getProposal(nonMember, pubProp.proposalId!), 'forbidden');
+      await expectDocsError(getProposal(nonMember, intProp.proposalId!), 'forbidden');
+      await expectDocsError(getProposal(nonMember, privProp.proposalId!), 'not_found');
+
+      const global = await listProposals(nonMember);
+      expect(global.proposals).toHaveLength(0);
+      expect(global.counts.all).toBe(0);
+
+      expect(await countPendingProposalsForSpace(nonMember, DEFAULT_SPACE_ID)).toBe(0);
+      expect(await countPendingProposalsForSpace(nonMember, 'space_internal')).toBe(0);
+      expect(await countPendingProposalsForSpace(nonMember, 'space_priv_iso')).toBe(0);
+
+      await withMockedUser(nonMember, async () => {
+        const pubListRes = await adminProposalsGet(
+          makeTrustedRequest('http://127.0.0.1:3000/api/admin/proposals?space=main'),
+        );
+        expect(pubListRes.status).toBe(403);
+
+        const intListRes = await adminProposalsGet(
+          makeTrustedRequest('http://127.0.0.1:3000/api/admin/proposals?space=internal-hub'),
+        );
+        expect(intListRes.status).toBe(403);
+
+        const privListRes = await adminProposalsGet(
+          makeTrustedRequest('http://127.0.0.1:3000/api/admin/proposals?space=priv-iso'),
+        );
+        expect(privListRes.status).toBe(404);
+
+        const pubDetailRes = await adminProposalDetailGet(
+          makeTrustedRequest(`http://127.0.0.1:3000/api/admin/proposals/${pubProp.proposalId}`),
+          { params: Promise.resolve({ id: pubProp.proposalId! }) },
+        );
+        expect(pubDetailRes.status).toBe(403);
+
+        const intDetailRes = await adminProposalDetailGet(
+          makeTrustedRequest(`http://127.0.0.1:3000/api/admin/proposals/${intProp.proposalId}`),
+          { params: Promise.resolve({ id: intProp.proposalId! }) },
+        );
+        expect(intDetailRes.status).toBe(403);
+
+        const privDetailRes = await adminProposalDetailGet(
+          makeTrustedRequest(`http://127.0.0.1:3000/api/admin/proposals/${privProp.proposalId}`),
+          { params: Promise.resolve({ id: privProp.proposalId! }) },
+        );
+        expect(privDetailRes.status).toBe(404);
+
+        const globalRes = await adminProposalsGet(
+          makeTrustedRequest('http://127.0.0.1:3000/api/admin/proposals'),
+        );
+        expect(globalRes.status).toBe(200);
+        const globalJson = (await globalRes.json()) as { proposals: unknown[]; counts: { all: number } };
+        expect(globalJson.proposals).toHaveLength(0);
+        expect(globalJson.counts.all).toBe(0);
+
+        const statsRes = await statsGet(
+          makeTrustedRequest('http://127.0.0.1:3000/api/stats?space=main'),
+        );
+        expect(statsRes.status).toBe(200);
+        expect(((await statsRes.json()) as { pendingProposals: number }).pendingProposals).toBe(0);
+      });
+    }
+
+    // Anonymous countPendingProposalsForSpace is always 0
+    expect(await countPendingProposalsForSpace(ANONYMOUS_PRINCIPAL, DEFAULT_SPACE_ID)).toBe(0);
+    expect(await countPendingProposalsForSpace(ANONYMOUS_PRINCIPAL, 'space_internal')).toBe(0);
+
+    // All 4 space member roles (viewer, editor, admin, owner) AND site owner (even without space_members row) can read
+    for (const allowedUser of [
+      viewerUser,
+      editorUser,
+      spaceAdminUser,
+      spaceOwnerUser,
+      globalOwnerNotInTable,
+    ]) {
+      const pubList = await listProposals(allowedUser, { spaceSlug: 'main' });
+      expect(pubList.proposals.map((p) => p.id)).toContain(pubProp.proposalId);
+      const intList = await listProposals(allowedUser, { spaceSlug: 'internal-hub' });
+      expect(intList.proposals.map((p) => p.id)).toContain(intProp.proposalId);
+
+      const pubDetail = await getProposal(allowedUser, pubProp.proposalId!);
+      expect(pubDetail.id).toBe(pubProp.proposalId);
+      const intDetail = await getProposal(allowedUser, intProp.proposalId!);
+      expect(intDetail.id).toBe(intProp.proposalId);
+
+      expect(await countPendingProposalsForSpace(allowedUser, DEFAULT_SPACE_ID)).toBe(1);
+      expect(await countPendingProposalsForSpace(allowedUser, 'space_internal')).toBe(1);
+    }
+
+    // Global owner (not in space_members) can also read private space proposals
+    const privDetailForGlobalOwner = await getProposal(globalOwnerNotInTable, privProp.proposalId!);
+    expect(privDetailForGlobalOwner.id).toBe(privProp.proposalId);
+    expect(await countPendingProposalsForSpace(globalOwnerNotInTable, 'space_priv_iso')).toBe(1);
+  });
+
+  it('locks target space row in createProposal and returns 404 (zero 500 FK errors) when space is deleted before or concurrently during write', async () => {
+    await db.insert(schema.spaces).values({
+      id: 'space_ephemeral',
+      slug: 'ephemeral',
+      name: 'Ephemeral Space',
+      visibility: 'public',
+      allowMcpWrite: true,
+      createdBy: ownerUser.userId,
+    });
+    await db.insert(schema.spaceMembers).values({
+      spaceId: 'space_ephemeral',
+      userId: ownerUser.userId,
+      role: 'owner',
+    });
+
+    const { token } = await issueKey(ownerUser, {
+      name: 'Ephemeral Bot',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['*'],
+      spaceIds: ['space_ephemeral'],
+      writeMode: 'propose',
+    });
+    const proposeKey = (await verifyToken(token))!;
+
+    // 1. Concurrent race: space exists during resolveAuthorizedSpace, then gets deleted right before tx locks `spaces` FOR NO KEY UPDATE
+    const origTransaction = db.transaction.bind(db);
+    const txSpy = vi.spyOn(db, 'transaction').mockImplementationOnce(async (callback, config) => {
+      await db.delete(schema.spaces).where(eq(schema.spaces.id, 'space_ephemeral'));
+      return origTransaction(callback, config);
+    });
+
+    await expectDocsError(
+      createProposal(proposeKey, {
+        spaceSlug: 'ephemeral',
+        documentId: null,
+        path: 'race-page.mdx',
+        title: 'Race Page',
+        action: 'create',
+        baseVersion: null,
+        proposedContent: docContent('Race Page', '## Body\n\nHello.'),
+      }),
+      'not_found',
+    );
+    expect(txSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Already-deleted space returns 404 not_found as well
+    await expectDocsError(
+      createProposal(proposeKey, {
+        spaceSlug: 'ephemeral',
+        documentId: null,
+        path: 'after-delete.mdx',
+        title: 'After Delete',
+        action: 'create',
+        baseVersion: null,
+        proposedContent: docContent('After Delete', '## Body\n\nGone.'),
+      }),
+      'not_found',
+    );
+
+    // 3. PostgreSQL deadlock 40P01 maps cleanly to 409 version_conflict
+    const deadlockErr = Object.assign(new Error('deadlock detected'), { code: '40P01' });
+    vi.spyOn(db, 'transaction').mockRejectedValueOnce(deadlockErr);
+    await expectDocsError(
+      createProposal(
+        createApiKeyPrincipal({
+          keyId: proposeKey.keyId,
+          keyName: proposeKey.keyName,
+          userId: ownerUser.userId,
+          userRole: 'owner',
+          scopes: ['read', 'write'],
+          pathPrefixes: ['*'],
+          spaceIds: [DEFAULT_SPACE_ID],
+          writeMode: 'propose',
+        }),
+        {
+          spaceSlug: 'main',
+          documentId: null,
+          path: 'deadlock-page.mdx',
+          title: 'Deadlock Page',
+          action: 'create',
+          baseVersion: null,
+          proposedContent: docContent('Deadlock Page', '## Body\n\nRetry me.'),
+        },
+      ),
+      'version_conflict',
+    );
+  });
+
+  it('returns accurate baseContent on reject and fallback path lookup, and returns null currentContent/currentVersion when target doc is soft-deleted', async () => {
+    const originalDoc = await docs.createDoc(ownerUser, {
+      space: 'main',
+      path: 'guides/lifecycle.mdx',
+      title: 'Lifecycle',
+      content: '## Status\n\nOriginal live v1 body.',
+    });
+
+    const { token } = await issueKey(ownerUser, {
+      name: 'Lifecycle Bot',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['*'],
+      writeMode: 'propose',
+    });
+    const agentKey = (await verifyToken(token))!;
+
+    // 1. Reject create proposal -> baseContent is ''
+    const createProp = await docs.createDoc(agentKey, {
+      space: 'main',
+      path: 'guides/rejected-create.mdx',
+      title: 'Rejected Create',
+      content: '## Body\n\nNew doc content.',
+    });
+    const rejectedCreate = await rejectProposal(editorUser, createProp.proposalId!, {
+      reviewNote: 'Not needed',
+    });
+    expect(rejectedCreate.baseContent).toBe('');
+    expect(rejectedCreate.proposedContent).toContain('New doc content.');
+
+    // 2. Patch proposal on existing doc, then soft-delete target doc AND recreate a brand-new doc at the same path
+    const patchProp = await docs.patchSection(agentKey, {
+      space: 'main',
+      path: 'guides/lifecycle.mdx',
+      heading: 'Status',
+      content: 'Proposed v2 edit.',
+      mode: 'replace',
+      expectedVersion: 1,
+    });
+
+    await docs.deleteDoc(ownerUser, {
+      space: 'main',
+      path: 'guides/lifecycle.mdx',
+      expectedVersion: 1,
+    });
+
+    // Pending proposal on soft-deleted doc MUST report currentContent: null, currentVersion: null
+    const detailAfterDelete = await getProposal(editorUser, patchProp.proposalId!);
+    expect(detailAfterDelete.currentContent).toBeNull();
+    expect(detailAfterDelete.currentVersion).toBeNull();
+    expect(detailAfterDelete.baseContent).toContain('Original live v1 body.');
+    expect(detailAfterDelete.baseContent).not.toBe(detailAfterDelete.proposedContent);
+
+    // Even if another document is created at the same path later, this update proposal's target doc is still deleted
+    await docs.createDoc(ownerUser, {
+      space: 'main',
+      path: 'guides/lifecycle.mdx',
+      title: 'Recreated Lifecycle',
+      content: '## Status\n\nBrand new document.',
+    });
+    const detailAfterRecreate = await getProposal(editorUser, patchProp.proposalId!);
+    expect(detailAfterRecreate.currentContent).toBeNull();
+    expect(detailAfterRecreate.currentVersion).toBeNull();
+    expect(detailAfterRecreate.baseContent).toContain('Original live v1 body.');
+
+    // Attempting to approve persists status='stale' and returns HTTP 409
+    await withMockedUser(editorUser, async () => {
+      const approveRes = await adminProposalApprovePost(
+        makeTrustedRequest(
+          `http://127.0.0.1:3000/api/admin/proposals/${patchProp.proposalId}/approve`,
+          { method: 'POST' },
+        ),
+        { params: Promise.resolve({ id: patchProp.proposalId! }) },
+      );
+      expect(approveRes.status).toBe(409);
+      const body = (await approveRes.json()) as {
+        error: string;
+        proposal: {
+          status: string;
+          currentContent: string | null;
+          currentVersion: number | null;
+          baseContent: string | null;
+        };
+      };
+      expect(body.error).toBe('version_conflict');
+      expect(body.proposal.status).toBe('stale');
+      expect(body.proposal.currentContent).toBeNull();
+      expect(body.proposal.currentVersion).toBeNull();
+      expect(body.proposal.baseContent).toContain('Original live v1 body.');
+    });
+
+    const [persistedStale] = await db
+      .select()
+      .from(schema.proposals)
+      .where(eq(schema.proposals.id, patchProp.proposalId!));
+    expect(persistedStale.status).toBe('stale');
+
+    // 3. Fallback baseContent lookup by (spaceId, path, baseVersion) when proposal.documentId is NULL
+    await db
+      .update(schema.proposals)
+      .set({ documentId: null })
+      .where(eq(schema.proposals.id, patchProp.proposalId!));
+    expect(originalDoc.version).toBe(1);
+    const detailFallback = await getProposal(editorUser, patchProp.proposalId!);
+    expect(detailFallback.documentId).toBeNull();
+    expect(detailFallback.currentContent).toBeNull();
+    expect(detailFallback.currentVersion).toBeNull();
+    expect(detailFallback.baseContent).toContain('Original live v1 body.');
   });
 });
