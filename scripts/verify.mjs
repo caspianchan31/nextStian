@@ -2078,7 +2078,274 @@ try {
   });
 
   // -------------------------------------------------------------------------
-  // 15. Zero secret or SQL params leakage in captured server stdout/stderr
+  // 15. v0.4 Wave R2 E2E: 5-way concurrent approve race on same pending Proposal
+  // -------------------------------------------------------------------------
+  await check('v0.4 concurrent 5-way approve race allows strictly 1 winner (200), 4 conflicts (409), zero 500, and increments doc version once', async () => {
+    const racePath = 'v04-verify/concurrent-approve.mdx';
+    const createdTarget = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: {
+        space: 'main',
+        path: racePath,
+        title: 'Concurrent Approve Target',
+        content: '## Race\n\nInitial version 1 body.\n',
+      },
+    });
+    assert.equal(createdTarget.status, 201, createdTarget.text);
+    assert.equal(createdTarget.body.version, 1);
+
+    const raceProposeKey = await issueMcpClient(
+      ownerCookie,
+      'v04-race-propose-bot',
+      ['read', 'write'],
+      ['*'],
+      ['space_main'],
+      'propose',
+    );
+    const pendingProp = await raceProposeKey.ok('replace_doc', {
+      space: 'main',
+      path: racePath,
+      content: '---\ntitle: Concurrent Approve Target\n---\n\n## Race\n\nApproved atomically once.\n',
+      expectedVersion: 1,
+      summary: '5-way concurrent approve race test',
+    });
+    assert.equal(pendingProp.proposed, true);
+    const racePropId = pendingProp.proposalId;
+    assert.ok(typeof racePropId === 'string' && racePropId.length > 0, `missing proposalId: ${JSON.stringify(pendingProp)}`);
+
+    const raceResponses = await Promise.all(
+      Array.from({ length: 5 }, (_, idx) =>
+        jsonReq(`/api/admin/proposals/${encodeURIComponent(racePropId)}/approve`, {
+          method: 'POST',
+          cookie: ownerCookie,
+          body: { reviewNote: `concurrent-approve-${idx + 1}` },
+        }),
+      ),
+    );
+
+    const raceStatuses = raceResponses.map((r) => r.status).sort((a, b) => a - b);
+    assert.deepEqual(
+      raceStatuses,
+      [200, 409, 409, 409, 409],
+      `expected strictly [200, 409, 409, 409, 409] with zero 500, got ${JSON.stringify(
+        raceResponses.map((r) => ({ status: r.status, body: r.body })),
+      )}`,
+    );
+
+    const winner = raceResponses.find((r) => r.status === 200);
+    assert.equal(winner.body.proposal.status, 'approved');
+    assert.equal(winner.body.document.version, 2);
+
+    const liveAfterRace = await jsonReq(`/api/admin/doc?space=main&path=${encodeURIComponent(racePath)}`, {
+      cookie: ownerCookie,
+    });
+    assert.equal(liveAfterRace.status, 200, liveAfterRace.text);
+    assert.equal(liveAfterRace.body.version, 2, 'target document version must increment strictly once');
+    assert.ok(liveAfterRace.body.content.includes('Approved atomically once.'));
+
+    const delRaceDoc = await jsonReq('/api/admin/doc', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+      body: { space: 'main', path: racePath, expectedVersion: 2 },
+    });
+    assert.equal(delRaceDoc.status, 200, delRaceDoc.text);
+  });
+
+  // -------------------------------------------------------------------------
+  // 16. v0.4 Wave R2 E2E: Dual-review security boundaries, headers, Pandoc math & non-member proposals
+  // -------------------------------------------------------------------------
+  await check('v0.4 Wave R2 security boundaries: restricted/propose keys (403), fake token, evil.svg PNG headers, Pandoc math anchors, and non-member public proposals (403)', async () => {
+    // (a) Upload a valid PNG named "evil.svg" into public space `main`
+    const evilSvgForm = new FormData();
+    evilSvgForm.set('file', new Blob([TINY_PNG_BYTES], { type: 'image/png' }), 'evil.svg');
+    const evilSvgUpload = await fetch(`${base}/api/spaces/main/assets`, {
+      method: 'POST',
+      headers: { Cookie: ownerCookie },
+      body: evilSvgForm,
+    });
+    assert.equal(evilSvgUpload.status, 201, await evilSvgUpload.clone().text());
+    const evilSvgAsset = (await evilSvgUpload.json()).asset;
+    assert.equal(evilSvgAsset.mimeType, 'image/png');
+
+    // Public anonymous download must return Cache-Control: public, max-age=60, must-revalidate (no immutable)
+    // and Content-Disposition normalized to .png (never .svg)
+    const anonDownload = await fetch(`${base}/api/spaces/main/assets/${encodeURIComponent(evilSvgAsset.id)}`);
+    assert.equal(anonDownload.status, 200);
+    const anonCacheControl = anonDownload.headers.get('cache-control') ?? '';
+    assert.equal(
+      anonCacheControl,
+      'public, max-age=60, must-revalidate',
+      `unexpected public asset Cache-Control: ${anonCacheControl}`,
+    );
+    assert.ok(!/immutable/i.test(anonCacheControl), `Cache-Control must not include immutable: ${anonCacheControl}`);
+    const disposition = anonDownload.headers.get('content-disposition') ?? '';
+    assert.match(disposition, /\.png"?$/i, `Content-Disposition must end in .png: ${disposition}`);
+    assert.ok(!/\.svg/i.test(disposition), `Content-Disposition must not contain .svg: ${disposition}`);
+    assert.equal(anonDownload.headers.get('content-type'), 'image/png');
+    assert.deepEqual(new Uint8Array(await anonDownload.arrayBuffer()), TINY_PNG_BYTES);
+
+    // (b) Path-prefix-restricted key (`main/mcp`) -> 403 on POST assets, MCP create_asset_upload, and DELETE asset
+    const prefixRestrictedKey = await issueMcpClient(
+      ownerCookie,
+      'v04-prefix-restricted',
+      ['read', 'write', 'delete'],
+      ['main/mcp/*'],
+      ['space_main'],
+    );
+    const prefixForm = new FormData();
+    prefixForm.set('file', new Blob([TINY_PNG_BYTES], { type: 'image/png' }), 'prefix-blocked.png');
+    const prefixPostAsset = await fetch(`${base}/api/spaces/main/assets`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${prefixRestrictedKey.token}` },
+      body: prefixForm,
+    });
+    assert.equal(prefixPostAsset.status, 403, `prefix key POST assets expected 403, got ${prefixPostAsset.status}`);
+    await prefixRestrictedKey.denied(
+      'create_asset_upload',
+      { space: 'main', filename: 'prefix-mcp-blocked.png' },
+      'forbidden',
+    );
+    const prefixDeleteAsset = await fetch(
+      `${base}/api/spaces/main/assets/${encodeURIComponent(evilSvgAsset.id)}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${prefixRestrictedKey.token}` },
+      },
+    );
+    assert.equal(prefixDeleteAsset.status, 403, `prefix key DELETE asset expected 403, got ${prefixDeleteAsset.status}`);
+
+    // (c) `propose` key -> 403 on REST POST/PUT /api/admin/doc, POST /api/spaces/main/assets, and MCP create_asset_upload
+    const proposeBoundaryKey = await issueMcpClient(
+      ownerCookie,
+      'v04-propose-boundary',
+      ['read', 'write', 'delete'],
+      ['*'],
+      ['space_main'],
+      'propose',
+    );
+    const proposeRestPost = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${proposeBoundaryKey.token}` },
+      body: { space: 'main', path: 'v04-verify/propose-rest-post.mdx', title: 'Blocked', content: 'No' },
+    });
+    assert.equal(proposeRestPost.status, 403, `propose key REST POST /api/admin/doc expected 403, got ${proposeRestPost.status}`);
+
+    const indexDoc = await jsonReq('/api/admin/doc?space=main&path=index.mdx', { cookie: ownerCookie });
+    assert.equal(indexDoc.status, 200, indexDoc.text);
+    const proposeRestPut = await jsonReq('/api/admin/doc', {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${proposeBoundaryKey.token}` },
+      body: {
+        space: 'main',
+        path: 'index.mdx',
+        content: indexDoc.body.content,
+        expectedVersion: indexDoc.body.version,
+      },
+    });
+    assert.equal(proposeRestPut.status, 403, `propose key REST PUT /api/admin/doc expected 403, got ${proposeRestPut.status}`);
+
+    const proposeAssetForm = new FormData();
+    proposeAssetForm.set('file', new Blob([TINY_PNG_BYTES], { type: 'image/png' }), 'propose-blocked.png');
+    const proposePostAsset = await fetch(`${base}/api/spaces/main/assets`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${proposeBoundaryKey.token}` },
+      body: proposeAssetForm,
+    });
+    assert.equal(proposePostAsset.status, 403, `propose key POST assets expected 403, got ${proposePostAsset.status}`);
+    await proposeBoundaryKey.denied(
+      'create_asset_upload',
+      { space: 'main', filename: 'propose-mcp-blocked.png' },
+      'forbidden',
+    );
+
+    // (d) Fake upload token -> 404/401
+    const fakeTokenRes = await fetch(`${base}/api/assets/upload/nonexistent-fake-token`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'image/png' },
+      body: TINY_PNG_BYTES,
+    });
+    assert.ok(
+      fakeTokenRes.status === 404 || fakeTokenRes.status === 401,
+      `fake upload token expected 404/401, got ${fakeTokenRes.status}`,
+    );
+
+    // Cleanup evil.svg PNG asset
+    const delEvilSvg = await jsonReq(`/api/spaces/main/assets/${encodeURIComponent(evilSvgAsset.id)}`, {
+      method: 'DELETE',
+      cookie: ownerCookie,
+    });
+    assert.equal(delEvilSvg.status, 200, delEvilSvg.text);
+
+    // (e) Pandoc strict math ($5/$10, MDX Callout boundary, distinct heading anchor IDs for $O(n)$ vs $O(n^2)$)
+    const mathAnchorPath = 'v04-verify/pandoc-math-anchors.mdx';
+    const mathAnchorContent = [
+      'Costs $5 and $10 in normal pricing prose.',
+      '',
+      'From $5 <Callout title="x">to $10</Callout> across MDX component boundaries.',
+      '',
+      '## 复杂度 $O(n)$',
+      '',
+      'Linear time $O(n)$.',
+      '',
+      '## 复杂度 $O(n^2)$',
+      '',
+      'Quadratic time $O(n^2)$.',
+      '',
+    ].join('\n');
+
+    const mathDocCreate = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: {
+        space: 'main',
+        path: mathAnchorPath,
+        title: 'Pandoc Math & Heading Anchors',
+        content: mathAnchorContent,
+      },
+    });
+    assert.equal(mathDocCreate.status, 201, `expected 201 (never 422) for Pandoc math doc: ${mathDocCreate.text}`);
+
+    const mathPageRes = await fetch(`${base}/docs/main/v04-verify/pandoc-math-anchors`);
+    assert.equal(mathPageRes.status, 200, `expected 200 on Pandoc math page, got ${mathPageRes.status}`);
+    const mathHtml = await mathPageRes.text();
+    assert.ok(mathHtml.includes('$5') && mathHtml.includes('$10'), 'currency prose $5/$10 must render intact');
+    assert.ok(mathHtml.includes('katex'), 'math expressions must render with KaTeX');
+
+    const mathOutline = await boss.ok('get_doc_outline', { space: 'main', path: mathAnchorPath });
+    assert.equal(mathOutline.outline.length, 2, `expected 2 headings in outline, got ${JSON.stringify(mathOutline.outline)}`);
+    const [h1Id, h2Id] = mathOutline.outline.map((h) => h.id);
+    assert.ok(h1Id && h2Id && h1Id !== h2Id, `math headings must produce distinct anchor IDs: ${h1Id} vs ${h2Id}`);
+    assert.ok(mathHtml.includes(`id="${h1Id}"`), `rendered HTML missing heading anchor id="${h1Id}"`);
+    assert.ok(mathHtml.includes(`id="${h2Id}"`), `rendered HTML missing heading anchor id="${h2Id}"`);
+
+    const delMathDoc = await jsonReq('/api/admin/doc', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+      body: { space: 'main', path: mathAnchorPath, expectedVersion: 1 },
+    });
+    assert.equal(delMathDoc.status, 200, delMathDoc.text);
+
+    // (f) Non-space-member logged-in user accessing `public` space proposals -> 403
+    const removeOutsiderFromMain = await jsonReq('/api/admin/spaces/main/members', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+      body: { userId: outsiderUser.id },
+    });
+    assert.equal(removeOutsiderFromMain.status, 200, removeOutsiderFromMain.text);
+
+    const nonMemberPublicProposals = await jsonReq('/api/admin/proposals?space=main', {
+      cookie: outsiderCookie,
+    });
+    assert.equal(
+      nonMemberPublicProposals.status,
+      403,
+      `non-member GET /api/admin/proposals?space=main expected 403, got ${nonMemberPublicProposals.status}: ${nonMemberPublicProposals.text}`,
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // 17. Zero secret or SQL params leakage in captured server stdout/stderr
   // -------------------------------------------------------------------------
   await check('server stdout/stderr contains zero secrets, passwords, tokens, or raw SQL params dumps', async () => {
     for (const secret of secretStringsToScan) {

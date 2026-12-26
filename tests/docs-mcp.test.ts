@@ -3283,6 +3283,62 @@ describe('v0.4 Wave 3: MCP media tools (create_asset_upload & list_assets) and p
         expect(stillReadableList.data.assets).toHaveLength(1);
         expect(await readCallCount('space_priv_media')).toBe(3);
         expect(await readCallCount(DEFAULT_SPACE_ID)).toBe(0);
+
+        // 8. Path-prefix-restricted key and propose-only key are both denied MCP create_asset_upload (forbidden)
+        const prefixIssued = await issueKey(ownerUser, {
+          name: 'Prefix Restricted Media Bot',
+          scopes: ['read', 'write'],
+          pathPrefixes: ['main/mcp/*'],
+          spaceIds: [DEFAULT_SPACE_ID],
+        });
+        const prefixPrincipal = createApiKeyPrincipal({
+          keyId: prefixIssued.key.id,
+          keyName: prefixIssued.key.name,
+          userId: ownerUser.userId,
+          userRole: ownerUser.role,
+          scopes: ['read', 'write'],
+          pathPrefixes: ['space:space_main:mcp'],
+          spaceIds: [DEFAULT_SPACE_ID],
+        });
+        const proposeIssued = await issueKey(ownerUser, {
+          name: 'Propose Mode Media Bot',
+          scopes: ['read', 'write'],
+          pathPrefixes: ['*'],
+          spaceIds: [DEFAULT_SPACE_ID],
+          writeMode: 'propose',
+        });
+        const proposePrincipal = createApiKeyPrincipal({
+          keyId: proposeIssued.key.id,
+          keyName: proposeIssued.key.name,
+          userId: ownerUser.userId,
+          userRole: ownerUser.role,
+          scopes: ['read', 'write'],
+          pathPrefixes: [''],
+          spaceIds: [DEFAULT_SPACE_ID],
+          writeMode: 'propose',
+        });
+
+        for (const restrictedPrincipal of [prefixPrincipal, proposePrincipal]) {
+          const rServer = createDocsMcpServer(restrictedPrincipal);
+          const rClient = new Client({ name: 'restricted-media-client', version: '0.4.0' });
+          const [rCT, rST] = InMemoryTransport.createLinkedPair();
+          await Promise.all([rServer.connect(rST), rClient.connect(rCT)]);
+          try {
+            const deniedUpload = await callMcpTool<{ error: string }>(
+              rClient,
+              'create_asset_upload',
+              {
+                space: 'main',
+                filename: 'restricted.png',
+              },
+            );
+            expect(deniedUpload.isError).toBe(true);
+            expect(deniedUpload.data.error).toBe('forbidden');
+          } finally {
+            await rClient.close();
+            await rServer.close();
+          }
+        }
       } finally {
         await privClient.close();
         await privServer.close();

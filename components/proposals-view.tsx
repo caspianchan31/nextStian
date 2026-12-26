@@ -347,7 +347,7 @@ export function ProposalsView({
     actionBusy === null;
   const canReject =
     Boolean(detail) &&
-    (detail?.status === 'pending' || detail?.status === 'stale') &&
+    detail?.status === 'pending' &&
     canReviewActiveSpace &&
     actionBusy === null;
 
@@ -771,8 +771,7 @@ export function ProposalsView({
                   value={reviewNote}
                   disabled={
                     !canReviewActiveSpace ||
-                    detail.status === 'approved' ||
-                    detail.status === 'rejected' ||
+                    detail.status !== 'pending' ||
                     actionBusy !== null
                   }
                   onChange={(event) => setReviewNote(event.target.value)}
@@ -808,13 +807,15 @@ export function ProposalsView({
                     ? '当前空间角色为只读，需要 Editor / Admin / Owner 权限方可审批。'
                     : detail.status === 'pending' && !versionMismatch && !targetDeleted
                       ? `合并后将自动生成 v${nextVersionPreview} 快照并刷新 /llms.txt`
-                      : staleTargetDeleted
-                        ? '目标文档已被删除，批准合并已锁定；可驳回并要求 Agent 重提。'
-                        : detail.status === 'stale' || versionMismatch
-                          ? '基准版本已变更，批准合并已锁定；可驳回并要求 Agent 重提。'
-                          : detail.status === 'approved'
-                            ? '该提案已合并生效，仅保留只读审计记录。'
-                            : '该提案已驳回归档。'}
+                      : detail.status === 'stale'
+                        ? '该提案因基准版本已过期归档为 Stale，等待 Agent 基于最新文档重提。'
+                        : staleTargetDeleted
+                          ? '目标文档已被删除，批准合并已锁定；可驳回并要求 Agent 重提。'
+                          : versionMismatch
+                            ? '基准版本已变更，批准合并已锁定；可驳回并要求 Agent 重提。'
+                            : detail.status === 'approved'
+                              ? '该提案已合并生效，仅保留只读审计记录。'
+                              : '该提案已驳回归档。'}
                 </span>
                 <span className="lg-mono tabular-nums">
                   提议者 {detail.authorName} · {formatTime(detail.createdAt)}
