@@ -1,22 +1,100 @@
 import type { Metadata } from 'next';
+import { unstable_rethrow } from 'next/navigation';
+import { asc, eq } from 'drizzle-orm';
 import { AdminGate } from '@/components/admin-gate';
 import { ImportExportPanel } from '@/components/import-export-panel';
 import { KeysManager } from '@/components/keys-manager';
 import { ViewPage } from '@/components/view-page';
+import { resolvePrincipal } from '@/lib/auth/principal';
+import {
+  canManageSpace,
+  canReadSpaceWithRole,
+  effectiveSpaceRole,
+  type SpaceRole,
+} from '@/lib/auth/types';
+import type { SpaceNavItem } from '@/lib/client/spaces';
+import { DEFAULT_SPACE_SLUG, ensureDbReady, schema } from '@/lib/db';
 
 export const metadata: Metadata = { title: 'API Key 与成员治理' };
 
-export default function Page() {
+async function loadVisibleSpacesForPage(): Promise<SpaceNavItem[]> {
+  const principal = await resolvePrincipal();
+  if (principal.kind === 'anonymous') return [];
+
+  try {
+    const db = await ensureDbReady();
+    const [allSpaces, memberRows] = await Promise.all([
+      db
+        .select({
+          id: schema.spaces.id,
+          slug: schema.spaces.slug,
+          name: schema.spaces.name,
+          description: schema.spaces.description,
+          visibility: schema.spaces.visibility,
+          allowMcpWrite: schema.spaces.allowMcpWrite,
+        })
+        .from(schema.spaces)
+        .orderBy(asc(schema.spaces.slug)),
+      db
+        .select({
+          spaceId: schema.spaceMembers.spaceId,
+          role: schema.spaceMembers.role,
+        })
+        .from(schema.spaceMembers)
+        .where(eq(schema.spaceMembers.userId, principal.userId)),
+    ]);
+
+    const roleMap = new Map<string, SpaceRole>();
+    for (const row of memberRows) roleMap.set(row.spaceId, row.role);
+
+    const visible: SpaceNavItem[] = [];
+    for (const space of allSpaces) {
+      const memberRole = roleMap.get(space.id) ?? null;
+      if (!canReadSpaceWithRole(principal, space, memberRole)) continue;
+      visible.push({
+        id: space.id,
+        slug: space.slug,
+        name: space.name,
+        description: space.description,
+        visibility: space.visibility,
+        allowMcpWrite: space.allowMcpWrite,
+        myRole:
+          principal.kind === 'user'
+            ? effectiveSpaceRole(principal.role, memberRole)
+            : null,
+        canManage: canManageSpace(principal, memberRole),
+      });
+    }
+
+    visible.sort((a, b) => {
+      if (a.slug === DEFAULT_SPACE_SLUG) return -1;
+      if (b.slug === DEFAULT_SPACE_SLUG) return 1;
+      return a.slug.localeCompare(b.slug);
+    });
+    return visible;
+  } catch (error) {
+    unstable_rethrow(error);
+    return [];
+  }
+}
+
+export default async function Page() {
+  const spaces = await loadVisibleSpacesForPage();
+  const manageableSpaces = spaces.filter((space) => space.canManage);
+  const importExportSpaces = (manageableSpaces.length > 0 ? manageableSpaces : spaces).map(
+    (space) => ({ slug: space.slug, name: space.name }),
+  );
+
   return (
     <ViewPage
       eyebrow="鉴权治理 · Scoped API Keys & Team Invitations"
-      title="API Key、路径权限与团队成员"
-      description="签发绑定到个人账号的最小权限 Bearer Token，管理一次性团队邀请与角色权限。"
+      title="API Key、空间授权与团队成员"
+      description="签发绑定到个人账号与指定知识空间的最小权限 Bearer Token，管理一次性团队邀请与空间归档迁移。"
     >
       <AdminGate>
-        <KeysManager />
+        <KeysManager initialSpaces={spaces} />
         <div className="px-5 pb-8 sm:px-7">
-          <ImportExportPanel />
+          <ImportExportPanel spaces={importExportSpaces} />
         </div>
       </AdminGate>
     </ViewPage>

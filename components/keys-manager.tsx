@@ -35,7 +35,13 @@ import { isAdminRole, isOwnerRole, type UserRole } from '@/lib/auth/types';
 import { api, copyText, formatTime } from '@/lib/client/api';
 import { setPlaygroundKey } from '@/lib/client/key-store';
 import { useSessionState } from '@/lib/client/session';
+import {
+  DEFAULT_SPACE_SLUG,
+  fetchSpaces,
+  type SpaceNavItem,
+} from '@/lib/client/spaces';
 import { refreshStats } from '@/lib/client/stats';
+import { SpaceVisibilityIcon } from './space-switcher';
 import {
   APPLE_SPRING,
   IOSSwitch,
@@ -51,6 +57,8 @@ interface Key {
   hint: string;
   scopes: string[];
   pathPrefixes: string[];
+  spaceIds?: string[];
+  spaceSlugs?: string[];
   createdAt: string;
   lastUsedAt?: string;
   revokedAt?: string;
@@ -100,7 +108,7 @@ const scopeHelp = [
   { id: 'admin', title: 'ADMIN', desc: '全部权限' },
 ];
 
-const showPrefix = (prefix: string) => (prefix ? `content/docs/${prefix}/*` : 'content/docs/*');
+const showPrefix = (prefix: string) => (prefix ? `${prefix}/*` : '*');
 
 function Connect({ name, token }: { name: string; token?: string }) {
   const [origin, setOrigin] = useState('http://127.0.0.1:3000');
@@ -833,14 +841,33 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
 
 const columnHelper = createColumnHelper<Key>();
 
-export function KeysManager() {
+const FALLBACK_MAIN_SPACE: SpaceNavItem = {
+  id: 'space_main',
+  slug: DEFAULT_SPACE_SLUG,
+  name: 'Main',
+  description: '',
+  visibility: 'public',
+  allowMcpWrite: true,
+  myRole: null,
+  canManage: false,
+};
+
+export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] } = {}) {
   const session = useSessionState();
   const currentUser = session?.user ?? null;
   const isAdmin = currentUser ? isAdminRole(currentUser.role) : false;
 
+  const [spaces, setSpaces] = useState<SpaceNavItem[]>(
+    initialSpaces && initialSpaces.length > 0 ? initialSpaces : [FALLBACK_MAIN_SPACE],
+  );
+  const [selectedSpaceIds, setSelectedSpaceIds] = useState<string[]>(() => {
+    const list = initialSpaces && initialSpaces.length > 0 ? initialSpaces : [FALLBACK_MAIN_SPACE];
+    const main = list.find((s) => s.slug === DEFAULT_SPACE_SLUG) ?? list[0];
+    return main ? [main.id] : ['space_main'];
+  });
   const [keys, setKeys] = useState<Key[]>([]);
   const [name, setName] = useState('Claude Code');
-  const [prefixes, setPrefixes] = useState('content/docs/*');
+  const [prefixes, setPrefixes] = useState('*');
   const [scopes, setScopes] = useState<string[]>(['read']);
   const [issued, setIssued] = useState<{ token: string; key: Key } | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
@@ -854,11 +881,56 @@ export function KeysManager() {
     load().catch((error) => toast.error((error as Error).message));
   }, [load]);
 
+  useEffect(() => {
+    let active = true;
+    fetchSpaces()
+      .then((list) => {
+        if (!active || !Array.isArray(list) || list.length === 0) return;
+        const navList: SpaceNavItem[] = list.map((s) => ({
+          id: s.id,
+          slug: s.slug,
+          name: s.name,
+          description: s.description,
+          visibility: s.visibility,
+          allowMcpWrite: s.allowMcpWrite,
+          myRole: s.myRole,
+          canManage: s.canManage,
+        }));
+        setSpaces(navList);
+        setSelectedSpaceIds((prev) => {
+          const valid = prev.filter((id) => navList.some((s) => s.id === id));
+          if (valid.length > 0) return valid;
+          const main = navList.find((s) => s.slug === DEFAULT_SPACE_SLUG) ?? navList[0];
+          return main ? [main.id] : [];
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const spaceSlugById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of spaces) map.set(s.id, s.slug);
+    return map;
+  }, [spaces]);
+
   const current = keys.find((key) => key.id === selected && !key.revokedAt);
 
   function toggleScope(id: string, next: boolean) {
     if (id === 'admin' && !isAdmin) return;
     setScopes((prev) => (next ? (prev.includes(id) ? prev : [...prev, id]) : prev.filter((item) => item !== id)));
+  }
+
+  function toggleSpace(spaceId: string) {
+    setSelectedSpaceIds((prev) => {
+      if (prev.includes(spaceId)) {
+        if (prev.length <= 1) return prev;
+        return prev.filter((id) => id !== spaceId);
+      }
+      return [...prev, spaceId];
+    });
   }
 
   const revokeKey = useCallback(
@@ -921,6 +993,29 @@ export function KeysManager() {
             {info.getValue() || info.row.original.userId}
           </span>
         ),
+      }),
+      columnHelper.display({
+        id: 'spaces',
+        header: '授权空间',
+        enableSorting: false,
+        cell: (info) => {
+          const key = info.row.original;
+          const slugs =
+            key.spaceSlugs && key.spaceSlugs.length > 0
+              ? key.spaceSlugs
+              : key.spaceIds && key.spaceIds.length > 0
+                ? key.spaceIds.map((id) => spaceSlugById.get(id) ?? (id === 'space_main' ? DEFAULT_SPACE_SLUG : id))
+                : [DEFAULT_SPACE_SLUG];
+          return (
+            <div className="flex flex-wrap gap-1">
+              {slugs.map((slug) => (
+                <span key={slug} className="lg-chip lg-mono !px-2 !py-0.5 !text-[10.5px]">
+                  {slug}
+                </span>
+              ))}
+            </div>
+          );
+        },
       }),
       columnHelper.accessor('pathPrefixes', {
         header: '路径范围',
@@ -1005,7 +1100,7 @@ export function KeysManager() {
         },
       }),
     ],
-    [confirming, revokeKey, selected],
+    [confirming, revokeKey, selected, spaceSlugById],
   );
 
   const table = useReactTable({
@@ -1029,6 +1124,7 @@ export function KeysManager() {
             const result = await api<{ token: string; key: Key }>('/api/admin/keys', 'POST', {
               name,
               scopes,
+              spaceIds: selectedSpaceIds,
               pathPrefixes: prefixes
                 .split(/[\n,，]/)
                 .map((item) => item.trim())
@@ -1062,10 +1158,50 @@ export function KeysManager() {
             <input
               id="key-prefix"
               className="lg-input lg-mono"
+              placeholder="*（全部路径）或 mcp/*"
               value={prefixes}
               onChange={(event) => setPrefixes(event.target.value)}
             />
           </label>
+        </div>
+
+        {/* Authorized Spaces multi-select pills (v0.3) */}
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[12px] font-medium text-[var(--lg-text)]">
+              授权空间（可多选，默认仅授权 main）
+            </span>
+            <span className="lg-mono text-[11px] text-[var(--lg-text-3)]">
+              已选 {selectedSpaceIds.length} / {spaces.length}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2" role="group" aria-label="授权空间">
+            {spaces.map((space) => {
+              const checked = selectedSpaceIds.includes(space.id);
+              return (
+                <button
+                  key={space.id}
+                  type="button"
+                  aria-pressed={checked}
+                  onClick={() => toggleSpace(space.id)}
+                  className={`inline-flex cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-[12px] transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--lg-focus-ring)] ${
+                    checked
+                      ? 'border-[1.5px] border-[#18181B] bg-[var(--lg-sheet)] font-semibold text-[var(--lg-text)] shadow-[var(--lg-shadow-xs)] dark:border-[#F4F4F5] dark:bg-[var(--lg-surface-elevated)]'
+                      : 'border border-[var(--lg-border)] bg-[var(--lg-sheet)]/60 font-medium text-[var(--lg-text-2)] hover:border-[var(--lg-border-strong)] hover:text-[var(--lg-text)]'
+                  }`}
+                >
+                  <SpaceVisibilityIcon
+                    visibility={space.visibility}
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--lg-text-3)]"
+                  />
+                  <span className="lg-mono !text-[12px]">{space.slug}</span>
+                  {checked && (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-[var(--lg-text)]" strokeWidth={2.3} />
+                  )}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         {/* 5 crisp bordered switch cards with Apple green IOSSwitch */}
@@ -1100,7 +1236,11 @@ export function KeysManager() {
           <span className="text-[12px] text-[var(--lg-text-3)]">
             有效权限 = Key 授权 ∩ 归属成员当前角色 · 服务端仅持久化 SHA-256 哈希
           </span>
-          <PrimaryActionButton type="submit" loading={busy} disabled={!name.trim() || scopes.length === 0}>
+          <PrimaryActionButton
+            type="submit"
+            loading={busy}
+            disabled={!name.trim() || scopes.length === 0 || selectedSpaceIds.length === 0}
+          >
             <Plus className="h-3.5 w-3.5" strokeWidth={2.3} />
             <span>签发新 Key</span>
           </PrimaryActionButton>
