@@ -1,14 +1,18 @@
 import type { Metadata } from 'next';
-import { notFound } from 'next/navigation';
+import { notFound, redirect } from 'next/navigation';
 import { ChevronRight } from 'lucide-react';
 import { DocActions } from '@/components/doc-actions';
 import { EmbeddedToc } from '@/components/embedded-toc';
+import { resolvePrincipal } from '@/lib/auth/principal';
+import { parseDocsRouteSlug } from '@/lib/docs/paths';
 import { renderMarkdown } from '@/lib/docs/render';
-import { getSource } from '@/lib/docs/source';
+import { listKnownSpaceSlugs } from '@/lib/docs/service';
+import { getSource, type Loader } from '@/lib/docs/source';
+import { DocsError } from '@/lib/errors';
 
 const actionLabels: Record<string, string> = {
   baseline: '纳入版本管理',
-  external_edit: '本地文件编辑',
+  import: '导入文档',
   create: 'create_doc',
   patch_section: 'patch_section',
   replace: '整篇保存',
@@ -17,10 +21,58 @@ const actionLabels: Record<string, string> = {
   restore: '版本回滚',
 };
 
+async function loadPageForRoute(slug: readonly string[] | undefined) {
+  const principal = await resolvePrincipal();
+  const knownSpaces = await listKnownSpaceSlugs();
+  let parsed: ReturnType<typeof parseDocsRouteSlug>;
+  try {
+    parsed = parseDocsRouteSlug(slug, knownSpaces);
+  } catch {
+    notFound();
+  }
+
+  let source: Loader;
+  try {
+    source = await getSource(principal, parsed.spaceSlug);
+  } catch (error) {
+    if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) {
+      notFound();
+    }
+    throw error;
+  }
+
+  return { parsed, source };
+}
+
 export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   const { slug } = await props.params;
-  const source = await getSource();
-  const page = source.getPage(slug);
+  const knownSpaces = await listKnownSpaceSlugs();
+  let parsed: ReturnType<typeof parseDocsRouteSlug>;
+  try {
+    parsed = parseDocsRouteSlug(slug, knownSpaces);
+  } catch {
+    notFound();
+  }
+
+  if (!parsed.hasExplicitSpace) {
+    const target = ['/docs', parsed.spaceSlug, ...parsed.docSlug.map((segment) => encodeURIComponent(segment))].join(
+      '/',
+    );
+    redirect(target);
+  }
+
+  const principal = await resolvePrincipal();
+  let source: Loader;
+  try {
+    source = await getSource(principal, parsed.spaceSlug);
+  } catch (error) {
+    if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) {
+      notFound();
+    }
+    throw error;
+  }
+
+  const page = source.getPage(parsed.docSlug);
   if (!page) notFound();
 
   const { summary, body, format } = page.data;
@@ -39,7 +91,7 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   }));
 
   const meta = [
-    { label: '文件源', value: summary.path },
+    { label: '文档路径', value: `${parsed.spaceSlug}/${summary.path}` },
     { label: '当前版本', value: `v${summary.version}` },
     { label: '协议', value: 'HTTP / MCP' },
   ];
@@ -50,7 +102,7 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
       <article className="min-w-0 flex-1">
         {/* Breadcrumb + inline subtle version pill (Masters 01 & 02) */}
         <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[12px] text-[var(--lg-text-3)]">
-          <span className="lg-mono">content/docs</span>
+          <span className="lg-mono">{parsed.spaceSlug}</span>
           {segments.map((segment) => (
             <span key={segment} className="inline-flex items-center gap-1">
               <ChevronRight className="h-3 w-3 opacity-50" />
@@ -83,7 +135,7 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
           <span className="opacity-35">·</span>
           <span>
             最近由 <strong className="font-medium text-[var(--lg-text)]">{summary.lastActor.name}</strong>
-            {summary.lastActor.type === 'agent' ? '（Agent）' : ''} ·{' '}
+            {summary.lastActor.type === 'api_key' ? '（Agent）' : ''} ·{' '}
             {actionLabels[summary.lastAction] ?? summary.lastAction}
           </span>
           <span className="opacity-35 max-sm:hidden">·</span>
@@ -101,7 +153,8 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
 
 export async function generateMetadata(props: PageProps<'/docs/[[...slug]]'>): Promise<Metadata> {
   const { slug } = await props.params;
-  const page = (await getSource()).getPage(slug);
+  const { parsed, source } = await loadPageForRoute(slug);
+  const page = source.getPage(parsed.docSlug);
   if (!page) notFound();
   return { title: page.data.title, description: page.data.description };
 }

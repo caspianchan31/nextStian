@@ -10,8 +10,9 @@ export default function proxy(request: NextRequest) {
     return new NextResponse('Host is not allowed. Add it to NEXTSTIAN_ALLOWED_HOSTS to serve it.', { status: 403 });
   }
   const { pathname } = request.nextUrl;
+  const normalizedPath = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
   const target =
-    isMarkdownPreferred(request) && !/\.(md|txt)$/.test(pathname) && rewriteDocs(pathname);
+    isMarkdownPreferred(request) && !/\.(md|txt)$/.test(normalizedPath) && rewriteDocs(normalizedPath);
   if (target) {
     return NextResponse.rewrite(new URL(target, request.nextUrl), { headers: { Vary: 'Accept' } });
   }
