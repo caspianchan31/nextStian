@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { and, asc, eq, isNull } from 'drizzle-orm';
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { POST as adminImportPost } from '@/app/api/admin/import/route';
+import * as principalMod from '@/lib/auth/principal';
 import {
   ANONYMOUS_PRINCIPAL,
   createApiKeyPrincipal,
@@ -680,18 +682,48 @@ describe('permissions — space visibility & prefix filtering on export', () => 
       status: 404,
     });
 
-    // Scoped API key explicitly authorized for `space_secret` only sees documents matching its pathPrefixes.
+    // Scoped API key explicitly authorized for `space_secret` only sees documents matching its bound pathPrefixes.
     const scopedKey = createApiKeyPrincipal({
       keyId: 'key_scoped',
       keyName: 'MCP Scoped',
       userId: ownerPrincipal.userId,
       userRole: 'owner',
       scopes: ['read'],
-      pathPrefixes: ['secret/mcp'],
+      pathPrefixes: ['space:space_secret:mcp'],
       spaceIds: ['space_secret'],
     });
     const scopedZip = await exportToZip(scopedKey, 'secret');
     expect(Object.keys(unzipSync(scopedZip))).toEqual(['mcp/plan.mdx']);
+
+    // Single-space key with legacy bare prefix `mcp` also matches `mcp/plan.mdx` inside `space_secret`
+    const legacySingleSpaceKey = createApiKeyPrincipal({
+      keyId: 'key_scoped_legacy',
+      keyName: 'Legacy Single Space',
+      userId: ownerPrincipal.userId,
+      userRole: 'owner',
+      scopes: ['read'],
+      pathPrefixes: ['mcp'],
+      spaceIds: ['space_secret'],
+    });
+    const legacyScopedZip = await exportToZip(legacySingleSpaceKey, 'secret');
+    expect(Object.keys(unzipSync(legacyScopedZip))).toEqual(['mcp/plan.mdx']);
+
+    // Multi-space key with bound prefix `space:space_secret:` NEVER leaks docs from `space_main`
+    await importFromZip(
+      zipSync({ 'secret/leaked.mdx': strToU8('---\ntitle: Main Secret Folder\n---\n\nMain doc') }),
+      { spaceSlug: 'main' },
+    );
+    const boundOnlySecretKey = createApiKeyPrincipal({
+      keyId: 'key_bound_only_secret',
+      keyName: 'Bound Secret Only',
+      userId: ownerPrincipal.userId,
+      userRole: 'owner',
+      scopes: ['read'],
+      pathPrefixes: ['space:space_secret:'],
+      spaceIds: [DEFAULT_SPACE_ID, 'space_secret'],
+    });
+    const mainExport = await exportToZip(boundOnlySecretKey, 'main');
+    expect(Object.keys(unzipSync(mainExport))).toEqual([]);
   });
 });
 
@@ -913,6 +945,7 @@ describe('Wave F2 hardening — CLI --confirm-replace & monotonic version on re-
     // Create -> update -> delete (reaches v3 on delete)
     const created = await docsService.createDoc(ownerPrincipal, {
       path: 'guide/reborn.mdx',
+      space: 'main',
       title: 'Reborn V1',
       content: 'First version.',
     });
@@ -1000,5 +1033,130 @@ describe('Wave F2 hardening — CLI --confirm-replace & monotonic version on re-
         ),
       );
     expect(liveMdDoc?.version).toBe(6);
+  });
+});
+
+describe('Wave R1B hardening — /api/admin/import early auth before body read & 40P01 deadlock mapping', () => {
+  it('rejects unauthorized callers on /api/admin/import with 403/404 BEFORE reading formData or arrayBuffer', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    await db.insert(schema.user).values([
+      { id: ownerPrincipal.userId, name: ownerPrincipal.name, email: ownerPrincipal.email, emailVerified: true, role: 'owner' },
+      { id: memberPrincipal.userId, name: memberPrincipal.name, email: memberPrincipal.email, emailVerified: true, role: 'member' },
+    ]);
+    await db.insert(schema.spaces).values({
+      id: 'space_priv_imp',
+      slug: 'priv-imp',
+      name: 'Private Import',
+      description: 'Private',
+      visibility: 'private',
+      version: 1,
+    });
+    await db.insert(schema.spaceMembers).values({
+      spaceId: DEFAULT_SPACE_ID,
+      userId: memberPrincipal.userId,
+      role: 'editor',
+    });
+
+    const userSpy = vi.spyOn(principalMod, 'requireUser');
+    try {
+      // 1. Non-admin member targeting `main` (raw zip) -> 403 before arrayBuffer() is touched
+      userSpy.mockResolvedValue(memberPrincipal);
+      const rawReq = new Request('http://127.0.0.1:3000/api/admin/import?space=main', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/zip',
+          'content-length': String(10 * 1024 * 1024),
+        },
+        body: new Uint8Array(64),
+      });
+      const arrayBufSpy = vi.spyOn(rawReq, 'arrayBuffer');
+      const res403 = await adminImportPost(rawReq);
+      expect(res403.status).toBe(403);
+      expect(arrayBufSpy).not.toHaveBeenCalled();
+
+      // 2. Non-member targeting private `priv-imp` (multipart/form-data) -> 404 before formData() is touched
+      const form = new FormData();
+      form.append('space', 'priv-imp');
+      form.append('file', new Blob([new Uint8Array(64)], { type: 'application/zip' }), 'big.zip');
+      const mpReq = new Request('http://127.0.0.1:3000/api/admin/import?space=priv-imp', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+        },
+        body: form,
+      });
+      const formDataSpy = vi.spyOn(mpReq, 'formData');
+      const res404 = await adminImportPost(mpReq);
+      expect(res404.status).toBe(404);
+      expect(formDataSpy).not.toHaveBeenCalled();
+
+      // 3. Space admin of `main` sending `?space=main` with multipart body switching `space=priv-imp` -> re-checked & rejected with 404
+      const mainAdmin = createUserPrincipal({
+        id: 'u_main_admin_only',
+        email: 'main-admin@example.com',
+        name: 'Main Admin Only',
+        role: 'admin',
+      });
+      await db.insert(schema.user).values({
+        id: mainAdmin.userId,
+        name: mainAdmin.name,
+        email: mainAdmin.email,
+        emailVerified: true,
+        role: 'admin',
+      });
+      await db.insert(schema.spaceMembers).values({
+        spaceId: DEFAULT_SPACE_ID,
+        userId: mainAdmin.userId,
+        role: 'admin',
+      });
+      userSpy.mockResolvedValue(mainAdmin);
+
+      const switchForm = new FormData();
+      switchForm.append('space', 'priv-imp');
+      switchForm.append(
+        'file',
+        new Blob([Buffer.from(zipSync({ 'x.mdx': strToU8('---\ntitle: X\n---\n\nHi') }))], {
+          type: 'application/zip',
+        }),
+        'switch.zip',
+      );
+      const switchReq = new Request('http://127.0.0.1:3000/api/admin/import?space=main', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+        },
+        body: switchForm,
+      });
+      const switchRes = await adminImportPost(switchReq);
+      expect(switchRes.status).toBe(404);
+      expect(await hasAnyDocuments(db, 'space_priv_imp')).toBe(false);
+    } finally {
+      userSpy.mockRestore();
+    }
+  });
+
+  it('maps PostgreSQL 40P01 deadlock errors (direct and cause-wrapped) in importFromZip to 409 version_conflict', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    const sampleZip = zipSync({ 'dl.mdx': strToU8('---\ntitle: DL\n---\n\nBody') });
+
+    const txSpy = vi.spyOn(db, 'transaction').mockRejectedValueOnce(
+      Object.assign(new Error('wrapper'), { cause: Object.assign(new Error('deadlock detected'), { code: '40P01' }) }),
+    );
+    try {
+      await expect(importFromZip(sampleZip, { db })).rejects.toMatchObject({
+        code: 'version_conflict',
+        status: 409,
+        message: 'Concurrent modification conflict; please retry',
+      });
+    } finally {
+      txSpy.mockRestore();
+    }
   });
 });

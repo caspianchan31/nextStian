@@ -10,10 +10,12 @@ import {
   normalizeSpaceSlug,
   parseSpaceFolderPath,
 } from '../docs/paths';
+import { countToolCall } from '../docs/revisions';
 import * as docs from '../docs/service';
 import {
   buildSource,
   createLlms,
+  getSourceMeta,
   listReadableSpaces,
   searchServer,
   serveLlmsText,
@@ -24,9 +26,18 @@ const ok = (value: unknown): CallToolResult => ({
   content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
 });
 
-async function run(task: () => Promise<unknown>): Promise<CallToolResult> {
+async function run(
+  task: (onSpace: (spaceId: string) => void) => Promise<unknown>,
+): Promise<CallToolResult> {
+  let targetSpaceId: string | null = null;
   try {
-    return ok(await task());
+    const result = await task((spaceId) => {
+      targetSpaceId = spaceId;
+    });
+    if (targetSpaceId) {
+      await countToolCall(targetSpaceId);
+    }
+    return ok(result);
   } catch (error) {
     if (error instanceof DocsError) return { ...ok(error.toJSON()), isError: true };
     console.error('MCP tool failed:', sanitizeErrorForLog(error));
@@ -56,6 +67,7 @@ async function search(
   pathPrefix: string | undefined,
   space: string | undefined,
   limit: number,
+  onSpace?: (spaceId: string) => void,
 ) {
   if (!hasScope(principal, 'read')) throw new DocsError('forbidden', 'This key lacks the "read" scope');
   assertNoNul(query, 'Search query');
@@ -99,8 +111,11 @@ async function search(
     text: string;
   }> = [];
 
+  const builtSpaceIds: string[] = [];
   for (const target of targetSpaces) {
     const source = await buildSource(principal, target.slug);
+    const meta = getSourceMeta(source);
+    if (meta?.spaceId) builtSpaceIds.push(meta.spaceId);
     const pages = new Map(source.getPages().map((page) => [page.url, page.data.summary]));
     const results = await searchServer(source).search(query, { limit: Math.max(limit, 30) });
     for (const result of results) {
@@ -117,6 +132,12 @@ async function search(
         text: result.content,
       });
     }
+  }
+
+  // Only attribute MCP call count when search targeted a single authorized space;
+  // multi-space enumeration must never pollute `space_main`'s call counter.
+  if (builtSpaceIds.length === 1) {
+    onSpace?.(builtSpaceIds[0]);
   }
 
   return { query, hits: hits.slice(0, limit) };
@@ -204,9 +225,23 @@ export function createDocsMcpServer(principal: Principal) {
       async ({ space }) => {
         try {
           assertNoNul(space, 'Space');
-          const response = await serveLlmsText(principal, 'index', space?.trim() || undefined);
+          const trimmedSpace = space?.trim() || undefined;
+          if (trimmedSpace) {
+            const source = await buildSource(principal, trimmedSpace);
+            const response = await createLlms(() => Promise.resolve(source)).serve('/llms.txt');
+            const text = response ? await response.text() : '';
+            const meta = getSourceMeta(source);
+            if (meta?.spaceId) await countToolCall(meta.spaceId);
+            return { content: [{ type: 'text', text }] };
+          }
+          const readableSpaces = await listReadableSpaces(principal);
+          const response = await serveLlmsText(principal, 'index');
+          const text = await response.text();
+          if (readableSpaces.length === 1) {
+            await countToolCall(readableSpaces[0].id);
+          }
           return {
-            content: [{ type: 'text', text: await response.text() }],
+            content: [{ type: 'text', text }],
           };
         } catch (error) {
           if (error instanceof DocsError) return { ...ok(error.toJSON()), isError: true };
@@ -245,6 +280,8 @@ export function createDocsMcpServer(principal: Principal) {
           if (text === undefined) {
             throw new DocsError('not_found', docs.NOT_FOUND_MESSAGE);
           }
+          const meta = getSourceMeta(loader);
+          if (meta?.spaceId) await countToolCall(meta.spaceId);
           return { content: [{ type: 'text', text }] };
         } catch (error) {
           if (error instanceof DocsError) return { ...ok(error.toJSON()), isError: true };
@@ -264,7 +301,10 @@ export function createDocsMcpServer(principal: Principal) {
       description: 'The document tree with titles and versions, limited to the spaces and paths this key may access',
       inputSchema: z.object({ folder: z.string().optional(), space: optionalSpace }),
     },
-    async ({ folder, space }) => run(async () => ({ tree: await docs.getTree(principal, folder, space) })),
+    async ({ folder, space }) =>
+      run(async (onSpace) => ({
+        tree: await docs.getTree(principal, folder, space, { onAuthorizedSpace: onSpace }),
+      })),
   );
   mcp.registerTool(
     'get_doc_outline',
@@ -272,7 +312,8 @@ export function createDocsMcpServer(principal: Principal) {
       description: 'Headings of a document with their ids and the current version',
       inputSchema: z.object({ path, space: optionalSpace }),
     },
-    async (args) => run(() => docs.getOutline(principal, args.path, args.space)),
+    async (args) =>
+      run((onSpace) => docs.getOutline(principal, args.path, args.space, { onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'read_doc',
@@ -280,7 +321,8 @@ export function createDocsMcpServer(principal: Principal) {
       description: 'Full source of a document, including frontmatter, and its version',
       inputSchema: z.object({ path, space: optionalSpace }),
     },
-    async (args) => run(() => docs.readDoc(principal, args.path, args.space)),
+    async (args) =>
+      run((onSpace) => docs.readDoc(principal, args.path, args.space, { onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'read_section',
@@ -292,7 +334,10 @@ export function createDocsMcpServer(principal: Principal) {
         space: optionalSpace,
       }),
     },
-    async (args) => run(() => docs.readSection(principal, args.path, args.heading, args.space)),
+    async (args) =>
+      run((onSpace) =>
+        docs.readSection(principal, args.path, args.heading, args.space, { onAuthorizedSpace: onSpace }),
+      ),
   );
   mcp.registerTool(
     'search_docs',
@@ -305,7 +350,8 @@ export function createDocsMcpServer(principal: Principal) {
         limit: z.number().int().min(1).max(30).default(10),
       }),
     },
-    async (args) => run(() => search(principal, args.query, args.pathPrefix, args.space, args.limit)),
+    async (args) =>
+      run((onSpace) => search(principal, args.query, args.pathPrefix, args.space, args.limit, onSpace)),
   );
   mcp.registerTool(
     'create_doc',
@@ -319,7 +365,8 @@ export function createDocsMcpServer(principal: Principal) {
         content: z.string(),
       }),
     },
-    async (args) => run(() => docs.createDoc(principal, args, { viaMcp: true })),
+    async (args) =>
+      run((onSpace) => docs.createDoc(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'patch_section',
@@ -334,7 +381,8 @@ export function createDocsMcpServer(principal: Principal) {
         expectedVersion: version.describe('The version you read; the write is rejected if it has changed'),
       }),
     },
-    async (args) => run(() => docs.patchSection(principal, args, { viaMcp: true })),
+    async (args) =>
+      run((onSpace) => docs.patchSection(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'replace_doc',
@@ -348,7 +396,8 @@ export function createDocsMcpServer(principal: Principal) {
         summary: z.string().optional(),
       }),
     },
-    async (args) => run(() => docs.replaceDoc(principal, args, { viaMcp: true })),
+    async (args) =>
+      run((onSpace) => docs.replaceDoc(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'update_frontmatter',
@@ -361,7 +410,10 @@ export function createDocsMcpServer(principal: Principal) {
         expectedVersion: optionalVersion,
       }),
     },
-    async (args) => run(() => docs.updateFrontmatter(principal, args, { viaMcp: true })),
+    async (args) =>
+      run((onSpace) =>
+        docs.updateFrontmatter(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace }),
+      ),
   );
   mcp.registerTool(
     'move_doc',
@@ -374,7 +426,8 @@ export function createDocsMcpServer(principal: Principal) {
         expectedVersion: optionalVersion,
       }),
     },
-    async (args) => run(() => docs.moveDoc(principal, args, { viaMcp: true })),
+    async (args) =>
+      run((onSpace) => docs.moveDoc(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'reorder_tree',
@@ -387,7 +440,8 @@ export function createDocsMcpServer(principal: Principal) {
         expectedVersion: optionalFolderVersion,
       }),
     },
-    async (args) => run(() => docs.reorderTree(principal, args, { viaMcp: true })),
+    async (args) =>
+      run((onSpace) => docs.reorderTree(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'delete_doc',
@@ -395,7 +449,8 @@ export function createDocsMcpServer(principal: Principal) {
       description: 'Soft delete a document; restore_revision brings it back',
       inputSchema: z.object({ path, space: optionalSpace, expectedVersion: optionalVersion }),
     },
-    async (args) => run(() => docs.deleteDoc(principal, args, { viaMcp: true })),
+    async (args) =>
+      run((onSpace) => docs.deleteDoc(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'list_revisions',
@@ -403,7 +458,10 @@ export function createDocsMcpServer(principal: Principal) {
       description: 'History of a document, newest first',
       inputSchema: z.object({ path, space: optionalSpace }),
     },
-    async (args) => run(() => docs.listRevisions(principal, args.path, args.space)),
+    async (args) =>
+      run((onSpace) =>
+        docs.listRevisions(principal, args.path, args.space, { onAuthorizedSpace: onSpace }),
+      ),
   );
   mcp.registerTool(
     'restore_revision',
@@ -411,7 +469,8 @@ export function createDocsMcpServer(principal: Principal) {
       description: 'Restore the content of an older revision as a new version. Needs the admin scope.',
       inputSchema: z.object({ path, space: optionalSpace, version, expectedVersion: optionalVersion }),
     },
-    async (args) => run(() => docs.restoreRevision(principal, args, { viaMcp: true })),
+    async (args) =>
+      run((onSpace) => docs.restoreRevision(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
   );
 
   return mcp;

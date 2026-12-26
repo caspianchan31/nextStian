@@ -7,6 +7,7 @@ import {
   canReadSpaceWithRole,
   canWriteSpaceWithRole,
   effectiveSpaceRole,
+  isPathAllowedInSpace,
   isValidSpaceRole,
   SYSTEM_ACTOR,
   type ActorInfo,
@@ -24,7 +25,6 @@ import {
 } from './meta-schema';
 import {
   DEFAULT_SPACE_SLUG,
-  isWithinSpacePrefixes,
   normalizeDocPath,
   normalizeFolderPath,
   normalizeSpaceSlug,
@@ -559,6 +559,18 @@ async function applyImport(
         if (!lockedSpace || lockedSpace.seededAt !== null) {
           return;
         }
+      } else {
+        // Lock `spaces` row FOR SHARE before locking child tables (`documents`, `folder_meta`, `space_stats`)
+        // to uphold global lock order and fail fast with 404 if the space was concurrently deleted.
+        const [lockedSpace] = await tx
+          .select({ id: schema.spaces.id })
+          .from(schema.spaces)
+          .where(eq(schema.spaces.id, space.id))
+          .for('share')
+          .limit(1);
+        if (!lockedSpace) {
+          throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+        }
       }
 
       // Lock all live documents in deterministic ascending path order to avoid revision
@@ -968,7 +980,10 @@ async function applyImport(
         'Import conflicted with an existing document path, stem, or concurrent revision write',
       );
     }
-    if (pgCode === '40001' || pgCode === '40P01') {
+    if (pgCode === '40P01') {
+      throw new DocsError('version_conflict', 'Concurrent modification conflict; please retry');
+    }
+    if (pgCode === '40001') {
       throw new DocsError(
         'version_conflict',
         'Import conflicted with a concurrent database transaction; please retry',
@@ -1616,14 +1631,13 @@ async function collectSpaceExportFiles(
     .where(eq(schema.folderMeta.spaceId, space.id))
     .orderBy(asc(schema.folderMeta.folder));
 
-  const knownSpaces = [space.slug];
   const files: Array<{ relPath: string; content: string; kind: 'doc' | 'meta' }> = [];
   let exportedDocs = 0;
   let exportedMeta = 0;
 
   for (const doc of liveDocs) {
     const safePath = normalizeDocPath(doc.path);
-    if (!isWithinSpacePrefixes(space.slug, safePath, principal.pathPrefixes, knownSpaces)) {
+    if (!isPathAllowedInSpace(principal, space.id, safePath)) {
       continue;
     }
     files.push({ relPath: safePath, content: doc.content, kind: 'doc' });
@@ -1633,7 +1647,7 @@ async function collectSpaceExportFiles(
   for (const row of metaRows) {
     const safeFolder = normalizeFolderPath(row.folder);
     const probePath = safeFolder ? `${safeFolder}/index.mdx` : 'index.mdx';
-    if (!isWithinSpacePrefixes(space.slug, probePath, principal.pathPrefixes, knownSpaces)) {
+    if (!isPathAllowedInSpace(principal, space.id, probePath)) {
       continue;
     }
     const metaRelPath = safeFolder ? `${safeFolder}/meta.json` : 'meta.json';

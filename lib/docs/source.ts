@@ -5,13 +5,13 @@ import { and, asc, eq, isNull } from 'drizzle-orm';
 import { loader, llms, type MetaData, type PageData, type StaticSource } from 'fumadocs-core/source';
 import { createFromSource } from 'fumadocs-core/search/server';
 import { structure } from 'fumadocs-core/mdx-plugins/remark-structure';
-import { hasScope, type Principal, type SpaceRole } from '../auth/types';
+import { hasScope, isPathAllowedInSpace, type Principal, type SpaceRole } from '../auth/types';
 import { DEFAULT_SPACE_SLUG, ensureDbReady, schema, type AppDbOrTx } from '../db';
 import type { SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
 import { registerStarterDocsBootstrap } from './bootstrap';
 import { sanitizeFolderMeta } from './meta-schema';
-import { isWithinSpacePrefixes, parseDocsRouteSlug, spaceDocUrl } from './paths';
+import { parseDocsRouteSlug, spaceDocUrl } from './paths';
 
 registerStarterDocsBootstrap();
 import { rowToActor } from './revisions';
@@ -90,7 +90,6 @@ export async function buildSource(
     spaceSlug,
     'read',
   );
-  const visibleSpaces = await listVisibleSpaceSlugs(principal, db);
 
   const [docRows, metaRows] = await Promise.all([
     db
@@ -130,7 +129,7 @@ export async function buildSource(
   ]);
 
   const visibleDocs = docRows.filter((row) =>
-    isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, visibleSpaces),
+    isPathAllowedInSpace(principal, space.id, row.path),
   );
 
   const visibleFolders = new Set<string>(['']);
