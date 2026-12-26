@@ -666,7 +666,21 @@ describe('permissions — space visibility & prefix filtering on export', () => 
     expect(Object.keys(ownerEntries)).toEqual(['index.mdx', 'mcp/plan.mdx']);
     expect(strFromU8(ownerEntries['index.mdx'])).toContain('Classified');
 
-    // Scoped API key on admin user only sees documents matching its pathPrefixes.
+    // Default main-only API key cannot access private secret space (404, no existence leak).
+    const defaultMainOnlyKey = createApiKeyPrincipal({
+      keyId: 'key_main_only',
+      keyName: 'Main Only',
+      userId: ownerPrincipal.userId,
+      userRole: 'owner',
+      scopes: ['read'],
+      pathPrefixes: [''],
+    });
+    await expect(exportToZip(defaultMainOnlyKey, 'secret')).rejects.toMatchObject({
+      code: 'not_found',
+      status: 404,
+    });
+
+    // Scoped API key explicitly authorized for `space_secret` only sees documents matching its pathPrefixes.
     const scopedKey = createApiKeyPrincipal({
       keyId: 'key_scoped',
       keyName: 'MCP Scoped',
@@ -674,6 +688,7 @@ describe('permissions — space visibility & prefix filtering on export', () => 
       userRole: 'owner',
       scopes: ['read'],
       pathPrefixes: ['secret/mcp'],
+      spaceIds: ['space_secret'],
     });
     const scopedZip = await exportToZip(scopedKey, 'secret');
     expect(Object.keys(unzipSync(scopedZip))).toEqual(['mcp/plan.mdx']);
