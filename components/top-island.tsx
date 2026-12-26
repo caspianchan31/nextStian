@@ -9,6 +9,7 @@ import { LogIn, LogOut, Moon, PanelLeft, Search, ShieldCheck, Sparkles, Sun } fr
 import { toast } from 'sonner';
 import { api } from '@/lib/client/api';
 import { refreshSession, useSessionState, type SessionUser } from '@/lib/client/session';
+import { DEFAULT_SPACE_SLUG, extractDocSubpath } from '@/lib/client/spaces';
 import { APPLE_SPRING, GlassTooltip } from './ui/liquid-primitives';
 
 export function docSlug(pathname: string) {
@@ -58,7 +59,7 @@ export function ThemeSwitch() {
   );
 }
 
-/** Integrated top bar living inside the top of the right workspace sheet (Design Masters 01–05). */
+/** Integrated top bar living inside the top of the right workspace sheet (Design Masters 01–05 + Screen B). */
 export function TopIsland({
   onToggleSidebar,
   onSearch,
@@ -66,6 +67,8 @@ export function TopIsland({
   aiOpen = false,
   sidebarCollapsed = false,
   initialUser,
+  activeSpace = DEFAULT_SPACE_SLUG,
+  knownSpaces,
 }: {
   onToggleSidebar: () => void;
   onSearch: () => void;
@@ -73,20 +76,26 @@ export function TopIsland({
   aiOpen?: boolean;
   sidebarCollapsed?: boolean;
   initialUser?: SessionUser | null;
+  activeSpace?: string;
+  knownSpaces?: readonly string[];
 }) {
   const pathname = usePathname();
-  const slug = docSlug(pathname);
+  const subpath = extractDocSubpath(pathname, knownSpaces);
   const [refract, setRefract] = useState(false);
   const session = useSessionState(initialUser);
   const activeUser = session ? session.user : (initialUser ?? null);
   /* SVG displacement in backdrop-filter only renders in Chromium. */
   useEffect(() => setRefract('userAgentData' in navigator), []);
 
+  const encodedSpace = encodeURIComponent(activeSpace);
+  const spaceSuffix = activeSpace === DEFAULT_SPACE_SLUG ? '' : `?space=${encodedSpace}`;
+
   const tabs = [
-    { id: 'docs', label: '文档阅读', shortLabel: '文档', href: `/docs${slug}` },
-    { id: 'edit', label: '在线编辑', shortLabel: '编辑', href: `/edit${slug}` },
-    { id: 'playground', label: 'MCP 演练台', shortLabel: '演练台', href: '/playground' },
-    { id: 'keys', label: 'API Key', shortLabel: 'Keys', href: '/keys' },
+    { id: 'docs', label: '文档阅读', shortLabel: '文档', href: `/docs/${encodedSpace}${subpath}` },
+    { id: 'edit', label: '在线编辑', shortLabel: '编辑', href: `/edit/${encodedSpace}${subpath}` },
+    { id: 'playground', label: 'MCP 演练台', shortLabel: '演练台', href: `/playground${spaceSuffix}` },
+    { id: 'spaces', label: '空间设置', shortLabel: '空间', href: `/spaces/${encodedSpace}` },
+    { id: 'keys', label: 'API Key', shortLabel: 'Keys', href: `/keys${spaceSuffix}` },
   ];
   const active = pathname.split('/')[1] || 'docs';
 
@@ -97,7 +106,7 @@ export function TopIsland({
   }
 
   return (
-    <header className="sticky top-0 z-20 rounded-t-[20px] border-b border-[var(--lg-hairline)] bg-[var(--lg-glass)] px-4 py-2.5 backdrop-blur-xl sm:px-5">
+    <header className="sticky top-0 z-20 rounded-t-[20px] border-b border-[var(--lg-hairline)] bg-[var(--lg-glass)] px-3.5 py-2.5 backdrop-blur-xl sm:px-5">
       <svg aria-hidden width="0" height="0" className="pointer-events-none absolute">
         <filter id="lg-refraction" x="0%" y="0%" width="100%" height="100%" colorInterpolationFilters="sRGB">
           <feTurbulence type="fractalNoise" baseFrequency="0.008 0.025" numOctaves="1" seed="7" result="noise" />
@@ -106,20 +115,20 @@ export function TopIsland({
         </filter>
       </svg>
 
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        {/* Left: Sidebar toggle (+ mobile brand identity) */}
-        <div className="flex items-center gap-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {/* Left: Sidebar toggle (+ mobile brand identity + active space slug) */}
+        <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
             onClick={onToggleSidebar}
             aria-label="切换目录侧栏"
-            className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
+            className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
           >
             <PanelLeft className="h-4 w-4" strokeWidth={1.8} />
           </button>
 
           <Link
-            href="/docs"
+            href={`/docs/${encodedSpace}`}
             className={`flex items-center gap-2 ${sidebarCollapsed ? '' : 'lg:hidden'}`}
           >
             <span className="lg-orb !h-5 !w-5" />
@@ -130,17 +139,17 @@ export function TopIsland({
           </Link>
 
           <span
-            className={`lg-mono hidden text-[12px] text-[var(--lg-text-3)] ${
-              sidebarCollapsed ? '' : 'lg:inline'
+            className={`lg-mono hidden max-w-[140px] truncate text-[12px] text-[var(--lg-text-3)] ${
+              sidebarCollapsed ? '' : 'xl:inline'
             }`}
           >
-            content/docs
+            {activeSpace}
           </span>
         </div>
 
         {/* Center: Apple iOS 26 Liquid Glass Segmented Lens Nav */}
         <nav
-          className={`lg-tabs ${refract ? 'lg-refract' : ''} max-[760px]:order-3 max-[760px]:grid max-[760px]:w-full max-[760px]:grid-cols-4`}
+          className={`lg-tabs ${refract ? 'lg-refract' : ''} max-[780px]:order-3 max-[780px]:grid max-[780px]:w-full max-[780px]:grid-cols-5`}
           aria-label="主视图"
         >
           {tabs.map(({ id, label, shortLabel, href }) => {
@@ -149,7 +158,7 @@ export function TopIsland({
               <Link
                 key={id}
                 href={href}
-                className="lg-tab max-[760px]:px-2 max-[760px]:py-1.5 max-[760px]:text-[12px]"
+                className="lg-tab !px-3 max-[780px]:!px-1.5 max-[780px]:py-1.5 max-[780px]:text-[11.5px]"
                 aria-current={isCurrent ? 'page' : undefined}
               >
                 {isCurrent && (
@@ -163,7 +172,7 @@ export function TopIsland({
         </nav>
 
         {/* Right: Ask AI frosted pill + Session Pill + Sun/Moon switcher */}
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <button
             type="button"
             onClick={onSearch}
@@ -191,7 +200,7 @@ export function TopIsland({
               <GlassTooltip label={`${activeUser.name} (${activeUser.role.toUpperCase()}) · ${activeUser.email}`}>
                 <Link
                   href="/keys"
-                  className="lg-btn lg-btn-pill !h-8 max-w-[148px] !gap-1.5 !px-2.5 max-md:!px-2"
+                  className="lg-btn lg-btn-pill !h-8 max-w-[140px] !gap-1.5 !px-2.5 max-md:!px-2"
                 >
                   <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-[var(--lg-ink)] text-[10.5px] font-semibold text-[var(--lg-ink-fg)]">
                     {activeUser.name.slice(0, 1).toUpperCase()}

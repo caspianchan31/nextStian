@@ -1,14 +1,24 @@
 'use client';
 
-import { useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { AnimatePresence, motion } from 'motion/react';
-import { ChevronDown, FileText, PanelLeft, Search, X } from 'lucide-react';
-import type { SessionUser } from '@/lib/client/session';
+import { ChevronDown, FileText, Folder, PanelLeft, Search, X } from 'lucide-react';
+import { isAdminRole } from '@/lib/auth/types';
+import { useSessionState, type SessionUser } from '@/lib/client/session';
+import {
+  DEFAULT_SPACE_SLUG,
+  extractSpaceFromPathname,
+  setRememberedSpace,
+  useRememberedSpace,
+  type SpaceNavItem,
+  type SpaceSummary,
+} from '@/lib/client/spaces';
 import { LiveSync } from './live-sync';
 import { useShell } from './providers';
 import { SidebarMetrics } from './sidebar-metrics';
+import { SpaceSwitcher } from './space-switcher';
 import { TopIsland } from './top-island';
 import { APPLE_SPRING, GlassTooltip } from './ui/liquid-primitives';
 
@@ -83,23 +93,37 @@ function SidebarTree({
 }
 
 function SidebarBody({
+  spaces,
+  activeSpace,
+  canCreateSpace,
   tree,
   pathname,
   onSearch,
   onClose,
+  onSpacesSync,
+  onSpaceCreated,
   isMobile = false,
 }: {
+  spaces: SpaceNavItem[];
+  activeSpace: string;
+  canCreateSpace: boolean;
   tree: NavNode[];
   pathname: string;
   onSearch: () => void;
   onClose: () => void;
+  onSpacesSync: (next: SpaceNavItem[]) => void;
+  onSpaceCreated: (created: SpaceSummary) => void;
   isMobile?: boolean;
 }) {
   return (
     <div className="flex h-full flex-col px-3.5 pb-3.5 pt-4">
       {/* Brand Row: Frosted Glass Orb + NextStian + Green Dot + Collapse */}
-      <div className="mb-3.5 flex items-center justify-between gap-2 px-1">
-        <Link href="/docs" onClick={isMobile ? onClose : undefined} className="flex items-center gap-2.5">
+      <div className="mb-3 flex items-center justify-between gap-2 px-1">
+        <Link
+          href={`/docs/${encodeURIComponent(activeSpace)}`}
+          onClick={isMobile ? onClose : undefined}
+          className="flex items-center gap-2.5"
+        >
           <span className="lg-orb" />
           <span className="text-[15px] font-semibold tracking-[-0.024em] text-[var(--lg-text)]">
             NextStian
@@ -119,6 +143,16 @@ function SidebarBody({
         </button>
       </div>
 
+      {/* Liquid Glass Space Switcher (Screen B top-left) */}
+      <SpaceSwitcher
+        spaces={spaces}
+        activeSlug={activeSpace}
+        canCreateSpace={canCreateSpace}
+        onSpacesSync={onSpacesSync}
+        onSpaceCreated={onSpaceCreated}
+        onNavigate={isMobile ? onClose : undefined}
+      />
+
       {/* Embedded Search Capsule (Masters 01–05) */}
       <button
         type="button"
@@ -126,7 +160,7 @@ function SidebarBody({
           if (isMobile) onClose();
           onSearch();
         }}
-        className="mb-5 flex w-full cursor-pointer items-center justify-between gap-2 rounded-[11px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] px-3 py-2 text-[12.5px] text-[var(--lg-text-3)] shadow-[var(--lg-shadow-xs)] transition-colors hover:border-[var(--lg-border-strong)] hover:text-[var(--lg-text-2)]"
+        className="mb-4 flex w-full cursor-pointer items-center justify-between gap-2 rounded-[11px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] px-3 py-2 text-[12.5px] text-[var(--lg-text-3)] shadow-[var(--lg-shadow-xs)] transition-colors hover:border-[var(--lg-border-strong)] hover:text-[var(--lg-text-2)]"
       >
         <span className="inline-flex items-center gap-2">
           <Search className="h-3.5 w-3.5" strokeWidth={1.9} />
@@ -137,19 +171,26 @@ function SidebarBody({
 
       {/* Quiet Directory Tree */}
       <div className="min-h-0 flex-1 overflow-y-auto pe-0.5">
-        <div className="lg-mono mb-2 px-2.5 text-[11.5px] font-medium text-[var(--lg-text-3)]">
-          space · main
+        <div className="mb-2 flex items-center gap-1.5 px-2.5 text-[12px] font-medium text-[var(--lg-text-3)]">
+          <Folder className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
+          <span className="lg-mono truncate text-[var(--lg-text-2)]">{activeSpace}</span>
         </div>
-        <SidebarTree
-          nodes={tree}
-          pathname={pathname}
-          onNavigate={isMobile ? onClose : undefined}
-        />
+        {tree.length > 0 ? (
+          <SidebarTree
+            nodes={tree}
+            pathname={pathname}
+            onNavigate={isMobile ? onClose : undefined}
+          />
+        ) : (
+          <div className="px-2.5 py-2 text-[12px] text-[var(--lg-text-3)]">
+            该空间暂无文档
+          </div>
+        )}
       </div>
 
       {/* Bottom 2x2 Bento Telemetry Card */}
       <div className="mt-3 pt-1">
-        <SidebarMetrics />
+        <SidebarMetrics spaceSlug={activeSpace} />
       </div>
     </div>
   );
@@ -160,21 +201,95 @@ export function AppShell({
   tree,
   rendered,
   initialUser,
+  spaces: initialSpaces = [],
+  treesBySpace = {},
+  signaturesBySpace = {},
   children,
 }: {
   tree: NavNode[];
   rendered: string;
   initialUser?: SessionUser | null;
+  spaces?: SpaceNavItem[];
+  treesBySpace?: Record<string, NavNode[]>;
+  signaturesBySpace?: Record<string, string>;
   children: ReactNode;
 }) {
   const pathname = usePathname();
   const { openSearch, toggleAI, aiOpen } = useShell();
+  const session = useSessionState(initialUser);
+  const activeUser = session ? session.user : (initialUser ?? null);
+  const canCreateSpace = activeUser ? isAdminRole(activeUser.role) : false;
+
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [spaces, setSpaces] = useState<SpaceNavItem[]>(initialSpaces);
+  const rememberedSpace = useRememberedSpace();
+
+  useEffect(() => {
+    setSpaces(initialSpaces);
+  }, [initialSpaces]);
+
+  const knownSlugs = useMemo(() => spaces.map((item) => item.slug), [spaces]);
+
+  // Sync `?space=` query parameter into rememberedSpace for non-space-prefixed routes (`/keys`, `/playground`).
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const paramSpace = new URLSearchParams(window.location.search).get('space')?.trim().toLowerCase();
+    if (paramSpace && (knownSlugs.length === 0 || knownSlugs.includes(paramSpace))) {
+      setRememberedSpace(paramSpace);
+    }
+  }, [pathname, knownSlugs]);
+
+  const routeSpace = useMemo(
+    () => extractSpaceFromPathname(pathname, knownSlugs),
+    [pathname, knownSlugs],
+  );
+
+  useEffect(() => {
+    if (routeSpace) {
+      setRememberedSpace(routeSpace);
+    }
+  }, [routeSpace]);
+
+  const activeSpace = useMemo(() => {
+    if (routeSpace) return routeSpace;
+    if (knownSlugs.includes(rememberedSpace)) return rememberedSpace;
+    if (knownSlugs.includes(DEFAULT_SPACE_SLUG)) return DEFAULT_SPACE_SLUG;
+    return knownSlugs[0] ?? DEFAULT_SPACE_SLUG;
+  }, [knownSlugs, rememberedSpace, routeSpace]);
+
+  const activeTree = treesBySpace[activeSpace] ?? (activeSpace === DEFAULT_SPACE_SLUG ? tree : []);
+  const activeSignature =
+    signaturesBySpace[activeSpace] ?? (activeSpace === DEFAULT_SPACE_SLUG ? rendered : '');
 
   useEffect(() => {
     setMobileOpen(false);
   }, [pathname]);
+
+  const handleSpaceCreated = useCallback((created: SpaceSummary) => {
+    setSpaces((prev) => {
+      if (prev.some((item) => item.slug === created.slug)) return prev;
+      const next: SpaceNavItem[] = [
+        ...prev,
+        {
+          id: created.id,
+          slug: created.slug,
+          name: created.name,
+          description: created.description,
+          visibility: created.visibility,
+          allowMcpWrite: created.allowMcpWrite,
+          myRole: created.myRole,
+          canManage: created.canManage,
+        },
+      ];
+      next.sort((a, b) => {
+        if (a.slug === DEFAULT_SPACE_SLUG) return -1;
+        if (b.slug === DEFAULT_SPACE_SLUG) return 1;
+        return a.slug.localeCompare(b.slug);
+      });
+      return next;
+    });
+  }, []);
 
   function handleToggleSidebar() {
     if (typeof window !== 'undefined' && window.innerWidth < 1024) {
@@ -186,7 +301,7 @@ export function AppShell({
 
   return (
     <div className="flex min-h-dvh w-full bg-[var(--lg-canvas)]">
-      <LiveSync rendered={rendered} />
+      <LiveSync rendered={activeSignature} spaceSlug={activeSpace} />
 
       {/* Left Zone: Borderless Architectural Sidebar directly on #F5F5F4 / #090A0D canvas */}
       <aside
@@ -197,10 +312,15 @@ export function AppShell({
       >
         <div className="sticky top-0 h-dvh w-[252px]">
           <SidebarBody
-            tree={tree}
+            spaces={spaces}
+            activeSpace={activeSpace}
+            canCreateSpace={canCreateSpace}
+            tree={activeTree}
             pathname={pathname}
             onSearch={openSearch}
             onClose={() => setCollapsed(true)}
+            onSpacesSync={setSpaces}
+            onSpaceCreated={handleSpaceCreated}
           />
         </div>
       </aside>
@@ -227,10 +347,15 @@ export function AppShell({
               className="fixed inset-y-0 left-0 z-50 w-[280px] border-r border-[var(--lg-border)] bg-[var(--lg-canvas)] shadow-[var(--lg-shadow-float)] lg:hidden"
             >
               <SidebarBody
-                tree={tree}
+                spaces={spaces}
+                activeSpace={activeSpace}
+                canCreateSpace={canCreateSpace}
+                tree={activeTree}
                 pathname={pathname}
                 onSearch={openSearch}
                 onClose={() => setMobileOpen(false)}
+                onSpacesSync={setSpaces}
+                onSpaceCreated={handleSpaceCreated}
                 isMobile
               />
             </motion.aside>
@@ -248,6 +373,8 @@ export function AppShell({
             aiOpen={aiOpen}
             sidebarCollapsed={collapsed}
             initialUser={initialUser}
+            activeSpace={activeSpace}
+            knownSpaces={knownSlugs}
           />
           <main className="flex min-w-0 flex-1 flex-col">{children}</main>
         </div>

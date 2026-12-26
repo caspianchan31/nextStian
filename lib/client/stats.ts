@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useSyncExternalStore } from 'react';
+import { DEFAULT_SPACE_SLUG } from './spaces';
 
 export interface Stats {
   signature: string;
@@ -12,40 +13,90 @@ export interface Stats {
   docs: { path: string; url: string; title: string; heading?: string; version: number; actor: string }[];
 }
 
-let current: Stats | null = null;
-let timer: ReturnType<typeof setInterval> | null = null;
-const listeners = new Set<() => void>();
+interface SpaceStatsChannel {
+  current: Stats | null;
+  listeners: Set<() => void>;
+  timer: ReturnType<typeof setInterval> | null;
+}
 
-export async function refreshStats() {
-  const response = await fetch('/api/stats', { cache: 'no-store' }).catch(() => null);
+const channels = new Map<string, SpaceStatsChannel>();
+
+function normalizeSpace(spaceSlug?: string): string {
+  const trimmed = spaceSlug?.trim().toLowerCase();
+  return trimmed || DEFAULT_SPACE_SLUG;
+}
+
+function getChannel(spaceSlug: string): SpaceStatsChannel {
+  let channel = channels.get(spaceSlug);
+  if (!channel) {
+    channel = { current: null, listeners: new Set(), timer: null };
+    channels.set(spaceSlug, channel);
+  }
+  return channel;
+}
+
+async function fetchStatsForSpace(spaceSlug: string) {
+  const url =
+    spaceSlug === DEFAULT_SPACE_SLUG
+      ? '/api/stats'
+      : `/api/stats?space=${encodeURIComponent(spaceSlug)}`;
+  const response = await fetch(url, { cache: 'no-store' }).catch(() => null);
   if (!response?.ok) return;
-  current = (await response.json()) as Stats;
-  listeners.forEach((listener) => listener());
+  const data = (await response.json()) as Stats;
+  const channel = getChannel(spaceSlug);
+  channel.current = data;
+  channel.listeners.forEach((listener) => listener());
 }
 
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  timer ??= setInterval(() => {
-    if (!document.hidden) void refreshStats();
-  }, 4000);
-  return () => {
-    listeners.delete(listener);
-    if (listeners.size === 0 && timer) {
-      clearInterval(timer);
-      timer = null;
-    }
-  };
+/**
+ * Refreshes live stats for a specific space, or for all currently active channels if omitted.
+ */
+export async function refreshStats(spaceSlug?: string) {
+  if (spaceSlug !== undefined) {
+    await fetchStatsForSpace(normalizeSpace(spaceSlug));
+    return;
+  }
+  const activeSpaces = Array.from(channels.entries())
+    .filter(([, channel]) => channel.listeners.size > 0)
+    .map(([slug]) => slug);
+  if (activeSpaces.length === 0) {
+    await fetchStatsForSpace(DEFAULT_SPACE_SLUG);
+    return;
+  }
+  await Promise.all(activeSpaces.map((slug) => fetchStatsForSpace(slug)));
 }
 
-/** One shared poller for every component that shows live numbers. */
-export function useStats() {
-  const stats = useSyncExternalStore(
-    subscribe,
-    () => current,
-    () => null,
+/** One shared per-space poller for every component that shows live numbers. */
+export function useStats(spaceSlug?: string) {
+  const key = normalizeSpace(spaceSlug);
+
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      const channel = getChannel(key);
+      channel.listeners.add(listener);
+      channel.timer ??= setInterval(() => {
+        if (!document.hidden) void fetchStatsForSpace(key);
+      }, 4000);
+      return () => {
+        channel.listeners.delete(listener);
+        if (channel.listeners.size === 0 && channel.timer) {
+          clearInterval(channel.timer);
+          channel.timer = null;
+        }
+      };
+    },
+    [key],
   );
+
+  const getSnapshot = useCallback(() => getChannel(key).current, [key]);
+
+  const stats = useSyncExternalStore(subscribe, getSnapshot, () => null);
+
   useEffect(() => {
-    if (!current) void refreshStats();
-  }, []);
+    if (!getChannel(key).current) {
+      void fetchStatsForSpace(key);
+    }
+  }, [key]);
+
   return stats;
 }

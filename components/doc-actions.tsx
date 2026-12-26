@@ -4,9 +4,34 @@ import { useState } from 'react';
 import Link from 'next/link';
 import { Check, Copy, FileCode2, FilePenLine } from 'lucide-react';
 import { toast } from 'sonner';
+import { DEFAULT_SPACE_SLUG } from '@/lib/client/spaces';
 
-export function DocActions({ markdownUrl, editUrl }: { markdownUrl: string; editUrl: string }) {
+function inferSpaceFromMarkdownUrl(markdownUrl: string): string {
+  const clean = markdownUrl.replace(/\.md$/i, '');
+  const match = /^\/docs\/([^/?#]+)/.exec(clean);
+  if (!match?.[1]) return DEFAULT_SPACE_SLUG;
+  try {
+    return decodeURIComponent(match[1]).toLowerCase();
+  } catch {
+    return match[1].toLowerCase();
+  }
+}
+
+export function DocActions({
+  markdownUrl,
+  editUrl,
+  spaceSlug,
+}: {
+  markdownUrl: string;
+  editUrl: string;
+  spaceSlug?: string;
+}) {
   const [copied, setCopied] = useState(false);
+  const activeSpace = spaceSlug?.trim().toLowerCase() || inferSpaceFromMarkdownUrl(markdownUrl);
+  const llmsHref =
+    activeSpace && activeSpace !== DEFAULT_SPACE_SLUG
+      ? `/llms.txt?space=${encodeURIComponent(activeSpace)}`
+      : '/llms.txt';
 
   async function copyMarkdown() {
     try {
@@ -32,9 +57,9 @@ export function DocActions({ markdownUrl, editUrl }: { markdownUrl: string; edit
         <span>{copied ? '已复制' : 'Copy Markdown'}</span>
       </button>
 
-      <a className="lg-btn" href="/llms.txt" target="_blank" rel="noreferrer">
+      <a className="lg-btn" href={llmsHref} target="_blank" rel="noreferrer">
         <FileCode2 className="h-3.5 w-3.5 text-[var(--lg-text-2)]" strokeWidth={1.8} />
-        <span>/llms.txt</span>
+        <span className="lg-mono !text-[12px]">{llmsHref}</span>
       </a>
 
       <Link className="lg-btn lg-btn-primary" href={editUrl}>
