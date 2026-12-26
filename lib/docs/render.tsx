@@ -4,6 +4,7 @@ import { unified } from 'unified';
 import { VFile } from 'vfile';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
 import remarkMdx from 'remark-mdx';
 import remarkRehype from 'remark-rehype';
 import { toJsxRuntime } from 'hast-util-to-jsx-runtime';
@@ -11,6 +12,7 @@ import { Fragment, jsx, jsxs } from 'react/jsx-runtime';
 import { remarkHeading } from 'fumadocs-core/mdx-plugins/remark-heading';
 import { rehypeCode } from 'fumadocs-core/mdx-plugins/rehype-code';
 import type { TOCItemType } from 'fumadocs-core/toc';
+import katex from 'katex';
 import { getMDXComponents } from '@/components/mdx';
 import { ALLOWED_COMPONENTS, isSafeUrl } from './validate';
 
@@ -18,10 +20,74 @@ interface AnyNode {
   type: string;
   name?: string | null;
   tagName?: string;
+  value?: string;
   url?: string;
   attributes?: { type: string; name?: string; value?: unknown }[];
   properties?: Record<string, unknown>;
   children?: AnyNode[];
+  position?: { start?: { offset?: number }; end?: { offset?: number } };
+}
+
+const KATEX_SAFE_OPTIONS = {
+  throwOnError: false,
+  strict: 'warn' as const,
+  trust: false,
+  maxExpand: 1000,
+  maxSize: 50,
+};
+
+/**
+ * Renders LaTeX on the server with `trust: false` so dangerous commands
+ * (`\href`, `\url`, `\htmlData`, `\htmlClass`, `\htmlStyle`, `\includegraphics`)
+ * are strictly blocked and cannot emit clickable links or attributes.
+ */
+function renderKatexHtml(latex: string, displayMode: boolean): string {
+  const rendered = katex.renderToString(latex, {
+    ...KATEX_SAFE_OPTIONS,
+    displayMode,
+  });
+  // Strip raw TeX <annotation> echoes so rejected untrusted commands never leak
+  // raw payloads like `javascript:` into the rendered HTML.
+  return rendered.replace(/<annotation\b[^>]*>[\s\S]*?<\/annotation>/gi, '');
+}
+
+/**
+ * Promotes standalone single-line `$$...$$` paragraphs into block `math` nodes
+ * so both single-line `$$P(x) = \frac{1}{n}$$` and multi-line `$$\n...\n$$`
+ * render as display math containers without invalid `<div>` inside `<p>`.
+ */
+function remarkPromoteSingleLineDisplayMath(source: string) {
+  return () => (tree: AnyNode) => {
+    const visit = (parent: AnyNode) => {
+      if (!Array.isArray(parent.children)) return;
+      for (let i = 0; i < parent.children.length; i += 1) {
+        const node = parent.children[i];
+        if (
+          node.type === 'paragraph' &&
+          Array.isArray(node.children) &&
+          node.children.length === 1 &&
+          node.children[0].type === 'inlineMath'
+        ) {
+          const mathChild = node.children[0];
+          const start = mathChild.position?.start?.offset;
+          const end = mathChild.position?.end?.offset;
+          if (typeof start === 'number' && typeof end === 'number') {
+            const raw = source.slice(start, end);
+            if (raw.length >= 4 && raw.startsWith('$$') && raw.endsWith('$$')) {
+              parent.children[i] = {
+                type: 'math',
+                value: mathChild.value ?? '',
+                position: node.position,
+              };
+              continue;
+            }
+          }
+        }
+        visit(node);
+      }
+    };
+    visit(tree);
+  };
 }
 
 /** Keeps only allow listed components and string attributes, whatever is on disk. */
@@ -42,6 +108,74 @@ function toComponent(state: { all: (node: any) => any[] }, node: AnyNode) {
   return { type: 'element', tagName: name, properties, children };
 }
 
+function toMathBlock(_state: unknown, node: AnyNode) {
+  return {
+    type: 'element',
+    tagName: 'NextstianMathBlock',
+    properties: { html: renderKatexHtml(node.value ?? '', true) },
+    children: [],
+  };
+}
+
+function toMathInline(_state: unknown, node: AnyNode) {
+  return {
+    type: 'element',
+    tagName: 'NextstianMathInline',
+    properties: { html: renderKatexHtml(node.value ?? '', false) },
+    children: [],
+  };
+}
+
+function extractText(node: AnyNode): string {
+  if (node.type === 'text') return node.value ?? '';
+  if (!Array.isArray(node.children)) return '';
+  return node.children.map(extractText).join('');
+}
+
+function hasMermaidLanguage(className: unknown): boolean {
+  if (Array.isArray(className)) {
+    return className.some((item) => typeof item === 'string' && item.toLowerCase() === 'language-mermaid');
+  }
+  if (typeof className === 'string') {
+    return className
+      .split(/\s+/)
+      .some((item) => item.toLowerCase() === 'language-mermaid');
+  }
+  return false;
+}
+
+/** Intercepts fenced ` ```mermaid ` blocks before Shiki runs and maps them to `<MermaidBlock />`. */
+function rehypeMermaidBlocks() {
+  return (tree: AnyNode) => {
+    const visit = (parent: AnyNode) => {
+      if (!Array.isArray(parent.children)) return;
+      for (let i = 0; i < parent.children.length; i += 1) {
+        const node = parent.children[i];
+        if (
+          node.type === 'element' &&
+          node.tagName === 'pre' &&
+          Array.isArray(node.children) &&
+          node.children.length === 1 &&
+          node.children[0].type === 'element' &&
+          node.children[0].tagName === 'code' &&
+          hasMermaidLanguage(node.children[0].properties?.className)
+        ) {
+          const code = extractText(node.children[0]).replace(/\r?\n$/, '');
+          parent.children[i] = {
+            type: 'element',
+            tagName: 'MermaidBlock',
+            properties: { code },
+            children: [],
+          };
+          continue;
+        }
+        visit(node);
+      }
+    };
+    visit(tree);
+  };
+}
+
 function rehypeSafeUrls() {
   return (tree: AnyNode) => {
     const visit = (node: AnyNode) => {
@@ -55,6 +189,28 @@ function rehypeSafeUrls() {
   };
 }
 
+function NextstianMathBlock({ html }: { html?: string }) {
+  if (!html) return null;
+  return (
+    <div
+      className="nextstian-math-block"
+      data-math-display="true"
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+}
+
+function NextstianMathInline({ html }: { html?: string }) {
+  if (!html) return null;
+  return (
+    <span
+      className="nextstian-math-inline"
+      data-math-inline="true"
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+}
+
 export interface Rendered {
   body: ReactNode;
   toc: TOCItemType[];
@@ -62,15 +218,19 @@ export interface Rendered {
 
 /**
  * Markdown to React without compiling or evaluating anything: MDX is only parsed,
- * expressions and ESM are dropped, raw HTML is ignored.
+ * expressions and ESM are dropped, raw HTML is ignored, math is rendered via KaTeX
+ * (`trust: false`), and Mermaid fences render via `<MermaidBlock />` (`securityLevel: 'strict'`).
  */
 export async function renderMarkdown(source: string, format: 'md' | 'mdx'): Promise<Rendered> {
-  let parser: any = unified().use(remarkParse).use(remarkGfm);
+  let parser: any = unified().use(remarkParse).use(remarkGfm).use(remarkMath);
   if (format === 'mdx') parser = parser.use(remarkMdx);
   const processor: any = parser
+    .use(remarkPromoteSingleLineDisplayMath(source))
     .use(remarkHeading)
     .use(remarkRehype, {
       handlers: {
+        math: toMathBlock,
+        inlineMath: toMathInline,
         mdxJsxFlowElement: toComponent,
         mdxJsxTextElement: toComponent,
         mdxjsEsm: () => undefined,
@@ -79,6 +239,7 @@ export async function renderMarkdown(source: string, format: 'md' | 'mdx'): Prom
       },
     })
     .use(rehypeSafeUrls)
+    .use(rehypeMermaidBlocks)
     .use(rehypeCode, { fallbackLanguage: 'text' });
 
   const vfile = new VFile({ value: source });
@@ -88,7 +249,11 @@ export async function renderMarkdown(source: string, format: 'md' | 'mdx'): Prom
     Fragment,
     jsx: jsx as any,
     jsxs: jsxs as any,
-    components: getMDXComponents() as any,
+    components: {
+      ...getMDXComponents(),
+      NextstianMathBlock,
+      NextstianMathInline,
+    } as any,
   });
   return { body, toc };
 }

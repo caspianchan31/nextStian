@@ -1,6 +1,7 @@
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
 import remarkMdx from 'remark-mdx';
 import { parse as parseYaml } from 'yaml';
 import { DocsError } from '../errors';
@@ -44,7 +45,9 @@ const urlAttributes = new Set(['href']);
 export function isSafeUrl(url: string): boolean {
   const compact = url.replace(/[\u0000-\u0020]+/g, '');
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(compact)?.[1]?.toLowerCase();
-  if (compact.startsWith('//')) return false;
+  if (compact.startsWith('//') || compact.startsWith('/\\') || compact.startsWith('\\')) {
+    return false;
+  }
   return scheme === undefined || scheme === 'http' || scheme === 'https' || scheme === 'mailto';
 }
 
@@ -117,8 +120,8 @@ function reject(node: MdNode, reason: string, lineOffset: number): never {
 }
 
 /* No frontmatter plugin: it is split off first, so a second `---` block is checked like any content. */
-const mdxParser = unified().use(remarkParse).use(remarkGfm).use(remarkMdx).freeze();
-const mdParser = unified().use(remarkParse).use(remarkGfm).freeze();
+const mdxParser = unified().use(remarkParse).use(remarkGfm).use(remarkMath).use(remarkMdx).freeze();
+const mdParser = unified().use(remarkParse).use(remarkGfm).use(remarkMath).freeze();
 
 const isOnlyComments = (html: string) => html.replace(/<!--(?!-?>)(?:(?!--!>)[\s\S])*?-->/g, '').trim() === '';
 
@@ -142,6 +145,10 @@ function checkNode(node: MdNode, depth: number, lineOffset: number, parent?: MdN
   const has = (target: MdNode | undefined, key: string) => target?.attributes?.some((item) => item.name === key);
 
   switch (node.type) {
+    case 'math':
+    case 'inlineMath':
+      /* Rendered server-side via KaTeX with trust: false (no JS/HTML execution). */
+      break;
     case 'mdxjsEsm':
       reject(node, 'import/export statements are not allowed', lineOffset);
       break;
