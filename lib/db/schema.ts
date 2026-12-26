@@ -23,6 +23,7 @@ export const user = pgTable('user', {
   emailVerified: boolean('email_verified').notNull().default(false),
   image: text('image'),
   role: text('role').$type<UserRole>().notNull().default('member'),
+  disabledAt: timestamp('disabled_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
@@ -118,6 +119,9 @@ export const documents = pgTable(
   (table) => [
     uniqueIndex('documents_space_lower_path_live_uidx')
       .on(table.spaceId, sql`lower(${table.path})`)
+      .where(sql`${table.deletedAt} IS NULL`),
+    uniqueIndex('documents_space_lower_stem_live_uidx')
+      .on(table.spaceId, sql`lower(regexp_replace(${table.path}, '\\.(mdx|md)$', '', 'i'))`)
       .where(sql`${table.deletedAt} IS NULL`),
     index('documents_space_deleted_idx').on(table.spaceId, table.deletedAt),
     index('documents_space_updated_idx').on(table.spaceId, table.updatedAt),

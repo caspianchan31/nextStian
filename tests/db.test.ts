@@ -1,10 +1,10 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { eq, sql } from 'drizzle-orm';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   ANONYMOUS_PRINCIPAL,
   canReadSpace,
@@ -16,12 +16,19 @@ import {
 } from '@/lib/auth/types';
 import {
   closeDb,
+  createPgPool,
   DEFAULT_SPACE_ID,
   DEFAULT_SPACE_SLUG,
   ensureDefaultSpace,
   getDbDriver,
+  getDbTarget,
   hasAnyDocuments,
+  MIGRATION_ADVISORY_LOCK_KEY_1,
+  MIGRATION_ADVISORY_LOCK_KEY_2,
+  PGLITE_LOCK_FILENAME,
   resetDbForTests,
+  runMigrations,
+  sanitizeDbErrorMessage,
   schema,
 } from '@/lib/db';
 import {
@@ -284,5 +291,215 @@ describe('shared auth types & space-aware path helpers', () => {
     expect(isWithinSpacePrefixes('main', 'ai/llms.mdx', ['main/mcp'])).toBe(false);
     expect(isWithinSpacePrefixes('eng', 'mcp/overview.mdx', ['mcp'])).toBe(false);
     expect(isWithinSpacePrefixes('eng', 'mcp/overview.mdx', ['eng/mcp'], ['main', 'eng'])).toBe(true);
+  });
+});
+
+function extractPgErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const err = error as { code?: unknown; cause?: unknown };
+  if (typeof err.code === 'string') return err.code;
+  return extractPgErrorCode(err.cause);
+}
+
+describe('Wave R1 database hardening (migration 0001, stem index, directory lock, advisory lock, pool errors)', () => {
+  it('supports user.disabledAt column from migration 0001', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    await db.insert(schema.user).values({
+      id: 'u_disable_test',
+      name: 'Disable Target',
+      email: 'disable@example.com',
+      emailVerified: true,
+      role: 'member',
+    });
+
+    const [before] = await db
+      .select()
+      .from(schema.user)
+      .where(eq(schema.user.id, 'u_disable_test'));
+    expect(before.disabledAt).toBeNull();
+
+    const disabledAt = new Date('2026-12-25T12:00:00.000Z');
+    await db
+      .update(schema.user)
+      .set({ disabledAt })
+      .where(eq(schema.user.id, 'u_disable_test'));
+
+    const [after] = await db
+      .select()
+      .from(schema.user)
+      .where(eq(schema.user.id, 'u_disable_test'));
+    expect(after.disabledAt?.toISOString()).toBe(disabledAt.toISOString());
+  });
+
+  it('enforces case-insensitive stem partial unique index across .md and .mdx with PostgreSQL 23505', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    await db.insert(schema.documents).values({
+      id: 'd_stem_0000000001',
+      spaceId: DEFAULT_SPACE_ID,
+      path: 'dup/a.md',
+      title: 'Doc A (.md)',
+      description: '',
+      content: '---\ntitle: Doc A\n---\n\nBody',
+      frontmatter: { title: 'Doc A' },
+      contentHash: 'hash_md',
+      version: 1,
+    });
+
+    // Same stem with .mdx extension must fail with 23505
+    let errMdx: unknown;
+    try {
+      await db.insert(schema.documents).values({
+        id: 'd_stem_0000000002',
+        spaceId: DEFAULT_SPACE_ID,
+        path: 'dup/a.mdx',
+        title: 'Doc A (.mdx)',
+        description: '',
+        content: '---\ntitle: Doc A\n---\n\nBody',
+        frontmatter: { title: 'Doc A' },
+        contentHash: 'hash_mdx',
+        version: 1,
+      });
+    } catch (error) {
+      errMdx = error;
+    }
+    expect(extractPgErrorCode(errMdx)).toBe('23505');
+
+    // Mixed-case stem + extension variant must also fail with 23505
+    let errUpper: unknown;
+    try {
+      await db.insert(schema.documents).values({
+        id: 'd_stem_0000000003',
+        spaceId: DEFAULT_SPACE_ID,
+        path: 'Dup/A.MDX',
+        title: 'Doc A (upper)',
+        description: '',
+        content: '---\ntitle: Doc A\n---\n\nBody',
+        frontmatter: { title: 'Doc A' },
+        contentHash: 'hash_upper',
+        version: 1,
+      });
+    } catch (error) {
+      errUpper = error;
+    }
+    expect(extractPgErrorCode(errUpper)).toBe('23505');
+
+    // Ensure literal dot escaping works: dup/axmdx has stem "dup/axmdx", not "dup/a"
+    await db.insert(schema.documents).values({
+      id: 'd_stem_0000000004',
+      spaceId: DEFAULT_SPACE_ID,
+      path: 'dup/axmdx',
+      title: 'Distinct Stem',
+      description: '',
+      content: '---\ntitle: Distinct\n---\n\nBody',
+      frontmatter: { title: 'Distinct' },
+      contentHash: 'hash_distinct',
+      version: 1,
+    });
+
+    // Soft deleting dup/a.md allows recreating dup/a.mdx cleanly
+    await db
+      .update(schema.documents)
+      .set({ deletedAt: new Date() })
+      .where(eq(schema.documents.id, 'd_stem_0000000001'));
+
+    await db.insert(schema.documents).values({
+      id: 'd_stem_0000000005',
+      spaceId: DEFAULT_SPACE_ID,
+      path: 'dup/a.mdx',
+      title: 'Recreated as MDX',
+      description: '',
+      content: '---\ntitle: Recreated\n---\n\nBody',
+      frontmatter: { title: 'Recreated' },
+      contentHash: 'hash_recreated',
+      version: 1,
+    });
+
+    const allRows = await db.select().from(schema.documents);
+    expect(allRows).toHaveLength(3);
+  });
+
+  it('enforces PGlite directory lock for live PIDs, cleans zombie locks, and releases on closeDb()', async () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'nextstian-pglite-lock-'));
+    const lockPath = path.join(tempDir, PGLITE_LOCK_FILENAME);
+    try {
+      await closeDb();
+
+      // 1. Live PID lock file must block opening with a clear error message
+      writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
+        'utf8',
+      );
+      await expect(resetDbForTests({ dataDir: tempDir })).rejects.toThrow(/already locked.*DATABASE_URL/i);
+      expect(existsSync(lockPath)).toBe(true);
+
+      // 2. Dead / zombie PID lock file is automatically cleaned and replaced
+      writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: 99999999, createdAt: '2020-01-01T00:00:00.000Z' }),
+        'utf8',
+      );
+      await resetDbForTests({ dataDir: tempDir });
+      expect(existsSync(lockPath)).toBe(true);
+      const written = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid: number };
+      expect(written.pid).toBe(process.pid);
+
+      // 3. closeDb() cleans up the lock file cleanly
+      await closeDb();
+      expect(existsSync(lockPath)).toBe(false);
+    } finally {
+      await closeDb();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('serializes concurrent runMigrations() calls with pg_advisory_lock without errors', async () => {
+    await resetDbForTests({ dataDir: 'memory://' });
+    const target = getDbTarget();
+
+    await Promise.all([
+      runMigrations(target),
+      runMigrations(target),
+      runMigrations(target),
+    ]);
+
+    // Verify advisory lock was cleanly released after migrations completed
+    const probe = await target.pglite!.query<{ acquired: boolean }>(
+      'SELECT pg_try_advisory_lock($1::int, $2::int) AS acquired',
+      [MIGRATION_ADVISORY_LOCK_KEY_1, MIGRATION_ADVISORY_LOCK_KEY_2],
+    );
+    expect(probe.rows[0]?.acquired).toBe(true);
+    await target.pglite!.query('SELECT pg_advisory_unlock($1::int, $2::int)', [
+      MIGRATION_ADVISORY_LOCK_KEY_1,
+      MIGRATION_ADVISORY_LOCK_KEY_2,
+    ]);
+  });
+
+  it('attaches an error listener to pg.Pool that prevents uncaught crashes and redacts credentials', async () => {
+    const secretPassword = 'TopSecretPgPassword987!';
+    const pool = createPgPool(`postgresql://nextstian:${secretPassword}@127.0.0.1:5432/nextstian`);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    try {
+      expect(pool.listenerCount('error')).toBeGreaterThanOrEqual(1);
+      const simulated = Object.assign(
+        new Error(
+          `Connection terminated unexpectedly for postgresql://nextstian:${secretPassword}@127.0.0.1:5432/nextstian`,
+        ),
+        { code: '57P01' },
+      );
+
+      expect(() => pool.emit('error', simulated)).not.toThrow();
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const logged = String(errorSpy.mock.calls[0]?.[0] ?? '');
+      expect(logged).toContain('57P01');
+      expect(logged).not.toContain(secretPassword);
+      expect(sanitizeDbErrorMessage(`password=${secretPassword} host=db`)).not.toContain(secretPassword);
+    } finally {
+      errorSpy.mockRestore();
+      await pool.end();
+    }
   });
 });

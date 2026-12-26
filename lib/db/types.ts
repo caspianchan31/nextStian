@@ -32,4 +32,5 @@ export interface DbTarget {
   pool?: Pool;
   pglite?: PGlite;
   dataDir?: string;
+  lockPath?: string;
 }
