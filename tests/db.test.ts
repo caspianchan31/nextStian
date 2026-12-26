@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -21,6 +22,7 @@ import {
   DEFAULT_SPACE_SLUG,
   ensureDefaultSpace,
   getDbDriver,
+  getDbProcessInstanceId,
   getDbTarget,
   hasAnyDocuments,
   MIGRATION_ADVISORY_LOCK_KEY_1,
@@ -438,36 +440,76 @@ describe('Wave R1 database hardening (migration 0001, stem index, directory lock
     expect(allRows).toHaveLength(3);
   });
 
-  it('enforces PGlite directory lock for live PIDs, cleans zombie locks, and releases on closeDb()', async () => {
+  it('enforces PGlite directory lock for another live PID, takes over same-PID stale container locks, cleans zombie locks, and releases on closeDb()', async () => {
     const tempDir = mkdtempSync(path.join(tmpdir(), 'nextstian-pglite-lock-'));
     const lockPath = path.join(tempDir, PGLITE_LOCK_FILENAME);
+    const livePeer = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      stdio: 'ignore',
+    });
     try {
+      expect(livePeer.pid).toBeTruthy();
+      expect(livePeer.pid).not.toBe(process.pid);
       await closeDb();
 
-      // 1. Live PID lock file must block opening with a clear error message
+      // 1. Live lock held by ANOTHER active process must block opening with a clear error message
       writeFileSync(
         lockPath,
-        JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }),
+        JSON.stringify({
+          pid: livePeer.pid,
+          instanceId: 'other-live-process-instance',
+          createdAt: new Date().toISOString(),
+        }),
         'utf8',
       );
       await expect(resetDbForTests({ dataDir: tempDir })).rejects.toThrow(/already locked.*DATABASE_URL/i);
       expect(existsSync(lockPath)).toBe(true);
 
-      // 2. Dead / zombie PID lock file is automatically cleaned and replaced
+      // 2. Stale lock with SAME process.pid but DIFFERENT instanceId (e.g. Docker PID=1 restart)
+      //    must be safely taken over and rewritten with the current process instanceId
       writeFileSync(
         lockPath,
-        JSON.stringify({ pid: 99999999, createdAt: '2020-01-01T00:00:00.000Z' }),
+        JSON.stringify({
+          pid: process.pid,
+          instanceId: 'stale-previous-container-instance-uuid',
+          createdAt: '2026-01-01T00:00:00.000Z',
+        }),
         'utf8',
       );
       await resetDbForTests({ dataDir: tempDir });
       expect(existsSync(lockPath)).toBe(true);
-      const written = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid: number };
-      expect(written.pid).toBe(process.pid);
+      const takenOver = JSON.parse(readFileSync(lockPath, 'utf8')) as {
+        pid: number;
+        instanceId: string;
+      };
+      expect(takenOver.pid).toBe(process.pid);
+      expect(takenOver.instanceId).toBe(getDbProcessInstanceId());
+      await closeDb();
+      expect(existsSync(lockPath)).toBe(false);
 
-      // 3. closeDb() cleans up the lock file cleanly
+      // 3. Dead / zombie PID lock file is automatically cleaned and replaced
+      writeFileSync(
+        lockPath,
+        JSON.stringify({
+          pid: 99999999,
+          instanceId: 'dead-process-instance',
+          createdAt: '2020-01-01T00:00:00.000Z',
+        }),
+        'utf8',
+      );
+      await resetDbForTests({ dataDir: tempDir });
+      expect(existsSync(lockPath)).toBe(true);
+      const written = JSON.parse(readFileSync(lockPath, 'utf8')) as {
+        pid: number;
+        instanceId: string;
+      };
+      expect(written.pid).toBe(process.pid);
+      expect(written.instanceId).toBe(getDbProcessInstanceId());
+
+      // 4. closeDb() cleans up the lock file cleanly
       await closeDb();
       expect(existsSync(lockPath)).toBe(false);
     } finally {
+      livePeer.kill();
       await closeDb();
       rmSync(tempDir, { recursive: true, force: true });
     }

@@ -353,8 +353,14 @@ export async function PATCH(request: Request) {
           });
         }
 
-        // Force re-login by terminating all existing sessions for this user.
+        // Force re-login and revoke all credentials in the same transaction:
+        // terminate sessions, revoke active API keys, and revoke unused invitations.
         await tx.delete(schema.session).where(eq(schema.session.userId, id));
+        await tx
+          .update(schema.apiKeys)
+          .set({ revokedAt: now })
+          .where(and(eq(schema.apiKeys.userId, id), isNull(schema.apiKeys.revokedAt)));
+        await revokePendingInvitationsByCreatorTx(tx, id, now);
       });
 
       return { ok: true, userId: id };

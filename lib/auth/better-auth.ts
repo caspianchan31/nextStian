@@ -6,10 +6,14 @@ import { eq } from 'drizzle-orm';
 import { ensureDbReady, schema, type AppDb } from '@/lib/db';
 import { getTrustedOrigins, isHttpsRequest, resolveRequestOrigin } from './network';
 import {
-  consumeRateLimitBucket,
+  checkRateLimit,
+  clearRateLimitFailure,
   createBetterAuthRateLimitStorage,
+  getTrustedProxyHops,
   isTrustProxyEnabled,
+  recordRateLimitFailure,
 } from './rate-limit';
+import { normalizeEmail, normalizeUserName } from './setup';
 
 export type OAuthProviderId = 'github' | 'google';
 
@@ -79,8 +83,79 @@ function computeEnvFingerprint(): string {
     process.env.GOOGLE_CLIENT_ID?.trim() ? 'gg:1' : 'gg:0',
     process.env.GOOGLE_CLIENT_SECRET?.trim() ? 'ggs:1' : 'ggs:0',
     isTrustProxyEnabled() ? 'tp:1' : 'tp:0',
+    `hops:${getTrustedProxyHops()}`,
     process.env.NODE_ENV ?? '',
   ].join('|');
+}
+
+function validateUserUpdateInput(input: {
+  name?: unknown;
+  email?: unknown;
+  image?: unknown;
+}): { name?: string; email?: string; image?: string | null } {
+  const normalized: { name?: string; email?: string; image?: string | null } = {};
+
+  if (input.name !== undefined) {
+    if (typeof input.name !== 'string') {
+      throw new APIError('BAD_REQUEST', {
+        message: 'Name must be 1 to 80 printable characters',
+      });
+    }
+    try {
+      normalized.name = normalizeUserName(input.name);
+    } catch {
+      throw new APIError('BAD_REQUEST', {
+        message: 'Name must be 1 to 80 printable characters',
+      });
+    }
+  }
+
+  if (input.email !== undefined) {
+    if (typeof input.email !== 'string') {
+      throw new APIError('BAD_REQUEST', {
+        message: 'Please provide a valid email address',
+      });
+    }
+    try {
+      normalized.email = normalizeEmail(input.email);
+    } catch {
+      throw new APIError('BAD_REQUEST', {
+        message: 'Please provide a valid email address',
+      });
+    }
+  }
+
+  if (input.image !== undefined) {
+    if (input.image === null) {
+      normalized.image = null;
+    } else if (
+      typeof input.image !== 'string' ||
+      input.image.includes('\0') ||
+      /[\u0000-\u001f]/.test(input.image) ||
+      input.image.length > 2048
+    ) {
+      throw new APIError('BAD_REQUEST', {
+        message: 'Image URL must be a valid printable string without NUL bytes',
+      });
+    } else {
+      normalized.image = input.image;
+    }
+  }
+
+  return normalized;
+}
+
+function isErrorResult(returned: unknown): { isError: boolean; statusCode?: number } {
+  if (returned instanceof APIError) {
+    return { isError: true, statusCode: returned.statusCode };
+  }
+  if (returned && typeof returned === 'object' && 'statusCode' in returned) {
+    const code = Number((returned as { statusCode?: unknown }).statusCode);
+    if (Number.isFinite(code) && code >= 400) {
+      return { isError: true, statusCode: code };
+    }
+  }
+  return { isError: false };
 }
 
 function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean) {
@@ -113,12 +188,11 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
     rateLimit: {
       enabled: true,
       window: 60,
-      max: 30,
+      max: 120,
       customRules: {
-        '/sign-in/email': {
-          window: 60,
-          max: 10,
-        },
+        // Handled by our unified failure-only rate limiter in hooks.before / hooks.after
+        // so valid logins never consume quota and rightmost XFF proxy resolution is enforced.
+        '/sign-in/email': false,
       },
       customStorage: createBetterAuthRateLimitStorage(),
     },
@@ -150,16 +224,78 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
               message: 'Input must not contain NUL bytes',
             });
           }
-          // Enforce independent email-dimension rate limit for HTTP calls to /api/auth/sign-in/email
-          // so rotating X-Forwarded-For even behind a proxy cannot brute-force a single account.
-          if (ctx.request && rawEmail.trim()) {
+          // Enforce unified failure-only rate limit for HTTP calls to /api/auth/sign-in/email
+          // matching POST /api/admin/session (rightmost XFF when TRUST_PROXY=1, no narrow direct lock).
+          if (ctx.request) {
             const normalized = rawEmail.trim().toLowerCase();
-            const targetLimit = consumeRateLimitBucket(`login:target:${normalized}`, 5, 60);
-            if (!targetLimit.allowed) {
-              throw new APIError('TOO_MANY_REQUESTS', {
-                message: 'Too many requests. Please try again later.',
+            const limit = checkRateLimit({
+              scope: 'login',
+              headers: ctx.request.headers,
+              targetKey: normalized || undefined,
+            });
+            if (!limit.allowed) {
+              const retryAfter = Math.max(1, Math.ceil(limit.retryAfter));
+              throw new APIError(
+                'TOO_MANY_REQUESTS',
+                {
+                  error: 'too_many_requests',
+                  message: 'Too many requests. Please try again later.',
+                  retryAfter,
+                  retryAfterSeconds: retryAfter,
+                },
+                {
+                  'Retry-After': String(retryAfter),
+                  'Cache-Control': 'private, no-store',
+                },
+              );
+            }
+          }
+        }
+
+        if (ctx.path === '/update-user') {
+          const body = ctx.body as Record<string, unknown> | undefined;
+          if (body && typeof body === 'object' && !Array.isArray(body)) {
+            const normalized = validateUserUpdateInput({
+              name: body.name,
+              email: body.email,
+              image: body.image,
+            });
+            if (normalized.name !== undefined) {
+              body.name = normalized.name;
+            }
+          }
+        }
+
+        if (ctx.path === '/change-password') {
+          const currentPassword =
+            typeof ctx.body?.currentPassword === 'string' ? ctx.body.currentPassword : '';
+          const newPassword = typeof ctx.body?.newPassword === 'string' ? ctx.body.newPassword : '';
+          if (currentPassword.includes('\0') || newPassword.includes('\0')) {
+            throw new APIError('BAD_REQUEST', {
+              message: 'Input must not contain NUL bytes',
+            });
+          }
+        }
+      }),
+      after: createAuthMiddleware(async (ctx) => {
+        if (ctx.path === '/sign-in/email' && ctx.request) {
+          const rawEmail = typeof ctx.body?.email === 'string' ? ctx.body.email : '';
+          const normalized = rawEmail.trim().toLowerCase();
+          const result = isErrorResult(ctx.context.returned);
+          if (result.isError) {
+            if (result.statusCode !== 429) {
+              recordRateLimitFailure({
+                scope: 'login',
+                headers: ctx.request.headers,
+                targetKey: normalized || undefined,
               });
             }
+          } else {
+            clearRateLimitFailure({
+              scope: 'login',
+              headers: ctx.request.headers,
+              targetKey: normalized || undefined,
+            });
           }
         }
       }),
@@ -170,6 +306,21 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
           // Block any uninvited user creation through public Better Auth endpoints (e.g. OAuth).
           // Authorized user creation happens transactionally inside setup.ts / invitations.ts.
           before: async () => false,
+        },
+        update: {
+          before: async (userData) => {
+            const normalized = validateUserUpdateInput({
+              name: userData.name,
+              email: userData.email,
+              image: userData.image,
+            });
+            return {
+              data: {
+                ...userData,
+                ...normalized,
+              },
+            };
+          },
         },
       },
       session: {
