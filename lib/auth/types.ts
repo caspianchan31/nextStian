@@ -7,6 +7,9 @@ export type UserRole = (typeof USER_ROLES)[number];
 export const SPACE_VISIBILITIES = ['public', 'internal', 'private'] as const;
 export type SpaceVisibility = (typeof SPACE_VISIBILITIES)[number];
 
+export const SPACE_ROLES = ['owner', 'admin', 'editor', 'viewer'] as const;
+export type SpaceRole = (typeof SPACE_ROLES)[number];
+
 export const ACTOR_TYPES = ['user', 'api_key', 'system'] as const;
 export type ActorType = (typeof ACTOR_TYPES)[number];
 
@@ -44,6 +47,7 @@ export interface ApiKeyPrincipal {
   actor: { type: 'api_key'; id: string; name: string; keyId: string };
   scopes: readonly Scope[];
   pathPrefixes: readonly string[];
+  spaceIds: readonly string[];
 }
 
 export type Principal = AnonymousPrincipal | UserPrincipal | ApiKeyPrincipal;
@@ -74,6 +78,22 @@ export function isValidUserRole(value: unknown): value is UserRole {
 
 export function isValidSpaceVisibility(value: unknown): value is SpaceVisibility {
   return typeof value === 'string' && (SPACE_VISIBILITIES as readonly string[]).includes(value);
+}
+
+export function isValidSpaceRole(value: unknown): value is SpaceRole {
+  return typeof value === 'string' && (SPACE_ROLES as readonly string[]).includes(value);
+}
+
+export function spaceRoleScopes(role: SpaceRole): Scope[] {
+  switch (role) {
+    case 'viewer':
+      return ['read'];
+    case 'editor':
+      return ['read', 'write', 'tree', 'delete'];
+    case 'admin':
+    case 'owner':
+      return ['read', 'write', 'tree', 'delete', 'admin'];
+  }
 }
 
 export function isOwnerRole(role: UserRole): boolean {
@@ -132,6 +152,7 @@ export function createApiKeyPrincipal(input: {
   userRole: UserRole;
   scopes: readonly Scope[];
   pathPrefixes: readonly string[];
+  spaceIds?: readonly string[];
 }): ApiKeyPrincipal {
   return {
     kind: 'api_key',
@@ -142,6 +163,7 @@ export function createApiKeyPrincipal(input: {
     actor: { type: 'api_key', id: input.keyId, name: input.keyName, keyId: input.keyId },
     scopes: intersectScopes(input.scopes, input.userRole),
     pathPrefixes: [...input.pathPrefixes],
+    spaceIds: input.spaceIds !== undefined ? [...input.spaceIds] : ['space_main'],
   };
 }
 
@@ -181,4 +203,273 @@ export function canWriteSpace(
     return isAdmin || isSpaceMember;
   }
   return true;
+}
+
+/**
+ * Effective space-level role for a user.
+ * Site `owner` always holds `'owner'` governance across every space;
+ * site `admin` and `member` rely strictly on explicit `space_members` membership.
+ */
+export function effectiveSpaceRole(
+  userRole: UserRole,
+  memberRole: SpaceRole | null,
+): SpaceRole | null {
+  if (userRole === 'owner') return 'owner';
+  return memberRole;
+}
+
+export type ParsedPathPrefix =
+  | { kind: 'bound'; spaceId: string; prefix: string }
+  | { kind: 'bare'; prefix: string }
+  | { kind: 'invalid' };
+
+const DEFAULT_SPACE_ID_LITERAL = 'space_main';
+
+function normalizeRelPrefixValue(raw: string): string | null {
+  if (typeof raw !== 'string' || raw.includes('\0') || raw.includes('\\') || raw.includes(':')) {
+    return null;
+  }
+  const trimmed = raw
+    .normalize('NFC')
+    .trim()
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\/?\*+$/, '')
+    .replace(/^\/+|\/+$/g, '');
+  if (trimmed === '') return '';
+  const segments = trimmed.split('/');
+  for (const segment of segments) {
+    if (segment === '' || segment === '.' || segment === '..') return null;
+  }
+  return segments.join('/');
+}
+
+/**
+ * Parses a persisted `api_keys.path_prefixes` entry:
+ * - Fixed space-bound format: `space:<spaceId>:<relPrefix>` (never re-interpreted against visible spaces).
+ * - Legacy bare format: `<relPrefix>` (without `:`).
+ */
+export function parseBoundPathPrefix(entry: string): ParsedPathPrefix {
+  if (typeof entry !== 'string' || entry.includes('\0')) {
+    return { kind: 'invalid' };
+  }
+  const trimmed = entry.normalize('NFC').trim();
+  if (trimmed.startsWith('space:')) {
+    const rest = trimmed.slice('space:'.length);
+    const colon = rest.indexOf(':');
+    if (colon === -1) return { kind: 'invalid' };
+    const spaceId = rest.slice(0, colon).trim();
+    if (!spaceId || spaceId.includes('/') || spaceId.includes('\\')) {
+      return { kind: 'invalid' };
+    }
+    const rel = normalizeRelPrefixValue(rest.slice(colon + 1));
+    if (rel === null) return { kind: 'invalid' };
+    return { kind: 'bound', spaceId, prefix: rel };
+  }
+  const bare = normalizeRelPrefixValue(trimmed);
+  if (bare === null) return { kind: 'invalid' };
+  return { kind: 'bare', prefix: bare };
+}
+
+function normalizeLegacyMainBarePrefix(barePrefix: string): string {
+  let value = barePrefix;
+  if (value === 'content/docs') {
+    value = '';
+  } else if (value.startsWith('content/docs/')) {
+    value = value.slice('content/docs/'.length);
+  }
+  value = value
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\/?\*+$/, '')
+    .replace(/^\/+|\/+$/g, '');
+  const lower = value.toLowerCase();
+  if (lower === '' || lower === 'main') {
+    return '';
+  }
+  if (lower.startsWith('main/')) {
+    return value.slice('main/'.length);
+  }
+  return value;
+}
+
+function resolveEntryPrefixForSpace(
+  principal: ApiKeyPrincipal,
+  spaceId: string,
+  entry: string,
+): string | null {
+  const parsed = parseBoundPathPrefix(entry);
+  if (parsed.kind === 'invalid') return null;
+  if (parsed.kind === 'bound') {
+    return parsed.spaceId === spaceId ? parsed.prefix : null;
+  }
+  // Legacy bare wildcard `""` / `"*"` applies to any space already authorized in `principal.spaceIds`.
+  if (parsed.prefix === '') {
+    return '';
+  }
+  // Legacy bare prefix (no `space:`): NEVER re-interpret via live visible spaces.
+  // For `space_main` ONLY, map v0.1/v0.2 legacy prefixes (`main`, `main/*`, `main/mcp/*`,
+  // `content/docs/main/mcp/*`, `content/docs/*`) to `space_main`-relative prefixes.
+  if (spaceId === DEFAULT_SPACE_ID_LITERAL && principal.spaceIds.includes(DEFAULT_SPACE_ID_LITERAL)) {
+    return normalizeLegacyMainBarePrefix(parsed.prefix);
+  }
+  if (principal.spaceIds.length === 1 && principal.spaceIds[0] === spaceId) {
+    return parsed.prefix;
+  }
+  return null;
+}
+
+function matchesRelPrefix(normPath: string, prefix: string): boolean {
+  if (prefix === '') return true;
+  if (normPath === prefix || normPath.startsWith(`${prefix}/`)) return true;
+  return normPath === `${prefix}.md` || normPath === `${prefix}.mdx`;
+}
+
+/**
+ * Pure, immutable space-bound path prefix authorization check.
+ * Never queries or re-interprets against currently visible space slugs.
+ */
+export function isPathAllowedInSpace(
+  principal: Principal,
+  spaceId: string,
+  relPath: string,
+): boolean {
+  if (principal.kind !== 'api_key') return true;
+  if (!principal.spaceIds.includes(spaceId)) return false;
+  if (principal.pathPrefixes.length === 0) return true;
+
+  const normPath = relPath.normalize('NFC').replace(/^\/+|\/+$/g, '');
+  return principal.pathPrefixes.some((entry) => {
+    const prefix = resolveEntryPrefixForSpace(principal, spaceId, entry);
+    if (prefix === null) return false;
+    return matchesRelPrefix(normPath, prefix);
+  });
+}
+
+/**
+ * Whether `principal` may view or traverse `folderPath` in `spaceId` (either inside an
+ * allowed prefix or an ancestor folder leading to an allowed prefix in that same space).
+ */
+export function canAccessFolderInSpace(
+  principal: Principal,
+  spaceId: string,
+  folderPath: string,
+): boolean {
+  if (principal.kind !== 'api_key') return true;
+  if (!principal.spaceIds.includes(spaceId)) return false;
+  if (principal.pathPrefixes.length === 0) return true;
+
+  const normFolder = folderPath.normalize('NFC').replace(/^\/+|\/+$/g, '');
+  return principal.pathPrefixes.some((entry) => {
+    const prefix = resolveEntryPrefixForSpace(principal, spaceId, entry);
+    if (prefix === null) return false;
+    if (prefix === '' || normFolder === '') return true;
+    if (normFolder === prefix || normFolder.startsWith(`${prefix}/`)) return true;
+    return prefix.startsWith(`${normFolder}/`);
+  });
+}
+
+/**
+ * Computes effective API key scopes within a specific space:
+ * 1. Key must include `space.id` in `principal.spaceIds`.
+ * 2. Intersect key scopes with the creator's effective capabilities in `space`
+ *    (non-members get `['read']` on `public`/`internal` spaces and `[]` on `private` spaces).
+ * 3. When `!space.allowMcpWrite`, strip all non-`'read'` scopes for API keys regardless of
+ *    whether the call originates from MCP or REST (`viaMcp` is kept for signature compatibility).
+ */
+export function intersectSpaceKeyScopes(
+  principal: ApiKeyPrincipal,
+  space: { id: string; visibility: SpaceVisibility; allowMcpWrite: boolean },
+  creatorMemberRole: SpaceRole | null,
+  _viaMcp = false,
+): Scope[] {
+  if (!principal.spaceIds.includes(space.id)) return [];
+
+  const effRole = effectiveSpaceRole(principal.userRole, creatorMemberRole);
+  let creatorScopes: Scope[];
+  if (effRole !== null) {
+    creatorScopes = spaceRoleScopes(effRole);
+  } else if (space.visibility === 'public' || space.visibility === 'internal') {
+    creatorScopes = ['read'];
+  } else {
+    return [];
+  }
+
+  const keyExpanded = expandScopes(principal.scopes);
+  const creatorSet = new Set<Scope>(creatorScopes);
+  let effective = SCOPES.filter((scope) => keyExpanded.has(scope) && creatorSet.has(scope));
+
+  if (!space.allowMcpWrite) {
+    effective = effective.filter((scope) => scope === 'read');
+  }
+
+  return effective;
+}
+
+/**
+ * Space-role-aware read authorization check (pure, zero DB dependency).
+ */
+export function canReadSpaceWithRole(
+  principal: Principal,
+  space: { id: string; visibility: SpaceVisibility },
+  memberRole: SpaceRole | null,
+): boolean {
+  if (principal.kind === 'anonymous') {
+    return hasScope(principal, 'read') && space.visibility === 'public';
+  }
+  if (principal.kind === 'user') {
+    if (space.visibility === 'public' || space.visibility === 'internal') return true;
+    return effectiveSpaceRole(principal.role, memberRole) !== null;
+  }
+  // api_key: must include space.id, creator must be allowed to read, and effective intersection must contain 'read'
+  return intersectSpaceKeyScopes(
+    principal,
+    { id: space.id, visibility: space.visibility, allowMcpWrite: true },
+    memberRole,
+    false,
+  ).includes('read');
+}
+
+/**
+ * Space-role-aware write/scope authorization check (pure, zero DB dependency).
+ */
+export function canWriteSpaceWithRole(
+  principal: Principal,
+  space: { id: string; visibility: SpaceVisibility; allowMcpWrite: boolean },
+  scope: Scope,
+  memberRole: SpaceRole | null,
+  viaMcp = false,
+): boolean {
+  if (principal.kind === 'anonymous') return false;
+  if (principal.kind === 'user') {
+    if (viaMcp && !space.allowMcpWrite && scope !== 'read') return false;
+    const effRole = effectiveSpaceRole(principal.role, memberRole);
+    if (effRole === null) {
+      return scope === 'read' && (space.visibility === 'public' || space.visibility === 'internal');
+    }
+    return spaceRoleScopes(effRole).includes(scope);
+  }
+  return intersectSpaceKeyScopes(principal, space, memberRole, viaMcp).includes(scope);
+}
+
+/**
+ * Whether `principal` can manage a space's settings and members (site `owner` or space `owner`/`admin`).
+ */
+export function canManageSpace(principal: Principal, memberRole: SpaceRole | null): boolean {
+  if (principal.kind !== 'user') return false;
+  const effRole = effectiveSpaceRole(principal.role, memberRole);
+  return effRole === 'owner' || effRole === 'admin';
+}
+
+/**
+ * Whether an actor with `(actorSiteRole, actorSpaceRole)` can assign or change a member to `targetRole`.
+ * Only site/space `owner` may grant or modify `'owner'`/`'admin'`; space `admin` may only manage `'editor'`/`'viewer'`.
+ */
+export function canAssignSpaceRole(
+  actorSiteRole: UserRole,
+  actorSpaceRole: SpaceRole | null,
+  targetRole: SpaceRole,
+): boolean {
+  const effRole = effectiveSpaceRole(actorSiteRole, actorSpaceRole);
+  if (effRole === 'owner') return true;
+  if (effRole === 'admin') return targetRole === 'editor' || targetRole === 'viewer';
+  return false;
 }

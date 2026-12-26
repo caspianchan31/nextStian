@@ -4,14 +4,18 @@ import path from 'node:path';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { strToU8, unzipSync, zipSync, type UnzipFileInfo, type Zippable } from 'fflate';
 import {
-  canReadSpace,
-  hasScope,
-  isAdminPrincipal,
+  canReadSpaceWithRole,
+  canWriteSpaceWithRole,
+  effectiveSpaceRole,
+  isPathAllowedInSpace,
+  isValidSpaceRole,
   SYSTEM_ACTOR,
   type ActorInfo,
   type Principal,
+  type SpaceRole,
+  type SpaceVisibility,
 } from '../auth/types';
-import { ensureDbReady, schema, type AppDb, type AppTx } from '../db';
+import { ensureDbReady, schema, type AppDb, type AppDbOrTx, type AppTx } from '../db';
 import type { FolderMetaRow } from '../db/schema';
 import { DocsError } from '../errors';
 import {
@@ -21,11 +25,48 @@ import {
 } from './meta-schema';
 import {
   DEFAULT_SPACE_SLUG,
-  isWithinSpacePrefixes,
   normalizeDocPath,
   normalizeFolderPath,
   normalizeSpaceSlug,
 } from './paths';
+
+const NOT_FOUND_MESSAGE = 'Document or space not found';
+
+async function getSpaceMemberRole(
+  db: AppDbOrTx,
+  principal: Principal,
+  spaceId: string,
+): Promise<SpaceRole | null> {
+  if (principal.kind === 'anonymous') return null;
+  const [row] = await db
+    .select({ role: schema.spaceMembers.role })
+    .from(schema.spaceMembers)
+    .where(
+      and(
+        eq(schema.spaceMembers.spaceId, spaceId),
+        eq(schema.spaceMembers.userId, principal.userId),
+      ),
+    )
+    .limit(1);
+  return row && isValidSpaceRole(row.role) ? row.role : null;
+}
+
+function isSpaceVisible(
+  principal: Principal,
+  space: { id: string; visibility: SpaceVisibility },
+  memberRole: SpaceRole | null,
+): boolean {
+  if (principal.kind === 'anonymous') {
+    return space.visibility === 'public';
+  }
+  if (principal.kind === 'user') {
+    if (space.visibility === 'public' || space.visibility === 'internal') return true;
+    return effectiveSpaceRole(principal.role, memberRole) !== null;
+  }
+  if (!principal.spaceIds.includes(space.id)) return false;
+  if (space.visibility === 'public' || space.visibility === 'internal') return true;
+  return effectiveSpaceRole(principal.userRole, memberRole) !== null;
+}
 import { contentSignature } from './signature';
 import { validateDocument, type Frontmatter } from './validate';
 
@@ -43,6 +84,8 @@ export interface ImportOptions {
   mode?: ImportMode;
   /** Must be explicitly `true` when `mode === 'replace'` to guard against accidental wipes. */
   confirmReplace?: boolean;
+  /** Optional calling principal; when provided, enforces real-time space visibility (404) & admin scope (403). */
+  principal?: Principal;
   actor?: ActorInfo;
   /** Optional DB handle (used internally by post-seed bootstrap to avoid re-entering ensureDbReady). */
   db?: AppDb;
@@ -449,7 +492,7 @@ async function applyImport(
 ): Promise<ImportResult> {
   const spaceSlug = normalizeSpaceSlug(options.spaceSlug ?? DEFAULT_SPACE_SLUG);
   const mode = validateImportMode(options.mode);
-  const actor = options.actor ?? SYSTEM_ACTOR;
+  const actor = options.actor ?? options.principal?.actor ?? SYSTEM_ACTOR;
 
   if (mode === 'replace' && options.confirmReplace !== true) {
     throw new DocsError(
@@ -467,7 +510,19 @@ async function applyImport(
     .limit(1);
   const space = spaceRows[0];
   if (!space) {
-    throw new DocsError('not_found', `Space not found: ${spaceSlug}`);
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
+
+  if (options.principal) {
+    const memberRole = await getSpaceMemberRole(db, options.principal, space.id);
+    if (!isSpaceVisible(options.principal, space, memberRole)) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    if (!canWriteSpaceWithRole(options.principal, space, 'admin', memberRole)) {
+      throw new DocsError('forbidden', 'Space administrator permission required for import', {
+        requiredScope: 'admin',
+      });
+    }
   }
 
   const { docs, metas, errors } = validateEntries(rawEntries);
@@ -503,6 +558,19 @@ async function applyImport(
           .limit(1);
         if (!lockedSpace || lockedSpace.seededAt !== null) {
           return;
+        }
+      } else {
+        // Lock `spaces` row FOR NO KEY UPDATE before locking child tables (`documents`, `folder_meta`, `space_stats`)
+        // to avoid lock-upgrade deadlocks when updating `spaces.version`, uphold global lock order,
+        // and fail fast with 404 if the space was concurrently deleted.
+        const [lockedSpace] = await tx
+          .select({ id: schema.spaces.id })
+          .from(schema.spaces)
+          .where(eq(schema.spaces.id, space.id))
+          .for('no key update')
+          .limit(1);
+        if (!lockedSpace) {
+          throw new DocsError('not_found', NOT_FOUND_MESSAGE);
         }
       }
 
@@ -913,7 +981,10 @@ async function applyImport(
         'Import conflicted with an existing document path, stem, or concurrent revision write',
       );
     }
-    if (pgCode === '40001' || pgCode === '40P01') {
+    if (pgCode === '40P01') {
+      throw new DocsError('version_conflict', 'Concurrent modification conflict; please retry');
+    }
+    if (pgCode === '40001') {
       throw new DocsError(
         'version_conflict',
         'Import conflicted with a concurrent database transaction; please retry',
@@ -1532,14 +1603,15 @@ async function collectSpaceExportFiles(
     .limit(1);
   const space = spaceRows[0];
   if (!space) {
-    throw new DocsError('not_found', `Space not found: ${spaceSlug}`);
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
 
-  if (!canReadSpace(principal, space.visibility)) {
-    throw new DocsError('not_found', `Space not found: ${spaceSlug}`);
+  const memberRole = await getSpaceMemberRole(db, principal, space.id);
+  if (!isSpaceVisible(principal, space, memberRole)) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
-  if (!isAdminPrincipal(principal) && !hasScope(principal, 'read')) {
-    throw new DocsError('forbidden', 'Missing read permission for export');
+  if (!canReadSpaceWithRole(principal, space, memberRole)) {
+    throw new DocsError('forbidden', 'Missing read permission for export', { requiredScope: 'read' });
   }
 
   const liveDocs = await db
@@ -1560,14 +1632,13 @@ async function collectSpaceExportFiles(
     .where(eq(schema.folderMeta.spaceId, space.id))
     .orderBy(asc(schema.folderMeta.folder));
 
-  const knownSpaces = [space.slug];
   const files: Array<{ relPath: string; content: string; kind: 'doc' | 'meta' }> = [];
   let exportedDocs = 0;
   let exportedMeta = 0;
 
   for (const doc of liveDocs) {
     const safePath = normalizeDocPath(doc.path);
-    if (!isWithinSpacePrefixes(space.slug, safePath, principal.pathPrefixes, knownSpaces)) {
+    if (!isPathAllowedInSpace(principal, space.id, safePath)) {
       continue;
     }
     files.push({ relPath: safePath, content: doc.content, kind: 'doc' });
@@ -1577,7 +1648,7 @@ async function collectSpaceExportFiles(
   for (const row of metaRows) {
     const safeFolder = normalizeFolderPath(row.folder);
     const probePath = safeFolder ? `${safeFolder}/index.mdx` : 'index.mdx';
-    if (!isWithinSpacePrefixes(space.slug, probePath, principal.pathPrefixes, knownSpaces)) {
+    if (!isPathAllowedInSpace(principal, space.id, probePath)) {
       continue;
     }
     const metaRelPath = safeFolder ? `${safeFolder}/meta.json` : 'meta.json';

@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, ApiError, copyText, formatTime } from '@/lib/client/api';
+import { DEFAULT_SPACE_SLUG, extractSpaceFromPathname } from '@/lib/client/spaces';
 import { refreshStats, useStats } from '@/lib/client/stats';
 import {
   APPLE_SPRING,
@@ -457,12 +458,48 @@ function SafeMarkdownPreview({ source }: { source: string }) {
   );
 }
 
+/**
+ * Normalizes a space-relative document path for `/api/admin/doc` and `/api/admin/revisions`
+ * requests that always carry an explicit `space` parameter.
+ * Never prepends `${spaceSlug}/` and never strips a leading directory matching `spaceSlug`,
+ * so both `intro.mdx` and `guide/intro.mdx` inside space `guide` stay unambiguous.
+ */
+export function normalizeEditorDocPath(relPath: string): string {
+  return relPath.trim().replace(/^\/+|\/+$/g, '');
+}
+
+/**
+ * Builds query parameters (`space` + pure space-relative `path`) for editor API calls.
+ */
+export function buildEditorDocQuery(
+  spaceSlug: string,
+  relPath: string,
+  extra?: Record<string, string | number>,
+): string {
+  const params = new URLSearchParams({
+    space: spaceSlug.trim().replace(/^\/+|\/+$/g, ''),
+    path: normalizeEditorDocPath(relPath),
+  });
+  if (extra) {
+    for (const [key, value] of Object.entries(extra)) {
+      params.set(key, String(value));
+    }
+  }
+  return params.toString();
+}
+
 export function Editor({ initialUrl }: { initialUrl: string }) {
   const router = useRouter();
-  const stats = useStats();
+  const spaceSlug = useMemo(
+    () => extractSpaceFromPathname(initialUrl) ?? DEFAULT_SPACE_SLUG,
+    [initialUrl],
+  );
+
+  const stats = useStats(spaceSlug);
   const [docs, setDocs] = useState<DocInfo[]>([]);
   const [deleted, setDeleted] = useState<DeletedDoc[]>([]);
   const [doc, setDoc] = useState<Doc | null>(null);
+  const [loaded, setLoaded] = useState(false);
   const [draft, setDraft] = useState('');
   const [revisions, setRevisions] = useState<Revision[]>([]);
   const [preview, setPreview] = useState<{ version: number; content: string } | null>(null);
@@ -490,36 +527,44 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
   const fail = (error: unknown) => toast.error((error as Error).message);
 
   const loadList = useCallback(async () => {
-    const data = await api<{ docs: DocInfo[]; deleted: DeletedDoc[] }>('/api/admin/doc');
+    const data = await api<{ docs: DocInfo[]; deleted: DeletedDoc[] }>(
+      `/api/admin/doc?space=${encodeURIComponent(spaceSlug)}`,
+    );
     setDocs(data.docs);
     setDeleted(data.deleted);
     return data.docs;
-  }, []);
+  }, [spaceSlug]);
 
-  const open = useCallback(async (path: string) => {
-    const [next, history] = await Promise.all([
-      api<Doc>(`/api/admin/doc?path=${encodeURIComponent(path)}`),
-      api<{ revisions: Revision[] }>(`/api/admin/revisions?path=${encodeURIComponent(path)}`),
-    ]);
-    setDoc(next);
-    setDraft(next.content);
-    setRevisions(history.revisions);
-    setPreview(null);
-    setConfirmVersion(null);
-  }, []);
+  const open = useCallback(
+    async (path: string) => {
+      const query = buildEditorDocQuery(spaceSlug, path);
+      const [next, history] = await Promise.all([
+        api<Doc>(`/api/admin/doc?${query}`),
+        api<{ revisions: Revision[] }>(`/api/admin/revisions?${query}`),
+      ]);
+      setDoc(next);
+      setDraft(next.content);
+      setRevisions(history.revisions);
+      setPreview(null);
+      setConfirmVersion(null);
+    },
+    [spaceSlug],
+  );
 
   useEffect(() => {
+    setLoaded(false);
+    setDoc(null);
     loadList()
       .then((list) => {
         const target =
           list.find((item) => item.url === initialUrl) ??
-          list.find((item) => item.url === '/docs/main') ??
-          list.find((item) => item.url === '/docs') ??
+          list.find((item) => item.url === `/docs/${spaceSlug}`) ??
           list[0];
         return target ? open(target.path) : undefined;
       })
-      .catch(fail);
-  }, [initialUrl, loadList, open]);
+      .catch(fail)
+      .finally(() => setLoaded(true));
+  }, [initialUrl, loadList, open, spaceSlug]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -529,7 +574,7 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
   }, [dirty]);
 
   async function afterWrite(path: string) {
-    await Promise.all([loadList(), open(path), refreshStats()]);
+    await Promise.all([loadList(), open(path), refreshStats(spaceSlug)]);
     router.refresh();
   }
 
@@ -537,13 +582,15 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
     if (!doc || busy || !dirty) return;
     setBusy(true);
     try {
+      const relPath = normalizeEditorDocPath(doc.path);
       const result = await api<{ version: number }>('/api/admin/doc', 'PUT', {
-        path: doc.path,
+        space: spaceSlug,
+        path: relPath,
         content: draft,
         expectedVersion: doc.version,
       });
-      await afterWrite(doc.path);
-      toast.success('保存成功', { description: `${doc.path} 已写入 v${result.version}` });
+      await afterWrite(relPath);
+      toast.success('保存成功', { description: `${spaceSlug}/${relPath} 已写入 v${result.version}` });
     } catch (error) {
       if (error instanceof ApiError && error.body.error === 'version_conflict') {
         toast.error(`版本冲突：当前已是 v${error.body.currentVersion}`, {
@@ -560,13 +607,17 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
   async function restore(path: string, version: number, expectedVersion: number) {
     setBusy(true);
     try {
+      const relPath = normalizeEditorDocPath(path);
       const result = await api<{ version: number }>('/api/admin/revisions', 'POST', {
-        path,
+        space: spaceSlug,
+        path: relPath,
         version,
         expectedVersion,
       });
-      await afterWrite(path);
-      toast.success('版本回滚成功', { description: `${path} 恢复自 v${version}，记录为 v${result.version}` });
+      await afterWrite(relPath);
+      toast.success('版本回滚成功', {
+        description: `${spaceSlug}/${relPath} 恢复自 v${version}，记录为 v${result.version}`,
+      });
     } catch (error) {
       fail(error);
     } finally {
@@ -579,17 +630,29 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
     if (!doc) return;
     if (preview?.version === version) return setPreview(null);
     try {
-      setPreview(await api(`/api/admin/revisions?path=${encodeURIComponent(doc.path)}&version=${version}`));
+      setPreview(await api(`/api/admin/revisions?${buildEditorDocQuery(spaceSlug, doc.path, { version })}`));
     } catch (error) {
       fail(error);
     }
   }
 
   if (!doc) {
+    if (!loaded) {
+      return (
+        <div className="flex flex-1 items-center justify-center gap-2.5 p-10 text-[13px] text-[var(--lg-text-2)]">
+          <RefreshCw className="h-4 w-4 animate-spin text-[var(--lg-text-3)]" />
+          正在载入空间 <code className="lg-mono">{spaceSlug}</code> 的文档与修订历史…
+        </div>
+      );
+    }
     return (
-      <div className="flex flex-1 items-center justify-center gap-2.5 p-10 text-[13px] text-[var(--lg-text-2)]">
-        <RefreshCw className="h-4 w-4 animate-spin text-[var(--lg-text-3)]" />
-        正在载入文档与修订历史…
+      <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-10 text-center">
+        <div className="text-[14px] font-semibold text-[var(--lg-text)]">
+          空间 <code className="lg-mono">{spaceSlug}</code> 暂无可编辑文档
+        </div>
+        <p className="max-w-md text-[12.5px] text-[var(--lg-text-2)]">
+          可通过 MCP <code className="lg-mono">create_doc</code> 工具或在「API Key」页的 ZIP 导入面板向该空间写入首篇文档。
+        </p>
       </div>
     );
   }
@@ -599,6 +662,7 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
       {/* Compact 1-row Editor Toolbar directly under integrated topbar (Design Master 03) */}
       <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--lg-hairline)] px-4 py-3 sm:px-5">
         <div className="flex flex-wrap items-center gap-2.5">
+          <span className="lg-chip lg-mono !rounded-full !px-2.5 !py-0.5">{spaceSlug}</span>
           <select
             aria-label="选择文档"
             className="lg-input !w-auto max-w-[260px] !rounded-[9px] !py-1.5 font-medium"

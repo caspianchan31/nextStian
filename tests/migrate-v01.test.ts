@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { and, asc, eq, isNull } from 'drizzle-orm';
@@ -517,6 +517,7 @@ describe('migrate-v01 CLI', () => {
       role: 'owner',
     });
     await docsService.createDoc(ownerPrincipal, {
+      space: 'main',
       path: 'mcp/overview.mdx',
       content: '---\ntitle: MCP Overview\ndescription: Updated\n---\n\nVersion 2 body.',
     });
@@ -639,5 +640,72 @@ describe('migrate-v01 CLI', () => {
     expect(intactRevs).toHaveLength(1);
     expect(intactRevs[0].actorName).toBe('CLI Import');
     expect(intactRevs[0].content).toBe(customIndexContent);
+  });
+
+  it('recognizes untouched starter docs even when stored with UTF-8 BOM and CRLF line endings', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    const fixture = createSampleV01Fixture();
+
+    await db.insert(schema.user).values({
+      id: 'u_owner_bom_crlf',
+      name: 'Owner',
+      email: 'owner@example.com',
+      emailVerified: true,
+      role: 'owner',
+    });
+
+    // Insert the built-in starter content/docs/index.mdx with an added UTF-8 BOM and CRLF line endings
+    const builtInIndexRaw = readFileSync(path.join(process.cwd(), 'content', 'docs', 'index.mdx'), 'utf8');
+    const bomCrlfContent = `\uFEFF${builtInIndexRaw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').replace(/\n/g, '\r\n')}`;
+    const bomCrlfHash = sha256Hex(bomCrlfContent);
+    const starterDocId = 'd_starter_bom_crlf';
+    const now = new Date();
+
+    await db.insert(schema.documents).values({
+      id: starterDocId,
+      spaceId: DEFAULT_SPACE_ID,
+      path: 'index.mdx',
+      title: 'Starter',
+      description: '',
+      content: bomCrlfContent,
+      frontmatter: { title: 'Starter' },
+      contentHash: bomCrlfHash,
+      version: 1,
+      updatedByType: 'system',
+      updatedById: null,
+      updatedByName: 'system',
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(schema.revisions).values({
+      id: `${starterDocId}@1`,
+      spaceId: DEFAULT_SPACE_ID,
+      documentId: starterDocId,
+      path: 'index.mdx',
+      title: 'Starter',
+      description: '',
+      content: bomCrlfContent,
+      frontmatter: { title: 'Starter' },
+      contentHash: bomCrlfHash,
+      version: 1,
+      action: 'import',
+      summary: 'Starter seed',
+      actorType: 'system',
+      actorId: null,
+      actorName: 'system',
+      createdAt: now,
+    });
+
+    // migrate:v01 must normalize BOM + CRLF on both sides and cleanly replace the starter index.mdx
+    const report = await migrateV01({ fromDir: fixture.root, db });
+    expect(report.updatedDocs).toBe(1);
+    expect(report.importedDocs).toBe(1);
+
+    const [migratedIndex] = await db
+      .select()
+      .from(schema.documents)
+      .where(and(eq(schema.documents.path, 'index.mdx'), isNull(schema.documents.deletedAt)));
+    expect(migratedIndex.content).toContain('Welcome to v0.1.');
   });
 });

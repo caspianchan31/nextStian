@@ -1,7 +1,18 @@
 import type { ReactNode } from 'react';
+import { unstable_rethrow } from 'next/navigation';
+import { asc, eq } from 'drizzle-orm';
 import type * as PageTree from 'fumadocs-core/page-tree';
 import { AppShell, type NavNode } from '@/components/app-shell';
 import { resolvePrincipal } from '@/lib/auth/principal';
+import {
+  canManageSpace,
+  canReadSpaceWithRole,
+  effectiveSpaceRole,
+  type Principal,
+  type SpaceRole,
+} from '@/lib/auth/types';
+import type { SpaceNavItem } from '@/lib/client/spaces';
+import { DEFAULT_SPACE_SLUG, ensureDbReady, schema } from '@/lib/db';
 import { contentSignature } from '@/lib/docs/signature';
 import { getSource } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
@@ -27,20 +38,102 @@ function serializeTree(nodes: PageTree.Node[]): NavNode[] {
   return result;
 }
 
+async function loadVisibleSpaces(principal: Principal): Promise<SpaceNavItem[]> {
+  try {
+    const db = await ensureDbReady();
+    const [allSpaces, memberRows] = await Promise.all([
+      db
+        .select({
+          id: schema.spaces.id,
+          slug: schema.spaces.slug,
+          name: schema.spaces.name,
+          description: schema.spaces.description,
+          visibility: schema.spaces.visibility,
+          allowMcpWrite: schema.spaces.allowMcpWrite,
+        })
+        .from(schema.spaces)
+        .orderBy(asc(schema.spaces.slug)),
+      principal.kind === 'user' || principal.kind === 'api_key'
+        ? db
+            .select({
+              spaceId: schema.spaceMembers.spaceId,
+              role: schema.spaceMembers.role,
+            })
+            .from(schema.spaceMembers)
+            .where(eq(schema.spaceMembers.userId, principal.userId))
+        : Promise.resolve([]),
+    ]);
+
+    const roleBySpaceId = new Map<string, SpaceRole>();
+    for (const row of memberRows) {
+      roleBySpaceId.set(row.spaceId, row.role);
+    }
+
+    const visible: SpaceNavItem[] = [];
+    for (const space of allSpaces) {
+      const memberRole = roleBySpaceId.get(space.id) ?? null;
+      if (!canReadSpaceWithRole(principal, space, memberRole)) {
+        continue;
+      }
+      visible.push({
+        id: space.id,
+        slug: space.slug,
+        name: space.name,
+        description: space.description,
+        visibility: space.visibility,
+        allowMcpWrite: space.allowMcpWrite,
+        myRole:
+          principal.kind === 'user'
+            ? effectiveSpaceRole(principal.role, memberRole)
+            : null,
+        canManage: canManageSpace(principal, memberRole),
+      });
+    }
+
+    visible.sort((a, b) => {
+      if (a.slug === DEFAULT_SPACE_SLUG) return -1;
+      if (b.slug === DEFAULT_SPACE_SLUG) return 1;
+      return a.slug.localeCompare(b.slug);
+    });
+
+    return visible;
+  } catch (error) {
+    unstable_rethrow(error);
+    return [];
+  }
+}
+
 export default async function Layout({ children }: { children: ReactNode }) {
   const principal = await resolvePrincipal();
-  let tree: NavNode[] = [];
-  let signature = '';
+  const spaces = await loadVisibleSpaces(principal);
 
-  try {
-    const source = await getSource(principal);
-    tree = serializeTree(source.getPageTree().children);
-    signature = contentSignature(source.getPages().map((page) => page.data.summary));
-  } catch (error) {
-    if (!(error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden'))) {
-      throw error;
-    }
-  }
+  const treesBySpace: Record<string, NavNode[]> = {};
+  const signaturesBySpace: Record<string, string> = {};
+
+  await Promise.all(
+    spaces.map(async (space) => {
+      try {
+        const source = await getSource(principal, space.slug);
+        treesBySpace[space.slug] = serializeTree(source.getPageTree().children);
+        signaturesBySpace[space.slug] = contentSignature(
+          source.getPages().map((page) => page.data.summary),
+        );
+      } catch (error) {
+        unstable_rethrow(error);
+        if (
+          !(error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden'))
+        ) {
+          throw error;
+        }
+        treesBySpace[space.slug] = [];
+        signaturesBySpace[space.slug] = '';
+      }
+    }),
+  );
+
+  const defaultSlug = spaces.find((s) => s.slug === DEFAULT_SPACE_SLUG)?.slug ?? spaces[0]?.slug ?? DEFAULT_SPACE_SLUG;
+  const tree = treesBySpace[defaultSlug] ?? [];
+  const signature = signaturesBySpace[defaultSlug] ?? '';
 
   const initialUser =
     principal.kind === 'user'
@@ -53,7 +146,14 @@ export default async function Layout({ children }: { children: ReactNode }) {
       : null;
 
   return (
-    <AppShell tree={tree} rendered={signature} initialUser={initialUser}>
+    <AppShell
+      tree={tree}
+      rendered={signature}
+      initialUser={initialUser}
+      spaces={spaces}
+      treesBySpace={treesBySpace}
+      signaturesBySpace={signaturesBySpace}
+    >
       {children}
     </AppShell>
   );

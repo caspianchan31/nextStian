@@ -119,7 +119,9 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
 
 端点：**`POST /api/mcp`**（Streamable HTTP JSON-RPC）· 鉴权：**`Authorization: Bearer sk_doc_...`**
 
-所有路径参数均支持显式空间前缀（如 `main/mcp/overview.mdx`）或省略空间前缀的相对路径（自动解析到默认空间 `main`）。
+**多空间路径规则：**
+- 当**显式传了 `space` 参数**时，`path`（以及 `folder` / `pathPrefix`）一律为该空间内的纯相对路径，**不要**重复加 `<space>/` 前缀（例如传 `{ "space": "guide", "path": "intro.mdx" }` 或 `{ "space": "guide", "path": "guide/intro.mdx" }`）。
+- 当**不带 `space` 参数**调用写操作时，裸嵌套路径不再猜测新建 `main` 的顶层目录（防止误向不可见或不存在空间写入时落入 `main`），请显式传 `space` 或使用 `main/...`。
 
 | 权限域 | 工具名称 | 用途说明 |
 | :--- | :--- | :--- |

@@ -1,10 +1,17 @@
-import { errorResponse, int, readBody, str } from '@/lib/auth/guard';
+import { assertNoNul, errorResponse, int, readBody, str } from '@/lib/auth/guard';
 import { assertTrustedRequest } from '@/lib/auth/network';
 import { cacheControlFor, requireAuthenticated } from '@/lib/auth/principal';
 import { DEFAULT_SPACE_SLUG } from '@/lib/docs/paths';
-import { listDeleted, readDoc, replaceDoc, summaries } from '@/lib/docs/service';
+import { createDoc, deleteDoc, listDeleted, readDoc, replaceDoc, summaries } from '@/lib/docs/service';
+import { DocsError } from '@/lib/errors';
 
 export const dynamic = 'force-dynamic';
+
+function optionalSpaceField(body: Record<string, unknown>): string | undefined {
+  if (body.space === undefined) return undefined;
+  const value = str(body, 'space').trim();
+  return value || undefined;
+}
 
 export async function GET(request: Request) {
   try {
@@ -12,9 +19,11 @@ export async function GET(request: Request) {
     const principal = await requireAuthenticated(request);
     const params = new URL(request.url).searchParams;
     const path = params.get('path');
-    const spaceSlug = params.get('space')?.trim() || DEFAULT_SPACE_SLUG;
+    const rawSpace = params.get('space')?.trim();
+    const explicitSpace = rawSpace ? assertNoNul(rawSpace, 'space') : undefined;
+    const spaceSlug = explicitSpace || DEFAULT_SPACE_SLUG;
     const data = path
-      ? await readDoc(principal, path)
+      ? await readDoc(principal, assertNoNul(path, 'path'), explicitSpace)
       : {
           docs: await summaries(principal, '', spaceSlug),
           deleted: await listDeleted(principal, spaceSlug),
@@ -30,17 +39,82 @@ export async function GET(request: Request) {
   }
 }
 
+export async function POST(request: Request) {
+  try {
+    assertTrustedRequest(request.headers);
+    const principal = await requireAuthenticated(request);
+    const body = await readBody(request);
+    const result = await createDoc(principal, {
+      path: str(body, 'path'),
+      space: optionalSpaceField(body),
+      title: body.title === undefined ? undefined : str(body, 'title'),
+      description: body.description === undefined ? undefined : str(body, 'description'),
+      content: str(body, 'content'),
+    });
+    return Response.json(result, {
+      status: 201,
+      headers: {
+        'Cache-Control': cacheControlFor(principal),
+        Vary: 'Authorization, Cookie',
+      },
+    });
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
+
 export async function PUT(request: Request) {
   try {
     assertTrustedRequest(request.headers);
     const principal = await requireAuthenticated(request);
     const body = await readBody(request);
-    const summary = typeof body.summary === 'string' && body.summary.trim() ? body.summary : 'Web 在线编辑保存';
+    const summary =
+      typeof body.summary === 'string' && body.summary.trim() ? body.summary : 'Web 在线编辑保存';
     const result = await replaceDoc(principal, {
       path: str(body, 'path'),
+      space: optionalSpaceField(body),
       content: str(body, 'content'),
       expectedVersion: int(body, 'expectedVersion'),
       summary,
+    });
+    return Response.json(result, {
+      headers: {
+        'Cache-Control': cacheControlFor(principal),
+        Vary: 'Authorization, Cookie',
+      },
+    });
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
+
+export async function DELETE(request: Request) {
+  try {
+    assertTrustedRequest(request.headers);
+    const principal = await requireAuthenticated(request);
+    const contentType = request.headers.get('content-type') ?? '';
+    let docPath: string;
+    let space: string | undefined;
+    let expectedVersion: number | undefined;
+
+    if (contentType.startsWith('application/json')) {
+      const body = await readBody(request);
+      docPath = str(body, 'path');
+      space = optionalSpaceField(body);
+      expectedVersion = body.expectedVersion === undefined ? undefined : int(body, 'expectedVersion');
+    } else {
+      const params = new URL(request.url).searchParams;
+      const rawPath = params.get('path');
+      if (!rawPath) throw new DocsError('bad_request', 'Missing "path"');
+      docPath = assertNoNul(rawPath, 'path');
+      const rawSpace = params.get('space')?.trim();
+      space = rawSpace ? assertNoNul(rawSpace, 'space') : undefined;
+    }
+
+    const result = await deleteDoc(principal, {
+      path: docPath,
+      space,
+      expectedVersion,
     });
     return Response.json(result, {
       headers: {

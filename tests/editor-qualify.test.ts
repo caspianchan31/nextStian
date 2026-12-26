@@ -1,0 +1,92 @@
+import { describe, expect, it } from 'vitest';
+import { buildEditorDocQuery, normalizeEditorDocPath } from '@/components/editor';
+import { buildPlaygroundTemplate } from '@/components/playground';
+import { resolveSpaceDocTarget } from '@/lib/docs/paths';
+
+describe('editor explicit-space relative path helpers', () => {
+  it('keeps pure space-relative paths intact without prepending or stripping space slugs', () => {
+    expect(normalizeEditorDocPath('index.mdx')).toBe('index.mdx');
+    expect(normalizeEditorDocPath('mcp/overview.mdx')).toBe('mcp/overview.mdx');
+    expect(normalizeEditorDocPath('intro.mdx')).toBe('intro.mdx');
+    expect(normalizeEditorDocPath('guide/intro.mdx')).toBe('guide/intro.mdx');
+    expect(normalizeEditorDocPath('guide/nested/deep.mdx')).toBe('guide/nested/deep.mdx');
+    expect(normalizeEditorDocPath('main/overview.mdx')).toBe('main/overview.mdx');
+  });
+
+  it('normalizes leading/trailing slashes and surrounding whitespace', () => {
+    expect(normalizeEditorDocPath('/guide/intro.mdx')).toBe('guide/intro.mdx');
+    expect(normalizeEditorDocPath('///intro.mdx/')).toBe('intro.mdx');
+    expect(normalizeEditorDocPath(' /main/intro.mdx ')).toBe('main/intro.mdx');
+    expect(normalizeEditorDocPath('')).toBe('');
+    expect(normalizeEditorDocPath('///')).toBe('');
+  });
+
+  it('builds explicit space + pure relative path queries and round-trips through resolveSpaceDocTarget', () => {
+    const cases = [
+      { space: 'main', path: 'index.mdx', expectedPath: 'index.mdx' },
+      { space: 'main', path: 'mcp/overview.mdx', expectedPath: 'mcp/overview.mdx' },
+      { space: 'guide', path: 'intro.mdx', expectedPath: 'intro.mdx' },
+      { space: 'guide', path: 'guide/intro.mdx', expectedPath: 'guide/intro.mdx' },
+      { space: 'main', path: 'main/overview.mdx', expectedPath: 'main/overview.mdx' },
+    ];
+
+    for (const tc of cases) {
+      const qs = buildEditorDocQuery(tc.space, tc.path);
+      const params = new URLSearchParams(qs);
+      expect(params.get('space')).toBe(tc.space);
+      expect(params.get('path')).toBe(tc.expectedPath);
+
+      expect(
+        resolveSpaceDocTarget(params.get('path')!, ['main', 'guide'], params.get('space')!),
+      ).toEqual({
+        spaceSlug: tc.space,
+        path: tc.expectedPath,
+        matchedSpace: true,
+        hasSlash: tc.expectedPath.includes('/'),
+      });
+    }
+
+    const withVersion = new URLSearchParams(
+      buildEditorDocQuery('guide', 'guide/intro.mdx', { version: 3 }),
+    );
+    expect(withVersion.get('space')).toBe('guide');
+    expect(withVersion.get('path')).toBe('guide/intro.mdx');
+    expect(withVersion.get('version')).toBe('3');
+  });
+});
+
+describe('playground explicit-space MCP templates', () => {
+  it('always passes explicit space and pure space-relative paths without repeating <space>/', () => {
+    const createMain = buildPlaygroundTemplate('create_doc', undefined, 'main');
+    expect(createMain.space).toBe('main');
+    expect(createMain.path).toBe('sandbox/hello');
+
+    const createGuide = buildPlaygroundTemplate('create_doc', undefined, 'guide');
+    expect(createGuide.space).toBe('guide');
+    expect(createGuide.path).toBe('sandbox/hello');
+
+    const sameNameDoc = {
+      path: 'guide/intro.mdx',
+      url: '/docs/guide/guide/intro',
+      version: 2,
+      heading: 'Overview',
+    };
+    expect(buildPlaygroundTemplate('read_doc', sameNameDoc, 'guide')).toEqual({
+      space: 'guide',
+      path: 'guide/intro.mdx',
+    });
+    expect(buildPlaygroundTemplate('move_doc', sameNameDoc, 'guide')).toEqual({
+      space: 'guide',
+      from: 'guide/intro.mdx',
+      to: 'guide/intro-renamed.mdx',
+    });
+    expect(buildPlaygroundTemplate('get_tree', sameNameDoc, 'guide')).toEqual({
+      space: 'guide',
+    });
+    expect(buildPlaygroundTemplate('search_docs', sameNameDoc, 'guide')).toEqual({
+      space: 'guide',
+      query: '乐观锁',
+      limit: 5,
+    });
+  });
+});

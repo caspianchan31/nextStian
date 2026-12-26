@@ -3,26 +3,39 @@ import path from 'node:path';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { and, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DELETE as adminDocDelete, GET as adminDocGet, POST as adminDocPost, PUT as adminDocPut } from '@/app/api/admin/doc/route';
+import { GET as adminExportGet } from '@/app/api/admin/export/route';
+import { POST as adminImportPost } from '@/app/api/admin/import/route';
+import { GET as adminRevisionsGet, POST as adminRevisionsPost } from '@/app/api/admin/revisions/route';
 import { GET as llmsFullGet } from '@/app/llms-full.txt/route';
 import { GET as llmsMdxGet } from '@/app/llms.mdx/[...path]/route';
 import { GET as llmsGet } from '@/app/llms.txt/route';
 import { POST as mcpPost } from '@/app/api/mcp/route';
+import { GET as searchGet } from '@/app/api/search/route';
+import { GET as statsGet } from '@/app/api/stats/route';
+import { strToU8, zipSync } from 'fflate';
+import * as principalMod from '@/lib/auth/principal';
 import { issueKey } from '@/lib/auth/keys';
+import { importFromZip } from '@/lib/docs/import-export';
 import {
   ANONYMOUS_PRINCIPAL,
+  canAccessFolderInSpace,
   createApiKeyPrincipal,
   createUserPrincipal,
+  isPathAllowedInSpace,
+  parseBoundPathPrefix,
   type Principal,
 } from '@/lib/auth/types';
-import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema } from '@/lib/db';
+import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema, type AppDb } from '@/lib/db';
 import { FolderMetaSchema, sanitizeFolderMeta, validateFolderMeta } from '@/lib/docs/meta-schema';
-import { parseDocsRouteSlug } from '@/lib/docs/paths';
+import { parseDocsRouteSlug, validateSpaceSlug } from '@/lib/docs/paths';
 import { countToolCall, readCallCount } from '@/lib/docs/revisions';
 import * as docs from '@/lib/docs/service';
 import {
   buildSource,
   clearSearchCacheForTests,
   getSourceMeta,
+  searchReadableSpaces,
   searchServer,
   serveLlmsMarkdown,
   serveLlmsText,
@@ -35,6 +48,13 @@ const prevSkipStarterSeed = process.env.NEXTSTIAN_SKIP_STARTER_SEED;
 
 beforeAll(() => {
   process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+});
+
+const ownerUser = createUserPrincipal({
+  id: 'u_owner_1',
+  email: 'owner@example.com',
+  name: 'Olivia Owner',
+  role: 'owner',
 });
 
 const adminUser = createUserPrincipal({
@@ -50,6 +70,43 @@ const memberUser = createUserPrincipal({
   name: 'Bob Member',
   role: 'member',
 });
+
+async function seedDefaultMembers(db: AppDb) {
+  await db
+    .insert(schema.user)
+    .values([
+      {
+        id: ownerUser.userId,
+        name: ownerUser.name,
+        email: ownerUser.email,
+        emailVerified: true,
+        role: 'owner',
+      },
+      {
+        id: adminUser.userId,
+        name: adminUser.name,
+        email: adminUser.email,
+        emailVerified: true,
+        role: 'admin',
+      },
+      {
+        id: memberUser.userId,
+        name: memberUser.name,
+        email: memberUser.email,
+        emailVerified: true,
+        role: 'member',
+      },
+    ])
+    .onConflictDoNothing();
+  await db
+    .insert(schema.spaceMembers)
+    .values([
+      { spaceId: DEFAULT_SPACE_ID, userId: ownerUser.userId, role: 'owner' },
+      { spaceId: DEFAULT_SPACE_ID, userId: adminUser.userId, role: 'admin' },
+      { spaceId: DEFAULT_SPACE_ID, userId: memberUser.userId, role: 'editor' },
+    ])
+    .onConflictDoNothing();
+}
 
 const adminApiKey = createApiKeyPrincipal({
   keyId: 'key_admin_1',
@@ -105,7 +162,8 @@ async function callMcpTool<T = Record<string, unknown>>(
 
 beforeEach(async () => {
   clearSearchCacheForTests();
-  await resetDbForTests({ dataDir: 'memory://' });
+  const db = await resetDbForTests({ dataDir: 'memory://' });
+  await seedDefaultMembers(db);
 });
 
 afterAll(async () => {
@@ -115,6 +173,7 @@ afterAll(async () => {
 describe('DB-backed docs service, transactions & optimistic locking', () => {
   it('supports full CRUD, tree ordering, stats, revisions, and restoreRevision with real actor & restoredFrom', async () => {
     const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
 
     // Create documents with both bare path and main/ prefixed path
     const createdIndex = await docs.createDoc(adminUser, {
@@ -242,7 +301,7 @@ describe('DB-backed docs service, transactions & optimistic locking', () => {
 
   it('rejects stale expectedVersion on patchSection, replaceDoc, updateFrontmatter, and reorderTree', async () => {
     await docs.createDoc(adminUser, {
-      path: 'guide/locks.mdx',
+      path: 'main/guide/locks.mdx',
       content: docContent('Locks', '## Alpha\n\nOne.\n\n## Beta\n\nTwo.'),
     });
     await docs.createDoc(adminUser, {
@@ -327,10 +386,11 @@ describe('DB-backed docs service, transactions & optimistic locking', () => {
 
   it('atomically updates both source and target folder_meta on moveDoc and allows recreation after soft delete', async () => {
     const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
 
-    await docs.createDoc(adminUser, { path: 'src/a.mdx', title: 'A', content: 'Doc A' });
+    await docs.createDoc(adminUser, { path: 'main/src/a.mdx', title: 'A', content: 'Doc A' });
     await docs.createDoc(adminUser, { path: 'src/b.mdx', title: 'B', content: 'Doc B' });
-    await docs.createDoc(adminUser, { path: 'dst/x.mdx', title: 'X', content: 'Doc X' });
+    await docs.createDoc(adminUser, { path: 'main/dst/x.mdx', title: 'X', content: 'Doc X' });
 
     // Seed explicit folder_meta without "..." on dst so ensureListedTx appends moved doc
     await db.insert(schema.folderMeta).values([
@@ -413,7 +473,7 @@ describe('16 MCP tools end-to-end via InMemoryTransport', () => {
       expect(c1.data.path).toBe('index.mdx');
 
       const c2 = await callMcpTool<{ path: string; version: number }>(client, 'create_doc', {
-        path: 'mcp/alpha',
+        path: 'main/mcp/alpha',
         title: 'Alpha Doc',
         content: '## Intro\n\nAlpha content.\n\n## Details\n\nDetails body.',
       });
@@ -551,8 +611,8 @@ describe('16 MCP tools end-to-end via InMemoryTransport', () => {
   });
 
   it('enforces API key pathPrefixes and Key ∩ Creator scope intersection', async () => {
-    await docs.createDoc(adminUser, { path: 'mcp/allowed.mdx', title: 'Allowed', content: 'MCP doc' });
-    await docs.createDoc(adminUser, { path: 'ai/blocked.mdx', title: 'Blocked', content: 'AI doc' });
+    await docs.createDoc(adminUser, { path: 'main/mcp/allowed.mdx', title: 'Allowed', content: 'MCP doc' });
+    await docs.createDoc(adminUser, { path: 'main/ai/blocked.mdx', title: 'Blocked', content: 'AI doc' });
 
     const server = createDocsMcpServer(scopedMemberApiKey);
     const client = new Client({ name: 'scoped-client', version: '1.0.0' });
@@ -584,6 +644,7 @@ describe('16 MCP tools end-to-end via InMemoryTransport', () => {
 describe('P0 security: mandatory principal & private/internal space isolation', () => {
   it('requires principal in buildSource and completely isolates private & internal spaces across source, search, and llms', async () => {
     const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
 
     // Create a private space and an internal space alongside public `main`
     await db.insert(schema.spaces).values([
@@ -607,6 +668,10 @@ describe('P0 security: mandatory principal & private/internal space isolation', 
     await db.insert(schema.spaceStats).values([
       { spaceId: 'space_secret', version: 1, docCount: 0, revisionCount: 0, mcpCallCount: 0, contentSignature: '' },
       { spaceId: 'space_team', version: 1, docCount: 0, revisionCount: 0, mcpCallCount: 0, contentSignature: '' },
+    ]);
+    await db.insert(schema.spaceMembers).values([
+      { spaceId: 'space_secret', userId: adminUser.userId, role: 'admin' },
+      { spaceId: 'space_team', userId: adminUser.userId, role: 'admin' },
     ]);
 
     await docs.createDoc(adminUser, {
@@ -703,24 +768,27 @@ describe('P0 security: mandatory principal & private/internal space isolation', 
     const refreshedHits = await searchServer(refreshedSecretSource).search('NewQuartzToken');
     expect(refreshedHits.length).toBeGreaterThan(0);
 
-    // 5. Cross-space moveDoc isolates old space's revision history by space_id
-    await docs.moveDoc(adminUser, {
-      from: 'secret/vault.mdx',
-      to: 'main/declassified.mdx',
-      expectedVersion: 2,
-    });
-    const declassifiedHistory = await docs.listRevisions(ANONYMOUS_PRINCIPAL, 'main/declassified.mdx');
-    // Only the v3 move revision in `main` is visible; v1 & v2 from `secret` are NOT leaked!
-    expect(declassifiedHistory.revisions).toHaveLength(1);
-    expect(declassifiedHistory.revisions[0].action).toBe('move');
-    expect(declassifiedHistory.revisions[0].spaceId).toBe(DEFAULT_SPACE_ID);
+    // 5. Cross-space moveDoc is strictly forbidden in v0.3 so private revision history can never leak into public spaces
+    const crossSpaceErr = await expectDocsError(
+      docs.moveDoc(adminUser, {
+        from: 'secret/vault.mdx',
+        to: 'main/declassified.mdx',
+        expectedVersion: 2,
+      }),
+      'bad_request',
+    );
+    expect(crossSpaceErr.status).toBe(400);
+    expect(crossSpaceErr.message).toBe('Cannot move documents across spaces');
+    // Original document remains intact in `secret`
+    const stillInSecret = await docs.readDoc(adminUser, 'secret/vault.mdx');
+    expect(stillInSecret.version).toBe(2);
   });
 });
 
 describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, side-channel, monotonic version, NUL, MCP', () => {
   it('blocks same-stem .md/.mdx conflicts in createDoc and moveDoc with 409 already_exists, and preserves both foo.mdx and foo/index.mdx in buildSource', async () => {
     await docs.createDoc(adminUser, {
-      path: 'dup/a.md',
+      path: 'main/dup/a.md',
       title: 'Dup MD',
       content: 'Markdown doc.',
     });
@@ -770,7 +838,7 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
       content: '## Foo\n\nTop-level foo page.',
     });
     await docs.createDoc(adminUser, {
-      path: 'foo/index.mdx',
+      path: 'main/foo/index.mdx',
       title: 'Foo Folder Index',
       content: '## Foo Index\n\nNested foo/index page.',
     });
@@ -793,6 +861,7 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
 
   it('validates folder_meta strictly with Fumadocs-compatible FolderMetaSchema and sanitizes corrupt DB meta in buildSource without 500', async () => {
     const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
 
     // Malformed types, unknown keys, bare URLs, NUL/control chars, and dangerous schemes must be rejected
     expect(FolderMetaSchema.safeParse({ pages: [1] }).success).toBe(false);
@@ -902,7 +971,7 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
 
     // Insert corrupt folder_meta rows directly into DB and verify buildSource + llms + search succeed
     await docs.createDoc(adminUser, {
-      path: 'brk/page.mdx',
+      path: 'main/brk/page.mdx',
       title: 'Healthy Page',
       content: '## Body\n\nStill works.',
     });
@@ -940,7 +1009,7 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
 
   it('prevents API key pathPrefix case-bypass via lower(path) lookup across all read/write/move/revision operations', async () => {
     await docs.createDoc(adminUser, {
-      path: 'Team/secret.mdx',
+      path: 'main/Team/secret.mdx',
       title: 'Team Secret',
       content: '## Private\n\nTop secret team info.',
     });
@@ -1031,6 +1100,7 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
 
   it('eliminates private space existence side-channels between invisible space "vault" and nonexistent "no-such-space"', async () => {
     const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
 
     await db.insert(schema.spaces).values({
       id: 'space_vault',
@@ -1047,6 +1117,11 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
       revisionCount: 0,
       mcpCallCount: 0,
       contentSignature: '',
+    });
+    await db.insert(schema.spaceMembers).values({
+      spaceId: 'space_vault',
+      userId: adminUser.userId,
+      role: 'admin',
     });
     await docs.createDoc(adminUser, {
       path: 'vault/secret.mdx',
@@ -1142,10 +1217,11 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
 
   it('monotonically increases version when recreating a path after delete so stale expectedVersion: 1 fails', async () => {
     const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
 
     // Case 1: soft-deleted v1 row directly in DB -> recreated starts at v2
     const v1 = await docs.createDoc(adminUser, {
-      path: 'mono/direct.mdx',
+      path: 'main/mono/direct.mdx',
       title: 'Direct v1',
       content: 'Original v1.',
     });
@@ -1156,7 +1232,7 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
       .where(eq(schema.documents.id, v1.docId));
 
     const recreatedV2 = await docs.createDoc(adminUser, {
-      path: 'mono/direct.mdx',
+      path: 'main/mono/direct.mdx',
       title: 'Direct recreated',
       content: 'Fresh v2.',
     });
@@ -1174,7 +1250,7 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
 
     // Case 2: standard createDoc (v1) -> deleteDoc (v2) -> createDoc (v3) -> stale expectedVersion: 1 fails
     const created = await docs.createDoc(adminUser, {
-      path: 'mono/lifecycle.mdx',
+      path: 'main/mono/lifecycle.mdx',
       title: 'Lifecycle v1',
       content: 'Initial.',
     });
@@ -1187,7 +1263,7 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
     expect(deleted.version).toBe(2);
 
     const recreated = await docs.createDoc(adminUser, {
-      path: 'mono/lifecycle.md', // same stem, different extension
+      path: 'main/mono/lifecycle.md', // same stem, different extension
       title: 'Lifecycle Recreated',
       content: 'Recreated.',
     });
@@ -1228,7 +1304,7 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
       (
         await expectDocsError(
           docs.createDoc(adminUser, {
-            path: 'nulcheck/yaml-escape.mdx',
+            path: 'main/nulcheck/yaml-escape.mdx',
             content: '---\ntitle: "a\\0b"\n---\n\nHello\n',
           }),
           'bad_request',
@@ -1239,13 +1315,13 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
     expect(
       (
         await expectDocsError(
-          docs.createDoc(adminUser, { path: 'nulcheck/body.mdx', title: 'Ok', content: 'Body with \0 nul' }),
+          docs.createDoc(adminUser, { path: 'main/nulcheck/body.mdx', title: 'Ok', content: 'Body with \0 nul' }),
           'bad_request',
         )
       ).status,
     ).toBe(400);
 
-    await docs.createDoc(adminUser, { path: 'nulcheck/ok.mdx', title: 'Ok', content: 'Clean body.' });
+    await docs.createDoc(adminUser, { path: 'main/nulcheck/ok.mdx', title: 'Ok', content: 'Clean body.' });
     expect(
       (
         await expectDocsError(
@@ -1280,7 +1356,7 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
       content: '## Welcome\n\nLegacy root content.',
     });
     await docs.createDoc(adminUser, {
-      path: 'mcp/overview.mdx',
+      path: 'main/mcp/overview.mdx',
       title: 'MCP Overview',
       content: '## Protocol\n\nLegacy overview content.',
     });
@@ -1316,21 +1392,15 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
 
   it('sets Cache-Control: private, no-store on /api/mcp responses (tools/list, tools/call, 401, 403)', async () => {
     const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
 
-    await db.insert(schema.user).values({
-      id: adminUser.userId,
-      name: adminUser.name,
-      email: adminUser.email,
-      emailVerified: true,
-      role: 'admin',
-    });
     const issued = await issueKey(adminUser, {
       name: 'MCP Header Test Key',
       scopes: ['read', 'write'],
       pathPrefixes: ['content/docs/*'],
     });
     await docs.createDoc(adminUser, {
-      path: 'mcp/overview.mdx',
+      path: 'main/mcp/overview.mdx',
       title: 'Overview',
       content: 'MCP cache header test.',
     });
@@ -1454,5 +1524,1554 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
       params: Promise.resolve({ path: ['docs.md'] }),
     } as never);
     expect(llmsMdxRes.status).toBe(200);
+  });
+});
+
+describe('v0.3 Wave 2B: live space_members RBAC, allow_mcp_write, multi-space search/llms/MCP & anonymous desensitization', () => {
+  it('enforces real-time Key ∩ Creator space intersection: demotion to editor/viewer -> 403, removal from private space -> 404', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
+
+    const engLead = createUserPrincipal({
+      id: 'u_eng_lead',
+      email: 'lead@example.com',
+      name: 'Grace Lead',
+      role: 'member',
+    });
+    await db.insert(schema.user).values({
+      id: engLead.userId,
+      name: engLead.name,
+      email: engLead.email,
+      emailVerified: true,
+      role: 'member',
+    });
+
+    await db.insert(schema.spaces).values({
+      id: 'space_eng',
+      slug: 'eng',
+      name: 'Engineering Private',
+      description: 'Private engineering docs',
+      visibility: 'private',
+      allowMcpWrite: true,
+      version: 1,
+    });
+    await db.insert(schema.spaceStats).values({
+      spaceId: 'space_eng',
+      version: 1,
+      docCount: 0,
+      revisionCount: 0,
+      mcpCallCount: 0,
+      contentSignature: '',
+    });
+    await db.insert(schema.spaceMembers).values({
+      spaceId: 'space_eng',
+      userId: engLead.userId,
+      role: 'admin',
+    });
+
+    // Non-member site admin MUST get uniform 404 on private space (identical to nonexistent space)
+    const siteAdminPrivate = await expectDocsError(docs.getTree(adminUser, '', 'eng'), 'not_found');
+    const siteAdminMissing = await expectDocsError(docs.getTree(adminUser, '', 'ghost-space'), 'not_found');
+    expect(siteAdminPrivate.message).toBe(siteAdminMissing.message);
+
+    // Site owner retains global governance
+    const ownerCreated = await docs.createDoc(ownerUser, {
+      path: 'eng/runbook.mdx',
+      title: 'Runbook v1',
+      content: '## Steps\n\nInitial engineering runbook with CobaltPhoenix.',
+    });
+    expect(ownerCreated.version).toBe(1);
+
+    // Key without space_eng in spaceIds MUST get 404 even when creator is site owner
+    const mainOnlyOwnerKey = createApiKeyPrincipal({
+      keyId: 'key_owner_main_only',
+      keyName: 'Owner Main Only',
+      userId: ownerUser.userId,
+      userRole: 'owner',
+      scopes: ['admin'],
+      pathPrefixes: [''],
+      spaceIds: [DEFAULT_SPACE_ID],
+    });
+    await expectDocsError(docs.readDoc(mainOnlyOwnerKey, 'eng/runbook.mdx'), 'not_found');
+    await expectDocsError(docs.readDoc(mainOnlyOwnerKey, 'runbook.mdx', 'eng'), 'not_found');
+
+    // Key bound to engLead (site member, space admin) + space_eng -> note: site admin key or member key
+    // Use an admin-role user for testing restore_revision demotion (since site member keys intersect out 'admin' at key creation)
+    const spaceAdminUser = createUserPrincipal({
+      id: 'u_space_admin',
+      email: 'sadmin@example.com',
+      name: 'Sam SpaceAdmin',
+      role: 'admin',
+    });
+    await db.insert(schema.user).values({
+      id: spaceAdminUser.userId,
+      name: spaceAdminUser.name,
+      email: spaceAdminUser.email,
+      emailVerified: true,
+      role: 'admin',
+    });
+    await db.insert(schema.spaceMembers).values({
+      spaceId: 'space_eng',
+      userId: spaceAdminUser.userId,
+      role: 'admin',
+    });
+
+    const engKey = createApiKeyPrincipal({
+      keyId: 'key_eng_live',
+      keyName: 'Eng Live Bot',
+      userId: spaceAdminUser.userId,
+      userRole: 'admin',
+      scopes: ['admin'],
+      pathPrefixes: [''],
+      spaceIds: ['space_eng'],
+    });
+
+    const server = createDocsMcpServer(engKey);
+    const client = new Client({ name: 'live-rbac-client', version: '1.0.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    try {
+      // Phase 1: space admin -> read, write, AND restore_revision all succeed
+      const r1 = await callMcpTool<{ version: number }>(client, 'replace_doc', {
+        path: 'runbook.mdx',
+        space: 'eng',
+        content: docContent('Runbook v2', '## Steps\n\nUpdated runbook.'),
+        expectedVersion: 1,
+      });
+      expect(r1.isError).toBe(false);
+      expect(r1.data.version).toBe(2);
+
+      const restoreOk = await callMcpTool<{ version: number }>(client, 'restore_revision', {
+        path: 'eng/runbook.mdx',
+        version: 1,
+        expectedVersion: 2,
+      });
+      expect(restoreOk.isError).toBe(false);
+      expect(restoreOk.data.version).toBe(3);
+
+      // Phase 2: Demote creator from space `admin` -> `editor` in DB
+      await db
+        .update(schema.spaceMembers)
+        .set({ role: 'editor' })
+        .where(
+          and(
+            eq(schema.spaceMembers.spaceId, 'space_eng'),
+            eq(schema.spaceMembers.userId, spaceAdminUser.userId),
+          ),
+        );
+
+      // Write still succeeds as editor
+      const editorPatch = await callMcpTool<{ version: number }>(client, 'patch_section', {
+        path: 'eng/runbook.mdx',
+        heading: 'Steps',
+        content: 'Editor update.',
+        mode: 'append',
+        expectedVersion: 3,
+      });
+      expect(editorPatch.isError).toBe(false);
+      expect(editorPatch.data.version).toBe(4);
+
+      // restore_revision MUST immediately fail with 403 forbidden
+      const editorRestore = await callMcpTool<{ error: string }>(client, 'restore_revision', {
+        path: 'eng/runbook.mdx',
+        version: 1,
+        expectedVersion: 4,
+      });
+      expect(editorRestore.isError).toBe(true);
+      expect(editorRestore.data.error).toBe('forbidden');
+
+      // Phase 3: Demote creator from `editor` -> `viewer` in DB
+      await db
+        .update(schema.spaceMembers)
+        .set({ role: 'viewer' })
+        .where(
+          and(
+            eq(schema.spaceMembers.spaceId, 'space_eng'),
+            eq(schema.spaceMembers.userId, spaceAdminUser.userId),
+          ),
+        );
+
+      // Read still works
+      const viewerRead = await callMcpTool<{ version: number }>(client, 'read_doc', {
+        path: 'eng/runbook.mdx',
+      });
+      expect(viewerRead.isError).toBe(false);
+      expect(viewerRead.data.version).toBe(4);
+
+      // Write MUST immediately fail with 403 forbidden
+      const viewerWrite = await callMcpTool<{ error: string }>(client, 'replace_doc', {
+        path: 'eng/runbook.mdx',
+        content: docContent('Blocked', 'Should fail'),
+        expectedVersion: 4,
+      });
+      expect(viewerWrite.isError).toBe(true);
+      expect(viewerWrite.data.error).toBe('forbidden');
+
+      // Phase 4: Remove creator completely from space_members of private space_eng
+      await db
+        .delete(schema.spaceMembers)
+        .where(
+          and(
+            eq(schema.spaceMembers.spaceId, 'space_eng'),
+            eq(schema.spaceMembers.userId, spaceAdminUser.userId),
+          ),
+        );
+
+      // Old key MUST immediately get 404 not_found on every read/write/list/search tool
+      const removedRead = await callMcpTool<{ error: string; message: string }>(client, 'read_doc', {
+        path: 'runbook.mdx',
+        space: 'eng',
+      });
+      expect(removedRead.isError).toBe(true);
+      expect(removedRead.data.error).toBe('not_found');
+      expect(removedRead.data.message).toBe(docs.NOT_FOUND_MESSAGE);
+
+      const removedTree = await callMcpTool<{ error: string }>(client, 'get_tree', { space: 'eng' });
+      expect(removedTree.isError).toBe(true);
+      expect(removedTree.data.error).toBe('not_found');
+
+      const removedListPages = await callMcpTool<{ error: string }>(client, 'list_pages', { space: 'eng' });
+      expect(removedListPages.isError).toBe(true);
+      expect(removedListPages.data.error).toBe('not_found');
+
+      const removedGetPage = await callMcpTool<{ error: string }>(client, 'get_page', {
+        url: '/docs/eng/runbook',
+      });
+      expect(removedGetPage.isError).toBe(true);
+      expect(removedGetPage.data.error).toBe('not_found');
+
+      const removedSearch = await callMcpTool<{ error: string }>(client, 'search_docs', {
+        query: 'CobaltPhoenix',
+        space: 'eng',
+      });
+      expect(removedSearch.isError).toBe(true);
+      expect(removedSearch.data.error).toBe('not_found');
+
+      // Unqualified list_pages & search_docs also return empty (not leaking eng!)
+      const allPages = await callMcpTool<string>(client, 'list_pages', {});
+      expect(allPages.isError).toBe(false);
+      expect(allPages.data).not.toContain('Runbook');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('blocks all 8 MCP write/tree/delete/restore tools when allow_mcp_write = false while keeping MCP reads and Web edits working', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
+
+    await db.insert(schema.spaces).values({
+      id: 'space_locked',
+      slug: 'locked',
+      name: 'MCP Read-Only Space',
+      description: 'No AI writes allowed',
+      visibility: 'private',
+      allowMcpWrite: false,
+      version: 1,
+    });
+    await db.insert(schema.spaceStats).values({
+      spaceId: 'space_locked',
+      version: 1,
+      docCount: 0,
+      revisionCount: 0,
+      mcpCallCount: 0,
+      contentSignature: '',
+    });
+    await db.insert(schema.spaceMembers).values({
+      spaceId: 'space_locked',
+      userId: memberUser.userId,
+      role: 'editor',
+    });
+
+    // Web owner & editor can create and edit normally even when allowMcpWrite = false
+    const created = await docs.createDoc(ownerUser, {
+      path: 'locked/policy.mdx',
+      title: 'Security Policy',
+      content: '## Rules\n\nNo AI edits allowed. Keyword EmeraldShield.',
+    });
+    expect(created.version).toBe(1);
+
+    const webEdited = await docs.patchSection(memberUser, {
+      path: 'locked/policy.mdx',
+      heading: 'Rules',
+      content: 'Human editor update succeeded.',
+      mode: 'append',
+      expectedVersion: 1,
+    });
+    expect(webEdited.version).toBe(2);
+
+    // Owner's full-admin API key scoped to space_locked
+    const lockedOwnerKey = createApiKeyPrincipal({
+      keyId: 'key_locked_owner',
+      keyName: 'Owner Full Key',
+      userId: ownerUser.userId,
+      userRole: 'owner',
+      scopes: ['admin'],
+      pathPrefixes: [''],
+      spaceIds: ['space_locked'],
+    });
+
+    const server = createDocsMcpServer(lockedOwnerKey);
+    const client = new Client({ name: 'mcp-readonly-client', version: '1.0.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    try {
+      // ALL 8 MCP read tools succeed
+      expect((await callMcpTool(client, 'list_pages', { space: 'locked' })).isError).toBe(false);
+      expect((await callMcpTool(client, 'get_page', { url: '/docs/locked/policy' })).isError).toBe(false);
+      expect((await callMcpTool(client, 'get_tree', { space: 'locked' })).isError).toBe(false);
+      expect((await callMcpTool(client, 'get_doc_outline', { path: 'locked/policy' })).isError).toBe(false);
+      expect((await callMcpTool(client, 'read_doc', { path: 'locked/policy' })).isError).toBe(false);
+      expect(
+        (await callMcpTool(client, 'read_section', { path: 'locked/policy', heading: 'Rules' })).isError,
+      ).toBe(false);
+      const searchRes = await callMcpTool<{ hits: Array<{ space: string; path: string }> }>(
+        client,
+        'search_docs',
+        { query: 'EmeraldShield', space: 'locked' },
+      );
+      expect(searchRes.isError).toBe(false);
+      expect(searchRes.data.hits.some((h) => h.space === 'locked' && h.path === 'policy.mdx')).toBe(true);
+      expect((await callMcpTool(client, 'list_revisions', { path: 'locked/policy' })).isError).toBe(false);
+
+      // ALL 8 MCP mutation tools MUST return forbidden
+      const mcpCreate = await callMcpTool<{ error: string }>(client, 'create_doc', {
+        path: 'locked/new.mdx',
+        title: 'Blocked',
+        content: 'Blocked',
+      });
+      expect(mcpCreate.isError).toBe(true);
+      expect(mcpCreate.data.error).toBe('forbidden');
+
+      const mcpPatch = await callMcpTool<{ error: string }>(client, 'patch_section', {
+        path: 'locked/policy.mdx',
+        heading: 'Rules',
+        content: 'Blocked',
+        expectedVersion: 2,
+      });
+      expect(mcpPatch.isError).toBe(true);
+      expect(mcpPatch.data.error).toBe('forbidden');
+
+      const mcpReplace = await callMcpTool<{ error: string }>(client, 'replace_doc', {
+        path: 'locked/policy.mdx',
+        content: docContent('Blocked', 'Blocked'),
+        expectedVersion: 2,
+      });
+      expect(mcpReplace.isError).toBe(true);
+      expect(mcpReplace.data.error).toBe('forbidden');
+
+      const mcpFm = await callMcpTool<{ error: string }>(client, 'update_frontmatter', {
+        path: 'locked/policy.mdx',
+        set: { description: 'Blocked' },
+        expectedVersion: 2,
+      });
+      expect(mcpFm.isError).toBe(true);
+      expect(mcpFm.data.error).toBe('forbidden');
+
+      const mcpMove = await callMcpTool<{ error: string }>(client, 'move_doc', {
+        from: 'locked/policy.mdx',
+        to: 'locked/policy-moved.mdx',
+        expectedVersion: 2,
+      });
+      expect(mcpMove.isError).toBe(true);
+      expect(mcpMove.data.error).toBe('forbidden');
+
+      const mcpReorder = await callMcpTool<{ error: string }>(client, 'reorder_tree', {
+        folder: '',
+        space: 'locked',
+        pages: ['policy'],
+      });
+      expect(mcpReorder.isError).toBe(true);
+      expect(mcpReorder.data.error).toBe('forbidden');
+
+      const mcpDelete = await callMcpTool<{ error: string }>(client, 'delete_doc', {
+        path: 'locked/policy.mdx',
+        expectedVersion: 2,
+      });
+      expect(mcpDelete.isError).toBe(true);
+      expect(mcpDelete.data.error).toBe('forbidden');
+
+      const mcpRestore = await callMcpTool<{ error: string }>(client, 'restore_revision', {
+        path: 'locked/policy.mdx',
+        version: 1,
+        expectedVersion: 2,
+      });
+      expect(mcpRestore.isError).toBe(true);
+      expect(mcpRestore.data.error).toBe('forbidden');
+
+      // Web owner restoreRevision (viaMcp = false) still succeeds!
+      const webRestore = await docs.restoreRevision(ownerUser, {
+        path: 'locked/policy.mdx',
+        version: 1,
+        expectedVersion: 2,
+      });
+      expect(webRestore.version).toBe(3);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('rejects cross-space move_doc via both service and MCP without mutating either space', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
+
+    await db.insert(schema.spaces).values({
+      id: 'space_alpha',
+      slug: 'alpha',
+      name: 'Alpha Space',
+      description: 'Private alpha',
+      visibility: 'private',
+      allowMcpWrite: true,
+      version: 1,
+    });
+    await db.insert(schema.spaceStats).values({
+      spaceId: 'space_alpha',
+      version: 1,
+      docCount: 0,
+      revisionCount: 0,
+      mcpCallCount: 0,
+      contentSignature: '',
+    });
+
+    await docs.createDoc(ownerUser, {
+      path: 'alpha/secret-spec.mdx',
+      title: 'Secret Spec',
+      content: '## Spec\n\nPrivate spec.',
+    });
+
+    const multiSpaceOwnerKey = createApiKeyPrincipal({
+      keyId: 'key_owner_multi',
+      keyName: 'Multi Space Owner Key',
+      userId: ownerUser.userId,
+      userRole: 'owner',
+      scopes: ['admin'],
+      pathPrefixes: [''],
+      spaceIds: [DEFAULT_SPACE_ID, 'space_alpha'],
+    });
+
+    const server = createDocsMcpServer(multiSpaceOwnerKey);
+    const client = new Client({ name: 'cross-move-client', version: '1.0.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    try {
+      const mcpCross = await callMcpTool<{ error: string; message: string }>(client, 'move_doc', {
+        from: 'alpha/secret-spec.mdx',
+        to: 'main/leaked-spec.mdx',
+        expectedVersion: 1,
+      });
+      expect(mcpCross.isError).toBe(true);
+      expect(mcpCross.data.error).toBe('bad_request');
+      expect(mcpCross.data.message).toBe('Cannot move documents across spaces');
+
+      // Document remains untouched in alpha and does not exist in main
+      const intact = await docs.readDoc(ownerUser, 'alpha/secret-spec.mdx');
+      expect(intact.version).toBe(1);
+      await expectDocsError(docs.readDoc(ownerUser, 'main/leaked-spec.mdx'), 'not_found');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('isolates multi-space search caches per principal/space, filters single /llms.txt & /llms-full.txt, and never falls back from invalid Bearer to Cookie', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
+
+    const userA = createUserPrincipal({
+      id: 'u_iso_a',
+      email: 'a@example.com',
+      name: 'User A',
+      role: 'member',
+    });
+    const userB = createUserPrincipal({
+      id: 'u_iso_b',
+      email: 'b@example.com',
+      name: 'User B',
+      role: 'member',
+    });
+    await db.insert(schema.user).values([
+      { id: userA.userId, name: userA.name, email: userA.email, emailVerified: true, role: 'member' },
+      { id: userB.userId, name: userB.name, email: userB.email, emailVerified: true, role: 'member' },
+    ]);
+
+    await db.insert(schema.spaces).values([
+      {
+        id: 'space_priv_a',
+        slug: 'priv-a',
+        name: 'Private A',
+        description: 'Only for A',
+        visibility: 'private',
+        version: 1,
+      },
+      {
+        id: 'space_internal_b',
+        slug: 'internal-b',
+        name: 'Internal B',
+        description: 'For logged-in users',
+        visibility: 'internal',
+        version: 1,
+      },
+    ]);
+    await db.insert(schema.spaceStats).values([
+      { spaceId: 'space_priv_a', version: 1, docCount: 0, revisionCount: 0, mcpCallCount: 0, contentSignature: '' },
+      { spaceId: 'space_internal_b', version: 1, docCount: 0, revisionCount: 0, mcpCallCount: 0, contentSignature: '' },
+    ]);
+    await db.insert(schema.spaceMembers).values({
+      spaceId: 'space_priv_a',
+      userId: userA.userId,
+      role: 'editor',
+    });
+
+    await docs.createDoc(ownerUser, {
+      path: 'main/public.mdx',
+      title: 'Public Guide',
+      content: '## Shared\n\nCommonKeywordPrism public entry.',
+    });
+    await docs.createDoc(ownerUser, {
+      path: 'internal-b/team.mdx',
+      title: 'Team Guide',
+      content: '## Shared\n\nCommonKeywordPrism internal entry.',
+    });
+    await docs.createDoc(ownerUser, {
+      path: 'priv-a/secret.mdx',
+      title: 'Secret A Guide',
+      content: '## Shared\n\nCommonKeywordPrism privateA secret QuartzNova.',
+    });
+
+    // Search cache isolation across principals
+    const hitsA = await searchReadableSpaces(userA, 'CommonKeywordPrism');
+    const urlsA = hitsA.map((h) => h.url.split('#')[0]);
+    expect(urlsA).toContain('/docs/main/public');
+    expect(urlsA).toContain('/docs/internal-b/team');
+    expect(urlsA).toContain('/docs/priv-a/secret');
+
+    const hitsB = await searchReadableSpaces(userB, 'CommonKeywordPrism');
+    const urlsB = hitsB.map((h) => h.url.split('#')[0]);
+    expect(urlsB).toContain('/docs/main/public');
+    expect(urlsB).toContain('/docs/internal-b/team');
+    expect(urlsB).not.toContain('/docs/priv-a/secret');
+
+    const hitsBQuartz = await searchReadableSpaces(userB, 'QuartzNova');
+    expect(hitsBQuartz).toHaveLength(0);
+
+    // Explicit ?space=priv-a for userB -> 404
+    await expectDocsError(searchReadableSpaces(userB, 'QuartzNova', 'priv-a'), 'not_found');
+
+    // Verify HTTP /api/search & /llms.txt & /llms-full.txt with real Bearer API key
+    const issuedPrivA = await issueKey(ownerUser, {
+      name: 'PrivA Key',
+      scopes: ['read'],
+      pathPrefixes: ['content/docs/*'],
+      spaceIds: ['space_priv_a'],
+    });
+
+    const searchPrivRes = await searchGet(
+      new Request('http://127.0.0.1:3000/api/search?query=CommonKeywordPrism', {
+        headers: {
+          host: '127.0.0.1:3000',
+          authorization: `Bearer ${issuedPrivA.token}`,
+        },
+      }),
+    );
+    expect(searchPrivRes.status).toBe(200);
+    expect(searchPrivRes.headers.get('cache-control')).toBe('private, no-store');
+    const searchPrivJson = (await searchPrivRes.json()) as Array<{ url: string }>;
+    expect(searchPrivJson.some((r) => r.url.startsWith('/docs/priv-a/secret'))).toBe(true);
+    expect(searchPrivJson.some((r) => r.url.startsWith('/docs/main/'))).toBe(false);
+
+    // Single /llms.txt & /llms-full.txt with Bearer key scoped to space_priv_a
+    const llmsPrivRes = await llmsGet(
+      new Request('http://127.0.0.1:3000/llms.txt', {
+        headers: { authorization: `Bearer ${issuedPrivA.token}` },
+      }),
+    );
+    expect(llmsPrivRes.status).toBe(200);
+    expect(llmsPrivRes.headers.get('cache-control')).toBe('private, no-store');
+    const llmsPrivText = await llmsPrivRes.text();
+    expect(llmsPrivText).toContain('Secret A Guide');
+    expect(llmsPrivText).not.toContain('Public Guide');
+    expect(llmsPrivText).not.toContain('Team Guide');
+
+    // /llms-full.txt?space=priv-a for anonymous -> 404 with private, no-store
+    const llmsAnonPrivate = await llmsFullGet(
+      new Request('http://127.0.0.1:3000/llms-full.txt?space=priv-a'),
+    );
+    expect(llmsAnonPrivate.status).toBe(404);
+    expect(llmsAnonPrivate.headers.get('cache-control')).toBe('private, no-store');
+
+    // Malformed / invalid Bearer NEVER falls back to Cookie even if resolvePrincipal would return a user
+    const resolveSpy = vi.spyOn(principalMod, 'resolvePrincipal').mockResolvedValue(ownerUser);
+    try {
+      const malformedRes = await llmsFullGet(
+        new Request('http://127.0.0.1:3000/llms-full.txt?space=priv-a', {
+          headers: { authorization: 'Bearer   ', cookie: 'better-auth.session_token=fake' },
+        }),
+      );
+      expect(malformedRes.status).toBe(404);
+      expect(resolveSpy).not.toHaveBeenCalled();
+    } finally {
+      resolveSpy.mockRestore();
+    }
+  });
+
+  it('desensitizes /api/stats actor names for anonymous visitors while showing full names to authenticated callers and returning 404 on private spaces', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
+
+    await db.insert(schema.spaces).values({
+      id: 'space_hidden',
+      slug: 'hidden',
+      name: 'Hidden Space',
+      description: 'Private',
+      visibility: 'private',
+      version: 1,
+    });
+    await db.insert(schema.spaceStats).values({
+      spaceId: 'space_hidden',
+      version: 1,
+      docCount: 0,
+      revisionCount: 0,
+      mcpCallCount: 0,
+      contentSignature: '',
+    });
+
+    await docs.createDoc(adminUser, {
+      path: 'human-doc.mdx',
+      title: 'Human Doc',
+      content: 'Authored by Alice Admin.',
+    });
+    await docs.createDoc(adminApiKey, {
+      path: 'agent-doc.mdx',
+      title: 'Agent Doc',
+      content: 'Authored by Claude Code Bot.',
+    });
+
+    // Anonymous call to /api/stats -> real user name and API key name MUST be desensitized
+    const anonRes = await statsGet(
+      new Request('http://127.0.0.1:3000/api/stats', {
+        headers: { host: '127.0.0.1:3000' },
+      }),
+    );
+    expect(anonRes.status).toBe(200);
+    const anonBody = (await anonRes.json()) as {
+      docs: Array<{ path: string; actor: string }>;
+    };
+    const humanEntry = anonBody.docs.find((d) => d.path === 'human-doc.mdx');
+    const agentEntry = anonBody.docs.find((d) => d.path === 'agent-doc.mdx');
+    expect(humanEntry?.actor).toBe('Maintainer');
+    expect(agentEntry?.actor).toBe('AI Agent');
+    expect(JSON.stringify(anonBody)).not.toContain('Alice Admin');
+    expect(JSON.stringify(anonBody)).not.toContain('Claude Code Bot');
+
+    // Anonymous call to /api/stats?space=hidden -> 404
+    const anonHidden = await statsGet(
+      new Request('http://127.0.0.1:3000/api/stats?space=hidden', {
+        headers: { host: '127.0.0.1:3000' },
+      }),
+    );
+    expect(anonHidden.status).toBe(404);
+
+    // Authenticated call (Bearer key) -> sees full real actor names
+    const issued = await issueKey(ownerUser, {
+      name: 'Stats Reader',
+      scopes: ['read'],
+      pathPrefixes: ['content/docs/*'],
+    });
+    const authRes = await statsGet(
+      new Request('http://127.0.0.1:3000/api/stats', {
+        headers: {
+          host: '127.0.0.1:3000',
+          authorization: `Bearer ${issued.token}`,
+        },
+      }),
+    );
+    expect(authRes.status).toBe(200);
+    expect(authRes.headers.get('cache-control')).toBe('private, no-store');
+    const authBody = (await authRes.json()) as {
+      docs: Array<{ path: string; actor: string }>;
+    };
+    expect(authBody.docs.find((d) => d.path === 'human-doc.mdx')?.actor).toBe('Alice Admin');
+    expect(authBody.docs.find((d) => d.path === 'agent-doc.mdx')?.actor).toBe('Claude Code Bot');
+  });
+
+  it('enforces target-space live roles across /api/admin/{doc,revisions,export,import}', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
+
+    const spaceAdminMember = createUserPrincipal({
+      id: 'u_sp_admin',
+      email: 'sp-admin@example.com',
+      name: 'Space Admin Member',
+      role: 'member', // site member, but space admin!
+    });
+    const spaceEditorMember = createUserPrincipal({
+      id: 'u_sp_editor',
+      email: 'sp-editor@example.com',
+      name: 'Space Editor Member',
+      role: 'member',
+    });
+    const spaceViewerMember = createUserPrincipal({
+      id: 'u_sp_viewer',
+      email: 'sp-viewer@example.com',
+      name: 'Space Viewer Member',
+      role: 'member',
+    });
+
+    await db.insert(schema.user).values([
+      { id: spaceAdminMember.userId, name: spaceAdminMember.name, email: spaceAdminMember.email, emailVerified: true, role: 'member' },
+      { id: spaceEditorMember.userId, name: spaceEditorMember.name, email: spaceEditorMember.email, emailVerified: true, role: 'member' },
+      { id: spaceViewerMember.userId, name: spaceViewerMember.name, email: spaceViewerMember.email, emailVerified: true, role: 'member' },
+    ]);
+
+    await db.insert(schema.spaces).values({
+      id: 'space_ops',
+      slug: 'ops',
+      name: 'Ops Private',
+      description: 'Operations space',
+      visibility: 'private',
+      version: 1,
+    });
+    await db.insert(schema.spaceStats).values({
+      spaceId: 'space_ops',
+      version: 1,
+      docCount: 0,
+      revisionCount: 0,
+      mcpCallCount: 0,
+      contentSignature: '',
+    });
+    await db.insert(schema.spaceMembers).values([
+      { spaceId: 'space_ops', userId: spaceAdminMember.userId, role: 'admin' },
+      { spaceId: 'space_ops', userId: spaceEditorMember.userId, role: 'editor' },
+      { spaceId: 'space_ops', userId: spaceViewerMember.userId, role: 'viewer' },
+    ]);
+
+    await docs.createDoc(ownerUser, {
+      path: 'ops/deploy.mdx',
+      title: 'Deploy v1',
+      content: '## Deploy\n\nInitial deploy guide.',
+    });
+
+    const sampleZip = zipSync({
+      'imported.mdx': strToU8('---\ntitle: Imported\n---\n\nImported content.'),
+    });
+
+    // Direct importFromZip with principal: non-member site admin -> 404, editor -> 403, space admin -> OK
+    await expectDocsError(
+      importFromZip(sampleZip, { spaceSlug: 'ops', principal: adminUser }),
+      'not_found',
+    );
+    await expectDocsError(
+      importFromZip(sampleZip, { spaceSlug: 'ops', principal: spaceEditorMember }),
+      'forbidden',
+    );
+
+    const authSpy = vi.spyOn(principalMod, 'requireAuthenticated');
+    const userSpy = vi.spyOn(principalMod, 'requireUser');
+    const mockActor = (u: typeof adminUser) => {
+      authSpy.mockResolvedValue(u);
+      userSpy.mockResolvedValue(u);
+    };
+    const trustedHeaders = {
+      host: '127.0.0.1:3000',
+      origin: 'http://127.0.0.1:3000',
+      'content-type': 'application/json',
+    };
+
+    try {
+      // 1. Non-member site admin -> uniform 404 on doc, revisions, export, import
+      mockActor(adminUser);
+      expect(
+        (await adminDocGet(new Request('http://127.0.0.1:3000/api/admin/doc?space=ops', { headers: trustedHeaders }))).status,
+      ).toBe(404);
+      expect(
+        (await adminRevisionsGet(new Request('http://127.0.0.1:3000/api/admin/revisions?path=deploy.mdx&space=ops', { headers: trustedHeaders }))).status,
+      ).toBe(404);
+      expect(
+        (await adminExportGet(new Request('http://127.0.0.1:3000/api/admin/export?space=ops', { headers: trustedHeaders }))).status,
+      ).toBe(404);
+      expect(
+        (
+          await adminImportPost(
+            new Request('http://127.0.0.1:3000/api/admin/import?space=ops', {
+              method: 'POST',
+              headers: {
+                host: '127.0.0.1:3000',
+                origin: 'http://127.0.0.1:3000',
+                'content-type': 'application/zip',
+              },
+              body: Buffer.from(sampleZip),
+            }),
+          )
+        ).status,
+      ).toBe(404);
+
+      // 2. Space viewer -> can read doc/revisions, gets 403 on write/delete/restore/export/import
+      mockActor(spaceViewerMember);
+      expect(
+        (await adminDocGet(new Request('http://127.0.0.1:3000/api/admin/doc?path=deploy.mdx&space=ops', { headers: trustedHeaders }))).status,
+      ).toBe(200);
+      expect(
+        (
+          await adminDocPut(
+            new Request('http://127.0.0.1:3000/api/admin/doc', {
+              method: 'PUT',
+              headers: trustedHeaders,
+              body: JSON.stringify({
+                path: 'deploy.mdx',
+                space: 'ops',
+                content: docContent('Viewer Blocked', 'Nope'),
+                expectedVersion: 1,
+              }),
+            }),
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (await adminExportGet(new Request('http://127.0.0.1:3000/api/admin/export?space=ops', { headers: trustedHeaders }))).status,
+      ).toBe(403);
+
+      // 3. Space editor -> can PUT/POST/DELETE doc, gets 403 on restore/export/import
+      mockActor(spaceEditorMember);
+      const editorPut = await adminDocPut(
+        new Request('http://127.0.0.1:3000/api/admin/doc', {
+          method: 'PUT',
+          headers: trustedHeaders,
+          body: JSON.stringify({
+            path: 'deploy.mdx',
+            space: 'ops',
+            content: docContent('Deploy v2', '## Deploy\n\nUpdated by editor.'),
+            expectedVersion: 1,
+          }),
+        }),
+      );
+      expect(editorPut.status).toBe(200);
+
+      const editorCreate = await adminDocPost(
+        new Request('http://127.0.0.1:3000/api/admin/doc', {
+          method: 'POST',
+          headers: trustedHeaders,
+          body: JSON.stringify({
+            path: 'temp.mdx',
+            space: 'ops',
+            title: 'Temp',
+            content: 'Temp doc',
+          }),
+        }),
+      );
+      expect(editorCreate.status).toBe(201);
+
+      const editorDelete = await adminDocDelete(
+        new Request('http://127.0.0.1:3000/api/admin/doc', {
+          method: 'DELETE',
+          headers: trustedHeaders,
+          body: JSON.stringify({ path: 'temp.mdx', space: 'ops', expectedVersion: 1 }),
+        }),
+      );
+      expect(editorDelete.status).toBe(200);
+
+      expect(
+        (
+          await adminRevisionsPost(
+            new Request('http://127.0.0.1:3000/api/admin/revisions', {
+              method: 'POST',
+              headers: trustedHeaders,
+              body: JSON.stringify({ path: 'deploy.mdx', space: 'ops', version: 1, expectedVersion: 2 }),
+            }),
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (await adminExportGet(new Request('http://127.0.0.1:3000/api/admin/export?space=ops', { headers: trustedHeaders }))).status,
+      ).toBe(403);
+
+      // 4. Space admin (even with site role 'member') -> CAN restore revisions, export ZIP, and import ZIP!
+      mockActor(spaceAdminMember);
+      const restoreRes = await adminRevisionsPost(
+        new Request('http://127.0.0.1:3000/api/admin/revisions', {
+          method: 'POST',
+          headers: trustedHeaders,
+          body: JSON.stringify({ path: 'deploy.mdx', space: 'ops', version: 1, expectedVersion: 2 }),
+        }),
+      );
+      expect(restoreRes.status).toBe(200);
+
+      const exportRes = await adminExportGet(
+        new Request('http://127.0.0.1:3000/api/admin/export?space=ops', { headers: trustedHeaders }),
+      );
+      expect(exportRes.status).toBe(200);
+      expect(exportRes.headers.get('content-type')).toBe('application/zip');
+
+      const importRes = await adminImportPost(
+        new Request('http://127.0.0.1:3000/api/admin/import?space=ops', {
+          method: 'POST',
+          headers: {
+            host: '127.0.0.1:3000',
+            origin: 'http://127.0.0.1:3000',
+            'content-type': 'application/zip',
+          },
+          body: Buffer.from(sampleZip),
+        }),
+      );
+      expect(importRes.status).toBe(200);
+      const importJson = (await importRes.json()) as { importedDocs: number };
+      expect(importJson.importedDocs).toBe(1);
+    } finally {
+      authSpy.mockRestore();
+      userSpy.mockRestore();
+    }
+  });
+});
+
+describe('Wave R1B hardening: bound key prefixes, no-guess write fallback, REST allow_mcp_write, 40P01, Windows slugs, per-space MCP calls', () => {
+  it('never dynamically re-interprets space-bound prefixes into main/team/* after creator removal or space deletion', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
+
+    const teamMember = createUserPrincipal({
+      id: 'u_team_bound',
+      email: 'team-bound@example.com',
+      name: 'Taylor Bound',
+      role: 'admin',
+    });
+    await db.insert(schema.user).values({
+      id: teamMember.userId,
+      name: teamMember.name,
+      email: teamMember.email,
+      emailVerified: true,
+      role: 'admin',
+    });
+    await db.insert(schema.spaces).values({
+      id: 'space_team_bound',
+      slug: 'team',
+      name: 'Team Private',
+      description: 'Private team space',
+      visibility: 'private',
+      allowMcpWrite: true,
+      version: 1,
+    });
+    await db.insert(schema.spaceStats).values({
+      spaceId: 'space_team_bound',
+      version: 1,
+      docCount: 0,
+      revisionCount: 0,
+      mcpCallCount: 0,
+      contentSignature: '',
+    });
+    await db.insert(schema.spaceMembers).values([
+      { spaceId: DEFAULT_SPACE_ID, userId: teamMember.userId, role: 'admin' },
+      { spaceId: 'space_team_bound', userId: teamMember.userId, role: 'admin' },
+    ]);
+
+    // Seed docs in BOTH `main/team/*` and `space_team_bound`
+    await docs.createDoc(ownerUser, {
+      path: 'team/public-secret.mdx',
+      space: 'main',
+      title: 'Main Team Doc',
+      content: '## Main\n\nMainTeamToken inside public main.',
+    });
+    await docs.createDoc(ownerUser, {
+      path: 'runbook.mdx',
+      space: 'team',
+      title: 'Private Team Runbook',
+      content: '## Private\n\nPrivateTeamToken inside team space.',
+    });
+
+    // Pure helper unit assertions
+    expect(parseBoundPathPrefix('space:space_team_bound:')).toEqual({
+      kind: 'bound',
+      spaceId: 'space_team_bound',
+      prefix: '',
+    });
+    expect(parseBoundPathPrefix('space:space_team_bound:runbooks/db')).toEqual({
+      kind: 'bound',
+      spaceId: 'space_team_bound',
+      prefix: 'runbooks/db',
+    });
+    expect(parseBoundPathPrefix('space:broken')).toEqual({ kind: 'invalid' });
+
+    const boundTeamKey = createApiKeyPrincipal({
+      keyId: 'key_bound_team',
+      keyName: 'Bound Team Bot',
+      userId: teamMember.userId,
+      userRole: 'admin',
+      scopes: ['admin'],
+      pathPrefixes: ['space:space_team_bound:'],
+      spaceIds: [DEFAULT_SPACE_ID, 'space_team_bound'],
+    });
+
+    expect(isPathAllowedInSpace(boundTeamKey, 'space_team_bound', 'runbook.mdx')).toBe(true);
+    expect(isPathAllowedInSpace(boundTeamKey, DEFAULT_SPACE_ID, 'team/public-secret.mdx')).toBe(false);
+    expect(canAccessFolderInSpace(boundTeamKey, 'space_team_bound', '')).toBe(true);
+    expect(canAccessFolderInSpace(boundTeamKey, DEFAULT_SPACE_ID, 'team')).toBe(false);
+
+    // While member of `team`, key can read `team/runbook.mdx` but CANNOT touch `main/team/public-secret.mdx`
+    expect((await docs.readDoc(boundTeamKey, 'team/runbook.mdx')).title).toBe('Private Team Runbook');
+    await expectDocsError(docs.readDoc(boundTeamKey, 'main/team/public-secret.mdx'), 'forbidden');
+    await expectDocsError(
+      docs.createDoc(boundTeamKey, { space: 'main', path: 'team/hack.mdx', title: 'Hack', content: 'No' }),
+      'forbidden',
+    );
+    await expectDocsError(
+      docs.deleteDoc(boundTeamKey, { space: 'main', path: 'team/public-secret.mdx' }),
+      'forbidden',
+    );
+    expect(await docs.getTree(boundTeamKey, '', 'main')).toEqual([]);
+    expect((await buildSource(boundTeamKey, 'main')).getPages()).toEqual([]);
+
+    // Remove creator from `team` space -> `team` disappears from visibleSpaces!
+    await db
+      .delete(schema.spaceMembers)
+      .where(
+        and(
+          eq(schema.spaceMembers.spaceId, 'space_team_bound'),
+          eq(schema.spaceMembers.userId, teamMember.userId),
+        ),
+      );
+
+    // Key MUST STILL be completely blocked from reading/writing/deleting `main/team/*` (zero dynamic re-interpretation!)
+    await expectDocsError(docs.readDoc(boundTeamKey, 'team/public-secret.mdx'), 'forbidden');
+    await expectDocsError(docs.readDoc(boundTeamKey, 'main/team/public-secret.mdx'), 'forbidden');
+    await expectDocsError(
+      docs.createDoc(boundTeamKey, { space: 'main', path: 'team/escaped.mdx', title: 'Escaped', content: 'No' }),
+      'forbidden',
+    );
+    await expectDocsError(
+      docs.deleteDoc(boundTeamKey, { space: 'main', path: 'team/public-secret.mdx' }),
+      'forbidden',
+    );
+    expect(await docs.getTree(boundTeamKey, '', 'main')).toEqual([]);
+    expect(await searchReadableSpaces(boundTeamKey, 'MainTeamToken')).toEqual([]);
+
+    // Delete `team` space completely from DB -> key STILL cannot touch `main/team/*`
+    await db.delete(schema.spaces).where(eq(schema.spaces.id, 'space_team_bound'));
+    await expectDocsError(docs.readDoc(boundTeamKey, 'team/public-secret.mdx'), 'forbidden');
+    await expectDocsError(docs.readDoc(boundTeamKey, 'main/team/public-secret.mdx'), 'forbidden');
+    await expectDocsError(
+      docs.deleteDoc(boundTeamKey, { space: 'main', path: 'team/public-secret.mdx' }),
+      'forbidden',
+    );
+  });
+
+  it('never guesses main on write operations for invisible spaces, revoked spaces, or multi-space keys, with zero side-channel', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
+
+    await db.insert(schema.spaces).values([
+      {
+        id: 'space_private_notes',
+        slug: 'private-notes',
+        name: 'Private Notes',
+        description: 'Private',
+        visibility: 'private',
+        allowMcpWrite: true,
+        version: 1,
+      },
+      {
+        id: 'space_secretproj',
+        slug: 'secretproj',
+        name: 'Secret Project',
+        description: 'Private',
+        visibility: 'private',
+        allowMcpWrite: true,
+        version: 1,
+      },
+      {
+        id: 'space_guide_dup',
+        slug: 'guide',
+        name: 'Guide Space',
+        description: 'Public guide space',
+        visibility: 'public',
+        allowMcpWrite: true,
+        version: 1,
+      },
+    ]);
+    await db.insert(schema.spaceStats).values([
+      { spaceId: 'space_private_notes', version: 1, docCount: 0, revisionCount: 0, mcpCallCount: 0, contentSignature: '' },
+      { spaceId: 'space_secretproj', version: 1, docCount: 0, revisionCount: 0, mcpCallCount: 0, contentSignature: '' },
+      { spaceId: 'space_guide_dup', version: 1, docCount: 0, revisionCount: 0, mcpCallCount: 0, contentSignature: '' },
+    ]);
+    await db.insert(schema.spaceMembers).values({
+      spaceId: 'space_guide_dup',
+      userId: adminUser.userId,
+      role: 'admin',
+    });
+
+    // 1. Main-only API key writing `private-notes/salary` vs `does-not-exist-xyz/salary` -> IDENTICAL 404 & 0 writes to main
+    const errPriv = await expectDocsError(
+      docs.createDoc(adminApiKey, { path: 'private-notes/salary.mdx', title: 'Salary', content: 'Confidential' }),
+      'not_found',
+    );
+    const errNonexistent = await expectDocsError(
+      docs.createDoc(adminApiKey, { path: 'does-not-exist-xyz/salary.mdx', title: 'Salary', content: 'Confidential' }),
+      'not_found',
+    );
+    expect(errPriv.status).toBe(404);
+    expect(errNonexistent.status).toBe(404);
+    expect(errPriv.code).toBe(errNonexistent.code);
+    expect(errPriv.message).toBe(errNonexistent.message);
+    expect(errPriv.message).toBe(docs.NOT_FOUND_MESSAGE);
+
+    // 2. Key that lost membership in `secretproj` (both multi-space key and single-space key) -> identical 404 & 0 writes to main
+    const lostAccessKey = createApiKeyPrincipal({
+      keyId: 'key_lost_secretproj',
+      keyName: 'Lost Access Key',
+      userId: adminUser.userId,
+      userRole: 'admin',
+      scopes: ['admin'],
+      pathPrefixes: [''],
+      spaceIds: [DEFAULT_SPACE_ID, 'space_secretproj'],
+    });
+    const server = createDocsMcpServer(lostAccessKey);
+    const client = new Client({ name: 'no-guess-client', version: '1.0.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    try {
+      const mcpPriv = await callMcpTool<{ error: string; message: string }>(client, 'create_doc', {
+        path: 'private-notes/salary.mdx',
+        title: 'Salary',
+        content: 'Confidential',
+      });
+      const mcpSecret = await callMcpTool<{ error: string; message: string }>(client, 'create_doc', {
+        path: 'secretproj/notes2.mdx',
+        title: 'Notes2',
+        content: 'Secret notes',
+      });
+      const mcpGhost = await callMcpTool<{ error: string; message: string }>(client, 'create_doc', {
+        path: 'does-not-exist-xyz/salary.mdx',
+        title: 'Salary',
+        content: 'Confidential',
+      });
+      expect(mcpPriv.isError).toBe(true);
+      expect(mcpSecret.isError).toBe(true);
+      expect(mcpGhost.isError).toBe(true);
+      expect(mcpPriv.data).toEqual(mcpGhost.data);
+      expect(mcpSecret.data).toEqual(mcpGhost.data);
+
+      // Multi-space key MUST NOT guess main even for single-segment root docs without explicit space or main/
+      const mcpMultiRoot = await callMcpTool<{ error: string; message: string }>(client, 'create_doc', {
+        path: 'hello.mdx',
+        title: 'Hello',
+        content: 'Ambiguous root write',
+      });
+      expect(mcpMultiRoot.isError).toBe(true);
+      expect(mcpMultiRoot.data.error).toBe('not_found');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+
+    // Confirm ZERO documents were created in `main`!
+    const mainDocsAfterBlocked = await db
+      .select()
+      .from(schema.documents)
+      .where(eq(schema.documents.spaceId, DEFAULT_SPACE_ID));
+    expect(mainDocsAfterBlocked).toHaveLength(0);
+
+    // 3. Explicit `space: 'main'`, explicit `main/new-dir/doc.mdx`, single-segment root doc for single-space key,
+    //    and writing into an already-existing `main` top-level folder ALL succeed!
+    const explicitSpaceDoc = await docs.createDoc(adminApiKey, {
+      space: 'main',
+      path: 'new-dir/first.mdx',
+      title: 'First',
+      content: 'Explicit space ok.',
+    });
+    expect(explicitSpaceDoc.path).toBe('new-dir/first.mdx');
+
+    const explicitPrefixDoc = await docs.createDoc(adminApiKey, {
+      path: 'main/other-dir/doc.mdx',
+      title: 'Other',
+      content: 'Explicit main/ prefix ok.',
+    });
+    expect(explicitPrefixDoc.path).toBe('other-dir/doc.mdx');
+
+    // Now `new-dir` is an existing top-level directory in `main` -> bare `new-dir/second.mdx` succeeds!
+    const existingDirDoc = await docs.createDoc(adminApiKey, {
+      path: 'new-dir/second.mdx',
+      title: 'Second',
+      content: 'Existing main dir ok.',
+    });
+    expect(existingDirDoc.path).toBe('new-dir/second.mdx');
+
+    // Single-segment root doc for single-space key succeeds
+    const rootDoc = await docs.createDoc(adminApiKey, {
+      path: 'hello.mdx',
+      title: 'Hello Root',
+      content: 'Root ok.',
+    });
+    expect(rootDoc.path).toBe('hello.mdx');
+
+    // Single-layer stripping: `guide/guide/intro.mdx` inside space `guide` strips only ONE layer -> `guide/intro.mdx`
+    const singleStrip = await docs.createDoc(adminUser, {
+      path: 'guide/guide/intro.mdx',
+      title: 'Nested Guide',
+      content: 'Only one guide/ stripped.',
+    });
+    expect(singleStrip.path).toBe('guide/intro.mdx');
+    expect(singleStrip.url).toBe('/docs/guide/guide/intro');
+
+    // moveDoc target & reorderTree on invisible space also return uniform 404
+    await expectDocsError(
+      docs.moveDoc(adminApiKey, { from: 'main/hello.mdx', to: 'private-notes/hello.mdx' }),
+      'not_found',
+    );
+    await expectDocsError(
+      docs.reorderTree(adminApiKey, { folder: 'private-notes', pages: ['salary'] }),
+      'not_found',
+    );
+  });
+
+  it('enforces allow_mcp_write = false for API keys across BOTH MCP and REST (/api/admin/doc POST/PUT/DELETE and /api/admin/revisions POST), while keeping human web writes working', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
+
+    await db.insert(schema.spaces).values({
+      id: 'space_rest_lock',
+      slug: 'rest-lock',
+      name: 'REST Locked Space',
+      description: 'No API key writes via REST or MCP',
+      visibility: 'private',
+      allowMcpWrite: false,
+      version: 1,
+    });
+    await db.insert(schema.spaceStats).values({
+      spaceId: 'space_rest_lock',
+      version: 1,
+      docCount: 0,
+      revisionCount: 0,
+      mcpCallCount: 0,
+      contentSignature: '',
+    });
+    await db.insert(schema.spaceMembers).values({
+      spaceId: 'space_rest_lock',
+      userId: adminUser.userId,
+      role: 'admin',
+    });
+
+    await docs.createDoc(ownerUser, {
+      space: 'rest-lock',
+      path: 'policy.mdx',
+      title: 'Policy v1',
+      content: '## Rules\n\nOriginal policy.',
+    });
+    await docs.replaceDoc(ownerUser, {
+      space: 'rest-lock',
+      path: 'policy.mdx',
+      content: docContent('Policy v2', '## Rules\n\nUpdated policy.'),
+      expectedVersion: 1,
+    });
+
+    const apiKey = createApiKeyPrincipal({
+      keyId: 'key_rest_locked',
+      keyName: 'REST Locked Key',
+      userId: ownerUser.userId,
+      userRole: 'owner',
+      scopes: ['admin'],
+      pathPrefixes: ['space:space_rest_lock:'],
+      spaceIds: ['space_rest_lock'],
+    });
+
+    const trustedHeaders = {
+      host: '127.0.0.1:3000',
+      origin: 'http://127.0.0.1:3000',
+      'content-type': 'application/json',
+    };
+    const authSpy = vi.spyOn(principalMod, 'requireAuthenticated');
+    try {
+      // API key via REST: GET succeeds, POST/PUT/DELETE /api/admin/doc & POST /api/admin/revisions ALL return 403 forbidden!
+      authSpy.mockResolvedValue(apiKey);
+
+      const keyGet = await adminDocGet(
+        new Request('http://127.0.0.1:3000/api/admin/doc?space=rest-lock&path=policy.mdx', {
+          headers: trustedHeaders,
+        }),
+      );
+      expect(keyGet.status).toBe(200);
+
+      const keyPost = await adminDocPost(
+        new Request('http://127.0.0.1:3000/api/admin/doc', {
+          method: 'POST',
+          headers: trustedHeaders,
+          body: JSON.stringify({ space: 'rest-lock', path: 'blocked.mdx', title: 'Blocked', content: 'No' }),
+        }),
+      );
+      expect(keyPost.status).toBe(403);
+      expect((await keyPost.json()).error).toBe('forbidden');
+
+      const keyPut = await adminDocPut(
+        new Request('http://127.0.0.1:3000/api/admin/doc', {
+          method: 'PUT',
+          headers: trustedHeaders,
+          body: JSON.stringify({
+            space: 'rest-lock',
+            path: 'policy.mdx',
+            content: docContent('Hacked', 'Blocked'),
+            expectedVersion: 2,
+          }),
+        }),
+      );
+      expect(keyPut.status).toBe(403);
+      expect((await keyPut.json()).error).toBe('forbidden');
+
+      const keyDelete = await adminDocDelete(
+        new Request('http://127.0.0.1:3000/api/admin/doc', {
+          method: 'DELETE',
+          headers: trustedHeaders,
+          body: JSON.stringify({ space: 'rest-lock', path: 'policy.mdx', expectedVersion: 2 }),
+        }),
+      );
+      expect(keyDelete.status).toBe(403);
+      expect((await keyDelete.json()).error).toBe('forbidden');
+
+      const keyRestore = await adminRevisionsPost(
+        new Request('http://127.0.0.1:3000/api/admin/revisions', {
+          method: 'POST',
+          headers: trustedHeaders,
+          body: JSON.stringify({ space: 'rest-lock', path: 'policy.mdx', version: 1, expectedVersion: 2 }),
+        }),
+      );
+      expect(keyRestore.status).toBe(403);
+      expect((await keyRestore.json()).error).toBe('forbidden');
+
+      // importFromZip with API key principal also returns 403 forbidden
+      const sampleZip = zipSync({ 'x.mdx': strToU8('---\ntitle: X\n---\n\nBody') });
+      await expectDocsError(
+        importFromZip(sampleZip, { spaceSlug: 'rest-lock', principal: apiKey }),
+        'forbidden',
+      );
+
+      // Human user via REST: POST, PUT, DELETE, and restore revision ALL still succeed!
+      authSpy.mockResolvedValue(adminUser);
+      const humanPost = await adminDocPost(
+        new Request('http://127.0.0.1:3000/api/admin/doc', {
+          method: 'POST',
+          headers: trustedHeaders,
+          body: JSON.stringify({ space: 'rest-lock', path: 'human.mdx', title: 'Human', content: 'Allowed' }),
+        }),
+      );
+      expect(humanPost.status).toBe(201);
+
+      const humanPut = await adminDocPut(
+        new Request('http://127.0.0.1:3000/api/admin/doc', {
+          method: 'PUT',
+          headers: trustedHeaders,
+          body: JSON.stringify({
+            space: 'rest-lock',
+            path: 'policy.mdx',
+            content: docContent('Policy v3', '## Rules\n\nHuman edit ok.'),
+            expectedVersion: 2,
+          }),
+        }),
+      );
+      expect(humanPut.status).toBe(200);
+
+      const humanRestore = await adminRevisionsPost(
+        new Request('http://127.0.0.1:3000/api/admin/revisions', {
+          method: 'POST',
+          headers: trustedHeaders,
+          body: JSON.stringify({ space: 'rest-lock', path: 'policy.mdx', version: 1, expectedVersion: 3 }),
+        }),
+      );
+      expect(humanRestore.status).toBe(200);
+
+      const humanDelete = await adminDocDelete(
+        new Request('http://127.0.0.1:3000/api/admin/doc', {
+          method: 'DELETE',
+          headers: trustedHeaders,
+          body: JSON.stringify({ space: 'rest-lock', path: 'human.mdx', expectedVersion: 1 }),
+        }),
+      );
+      expect(humanDelete.status).toBe(200);
+    } finally {
+      authSpy.mockRestore();
+    }
+  });
+
+  it('rejects all 22 Windows reserved device names in validateSpaceSlug with 400 bad_request', () => {
+    const windowsReserved = [
+      'con',
+      'prn',
+      'aux',
+      'nul',
+      'com1',
+      'com2',
+      'com3',
+      'com4',
+      'com5',
+      'com6',
+      'com7',
+      'com8',
+      'com9',
+      'lpt1',
+      'lpt2',
+      'lpt3',
+      'lpt4',
+      'lpt5',
+      'lpt6',
+      'lpt7',
+      'lpt8',
+      'lpt9',
+    ];
+    expect(windowsReserved).toHaveLength(22);
+    for (const slug of windowsReserved) {
+      let caught: unknown;
+      try {
+        validateSpaceSlug(slug);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(DocsError);
+      expect((caught as DocsError).code).toBe('bad_request');
+      expect((caught as DocsError).status).toBe(400);
+    }
+  });
+
+  it('counts MCP tool calls strictly per target spaceId so private space calls never increment space_main or anonymous /api/stats', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
+
+    await db.insert(schema.spaces).values({
+      id: 'space_priv_calls',
+      slug: 'priv-calls',
+      name: 'Private Calls',
+      description: 'Private',
+      visibility: 'private',
+      allowMcpWrite: true,
+      version: 1,
+    });
+    await db.insert(schema.spaceStats).values({
+      spaceId: 'space_priv_calls',
+      version: 1,
+      docCount: 0,
+      revisionCount: 0,
+      mcpCallCount: 0,
+      contentSignature: '',
+    });
+
+    await docs.createDoc(ownerUser, {
+      space: 'main',
+      path: 'public-doc.mdx',
+      title: 'Public Doc',
+      content: 'Public body.',
+    });
+    await docs.createDoc(ownerUser, {
+      space: 'priv-calls',
+      path: 'secret-doc.mdx',
+      title: 'Secret Doc',
+      content: 'Private body.',
+    });
+
+    const privKey = await issueKey(ownerUser, {
+      name: 'Priv Call Key',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['content/docs/*'],
+      spaceIds: ['space_priv_calls'],
+    });
+    const mainKey = await issueKey(ownerUser, {
+      name: 'Main Call Key',
+      scopes: ['read'],
+      pathPrefixes: ['content/docs/*'],
+      spaceIds: [DEFAULT_SPACE_ID],
+    });
+
+    const invokeMcp = async (token: string, id: number, name: string, args: Record<string, unknown>) => {
+      const res = await mcpPost(
+        new Request('http://127.0.0.1:3000/api/mcp', {
+          method: 'POST',
+          headers: {
+            host: '127.0.0.1:3000',
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            method: 'tools/call',
+            params: { name, arguments: args },
+          }),
+        }),
+      );
+      return { status: res.status, text: await res.text() };
+    };
+
+    // 1. Two authorized MCP tool calls against private space `priv-calls`
+    const privRead = await invokeMcp(privKey.token, 1, 'read_doc', {
+      space: 'priv-calls',
+      path: 'secret-doc.mdx',
+    });
+    expect(privRead.status).toBe(200);
+    expect(privRead.text).toContain('Private body.');
+
+    const privTree = await invokeMcp(privKey.token, 2, 'get_tree', { space: 'priv-calls' });
+    expect(privTree.status).toBe(200);
+    expect(privTree.text).toContain('secret-doc.mdx');
+
+    // 2. Unauthorized / failing MCP call (privKey trying to access `main`) must NOT increment either counter
+    const privUnauthorized = await invokeMcp(privKey.token, 3, 'read_doc', {
+      space: 'main',
+      path: 'public-doc.mdx',
+    });
+    expect(privUnauthorized.status).toBe(200);
+    expect(privUnauthorized.text).toContain('not_found');
+
+    expect(await readCallCount('space_priv_calls')).toBe(2);
+    expect(await readCallCount(DEFAULT_SPACE_ID)).toBe(0);
+
+    // Anonymous /api/stats must report `calls: 0` (zero private-space activity leaked!)
+    const anonStatsRes = await statsGet(
+      new Request('http://127.0.0.1:3000/api/stats', { headers: { host: '127.0.0.1:3000' } }),
+    );
+    expect(anonStatsRes.status).toBe(200);
+    expect((await anonStatsRes.json()).calls).toBe(0);
+
+    // 3. Authorized MCP tool call against `main` increments ONLY `space_main`
+    const mainRead = await invokeMcp(mainKey.token, 4, 'read_doc', {
+      space: 'main',
+      path: 'public-doc.mdx',
+    });
+    expect(mainRead.status).toBe(200);
+    expect(mainRead.text).toContain('Public body.');
+    expect(await readCallCount(DEFAULT_SPACE_ID)).toBe(1);
+    expect(await readCallCount('space_priv_calls')).toBe(2);
+  });
+
+  it('maps PostgreSQL 40P01 deadlock errors in docs service write transactions to 409 version_conflict', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    await seedDefaultMembers(db);
+
+    const txSpy = vi.spyOn(db, 'transaction').mockRejectedValueOnce(
+      Object.assign(new Error('deadlock detected'), { code: '40P01' }),
+    );
+    try {
+      const err = await expectDocsError(
+        docs.createDoc(ownerUser, { space: 'main', path: 'deadlock.mdx', title: 'DL', content: 'Body' }),
+        'version_conflict',
+      );
+      expect(err.status).toBe(409);
+      expect(err.message).toBe('Concurrent modification conflict; please retry');
+    } finally {
+      txSpy.mockRestore();
+    }
+
+    const txCauseSpy = vi.spyOn(db, 'transaction').mockRejectedValueOnce(
+      Object.assign(new Error('Failed query'), {
+        cause: Object.assign(new Error('deadlock detected'), { code: '40P01' }),
+      }),
+    );
+    try {
+      const err = await expectDocsError(
+        docs.createDoc(ownerUser, { space: 'main', path: 'deadlock2.mdx', title: 'DL2', content: 'Body' }),
+        'version_conflict',
+      );
+      expect(err.status).toBe(409);
+      expect(err.message).toBe('Concurrent modification conflict; please retry');
+    } finally {
+      txCauseSpy.mockRestore();
+    }
   });
 });

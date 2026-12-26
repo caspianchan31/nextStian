@@ -1,6 +1,14 @@
 import path from 'node:path';
 import { lstat, readdir, realpath } from 'node:fs/promises';
+import {
+  canAccessFolderInSpace,
+  isPathAllowedInSpace,
+  parseBoundPathPrefix,
+  type ParsedPathPrefix,
+} from '../auth/types';
 import { DocsError } from '../errors';
+
+export { canAccessFolderInSpace, isPathAllowedInSpace, parseBoundPathPrefix, type ParsedPathPrefix };
 
 export const DOCS_PREFIX = 'content/docs';
 export const DEFAULT_SPACE_SLUG = 'main' as const;
@@ -22,12 +30,70 @@ export function dataDir(): string {
 
 const segmentPattern = /^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/u;
 const reservedWindowsName = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;
-const spaceSlugPattern = /^[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?$/;
+
+export const RESERVED_SPACE_SLUGS: ReadonlySet<string> = new Set([
+  'api',
+  'edit',
+  'keys',
+  'playground',
+  'spaces',
+  'login',
+  'setup',
+  'invite',
+  'llms.txt',
+  'llms-full.txt',
+  'docs',
+  'admin',
+  // Windows reserved device names
+  'con',
+  'prn',
+  'aux',
+  'nul',
+  'com1',
+  'com2',
+  'com3',
+  'com4',
+  'com5',
+  'com6',
+  'com7',
+  'com8',
+  'com9',
+  'lpt1',
+  'lpt2',
+  'lpt3',
+  'lpt4',
+  'lpt5',
+  'lpt6',
+  'lpt7',
+  'lpt8',
+  'lpt9',
+]);
+
+export const SPACE_SLUG_REGEX = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 function checkSegment(segment: string, input: string) {
   if (!segmentPattern.test(segment) || segment.endsWith('.') || reservedWindowsName.test(segment)) {
     throw new DocsError('bad_request', `Illegal path segment "${segment}" in "${input}"`);
   }
+}
+
+export function validateSpaceSlug(input: string): string {
+  if (typeof input !== 'string') {
+    throw new DocsError('bad_request', 'Space slug must be a string');
+  }
+  if (input.includes('\0')) {
+    throw new DocsError('bad_request', 'Space slug must not contain NUL bytes');
+  }
+  if (!SPACE_SLUG_REGEX.test(input)) {
+    throw new DocsError(
+      'bad_request',
+      `Invalid space slug "${input}": use 1-63 lowercase letters, digits, or hyphens starting with a letter or digit`,
+    );
+  }
+  if (RESERVED_SPACE_SLUGS.has(input)) {
+    throw new DocsError('bad_request', `Space slug "${input}" is reserved`);
+  }
+  return input;
 }
 
 export function normalizeSpaceSlug(input: string): string {
@@ -38,10 +104,10 @@ export function normalizeSpaceSlug(input: string): string {
     throw new DocsError('bad_request', 'Space slug must not contain NUL bytes');
   }
   const slug = input.trim().toLowerCase();
-  if (!spaceSlugPattern.test(slug)) {
+  if (!SPACE_SLUG_REGEX.test(slug)) {
     throw new DocsError(
       'bad_request',
-      `Invalid space slug "${input}": use 1-50 lowercase letters, digits, or hyphens`,
+      `Invalid space slug "${input}": use 1-63 lowercase letters, digits, or hyphens`,
     );
   }
   return slug;
@@ -101,6 +167,117 @@ export function isWithinPrefixes(relativePath: string, prefixes: readonly string
     if (target === rule || target.startsWith(`${rule}/`)) return true;
     return target === `${rule}.md` || target === `${rule}.mdx`;
   });
+}
+
+export interface ResolvedDocTarget {
+  spaceSlug: string;
+  path: string;
+  /** True when the target space was explicitly named via `explicitSpace`, `main/...`, or `<visibleSpace>/...`. */
+  matchedSpace: boolean;
+  hasSlash: boolean;
+  /** Leading path segment when `matchedSpace` is false and `hasSlash` is true. */
+  firstSegment?: string;
+}
+
+/**
+ * Resolves a document path with strict single-layer space stripping:
+ * - When `explicitSpace` is provided, locks that space and keeps `input` intact (no stripping).
+ * - Otherwise, strips at most ONE leading `main/` or `<visibleSpace>/` segment.
+ */
+export function resolveSpaceDocTarget(
+  input: string,
+  visibleSpaces: readonly string[] = [DEFAULT_SPACE_SLUG],
+  explicitSpace?: string,
+): ResolvedDocTarget {
+  const trimmedExplicit = explicitSpace?.trim();
+  if (trimmedExplicit) {
+    const spaceSlug = normalizeSpaceSlug(trimmedExplicit);
+    const docPath = normalizeDocPath(input);
+    return {
+      spaceSlug,
+      path: docPath,
+      matchedSpace: true,
+      hasSlash: docPath.includes('/'),
+    };
+  }
+
+  const segments = toSegments(input);
+  if (segments.length === 0) throw new DocsError('bad_request', 'Document path is empty');
+
+  const firstLower = segments[0].toLowerCase();
+  const visible = new Set(visibleSpaces.map((s) => s.toLowerCase()));
+  if (segments.length >= 2 && (firstLower === DEFAULT_SPACE_SLUG || visible.has(firstLower))) {
+    const stripped = normalizeDocPath(segments.slice(1).join('/'));
+    return {
+      spaceSlug: firstLower,
+      path: stripped,
+      matchedSpace: true,
+      hasSlash: true,
+    };
+  }
+
+  const docPath = normalizeDocPath(segments.join('/'));
+  return {
+    spaceSlug: DEFAULT_SPACE_SLUG,
+    path: docPath,
+    matchedSpace: false,
+    hasSlash: segments.length >= 2,
+    firstSegment: segments.length >= 2 ? segments[0] : undefined,
+  };
+}
+
+export interface ResolvedFolderTarget {
+  spaceSlug: string;
+  folder: string;
+  matchedSpace: boolean;
+  firstSegment?: string;
+}
+
+/**
+ * Resolves a folder path with strict single-layer space stripping:
+ * - When `explicitSpace` is provided, locks that space and keeps `input` intact.
+ * - Otherwise, strips at most ONE leading `main` or `<visibleSpace>` segment.
+ */
+export function resolveSpaceFolderTarget(
+  input: string,
+  visibleSpaces: readonly string[] = [DEFAULT_SPACE_SLUG],
+  explicitSpace?: string,
+): ResolvedFolderTarget {
+  const trimmedExplicit = explicitSpace?.trim();
+  if (trimmedExplicit) {
+    const spaceSlug = normalizeSpaceSlug(trimmedExplicit);
+    return {
+      spaceSlug,
+      folder: normalizeFolderPath(input),
+      matchedSpace: true,
+    };
+  }
+
+  const segments = toSegments(input);
+  if (segments.length === 0) {
+    return {
+      spaceSlug: DEFAULT_SPACE_SLUG,
+      folder: '',
+      matchedSpace: false,
+    };
+  }
+
+  const firstLower = segments[0].toLowerCase();
+  const visible = new Set(visibleSpaces.map((s) => s.toLowerCase()));
+  if (firstLower === DEFAULT_SPACE_SLUG || visible.has(firstLower)) {
+    return {
+      spaceSlug: firstLower,
+      folder: segments.slice(1).join('/'),
+      matchedSpace: true,
+    };
+  }
+
+  return {
+    spaceSlug: DEFAULT_SPACE_SLUG,
+    folder: segments.join('/'),
+    matchedSpace: false,
+    firstSegment: segments[0],
+  };
 }
 
 /**

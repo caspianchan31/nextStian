@@ -1,17 +1,23 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
   Archive,
   CheckCircle2,
+  ChevronDown,
   Download,
   FileArchive,
   Upload,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import {
+  DEFAULT_SPACE_SLUG,
+  fetchSpaces,
+  useRememberedSpace,
+} from '@/lib/client/spaces';
 import { refreshStats, useStats } from '@/lib/client/stats';
 import {
   APPLE_SPRING,
@@ -31,9 +37,9 @@ export interface ImportApiResult {
 }
 
 export interface ImportExportPanelProps {
-  /** Target space slug (defaults to "main"). */
+  /** Target space slug (defaults to active remembered space or "main"). */
   defaultSpaceSlug?: string;
-  /** Optional list of selectable spaces; when omitted, targets defaultSpaceSlug. */
+  /** Optional list of selectable spaces; automatically enriched from /api/admin/spaces. */
   spaces?: Array<{ slug: string; name: string }>;
   /** Optional callback triggered after a successful ZIP import. */
   onImported?: (result: ImportApiResult) => void;
@@ -65,11 +71,18 @@ function parseFilenameFromDisposition(header: string | null, fallback: string): 
 }
 
 export function ImportExportPanel({
-  defaultSpaceSlug = 'main',
-  spaces,
+  defaultSpaceSlug,
+  spaces: initialSpaces,
   onImported,
 }: ImportExportPanelProps) {
-  const [spaceSlug, setSpaceSlug] = useState(defaultSpaceSlug);
+  const rememberedSpace = useRememberedSpace();
+  const [liveSpaces, setLiveSpaces] = useState<Array<{ slug: string; name: string }>>(
+    initialSpaces ?? [],
+  );
+  const [manualOverride, setManualOverride] = useState(false);
+  const [spaceSlug, setSpaceSlug] = useState(
+    defaultSpaceSlug || rememberedSpace || DEFAULT_SPACE_SLUG,
+  );
   const [mode, setMode] = useState<ImportMode>('merge');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -79,7 +92,54 @@ export function ImportExportPanel({
   const [spaceDocCount, setSpaceDocCount] = useState<number | null>(null);
   const [result, setResult] = useState<ImportApiResult | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const liveStats = useStats();
+  const liveStats = useStats(spaceSlug);
+
+  useEffect(() => {
+    if (initialSpaces && initialSpaces.length > 0) {
+      setLiveSpaces(initialSpaces);
+    }
+  }, [initialSpaces]);
+
+  useEffect(() => {
+    let active = true;
+    fetchSpaces()
+      .then((all) => {
+        if (!active || !Array.isArray(all) || all.length === 0) return;
+        const manageable = all.filter((s) => s.canManage);
+        const list = (manageable.length > 0 ? manageable : all).map((s) => ({
+          slug: s.slug,
+          name: s.name,
+        }));
+        setLiveSpaces(list);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const selectableSpaces = useMemo(() => {
+    if (liveSpaces.length > 0) return liveSpaces;
+    return [{ slug: defaultSpaceSlug || DEFAULT_SPACE_SLUG, name: defaultSpaceSlug || 'Main' }];
+  }, [defaultSpaceSlug, liveSpaces]);
+
+  useEffect(() => {
+    if (manualOverride) return;
+    const preferred = defaultSpaceSlug || rememberedSpace || DEFAULT_SPACE_SLUG;
+    const valid = selectableSpaces.some((item) => item.slug === preferred)
+      ? preferred
+      : selectableSpaces[0]?.slug ?? DEFAULT_SPACE_SLUG;
+    setSpaceSlug(valid);
+  }, [defaultSpaceSlug, manualOverride, rememberedSpace, selectableSpaces]);
+
+  const activeSpaceMeta = useMemo(
+    () =>
+      selectableSpaces.find((item) => item.slug === spaceSlug) ?? {
+        slug: spaceSlug,
+        name: spaceSlug,
+      },
+    [selectableSpaces, spaceSlug],
+  );
 
   useEffect(() => {
     if (!confirmReplaceOpen) return;
@@ -196,11 +256,14 @@ export function ImportExportPanel({
           formData.append('confirmReplace', 'true');
         }
 
-        const response = await fetch('/api/admin/import', {
-          method: 'POST',
-          credentials: 'same-origin',
-          body: formData,
-        });
+        const response = await fetch(
+          `/api/admin/import?space=${encodeURIComponent(spaceSlug)}`,
+          {
+            method: 'POST',
+            credentials: 'same-origin',
+            body: formData,
+          },
+        );
 
         const data = (await response.json().catch(() => null)) as
           | (ImportApiResult & { error?: string; message?: string })
@@ -231,9 +294,9 @@ export function ImportExportPanel({
         setSelectedFile(null);
         if (fileInputRef.current) fileInputRef.current.value = '';
 
-        await refreshStats().catch(() => undefined);
+        await refreshStats(spaceSlug).catch(() => undefined);
         onImported?.(okResult);
-        toast.success('ZIP 导入完成', {
+        toast.success(`ZIP 已导入空间 ${okResult.spaceSlug}`, {
           description: `导入 ${okResult.importedDocs} 篇文档，跳过 ${okResult.skippedDocs} 篇，更新 ${okResult.importedMeta} 个目录配置`,
         });
       } catch (error) {
@@ -248,14 +311,14 @@ export function ImportExportPanel({
   const handleImport = useCallback(() => {
     if (!selectedFile || importing) return;
     if (mode === 'replace') {
-      setSpaceDocCount(spaceSlug === 'main' && liveStats ? liveStats.docs.length : null);
+      setSpaceDocCount(liveStats ? liveStats.docs.length : null);
       setConfirmReplaceOpen(true);
       return;
     }
     void executeImport(false);
-  }, [executeImport, importing, liveStats, mode, selectedFile, spaceSlug]);
+  }, [executeImport, importing, liveStats, mode, selectedFile]);
 
-  const hasMultipleSpaces = Array.isArray(spaces) && spaces.length > 1;
+  const hasMultipleSpaces = selectableSpaces.length > 1;
   const hasErrors = Boolean(result && (result.errors.length > 0 || result.message));
 
   return (
@@ -271,7 +334,7 @@ export function ImportExportPanel({
               Markdown / MDX 导入与导出
             </h2>
             <p className="text-[12.5px] text-[var(--lg-text-2)]">
-              数据库为唯一事实来源；支持 ZIP 批量导入与按空间单向导出归档。
+              数据库为唯一事实来源；支持按知识空间批量导入 ZIP 与单向导出归档。
             </p>
           </div>
         </div>
@@ -279,22 +342,30 @@ export function ImportExportPanel({
         <div className="flex items-center gap-2">
           <span className="text-[12px] text-[var(--lg-text-3)]">目标空间</span>
           {hasMultipleSpaces ? (
-            <select
-              aria-label="选择目标空间"
-              value={spaceSlug}
-              onChange={(event) => {
-                setSpaceSlug(event.target.value);
-                setConfirmReplaceOpen(false);
-                setResult(null);
-              }}
-              className="lg-input !w-auto !py-1.5 !text-[12.5px]"
-            >
-              {spaces.map((item) => (
-                <option key={item.slug} value={item.slug}>
-                  {item.name} ({item.slug})
-                </option>
-              ))}
-            </select>
+            <div className="relative inline-flex items-center">
+              <select
+                aria-label="选择目标空间"
+                value={spaceSlug}
+                onChange={(event) => {
+                  setManualOverride(true);
+                  setSpaceSlug(event.target.value);
+                  setConfirmReplaceOpen(false);
+                  setResult(null);
+                }}
+                className="lg-input lg-mono !w-auto appearance-none !py-1.5 !pe-8 !text-[12.5px]"
+              >
+                {selectableSpaces.map((item) => (
+                  <option key={item.slug} value={item.slug}>
+                    {item.slug}
+                    {item.name && item.name !== item.slug ? ` · ${item.name}` : ''}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown
+                className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--lg-text-3)]"
+                strokeWidth={1.85}
+              />
+            </div>
           ) : (
             <span className="lg-chip lg-mono">{spaceSlug}</span>
           )}
@@ -313,8 +384,11 @@ export function ImportExportPanel({
               <span className="lg-chip">MDX + meta.json</span>
             </div>
             <p className="text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
-              将空间 <code className="lg-mono">{spaceSlug}</code> 内所有未删除文档和目录排序配置打包为标准
-              ZIP 文件，可直接备份或重新导入其他实例。
+              将空间 <code className="lg-mono text-[var(--lg-text)]">{spaceSlug}</code>
+              {activeSpaceMeta.name && activeSpaceMeta.name !== spaceSlug
+                ? `（${activeSpaceMeta.name}）`
+                : ''}
+              内所有未删除文档和目录排序配置打包为标准 ZIP 文件，可直接备份或重新导入其他实例。
             </p>
           </div>
 
@@ -429,7 +503,7 @@ export function ImportExportPanel({
                   拖拽 ZIP 到此处，或点击选择文件
                 </div>
                 <div className="text-[11.5px] text-[var(--lg-text-3)]">
-                  单包上限 25 MiB · 自动校验 MDX 安全白名单与路径穿越防护
+                  目标空间 <code className="lg-mono">{spaceSlug}</code> · 单包上限 25 MiB
                 </div>
               </>
             )}
@@ -472,7 +546,7 @@ export function ImportExportPanel({
               exit={{ opacity: 0, scale: 0.97, y: 6 }}
               transition={APPLE_SPRING}
               onClick={(event) => event.stopPropagation()}
-              className="w-full max-w-md rounded-[20px] border border-[var(--lg-border-strong)] bg-[var(--lg-sheet)] p-6 shadow-[0_24px_60px_-16px_rgba(0,0,0,0.4)]"
+              className="lg-float w-full max-w-md p-6"
             >
               <div className="flex items-start gap-3">
                 <span
@@ -490,17 +564,20 @@ export function ImportExportPanel({
                     id="replace-confirm-title"
                     className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--lg-text)]"
                   >
-                    确认全量替换空间文档？
+                    确认全量替换空间「{activeSpaceMeta.name}」？
                   </h3>
                   <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
-                    即将使用 <code className="lg-mono">{selectedFile.name}</code> 覆盖空间{' '}
-                    <code className="lg-mono">{spaceSlug}</code>
+                    即将使用 <code className="lg-mono">{selectedFile.name}</code> 覆盖目标空间{' '}
+                    <strong className="font-semibold text-[var(--lg-text)]">
+                      {activeSpaceMeta.name}
+                    </strong>{' '}
+                    （<code className="lg-mono">{spaceSlug}</code>
                     {spaceDocCount !== null ? (
                       <>
-                        （当前共有 <strong className="text-[var(--lg-text)]">{spaceDocCount}</strong> 篇现有文档）
+                        ，当前共有 <strong className="tabular-nums text-[var(--lg-text)]">{spaceDocCount}</strong> 篇现有文档
                       </>
                     ) : null}
-                    。
+                    ）。
                   </p>
                 </div>
               </div>
@@ -528,13 +605,9 @@ export function ImportExportPanel({
                 <button
                   type="button"
                   disabled={importing}
+                  data-confirming="true"
                   onClick={() => void executeImport(true)}
-                  className="lg-btn"
-                  style={{
-                    background: 'var(--lg-red)',
-                    color: '#ffffff',
-                    borderColor: 'transparent',
-                  }}
+                  className="lg-btn-destructive !h-[34px] !px-3.5"
                 >
                   确认全量替换
                 </button>

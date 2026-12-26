@@ -5,12 +5,13 @@ import { and, asc, eq, isNull } from 'drizzle-orm';
 import { loader, llms, type MetaData, type PageData, type StaticSource } from 'fumadocs-core/source';
 import { createFromSource } from 'fumadocs-core/search/server';
 import { structure } from 'fumadocs-core/mdx-plugins/remark-structure';
-import { hasScope, type Principal } from '../auth/types';
-import { DEFAULT_SPACE_SLUG, ensureDbReady, schema } from '../db';
+import { hasScope, isPathAllowedInSpace, type Principal, type SpaceRole } from '../auth/types';
+import { DEFAULT_SPACE_SLUG, ensureDbReady, schema, type AppDbOrTx } from '../db';
+import type { SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
 import { registerStarterDocsBootstrap } from './bootstrap';
 import { sanitizeFolderMeta } from './meta-schema';
-import { isWithinSpacePrefixes, parseDocsRouteSlug, spaceDocUrl } from './paths';
+import { parseDocsRouteSlug, spaceDocUrl } from './paths';
 
 registerStarterDocsBootstrap();
 import { rowToActor } from './revisions';
@@ -18,10 +19,10 @@ import {
   listVisibleSpaces,
   listVisibleSpaceSlugs,
   NOT_FOUND_MESSAGE,
-  resolveAuthorizedSpace,
+  resolveAuthorizedSpaceWithRole,
   type DocSummary,
 } from './service';
-import { splitFrontmatter } from './validate';
+import { assertNoNul, splitFrontmatter } from './validate';
 
 export interface DocPageData extends PageData {
   title: string;
@@ -35,21 +36,33 @@ export interface DocPageData extends PageData {
 type Source = StaticSource<{ pageData: DocPageData; metaData: MetaData }>;
 
 export interface SourceMeta {
+  spaceId: string;
   spaceSlug: string;
   spaceVersion: number;
   principalScopeKey: string;
 }
 
-export function principalScopeKey(principal: Principal): string {
+export function principalScopeKey(
+  principal: Principal,
+  effectiveRole: SpaceRole | null = null,
+): string {
   const prefixes = [...principal.pathPrefixes].map((p) => p.trim()).sort().join(',');
   if (principal.kind === 'anonymous') {
     return `anon|${prefixes}`;
   }
   if (principal.kind === 'user') {
-    return `user:${principal.role}|${prefixes}`;
+    return `user:${principal.userId}:${principal.role}:${effectiveRole ?? 'none'}|${prefixes}`;
   }
   const scopes = [...principal.scopes].sort().join(',');
-  return `key:${principal.userRole}:${scopes}|${prefixes}`;
+  const spaceIds = [...principal.spaceIds].sort().join(',');
+  return `key:${principal.keyId}:${principal.userId}:${principal.userRole}:${effectiveRole ?? 'none'}:${scopes}:${spaceIds}|${prefixes}`;
+}
+
+export async function listReadableSpaces(
+  principal: Principal,
+  db?: AppDbOrTx,
+): Promise<SpaceRow[]> {
+  return listVisibleSpaces(principal, db);
 }
 
 const sourceMetaMap = new WeakMap<Loader, SourceMeta>();
@@ -71,8 +84,12 @@ export async function buildSource(
   }
 
   const db = await ensureDbReady();
-  const space = await resolveAuthorizedSpace(db, principal, spaceSlug, 'read');
-  const visibleSpaces = await listVisibleSpaceSlugs(principal, db);
+  const { space, effectiveRole } = await resolveAuthorizedSpaceWithRole(
+    db,
+    principal,
+    spaceSlug,
+    'read',
+  );
 
   const [docRows, metaRows] = await Promise.all([
     db
@@ -112,7 +129,7 @@ export async function buildSource(
   ]);
 
   const visibleDocs = docRows.filter((row) =>
-    isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, visibleSpaces),
+    isPathAllowedInSpace(principal, space.id, row.path),
   );
 
   const visibleFolders = new Set<string>(['']);
@@ -171,9 +188,10 @@ export async function buildSource(
 
   const built = loader({ files } satisfies Source, { baseUrl: `/docs/${space.slug}` });
   sourceMetaMap.set(built, {
+    spaceId: space.id,
     spaceSlug: space.slug,
     spaceVersion: space.version,
-    principalScopeKey: principalScopeKey(principal),
+    principalScopeKey: principalScopeKey(principal, effectiveRole),
   });
   return built;
 }
@@ -224,7 +242,8 @@ export async function serveLlmsText(
   const pathname = kind === 'index' ? '/llms.txt' : '/llms-full.txt';
 
   if (spaceSlug) {
-    const response = await createLlmsForPrincipal(principal, spaceSlug).serve(pathname);
+    const source = await buildSource(principal, spaceSlug);
+    const response = await createLlms(() => Promise.resolve(source)).serve(pathname);
     return (
       response ??
       new Response('', { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
@@ -235,16 +254,17 @@ export async function serveLlmsText(
     throw new DocsError('forbidden', 'This key lacks the "read" scope', { requiredScope: 'read' });
   }
 
-  const visibleSpaces = await listVisibleSpaces(principal);
-  if (visibleSpaces.length === 0) {
+  const readableSpaces = await listReadableSpaces(principal);
+  if (readableSpaces.length === 0) {
     return new Response('', {
       status: 200,
       headers: { 'Content-Type': 'text/plain; charset=utf-8' },
     });
   }
 
-  if (visibleSpaces.length === 1) {
-    const response = await createLlmsForPrincipal(principal, visibleSpaces[0].slug).serve(pathname);
+  if (readableSpaces.length === 1) {
+    const source = await buildSource(principal, readableSpaces[0].slug);
+    const response = await createLlms(() => Promise.resolve(source)).serve(pathname);
     return (
       response ??
       new Response('', { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
@@ -252,8 +272,9 @@ export async function serveLlmsText(
   }
 
   const sections: string[] = [];
-  for (const space of visibleSpaces) {
-    const response = await createLlmsForPrincipal(principal, space.slug).serve(pathname);
+  for (const space of readableSpaces) {
+    const source = await buildSource(principal, space.slug);
+    const response = await createLlms(() => Promise.resolve(source)).serve(pathname);
     if (!response) continue;
     const text = (await response.text()).trim();
     if (text) sections.push(text);
@@ -301,7 +322,8 @@ export async function serveLlmsMarkdown(
   const visibleSpaces = await listVisibleSpaceSlugs(principal);
   const { spaceSlug, docSlug } = parseDocsRouteSlug(slugParts, visibleSpaces);
   const canonicalMdPath = `${['/docs', spaceSlug, ...docSlug].join('/')}.md`;
-  const response = await createLlmsForPrincipal(principal, spaceSlug).serve(canonicalMdPath);
+  const source = await buildSource(principal, spaceSlug);
+  const response = await createLlms(() => Promise.resolve(source)).serve(canonicalMdPath);
   if (!response) {
     throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
@@ -309,6 +331,7 @@ export async function serveLlmsMarkdown(
 }
 
 type SearchApi = ReturnType<typeof createFromSource>;
+export type SearchResultItem = Awaited<ReturnType<SearchApi['search']>>[number];
 
 const globalSearch = globalThis as typeof globalThis & { __nextstianSearch?: Map<string, SearchApi> };
 const searchCache = (globalSearch.__nextstianSearch ??= new Map<string, SearchApi>());
@@ -318,13 +341,13 @@ export function clearSearchCacheForTests() {
 }
 
 /**
- * Returns a multilingual zbsearch server strictly isolated per `(spaceSlug, spaceVersion, principalScopeKey)`.
+ * Returns a multilingual zbsearch server strictly isolated per `(space.id, space.version, principalScopeKey)`.
  * Never builds a global index over invisible documents.
  */
 export function searchServer(source: Loader): SearchApi {
   const meta = sourceMetaMap.get(source);
   const cacheKey = meta
-    ? `${meta.spaceSlug}@v${meta.spaceVersion}|${meta.principalScopeKey}`
+    ? `${meta.spaceId}@v${meta.spaceVersion}|${meta.principalScopeKey}`
     : source
         .getPages()
         .map((page) => `${page.data.summary.spaceSlug}/${page.data.summary.path}@${page.data.summary.docId}@${page.data.summary.version}`)
@@ -343,10 +366,65 @@ export function searchServer(source: Loader): SearchApi {
       }),
     });
     searchCache.set(cacheKey, server);
-    if (searchCache.size > 32) {
+    if (searchCache.size > 64) {
       const oldest = searchCache.keys().next().value;
       if (oldest !== undefined) searchCache.delete(oldest);
     }
   }
   return server;
+}
+
+export interface SearchReadableOptions {
+  limit?: number;
+  tag?: string[];
+  locale?: string;
+}
+
+/**
+ * Searches either a single authorized space (throwing uniform 404 when invisible/missing)
+ * or merges isolated per-space search results across all spaces readable by `principal`.
+ * Every result carries its space-qualified URL (`/docs/<space>/<slug>`).
+ */
+export async function searchReadableSpaces(
+  principal: Principal,
+  query: string,
+  spaceSlug?: string,
+  options: SearchReadableOptions = {},
+): Promise<SearchResultItem[]> {
+  assertNoNul(query, 'Search query');
+  assertNoNul(spaceSlug, 'Space');
+
+  const trimmedSpace = spaceSlug?.trim();
+  const searchOpts = {
+    ...(options.limit !== undefined ? { limit: options.limit } : {}),
+    ...(options.tag !== undefined ? { tag: options.tag } : {}),
+    ...(options.locale !== undefined ? { locale: options.locale } : {}),
+  };
+
+  if (trimmedSpace) {
+    const source = await buildSource(principal, trimmedSpace);
+    if (!query.trim()) return [];
+    return searchServer(source).search(query, searchOpts);
+  }
+
+  if (!hasScope(principal, 'read')) {
+    throw new DocsError('forbidden', 'This key lacks the "read" scope', { requiredScope: 'read' });
+  }
+
+  const readableSpaces = await listReadableSpaces(principal);
+  if (!query.trim() || readableSpaces.length === 0) {
+    return [];
+  }
+
+  const merged: SearchResultItem[] = [];
+  for (const space of readableSpaces) {
+    const source = await buildSource(principal, space.slug);
+    const hits = await searchServer(source).search(query, searchOpts);
+    merged.push(...hits);
+  }
+
+  if (options.limit !== undefined && options.limit > 0) {
+    return merged.slice(0, options.limit);
+  }
+  return merged;
 }

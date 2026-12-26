@@ -8,6 +8,13 @@ import { Check, Copy, Eye, EyeOff, Play } from 'lucide-react';
 import { toast } from 'sonner';
 import { copyText } from '@/lib/client/api';
 import { getPlaygroundKey, setPlaygroundKey } from '@/lib/client/key-store';
+import {
+  DEFAULT_SPACE_SLUG,
+  fetchSpaces,
+  setRememberedSpace,
+  useRememberedSpace,
+  type SpaceNavItem,
+} from '@/lib/client/spaces';
 import { refreshStats, useStats } from '@/lib/client/stats';
 import { TOOL_CATALOG } from '@/lib/mcp/tool-names';
 import { GlassTooltip, PrimaryActionButton, SegmentedControl } from './ui/liquid-primitives';
@@ -29,32 +36,58 @@ interface Target {
   heading?: string;
 }
 
-function template(name: ToolName, doc: Target): Record<string, unknown> {
-  const path = doc.path.replace(/\.mdx?$/, '');
-  const heading = doc.heading ?? '';
+function normalizeRelativePath(rawPath: string): string {
+  return rawPath.trim().replace(/^\/+|\/+$/g, '') || 'index.mdx';
+}
+
+function renamedRelativePath(relPath: string): string {
+  if (/\.mdx?$/i.test(relPath)) {
+    return relPath.replace(/(\.mdx?)$/i, '-renamed$1');
+  }
+  return `${relPath}-renamed.mdx`;
+}
+
+export function buildPlaygroundTemplate(
+  name: ToolName,
+  doc: Target | undefined,
+  spaceSlug: string,
+): Record<string, unknown> {
+  const space = spaceSlug.trim() || DEFAULT_SPACE_SLUG;
+  const path = normalizeRelativePath(doc?.path ?? 'index.mdx');
+  const heading = doc?.heading ?? '';
+  const version = doc?.version ?? 1;
+  const docUrl = doc?.url ?? `/docs/${space}`;
+  const sandboxPath = 'sandbox/hello';
+  const folder = space === DEFAULT_SPACE_SLUG ? 'mcp' : '';
+
   const templates: Record<ToolName, Record<string, unknown>> = {
-    get_tree: {},
-    get_doc_outline: { path },
-    read_doc: { path },
-    read_section: { path, heading },
-    search_docs: { query: '乐观锁', limit: 5 },
-    list_pages: {},
-    get_page: { url: doc.url },
-    list_revisions: { path },
-    create_doc: { path: 'sandbox/hello', title: 'Hello', content: '## 问候\n\n来自 MCP 演练台。' },
+    get_tree: { space },
+    get_doc_outline: { space, path },
+    read_doc: { space, path },
+    read_section: { space, path, heading },
+    search_docs: { space, query: '乐观锁', limit: 5 },
+    list_pages: { space },
+    get_page: { space, url: docUrl },
+    list_revisions: { space, path },
+    create_doc: { space, path: sandboxPath, title: 'Hello', content: '## 问候\n\n来自 MCP 演练台。' },
     patch_section: {
+      space,
       path,
       heading,
       content: '通过 MCP 演练台追加的一行。',
       mode: 'append',
-      expectedVersion: doc.version,
+      expectedVersion: version,
     },
-    replace_doc: { path, content: '---\ntitle: 新标题\n---\n\n正文', expectedVersion: doc.version },
-    update_frontmatter: { path, set: { description: '由 MCP 更新的描述' }, expectedVersion: doc.version },
-    restore_revision: { path, version: Math.max(1, doc.version - 1), expectedVersion: doc.version },
-    move_doc: { from: path, to: `${path}-renamed` },
-    reorder_tree: { folder: 'mcp', pages: ['tools', 'overview'] },
-    delete_doc: { path: 'sandbox/hello' },
+    replace_doc: { space, path, content: '---\ntitle: 新标题\n---\n\n正文', expectedVersion: version },
+    update_frontmatter: { space, path, set: { description: '由 MCP 更新的描述' }, expectedVersion: version },
+    restore_revision: { space, path, version: Math.max(1, version - 1), expectedVersion: version },
+    move_doc: { space, from: path, to: renamedRelativePath(path) },
+    reorder_tree: {
+      space,
+      folder,
+      pages: space === DEFAULT_SPACE_SLUG ? ['tools', 'overview'] : ['index', '...'],
+    },
+    delete_doc: { space, path: sandboxPath },
   };
   return templates[name];
 }
@@ -92,9 +125,12 @@ function unfold(payload: any) {
   };
 }
 
-export function Playground() {
+export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavItem[] } = {}) {
   const router = useRouter();
-  const stats = useStats();
+  const rememberedSpace = useRememberedSpace();
+  const [spaces, setSpaces] = useState<SpaceNavItem[]>(initialSpaces);
+  const [spaceSlug, setSpaceSlug] = useState<string>(rememberedSpace || DEFAULT_SPACE_SLUG);
+  const stats = useStats(spaceSlug);
   const [key, setKey] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [tool, setTool] = useState<ToolName>('get_tree');
@@ -113,14 +149,65 @@ export function Playground() {
   useEffect(() => {
     setKey(getPlaygroundKey());
     setOrigin(window.location.origin);
+    const paramSpace = new URLSearchParams(window.location.search).get('space')?.trim().toLowerCase();
+    if (paramSpace) {
+      setSpaceSlug(paramSpace);
+      setRememberedSpace(paramSpace);
+    }
   }, []);
+
+  useEffect(() => {
+    if (rememberedSpace && rememberedSpace !== spaceSlug) {
+      setSpaceSlug(rememberedSpace);
+    }
+  }, [rememberedSpace]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    let active = true;
+    fetchSpaces()
+      .then((list) => {
+        if (!active || !Array.isArray(list) || list.length === 0) return;
+        setSpaces(
+          list.map((s) => ({
+            id: s.id,
+            slug: s.slug,
+            name: s.name,
+            description: s.description,
+            visibility: s.visibility,
+            allowMcpWrite: s.allowMcpWrite,
+            myRole: s.myRole,
+            canManage: s.canManage,
+          })),
+        );
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const selectableSpaces = useMemo(() => {
+    if (spaces.length > 0) return spaces;
+    return [
+      {
+        id: 'space_main',
+        slug: DEFAULT_SPACE_SLUG,
+        name: 'Main',
+        description: '',
+        visibility: 'public' as const,
+        allowMcpWrite: true,
+        myRole: null,
+        canManage: false,
+      },
+    ];
+  }, [spaces]);
 
   const doc = stats?.docs.find((item) => item.path === docPath) ?? stats?.docs[0];
   const currentTool = TOOL_CATALOG.find((item) => item.name === tool) ?? TOOL_CATALOG[0];
 
   useEffect(() => {
-    if (doc) setArgs(JSON.stringify(template(tool, doc), null, 2));
-  }, [tool, doc?.path]); // eslint-disable-line react-hooks/exhaustive-deps
+    setArgs(JSON.stringify(buildPlaygroundTemplate(tool, doc, spaceSlug), null, 2));
+  }, [tool, doc?.path, spaceSlug]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!doc) return;
@@ -183,7 +270,7 @@ export function Playground() {
       else if (payload?.error || payload?.result?.isError) {
         toast.error('调用被拒绝', { description: payload?.error?.message ?? '详情见返回结果' });
       } else toast.success(`MCP 调用成功 · ${label} · ${elapsed} ms`);
-      await refreshStats();
+      await refreshStats(spaceSlug);
       router.refresh();
     } catch (error) {
       toast.error((error as Error).message);
@@ -194,9 +281,9 @@ export function Playground() {
 
   return (
     <div className="flex min-w-0 flex-1 flex-col">
-      {/* Compact single-row connection bar (Design Master 04) */}
+      {/* Compact single-row connection bar (Design Master 04 + v0.3 Space Selector) */}
       <div className="flex flex-wrap items-center gap-2.5 border-b border-[var(--lg-hairline)] px-5 pb-5 sm:px-7">
-        <div className="relative min-w-[230px] flex-1 max-w-[340px]">
+        <div className="relative min-w-[230px] flex-1 max-w-[320px]">
           <input
             id="pg-api-key"
             aria-label="Bearer API Key"
@@ -221,16 +308,38 @@ export function Playground() {
         </div>
 
         <select
+          aria-label="目标知识空间"
+          className="lg-input lg-mono !w-auto max-w-[190px]"
+          value={spaceSlug}
+          onChange={(event) => {
+            const next = event.target.value;
+            setSpaceSlug(next);
+            setRememberedSpace(next);
+          }}
+        >
+          {selectableSpaces.map((item) => (
+            <option key={item.id} value={item.slug}>
+              {item.slug}
+            </option>
+          ))}
+        </select>
+
+        <select
           aria-label="目标文档"
           className="lg-input !w-auto max-w-[240px]"
           value={doc?.path ?? ''}
+          disabled={!stats || stats.docs.length === 0}
           onChange={(event) => setDocPath(event.target.value)}
         >
-          {stats?.docs.map((item) => (
-            <option key={item.path} value={item.path}>
-              {item.path} (v{item.version})
-            </option>
-          ))}
+          {stats && stats.docs.length > 0 ? (
+            stats.docs.map((item) => (
+              <option key={item.path} value={item.path}>
+                {item.path} (v{item.version})
+              </option>
+            ))
+          ) : (
+            <option value="">该空间暂无文档</option>
+          )}
         </select>
 
         <GlassTooltip label="向 /api/mcp 发起 tools/list 探活">
@@ -298,6 +407,9 @@ export function Playground() {
               <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--lg-text-3)]">
                 <span className={`h-1.5 w-1.5 rounded-full ${SCOPE_DOTS[currentTool.scope]}`} />
                 {currentTool.scope}
+              </span>
+              <span className="lg-chip lg-mono !rounded-full !px-2 !py-0 !text-[10.5px]">
+                {spaceSlug}
               </span>
             </div>
 

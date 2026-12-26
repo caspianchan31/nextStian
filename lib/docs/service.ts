@@ -2,25 +2,35 @@ import path from 'node:path';
 import { and, asc, desc, eq, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import { parseDocument, stringify } from 'yaml';
 import {
-  canReadSpace,
-  canWriteSpace,
-  isAdminRole,
+  canAccessFolderInSpace,
+  canReadSpaceWithRole,
+  canWriteSpaceWithRole,
+  effectiveSpaceRole,
+  intersectSpaceKeyScopes,
+  isPathAllowedInSpace,
+  isValidSpaceRole,
   type ActorInfo,
   type Principal,
   type Scope,
+  type SpaceRole,
   type SpaceVisibility,
 } from '../auth/types';
-import { DEFAULT_SPACE_SLUG, ensureDbReady, schema, type AppDbOrTx, type AppTx } from '../db';
+import {
+  DEFAULT_SPACE_ID,
+  DEFAULT_SPACE_SLUG,
+  ensureDbReady,
+  schema,
+  type AppDbOrTx,
+  type AppTx,
+} from '../db';
 import type { DocumentRow, FolderMetaRow, SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
 import { registerStarterDocsBootstrap } from './bootstrap';
 import { sanitizeFolderMeta, validateFolderMeta } from './meta-schema';
 import {
-  isWithinSpacePrefixes,
-  normalizeFolderPath,
   normalizeSpaceSlug,
-  parseSpaceDocPath,
-  parseSpaceFolderPath,
+  resolveSpaceDocTarget,
+  resolveSpaceFolderTarget,
   spaceDocUrl,
 } from './paths';
 
@@ -48,30 +58,137 @@ const firstHeadingOf = (source: string): string | undefined => {
   return /^#{2,6}[ \t]+(.+?)[ \t]*$/m.exec(body)?.[1];
 };
 
-function isUniqueViolation(error: unknown): boolean {
+function getPgErrorCode(error: unknown): string | undefined {
   let current: unknown = error;
   for (let depth = 0; depth < 6 && current && typeof current === 'object'; depth++) {
     const err = current as { code?: unknown; cause?: unknown };
-    if (err.code === '23505') return true;
+    if (typeof err.code === 'string' && err.code.length > 0) return err.code;
     current = err.cause;
   }
-  return false;
+  return undefined;
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return getPgErrorCode(error) === '23505';
+}
+
+function isDeadlockError(error: unknown): boolean {
+  return getPgErrorCode(error) === '40P01';
 }
 
 /**
- * Checks whether a principal has visibility access to a space (independent of read/write scopes).
- * Returning false MUST yield 404 (`not_found`) so private spaces are never leaked.
+ * Enforces cross-table lock ordering (`spaces` FOR NO KEY UPDATE -> child tables) so document
+ * mutations never deadlock on lock upgrades when `bumpSpaceStatsTx` updates `spaces.version`,
+ * and remain strictly ordered against `deleteSpace` (FOR UPDATE) and `updateSpace` (FOR NO KEY UPDATE).
  */
-export function canSeeSpace(
+async function lockSpaceForWriteTx(tx: AppTx, spaceId: string): Promise<void> {
+  const [row] = await tx
+    .select({ id: schema.spaces.id })
+    .from(schema.spaces)
+    .where(eq(schema.spaces.id, spaceId))
+    .for('no key update')
+    .limit(1);
+  if (!row) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
+}
+
+async function runWriteTx<T>(
+  db: AppDbOrTx,
+  spaceId: string,
+  fn: (tx: AppTx) => Promise<T>,
+): Promise<T> {
+  try {
+    return await db.transaction(async (tx) => {
+      await lockSpaceForWriteTx(tx, spaceId);
+      return fn(tx);
+    });
+  } catch (error) {
+    if (error instanceof DocsError) throw error;
+    if (isDeadlockError(error)) {
+      throw new DocsError('version_conflict', 'Concurrent modification conflict; please retry');
+    }
+    throw error;
+  }
+}
+
+export interface SpaceCallbackOptions {
+  onAuthorizedSpace?: (spaceId: string) => void;
+}
+
+export interface WriteOptions extends SpaceCallbackOptions {
+  viaMcp?: boolean;
+}
+
+/**
+ * Fetches the live `space_members.role` for `(spaceId, userId)`, or `null` if not an explicit member.
+ */
+export async function getMemberRole(
+  db: AppDbOrTx,
+  spaceId: string,
+  userId: string,
+): Promise<SpaceRole | null> {
+  const [row] = await db
+    .select({ role: schema.spaceMembers.role })
+    .from(schema.spaceMembers)
+    .where(and(eq(schema.spaceMembers.spaceId, spaceId), eq(schema.spaceMembers.userId, userId)))
+    .limit(1);
+  return row && isValidSpaceRole(row.role) ? row.role : null;
+}
+
+/**
+ * Fetches all live `space_members` roles for `userId` in a single query.
+ */
+export async function getMemberRolesForUser(
+  db: AppDbOrTx,
+  userId: string,
+): Promise<Map<string, SpaceRole>> {
+  const rows = await db
+    .select({ spaceId: schema.spaceMembers.spaceId, role: schema.spaceMembers.role })
+    .from(schema.spaceMembers)
+    .where(eq(schema.spaceMembers.userId, userId));
+  const map = new Map<string, SpaceRole>();
+  for (const row of rows) {
+    if (isValidSpaceRole(row.role)) {
+      map.set(row.spaceId, row.role);
+    }
+  }
+  return map;
+}
+
+/**
+ * Fetches the live `space_members.role` for `principal` in `spaceId`.
+ * For API keys, this checks the key creator's live membership role.
+ */
+export async function getPrincipalMemberRole(
+  db: AppDbOrTx,
   principal: Principal,
-  visibility: SpaceVisibility,
-  isSpaceMember = false,
+  spaceId: string,
+): Promise<SpaceRole | null> {
+  if (principal.kind === 'anonymous') return null;
+  return getMemberRole(db, spaceId, principal.userId);
+}
+
+/**
+ * Checks whether a space is visible to `principal` (independent of fine-grained write scopes).
+ * Returning `false` MUST yield uniform 404 (`not_found`) so private or out-of-scope spaces never leak.
+ */
+export function isSpaceVisibleToPrincipal(
+  principal: Principal,
+  space: { id: string; visibility: SpaceVisibility },
+  memberRole: SpaceRole | null,
 ): boolean {
-  if (visibility === 'public') return true;
-  if (principal.kind === 'anonymous') return false;
-  if (visibility === 'internal') return true;
-  if (principal.kind === 'user') return isAdminRole(principal.role) || isSpaceMember;
-  return isAdminRole(principal.userRole) || isSpaceMember;
+  if (principal.kind === 'anonymous') {
+    return space.visibility === 'public';
+  }
+  if (principal.kind === 'user') {
+    if (space.visibility === 'public' || space.visibility === 'internal') return true;
+    return effectiveSpaceRole(principal.role, memberRole) !== null;
+  }
+  // api_key: space must be explicitly in spaceIds AND creator must have visibility access
+  if (!principal.spaceIds.includes(space.id)) return false;
+  if (space.visibility === 'public' || space.visibility === 'internal') return true;
+  return effectiveSpaceRole(principal.userRole, memberRole) !== null;
 }
 
 export async function listKnownSpaceSlugs(db?: AppDbOrTx): Promise<string[]> {
@@ -90,22 +207,35 @@ export async function listVisibleSpaceSlugs(
   db?: AppDbOrTx,
 ): Promise<string[]> {
   const activeDb = db ?? (await ensureDbReady());
-  const rows = await activeDb
-    .select({ slug: schema.spaces.slug, visibility: schema.spaces.visibility })
-    .from(schema.spaces)
-    .orderBy(asc(schema.spaces.slug));
+  const [rows, memberRoles] = await Promise.all([
+    activeDb
+      .select({
+        id: schema.spaces.id,
+        slug: schema.spaces.slug,
+        visibility: schema.spaces.visibility,
+      })
+      .from(schema.spaces)
+      .orderBy(asc(schema.spaces.slug)),
+    principal.kind === 'anonymous'
+      ? Promise.resolve(new Map<string, SpaceRole>())
+      : getMemberRolesForUser(activeDb, principal.userId),
+  ]);
   return rows
-    .filter((row) => canSeeSpace(principal, row.visibility))
+    .filter((row) => isSpaceVisibleToPrincipal(principal, row, memberRoles.get(row.id) ?? null))
     .map((row) => row.slug);
 }
 
 export async function listVisibleSpaces(principal: Principal, db?: AppDbOrTx): Promise<SpaceRow[]> {
   const activeDb = db ?? (await ensureDbReady());
-  const rows = await activeDb
-    .select()
-    .from(schema.spaces)
-    .orderBy(asc(schema.spaces.slug));
-  const visible = rows.filter((space) => canReadSpace(principal, space.visibility));
+  const [rows, memberRoles] = await Promise.all([
+    activeDb.select().from(schema.spaces).orderBy(asc(schema.spaces.slug)),
+    principal.kind === 'anonymous'
+      ? Promise.resolve(new Map<string, SpaceRole>())
+      : getMemberRolesForUser(activeDb, principal.userId),
+  ]);
+  const visible = rows.filter((space) =>
+    canReadSpaceWithRole(principal, space, memberRoles.get(space.id) ?? null),
+  );
   visible.sort((a, b) => {
     if (a.slug === DEFAULT_SPACE_SLUG) return -1;
     if (b.slug === DEFAULT_SPACE_SLUG) return 1;
@@ -114,51 +244,149 @@ export async function listVisibleSpaces(principal: Principal, db?: AppDbOrTx): P
   return visible;
 }
 
-export async function resolveAuthorizedSpace(
+export interface AuthorizedSpaceResult {
+  space: SpaceRow;
+  memberRole: SpaceRole | null;
+  effectiveRole: SpaceRole | null;
+}
+
+export async function resolveAuthorizedSpaceWithRole(
   db: AppDbOrTx,
   principal: Principal,
   spaceSlug: string,
   scope: Scope,
-): Promise<SpaceRow> {
+  options?: WriteOptions,
+): Promise<AuthorizedSpaceResult> {
   const slug = normalizeSpaceSlug(spaceSlug);
   const [space] = await db
     .select()
     .from(schema.spaces)
     .where(eq(schema.spaces.slug, slug))
     .limit(1);
-  if (!space || !canSeeSpace(principal, space.visibility)) {
+  if (!space) {
     throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
+  const memberRole = await getPrincipalMemberRole(db, principal, space.id);
+  if (!isSpaceVisibleToPrincipal(principal, space, memberRole)) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
+
+  const viaMcp = options?.viaMcp === true;
   if (scope === 'read') {
-    if (!canReadSpace(principal, space.visibility)) {
+    if (!canReadSpaceWithRole(principal, space, memberRole)) {
       throw new DocsError('forbidden', 'This key lacks the "read" scope', { requiredScope: 'read' });
     }
-  } else if (!canWriteSpace(principal, space.visibility, scope)) {
+  } else if (!canWriteSpaceWithRole(principal, space, scope, memberRole, viaMcp)) {
+    if (
+      !space.allowMcpWrite &&
+      principal.kind === 'api_key' &&
+      intersectSpaceKeyScopes(principal, { ...space, allowMcpWrite: true }, memberRole, false).includes(scope)
+    ) {
+      throw new DocsError('forbidden', 'API key write operations are disabled for this space', {
+        requiredScope: scope,
+        allowMcpWrite: false,
+      });
+    }
+    if (viaMcp && !space.allowMcpWrite && canWriteSpaceWithRole(principal, space, scope, memberRole, false)) {
+      throw new DocsError('forbidden', 'MCP write operations are disabled for this space', {
+        requiredScope: scope,
+        allowMcpWrite: false,
+      });
+    }
     throw new DocsError('forbidden', `This principal lacks the "${scope}" scope`, { requiredScope: scope });
   }
+
+  const effectiveRole =
+    principal.kind === 'anonymous'
+      ? null
+      : effectiveSpaceRole(
+          principal.kind === 'user' ? principal.role : principal.userRole,
+          memberRole,
+        );
+
+  return { space, memberRole, effectiveRole };
+}
+
+export async function resolveAuthorizedSpace(
+  db: AppDbOrTx,
+  principal: Principal,
+  spaceSlug: string,
+  scope: Scope,
+  options?: WriteOptions,
+): Promise<SpaceRow> {
+  const { space } = await resolveAuthorizedSpaceWithRole(db, principal, spaceSlug, scope, options);
   return space;
 }
 
 function assertWithinSpacePrefixes(
-  spaceSlug: string,
+  space: { id: string; slug: string },
   actualPath: string,
   principal: Principal,
-  visibleSpaces: readonly string[],
 ) {
-  if (!isWithinSpacePrefixes(spaceSlug, actualPath, principal.pathPrefixes, visibleSpaces)) {
+  if (!isPathAllowedInSpace(principal, space.id, actualPath)) {
     throw new DocsError(
       'forbidden',
-      `Path is outside the allowed prefixes of this key: ${spaceSlug}/${actualPath}`,
+      `Path is outside the allowed prefixes of this key: ${space.slug}/${actualPath}`,
     );
   }
 }
 
-async function authorizeDoc(db: AppDbOrTx, principal: Principal, scope: Scope, input: string) {
+async function isExistingMainTopLevelFolder(db: AppDbOrTx, firstSegment: string): Promise<boolean> {
+  const [docMatch] = await db
+    .select({ id: schema.documents.id })
+    .from(schema.documents)
+    .where(
+      and(
+        eq(schema.documents.spaceId, DEFAULT_SPACE_ID),
+        isNull(schema.documents.deletedAt),
+        sql`position('/' in ${schema.documents.path}) > 0`,
+        sql`split_part(lower(${schema.documents.path}), '/', 1) = lower(${firstSegment})`,
+      ),
+    )
+    .limit(1);
+  if (docMatch) return true;
+
+  const [metaMatch] = await db
+    .select({ folder: schema.folderMeta.folder })
+    .from(schema.folderMeta)
+    .where(
+      and(
+        eq(schema.folderMeta.spaceId, DEFAULT_SPACE_ID),
+        sql`lower(${schema.folderMeta.folder}) = lower(${firstSegment})`,
+      ),
+    )
+    .limit(1);
+  return Boolean(metaMatch);
+}
+
+async function authorizeDoc(
+  db: AppDbOrTx,
+  principal: Principal,
+  scope: Scope,
+  input: string,
+  options?: WriteOptions & { spaceSlug?: string; requireExistingMainFolder?: boolean },
+) {
   const visibleSpaces = await listVisibleSpaceSlugs(principal, db);
-  const { spaceSlug, path: docPath } = parseSpaceDocPath(input, visibleSpaces);
-  const space = await resolveAuthorizedSpace(db, principal, spaceSlug, scope);
-  assertWithinSpacePrefixes(space.slug, docPath, principal, visibleSpaces);
-  return { space, docPath, visibleSpaces };
+  const parsed = resolveSpaceDocTarget(input, visibleSpaces, options?.spaceSlug);
+
+  if (scope !== 'read' && !parsed.matchedSpace) {
+    if (principal.kind === 'api_key' && principal.spaceIds.length > 1) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    if (options?.requireExistingMainFolder && parsed.hasSlash && parsed.firstSegment) {
+      if (!visibleSpaces.includes(DEFAULT_SPACE_SLUG)) {
+        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      }
+      if (!(await isExistingMainTopLevelFolder(db, parsed.firstSegment))) {
+        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      }
+    }
+  }
+
+  const space = await resolveAuthorizedSpace(db, principal, parsed.spaceSlug, scope, options);
+  assertWithinSpacePrefixes(space, parsed.path, principal);
+  options?.onAuthorizedSpace?.(space.id);
+  return { space, docPath: parsed.path };
 }
 
 async function authorizeFolder(
@@ -167,16 +395,31 @@ async function authorizeFolder(
   scope: Scope,
   input: string,
   explicitSpaceSlug?: string,
+  options?: WriteOptions,
 ) {
   const visibleSpaces = await listVisibleSpaceSlugs(principal, db);
-  const parsed = explicitSpaceSlug
-    ? { spaceSlug: normalizeSpaceSlug(explicitSpaceSlug), folder: normalizeFolderPath(input) }
-    : parseSpaceFolderPath(input, visibleSpaces);
-  const space = await resolveAuthorizedSpace(db, principal, parsed.spaceSlug, scope);
-  if (scope !== 'read') {
-    assertWithinSpacePrefixes(space.slug, parsed.folder, principal, visibleSpaces);
+  const parsed = resolveSpaceFolderTarget(input, visibleSpaces, explicitSpaceSlug);
+
+  if (scope !== 'read' && !parsed.matchedSpace) {
+    if (principal.kind === 'api_key' && principal.spaceIds.length > 1) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    if (parsed.firstSegment) {
+      if (!visibleSpaces.includes(DEFAULT_SPACE_SLUG)) {
+        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      }
+      if (!(await isExistingMainTopLevelFolder(db, parsed.firstSegment))) {
+        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      }
+    }
   }
-  return { space, folder: parsed.folder, visibleSpaces };
+
+  const space = await resolveAuthorizedSpace(db, principal, parsed.spaceSlug, scope, options);
+  if (scope !== 'read') {
+    assertWithinSpacePrefixes(space, parsed.folder, principal);
+  }
+  options?.onAuthorizedSpace?.(space.id);
+  return { space, folder: parsed.folder };
 }
 
 function buildOutline(source: string, docPath: string): { id: string; title: string; depth: number }[] {
@@ -495,7 +738,7 @@ export async function summaries(
   spaceSlug?: string,
 ): Promise<DocSummary[]> {
   const db = await ensureDbReady();
-  const { space, folder: wanted, visibleSpaces } = await authorizeFolder(
+  const { space, folder: wanted } = await authorizeFolder(
     db,
     principal,
     'read',
@@ -531,7 +774,7 @@ export async function summaries(
   return rows
     .filter(
       (row) =>
-        isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, visibleSpaces) &&
+        isPathAllowedInSpace(principal, space.id, row.path) &&
         (!wanted || row.path.startsWith(`${wanted}/`)),
     )
     .map((row) => toDocSummary(row, space.slug));
@@ -545,7 +788,6 @@ export async function getSpaceStats(
   spaceSlug: string = DEFAULT_SPACE_SLUG,
 ): Promise<SpaceStatsSnapshot> {
   const db = await ensureDbReady();
-  const visibleSpaces = await listVisibleSpaceSlugs(principal, db);
   const space = await resolveAuthorizedSpace(db, principal, spaceSlug, 'read');
 
   const [statsRow] = await db
@@ -555,7 +797,7 @@ export async function getSpaceStats(
     .limit(1);
 
   const docs = await summaries(principal, '', space.slug);
-  const hasFullSpaceAccess = isWithinSpacePrefixes(space.slug, '', principal.pathPrefixes, visibleSpaces);
+  const hasFullSpaceAccess = isPathAllowedInSpace(principal, space.id, '');
   const signature = hasFullSpaceAccess
     ? statsRow?.contentSignature || contentSignature(docs)
     : contentSignature(docs);
@@ -572,9 +814,17 @@ export async function getSpaceStats(
   };
 }
 
-export async function readDoc(principal: Principal, input: string): Promise<DocContent> {
+export async function readDoc(
+  principal: Principal,
+  input: string,
+  spaceSlug?: string,
+  options?: SpaceCallbackOptions,
+): Promise<DocContent> {
   const db = await ensureDbReady();
-  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'read', input);
+  const { space, docPath } = await authorizeDoc(db, principal, 'read', input, {
+    spaceSlug,
+    onAuthorizedSpace: options?.onAuthorizedSpace,
+  });
 
   const [row] = await db
     .select({
@@ -611,7 +861,7 @@ export async function readDoc(principal: Principal, input: string): Promise<DocC
   if (!row) {
     throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
-  assertWithinSpacePrefixes(space.slug, row.path, principal, visibleSpaces);
+  assertWithinSpacePrefixes(space, row.path, principal);
 
   return {
     ...toDocSummary(row, space.slug, firstHeadingOf(row.content)),
@@ -619,8 +869,13 @@ export async function readDoc(principal: Principal, input: string): Promise<DocC
   };
 }
 
-export async function getOutline(principal: Principal, input: string) {
-  const doc = await readDoc(principal, input);
+export async function getOutline(
+  principal: Principal,
+  input: string,
+  spaceSlug?: string,
+  options?: SpaceCallbackOptions,
+) {
+  const doc = await readDoc(principal, input, spaceSlug, options);
   const { body } = splitFrontmatter(doc.content);
   const sections = listSections(body, formatOf(doc.path));
   return {
@@ -631,9 +886,15 @@ export async function getOutline(principal: Principal, input: string) {
   };
 }
 
-export async function readSection(principal: Principal, input: string, heading: string) {
+export async function readSection(
+  principal: Principal,
+  input: string,
+  heading: string,
+  spaceSlug?: string,
+  options?: SpaceCallbackOptions,
+) {
   assertNoNul(heading, 'Heading');
-  const doc = await readDoc(principal, input);
+  const doc = await readDoc(principal, input, spaceSlug, options);
   const { body } = splitFrontmatter(doc.content);
   const section = findSection(listSections(body, formatOf(doc.path)), heading);
   return {
@@ -648,20 +909,32 @@ export async function readSection(principal: Principal, input: string, heading: 
 
 export interface CreateInput {
   path: string;
+  space?: string;
   title?: string;
   description?: string;
   /** Markdown body, or a full file starting with frontmatter */
   content: string;
+  viaMcp?: boolean;
 }
 
-export async function createDoc(principal: Principal, input: CreateInput): Promise<WriteResult> {
+export async function createDoc(
+  principal: Principal,
+  input: CreateInput,
+  options?: WriteOptions,
+): Promise<WriteResult> {
   assertNoNul(input.path, 'Document path');
+  assertNoNul(input.space, 'Space');
   assertNoNul(input.title, 'Title');
   assertNoNul(input.description, 'Description');
   assertNoNul(input.content, 'Document content');
 
   const db = await ensureDbReady();
-  const { space, docPath } = await authorizeDoc(db, principal, 'write', input.path);
+  const { space, docPath } = await authorizeDoc(db, principal, 'write', input.path, {
+    spaceSlug: input.space,
+    viaMcp: options?.viaMcp ?? input.viaMcp,
+    requireExistingMainFolder: true,
+    onAuthorizedSpace: options?.onAuthorizedSpace,
+  });
   const source = input.content.startsWith('---')
     ? input.content
     : `---\n${stringify({ title: input.title, ...(input.description ? { description: input.description } : {}) })}---\n\n${input.content.trim()}\n`;
@@ -669,7 +942,7 @@ export async function createDoc(principal: Principal, input: CreateInput): Promi
   const description = typeof fm.description === 'string' ? fm.description : '';
   const contentHash = hashContent(source);
 
-  return db.transaction(async (tx) => {
+  return runWriteTx(db, space.id, async (tx) => {
     const now = new Date();
     await assertStemFreeTx(tx, space.id, docPath);
 
@@ -756,23 +1029,34 @@ export async function createDoc(principal: Principal, input: CreateInput): Promi
 
 export interface PatchInput {
   path: string;
+  space?: string;
   heading: string;
   content: string;
   mode?: PatchMode;
   expectedVersion: number;
+  viaMcp?: boolean;
 }
 
-export async function patchSection(principal: Principal, input: PatchInput): Promise<WriteResult> {
+export async function patchSection(
+  principal: Principal,
+  input: PatchInput,
+  options?: WriteOptions,
+): Promise<WriteResult> {
   if (!Number.isSafeInteger(input.expectedVersion)) {
     throw new DocsError('bad_request', 'patch_section requires an integer expectedVersion');
   }
+  assertNoNul(input.space, 'Space');
   assertNoNul(input.heading, 'Heading');
   assertNoNul(input.content, 'Section content');
 
   const db = await ensureDbReady();
-  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'write', input.path);
+  const { space, docPath } = await authorizeDoc(db, principal, 'write', input.path, {
+    spaceSlug: input.space,
+    viaMcp: options?.viaMcp ?? input.viaMcp,
+    onAuthorizedSpace: options?.onAuthorizedSpace,
+  });
 
-  return db.transaction(async (tx) => {
+  return runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
@@ -789,7 +1073,7 @@ export async function patchSection(principal: Principal, input: PatchInput): Pro
     if (!row) {
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
-    assertWithinSpacePrefixes(space.slug, row.path, principal, visibleSpaces);
+    assertWithinSpacePrefixes(space, row.path, principal);
 
     checkVersion(input.expectedVersion, row.version, row.path, row.content);
 
@@ -872,21 +1156,34 @@ export async function patchSection(principal: Principal, input: PatchInput): Pro
 
 export async function replaceDoc(
   principal: Principal,
-  input: { path: string; content: string; expectedVersion: number; summary?: string },
+  input: {
+    path: string;
+    space?: string;
+    content: string;
+    expectedVersion: number;
+    summary?: string;
+    viaMcp?: boolean;
+  },
+  options?: WriteOptions,
 ): Promise<WriteResult> {
   if (!Number.isSafeInteger(input.expectedVersion)) {
     throw new DocsError('bad_request', 'replace_doc requires an integer expectedVersion');
   }
+  assertNoNul(input.space, 'Space');
   assertNoNul(input.content, 'Document content');
   assertNoNul(input.summary, 'Summary');
 
   const db = await ensureDbReady();
-  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'write', input.path);
+  const { space, docPath } = await authorizeDoc(db, principal, 'write', input.path, {
+    spaceSlug: input.space,
+    viaMcp: options?.viaMcp ?? input.viaMcp,
+    onAuthorizedSpace: options?.onAuthorizedSpace,
+  });
   const { data: fm } = validateDocument(input.content, formatOf(docPath));
   const description = typeof fm.description === 'string' ? fm.description : '';
   const contentHash = hashContent(input.content);
 
-  return db.transaction(async (tx) => {
+  return runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
@@ -903,7 +1200,7 @@ export async function replaceDoc(
     if (!row) {
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
-    assertWithinSpacePrefixes(space.slug, row.path, principal, visibleSpaces);
+    assertWithinSpacePrefixes(space, row.path, principal);
     checkVersion(input.expectedVersion, row.version, row.path, row.content);
 
     const now = new Date();
@@ -966,13 +1263,25 @@ export async function replaceDoc(
 
 export async function updateFrontmatter(
   principal: Principal,
-  input: { path: string; set: Record<string, unknown>; expectedVersion?: number },
+  input: {
+    path: string;
+    space?: string;
+    set: Record<string, unknown>;
+    expectedVersion?: number;
+    viaMcp?: boolean;
+  },
+  options?: WriteOptions,
 ): Promise<WriteResult> {
+  assertNoNul(input.space, 'Space');
   assertNoNul(input.set, 'Frontmatter');
   const db = await ensureDbReady();
-  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'write', input.path);
+  const { space, docPath } = await authorizeDoc(db, principal, 'write', input.path, {
+    spaceSlug: input.space,
+    viaMcp: options?.viaMcp ?? input.viaMcp,
+    onAuthorizedSpace: options?.onAuthorizedSpace,
+  });
 
-  return db.transaction(async (tx) => {
+  return runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
@@ -989,7 +1298,7 @@ export async function updateFrontmatter(
     if (!row) {
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
-    assertWithinSpacePrefixes(space.slug, row.path, principal, visibleSpaces);
+    assertWithinSpacePrefixes(space, row.path, principal);
     checkVersion(input.expectedVersion, row.version, row.path, row.content);
 
     const { yaml, body } = splitFrontmatter(row.content);
@@ -1061,17 +1370,33 @@ export async function updateFrontmatter(
 
 export async function moveDoc(
   principal: Principal,
-  input: { from: string; to: string; expectedVersion?: number },
+  input: { from: string; to: string; space?: string; expectedVersion?: number; viaMcp?: boolean },
+  options?: WriteOptions,
 ): Promise<WriteResult> {
+  assertNoNul(input.space, 'Space');
   const db = await ensureDbReady();
-  const sourceAuth = await authorizeDoc(db, principal, 'tree', input.from);
-  const targetAuth = await authorizeDoc(db, principal, 'tree', input.to);
+  const viaMcp = options?.viaMcp ?? input.viaMcp;
+  const sourceAuth = await authorizeDoc(db, principal, 'tree', input.from, {
+    spaceSlug: input.space,
+    viaMcp,
+  });
+  const targetAuth = await authorizeDoc(db, principal, 'tree', input.to, {
+    spaceSlug: input.space,
+    viaMcp,
+    requireExistingMainFolder: true,
+  });
+
+  if (sourceAuth.space.id !== targetAuth.space.id) {
+    throw new DocsError('bad_request', 'Cannot move documents across spaces');
+  }
 
   if (formatOf(sourceAuth.docPath) !== formatOf(targetAuth.docPath)) {
     throw new DocsError('bad_request', 'move_doc cannot change the file extension');
   }
 
-  return db.transaction(async (tx) => {
+  options?.onAuthorizedSpace?.(sourceAuth.space.id);
+
+  return runWriteTx(db, sourceAuth.space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
@@ -1088,7 +1413,7 @@ export async function moveDoc(
     if (!row) {
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
-    assertWithinSpacePrefixes(sourceAuth.space.slug, row.path, principal, sourceAuth.visibleSpaces);
+    assertWithinSpacePrefixes(sourceAuth.space, row.path, principal);
 
     checkVersion(input.expectedVersion, row.version, row.path, row.content);
 
@@ -1221,13 +1546,24 @@ export async function moveDoc(
 /** Sets the `pages` order of a folder's `folder_meta` row with optional optimistic locking. */
 export async function reorderTree(
   principal: Principal,
-  input: { folder: string; pages: string[]; expectedVersion?: number },
+  input: {
+    folder: string;
+    space?: string;
+    pages: string[];
+    expectedVersion?: number;
+    viaMcp?: boolean;
+  },
+  options?: WriteOptions,
 ): Promise<{ folder: string; pages: string[]; version: number }> {
+  assertNoNul(input.space, 'Space');
   assertNoNul(input.folder, 'Folder');
   assertNoNul(input.pages, 'Pages');
 
   const db = await ensureDbReady();
-  const { space, folder } = await authorizeFolder(db, principal, 'tree', input.folder);
+  const { space, folder } = await authorizeFolder(db, principal, 'tree', input.folder, input.space, {
+    viaMcp: options?.viaMcp ?? input.viaMcp,
+    onAuthorizedSpace: options?.onAuthorizedSpace,
+  });
 
   if (
     input.expectedVersion !== undefined &&
@@ -1238,7 +1574,7 @@ export async function reorderTree(
 
   validateFolderMeta({ pages: input.pages });
 
-  return db.transaction(async (tx) => {
+  return runWriteTx(db, space.id, async (tx) => {
     const docPaths = await tx
       .select({ path: schema.documents.path })
       .from(schema.documents)
@@ -1355,12 +1691,18 @@ export async function reorderTree(
 /** Soft delete: sets `deleted_at = now()`, records a revision, and updates folder_meta + space_stats. */
 export async function deleteDoc(
   principal: Principal,
-  input: { path: string; expectedVersion?: number },
+  input: { path: string; space?: string; expectedVersion?: number; viaMcp?: boolean },
+  options?: WriteOptions,
 ): Promise<WriteResult & { deleted: true }> {
+  assertNoNul(input.space, 'Space');
   const db = await ensureDbReady();
-  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'delete', input.path);
+  const { space, docPath } = await authorizeDoc(db, principal, 'delete', input.path, {
+    spaceSlug: input.space,
+    viaMcp: options?.viaMcp ?? input.viaMcp,
+    onAuthorizedSpace: options?.onAuthorizedSpace,
+  });
 
-  return db.transaction(async (tx) => {
+  return runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
@@ -1377,7 +1719,7 @@ export async function deleteDoc(
     if (!row) {
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
-    assertWithinSpacePrefixes(space.slug, row.path, principal, visibleSpaces);
+    assertWithinSpacePrefixes(space, row.path, principal);
 
     checkVersion(input.expectedVersion, row.version, row.path, row.content);
 
@@ -1457,6 +1799,8 @@ async function locateDoc(
 export async function listRevisions(
   principal: Principal,
   input: string,
+  spaceSlug?: string,
+  options?: SpaceCallbackOptions,
 ): Promise<{
   path: string;
   currentVersion: number;
@@ -1464,12 +1808,15 @@ export async function listRevisions(
   revisions: RevisionMeta[];
 }> {
   const db = await ensureDbReady();
-  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'read', input);
+  const { space, docPath } = await authorizeDoc(db, principal, 'read', input, {
+    spaceSlug,
+    onAuthorizedSpace: options?.onAuthorizedSpace,
+  });
   const doc = await locateDoc(db, space.id, docPath);
   if (!doc) {
     throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
-  assertWithinSpacePrefixes(space.slug, doc.path, principal, visibleSpaces);
+  assertWithinSpacePrefixes(space, doc.path, principal);
 
   const rows = await db
     .select({
@@ -1493,7 +1840,7 @@ export async function listRevisions(
     .orderBy(desc(schema.revisions.version));
 
   const revisions = rows
-    .filter((row) => isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, visibleSpaces))
+    .filter((row) => isPathAllowedInSpace(principal, space.id, row.path))
     .map(rowToRevisionMeta);
 
   return {
@@ -1508,17 +1855,20 @@ export async function getRevision(
   principal: Principal,
   input: string,
   version: number,
+  spaceSlug?: string,
 ): Promise<Revision> {
   if (!Number.isSafeInteger(version) || version < 1) {
     throw new DocsError('bad_request', 'Invalid revision version');
   }
   const db = await ensureDbReady();
-  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'read', input);
+  const { space, docPath } = await authorizeDoc(db, principal, 'read', input, {
+    spaceSlug,
+  });
   const doc = await locateDoc(db, space.id, docPath);
   if (!doc) {
     throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
-  assertWithinSpacePrefixes(space.slug, doc.path, principal, visibleSpaces);
+  assertWithinSpacePrefixes(space, doc.path, principal);
 
   const [rev] = await db
     .select()
@@ -1535,27 +1885,39 @@ export async function getRevision(
   if (!rev) {
     throw new DocsError('not_found', `Revision v${version} does not exist`);
   }
-  assertWithinSpacePrefixes(space.slug, rev.path, principal, visibleSpaces);
+  assertWithinSpacePrefixes(space, rev.path, principal);
   return rowToRevision(rev);
 }
 
 /** Restores content of an older revision as a new version; stays in the current space/path. */
 export async function restoreRevision(
   principal: Principal,
-  input: { path: string; version: number; expectedVersion?: number },
+  input: {
+    path: string;
+    space?: string;
+    version: number;
+    expectedVersion?: number;
+    viaMcp?: boolean;
+  },
+  options?: WriteOptions,
 ): Promise<WriteResult> {
   if (!Number.isSafeInteger(input.version) || input.version < 1) {
     throw new DocsError('bad_request', 'restore_revision requires a positive integer version');
   }
+  assertNoNul(input.space, 'Space');
   const db = await ensureDbReady();
-  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'admin', input.path);
+  const { space, docPath } = await authorizeDoc(db, principal, 'admin', input.path, {
+    spaceSlug: input.space,
+    viaMcp: options?.viaMcp ?? input.viaMcp,
+    onAuthorizedSpace: options?.onAuthorizedSpace,
+  });
 
-  return db.transaction(async (tx) => {
+  return runWriteTx(db, space.id, async (tx) => {
     const doc = await locateDoc(tx, space.id, docPath, true);
     if (!doc) {
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
-    assertWithinSpacePrefixes(space.slug, doc.path, principal, visibleSpaces);
+    assertWithinSpacePrefixes(space, doc.path, principal);
 
     checkVersion(
       input.expectedVersion,
@@ -1579,7 +1941,7 @@ export async function restoreRevision(
     if (!targetRev) {
       throw new DocsError('not_found', `Revision v${input.version} does not exist`);
     }
-    assertWithinSpacePrefixes(space.slug, targetRev.path, principal, visibleSpaces);
+    assertWithinSpacePrefixes(space, targetRev.path, principal);
 
     const wasDeleted = doc.deletedAt !== null;
     if (wasDeleted) {
@@ -1652,7 +2014,6 @@ export async function listDeleted(
   spaceSlug: string = DEFAULT_SPACE_SLUG,
 ): Promise<Array<{ path: string; version: number; updatedAt: string; lastActor: ActorInfo }>> {
   const db = await ensureDbReady();
-  const visibleSpaces = await listVisibleSpaceSlugs(principal, db);
   const space = await resolveAuthorizedSpace(db, principal, spaceSlug, 'read');
 
   const liveRows = await db
@@ -1679,7 +2040,7 @@ export async function listDeleted(
   for (const row of deletedRows) {
     const key = row.path.toLowerCase();
     if (liveLower.has(key) || seen.has(key)) continue;
-    if (!isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, visibleSpaces)) continue;
+    if (!isPathAllowedInSpace(principal, space.id, row.path)) continue;
     seen.add(key);
     out.push({
       path: row.path,
@@ -1709,15 +2070,21 @@ export async function getTree(
   principal: Principal,
   folder = '',
   spaceSlug?: string,
+  options?: SpaceCallbackOptions,
 ): Promise<TreeNode[]> {
   const db = await ensureDbReady();
-  const { space, folder: start, visibleSpaces } = await authorizeFolder(
+  const { space, folder: start } = await authorizeFolder(
     db,
     principal,
     'read',
     folder,
     spaceSlug,
+    options,
   );
+
+  if (start !== '' && !canAccessFolderInSpace(principal, space.id, start)) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
 
   const [docRows, metaRows] = await Promise.all([
     db
@@ -1740,12 +2107,13 @@ export async function getTree(
 
   const visiblePages = docRows.filter(
     (row) =>
-      isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, visibleSpaces) &&
+      isPathAllowedInSpace(principal, space.id, row.path) &&
       (!start || row.path.startsWith(`${start}/`)),
   );
 
   const metaByFolder = new Map<string, { title?: string; pages?: string[] }>();
   for (const row of metaRows) {
+    if (!canAccessFolderInSpace(principal, space.id, row.folder)) continue;
     const clean = sanitizeFolderMeta(row.meta);
     metaByFolder.set(row.folder, {
       title: clean.title,

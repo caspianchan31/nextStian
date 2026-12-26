@@ -10,7 +10,7 @@ import {
   timestamp,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
-import type { ActorType, Scope, SpaceVisibility, UserRole } from '../auth/types';
+import type { ActorType, Scope, SpaceRole, SpaceVisibility, UserRole } from '../auth/types';
 
 // ---------------------------------------------------------------------------
 // Better Auth core tables (aligned with better-auth@1.7.x + drizzleAdapter)
@@ -90,11 +90,32 @@ export const spaces = pgTable('spaces', {
   name: text('name').notNull(),
   description: text('description').notNull().default(''),
   visibility: text('visibility').$type<SpaceVisibility>().notNull().default('private'),
+  allowMcpWrite: boolean('allow_mcp_write').notNull().default(true),
+  createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }),
   version: integer('version').notNull().default(1),
   seededAt: timestamp('seeded_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+export const spaceMembers = pgTable(
+  'space_members',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    role: text('role').$type<SpaceRole>().notNull().default('viewer'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.spaceId, table.userId] }),
+    index('space_members_user_idx').on(table.userId),
+  ],
+);
 
 export const documents = pgTable(
   'documents',
@@ -186,6 +207,7 @@ export const apiKeys = pgTable(
     keyHash: text('key_hash').notNull().unique(),
     scopes: jsonb('scopes').$type<Scope[]>().notNull(),
     pathPrefixes: jsonb('path_prefixes').$type<string[]>().notNull(),
+    spaceIds: jsonb('space_ids').$type<string[]>().notNull().default(['space_main']),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
@@ -230,6 +252,7 @@ export const schema = {
   account,
   verification,
   spaces,
+  spaceMembers,
   documents,
   revisions,
   folderMeta,
@@ -247,6 +270,8 @@ export type AccountRow = typeof account.$inferSelect;
 export type VerificationRow = typeof verification.$inferSelect;
 export type SpaceRow = typeof spaces.$inferSelect;
 export type NewSpaceRow = typeof spaces.$inferInsert;
+export type SpaceMemberRow = typeof spaceMembers.$inferSelect;
+export type NewSpaceMemberRow = typeof spaceMembers.$inferInsert;
 export type DocumentRow = typeof documents.$inferSelect;
 export type NewDocumentRow = typeof documents.$inferInsert;
 export type RevisionRow = typeof revisions.$inferSelect;

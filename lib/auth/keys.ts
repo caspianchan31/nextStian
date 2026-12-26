@@ -1,20 +1,28 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { desc, eq } from 'drizzle-orm';
-import { ensureDbReady, schema } from '@/lib/db';
+import { and, desc, eq, inArray } from 'drizzle-orm';
+import { DEFAULT_SPACE_ID, ensureDbReady, schema, type AppDbOrTx } from '@/lib/db';
 import type { ApiKeyRow } from '@/lib/db/schema';
 import { normalizePathPrefix } from '../docs/paths';
 import { DocsError } from '../errors';
 import {
+  canManageSpace,
+  canReadSpaceWithRole,
   createApiKeyPrincipal,
   hasScope,
   isAdminRole,
+  isOwnerRole,
   isValidScope,
   isValidUserRole,
   SCOPES,
   type ApiKeyPrincipal,
   type Scope,
+  type SpaceRole,
+  type SpaceVisibility,
   type UserPrincipal,
 } from './types';
+
+const NOT_FOUND_MESSAGE = 'Document or space not found';
+const MAX_SPACES_PER_KEY = 50;
 
 export interface PublicKey {
   id: string;
@@ -24,6 +32,8 @@ export interface PublicKey {
   hint: string; // mapped from key_prefix
   scopes: Scope[];
   pathPrefixes: string[];
+  spaceIds: string[];
+  spaceSlugs: string[];
   createdAt: string;
   lastUsedAt?: string;
   revokedAt?: string;
@@ -33,11 +43,216 @@ export interface IssueInput {
   name: string;
   scopes: string[];
   pathPrefixes: string[];
+  spaceIds?: string[];
+  spaceSlugs?: string[];
 }
 
 const digestHex = (token: string) => createHash('sha256').update(token, 'utf8').digest('hex');
 
-function toPublicKey(row: ApiKeyRow, userName?: string): PublicKey {
+function extractSpaceIds(row: ApiKeyRow): string[] {
+  if (!Array.isArray(row.spaceIds)) return [DEFAULT_SPACE_ID];
+  return row.spaceIds.filter((id): id is string => typeof id === 'string');
+}
+
+interface SpaceMeta {
+  id: string;
+  slug: string;
+  visibility: SpaceVisibility;
+}
+
+function extractBoundPrefixSpaceIds(prefixes: readonly string[]): string[] {
+  const ids: string[] = [];
+  for (const entry of prefixes) {
+    if (typeof entry !== 'string' || !entry.startsWith('space:')) continue;
+    const rest = entry.slice('space:'.length);
+    const sep = rest.indexOf(':');
+    if (sep > 0) ids.push(rest.slice(0, sep));
+  }
+  return ids;
+}
+
+function formatPublicPathPrefixes(
+  storedPrefixes: readonly string[],
+  spaceIds: readonly string[],
+  spaceSlugById: ReadonlyMap<string, string>,
+): string[] {
+  const isSingleMain = spaceIds.length === 1 && spaceIds[0] === DEFAULT_SPACE_ID;
+  return storedPrefixes.map((entry) => {
+    if (!entry.startsWith('space:')) return entry;
+    const rest = entry.slice('space:'.length);
+    const sep = rest.indexOf(':');
+    if (sep <= 0) return entry;
+    const spaceId = rest.slice(0, sep);
+    const rel = rest.slice(sep + 1);
+    if (isSingleMain && spaceId === DEFAULT_SPACE_ID) {
+      return rel === '' ? 'main' : rel;
+    }
+    const slug = spaceSlugById.get(spaceId);
+    if (!slug) return entry;
+    return rel === '' ? slug : `${slug}/${rel}`;
+  });
+}
+
+function bindPathPrefixes(
+  rawPrefixes: readonly string[],
+  orderedTargetSpaces: readonly SpaceMeta[],
+): string[] {
+  const spaceById = new Map(orderedTargetSpaces.map((s) => [s.id, s]));
+  const spaceBySlug = new Map(orderedTargetSpaces.map((s) => [s.slug.toLowerCase(), s]));
+  const bound: string[] = [];
+  const seen = new Set<string>();
+
+  const addBound = (entry: string) => {
+    if (!seen.has(entry)) {
+      seen.add(entry);
+      bound.push(entry);
+    }
+  };
+
+  for (const raw of rawPrefixes) {
+    if (typeof raw !== 'string' || raw.includes('\0') || raw.trim() === '') {
+      throw new DocsError('bad_request', 'A path prefix cannot be blank or contain NUL bytes');
+    }
+    const trimmed = raw.trim();
+
+    if (trimmed.startsWith('space:')) {
+      const rest = trimmed.slice('space:'.length);
+      const sep = rest.indexOf(':');
+      if (sep <= 0) {
+        throw new DocsError(
+          'bad_request',
+          `Invalid bound path prefix "${raw}": expected "space:<spaceId>:<relPrefix>"`,
+        );
+      }
+      const boundSpaceId = rest.slice(0, sep).trim();
+      const rawRel = rest.slice(sep + 1);
+      if (!boundSpaceId || !spaceById.has(boundSpaceId)) {
+        throw new DocsError(
+          'bad_request',
+          `Path prefix "${raw}" references a space not bound to this key`,
+        );
+      }
+      const normRel = rawRel.trim() === '' ? '' : normalizePathPrefix(rawRel);
+      addBound(`space:${boundSpaceId}:${normRel}`);
+      continue;
+    }
+
+    const clean = normalizePathPrefix(trimmed);
+    if (clean === '') {
+      // Explicit full wildcard (`*`, `content/docs/*`, `/`): bind to all target spaces.
+      for (const space of orderedTargetSpaces) {
+        addBound(`space:${space.id}:`);
+      }
+      continue;
+    }
+
+    const slash = clean.indexOf('/');
+    const head = (slash === -1 ? clean : clean.slice(0, slash)).toLowerCase();
+    const matchedSpace = spaceBySlug.get(head);
+    if (matchedSpace) {
+      const rel = slash === -1 ? '' : clean.slice(slash + 1);
+      addBound(`space:${matchedSpace.id}:${rel}`);
+    } else if (orderedTargetSpaces.length === 1) {
+      addBound(`space:${orderedTargetSpaces[0].id}:${clean}`);
+    } else {
+      throw new DocsError(
+        'bad_request',
+        `Ambiguous path prefix "${raw}" for multi-space key; prefix with a bound space slug (e.g. "${orderedTargetSpaces[0].slug}/${clean}") or "space:<spaceId>:<relPrefix>"`,
+      );
+    }
+  }
+
+  return bound;
+}
+
+async function resolveSpaceMetaMap(
+  db: AppDbOrTx,
+  spaceIds: readonly string[],
+): Promise<Map<string, SpaceMeta>> {
+  const uniqueIds = Array.from(new Set(spaceIds));
+  if (uniqueIds.length === 0) return new Map();
+  const rows = await db
+    .select({
+      id: schema.spaces.id,
+      slug: schema.spaces.slug,
+      visibility: schema.spaces.visibility,
+    })
+    .from(schema.spaces)
+    .where(inArray(schema.spaces.id, uniqueIds));
+  return new Map(rows.map((row) => [row.id, row]));
+}
+
+async function loadMemberRolesForUser(
+  db: AppDbOrTx,
+  userId: string,
+): Promise<Map<string, SpaceRole>> {
+  const rows = await db
+    .select({
+      spaceId: schema.spaceMembers.spaceId,
+      role: schema.spaceMembers.role,
+    })
+    .from(schema.spaceMembers)
+    .where(eq(schema.spaceMembers.userId, userId));
+  return new Map(rows.map((row) => [row.spaceId, row.role]));
+}
+
+function evaluateAdminKeyAccess(
+  actor: UserPrincipal,
+  key: ApiKeyRow,
+  spaceById: ReadonlyMap<string, SpaceMeta>,
+  memberRoleBySpaceId: ReadonlyMap<string, SpaceRole>,
+): { canList: boolean; canRevoke: boolean; denyReason?: 'not_found' | 'forbidden' } {
+  if (isOwnerRole(actor.role)) {
+    return { canList: true, canRevoke: true };
+  }
+  const isOwn = key.userId === actor.userId;
+  if (!isAdminRole(actor.role)) {
+    return { canList: isOwn, canRevoke: isOwn, denyReason: isOwn ? undefined : 'forbidden' };
+  }
+
+  // Non-owner site admin: strictly filter out any key touching an unreadable private space,
+  // and only allow listing/revoking other users' keys when ALL bound spaces are manageable.
+  const keySpaceIds = extractSpaceIds(key);
+  const hasUnreadablePrivateSpace = keySpaceIds.some((sid) => {
+    const space = spaceById.get(sid);
+    if (!space) return false;
+    return !canReadSpaceWithRole(actor, space, memberRoleBySpaceId.get(sid) ?? null);
+  });
+
+  if (hasUnreadablePrivateSpace) {
+    return { canList: false, canRevoke: false, denyReason: 'not_found' };
+  }
+
+  if (isOwn) {
+    return { canList: true, canRevoke: true };
+  }
+
+  if (keySpaceIds.length === 0) {
+    return { canList: false, canRevoke: false, denyReason: 'not_found' };
+  }
+
+  const allManageable = keySpaceIds.every((sid) => {
+    if (!spaceById.has(sid)) return false;
+    return canManageSpace(actor, memberRoleBySpaceId.get(sid) ?? null);
+  });
+
+  if (allManageable) {
+    return { canList: true, canRevoke: true };
+  }
+
+  return { canList: false, canRevoke: false, denyReason: 'forbidden' };
+}
+
+function toPublicKey(
+  row: ApiKeyRow,
+  userName?: string,
+  spaceSlugById: ReadonlyMap<string, string> = new Map(),
+): PublicKey {
+  const spaceIds = extractSpaceIds(row);
+  const spaceSlugs = spaceIds
+    .map((id) => spaceSlugById.get(id))
+    .filter((slug): slug is string => typeof slug === 'string');
+
   return {
     id: row.id,
     userId: row.userId,
@@ -45,11 +260,35 @@ function toPublicKey(row: ApiKeyRow, userName?: string): PublicKey {
     name: row.name,
     hint: row.keyPrefix,
     scopes: row.scopes.filter(isValidScope),
-    pathPrefixes: [...row.pathPrefixes],
+    pathPrefixes: formatPublicPathPrefixes(row.pathPrefixes, spaceIds, spaceSlugById),
+    spaceIds,
+    spaceSlugs,
     createdAt: row.createdAt.toISOString(),
     lastUsedAt: row.lastUsedAt ? row.lastUsedAt.toISOString() : undefined,
     revokedAt: row.revokedAt ? row.revokedAt.toISOString() : undefined,
   };
+}
+
+function dedupeCleanStrings(values: readonly string[], fieldName: string): string[] {
+  if (!Array.isArray(values) || values.length === 0) {
+    throw new DocsError('bad_request', `"${fieldName}" must be a non-empty list of strings`);
+  }
+  if (values.length > MAX_SPACES_PER_KEY) {
+    throw new DocsError('bad_request', `"${fieldName}" cannot contain more than ${MAX_SPACES_PER_KEY} entries`);
+  }
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of values) {
+    if (typeof raw !== 'string' || raw.includes('\0') || raw.trim() === '') {
+      throw new DocsError('bad_request', `"${fieldName}" entries cannot be blank or contain NUL bytes`);
+    }
+    const cleaned = raw.trim();
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      result.push(cleaned);
+    }
+  }
+  return result;
 }
 
 export async function listKeys(user?: UserPrincipal): Promise<PublicKey[]> {
@@ -69,7 +308,26 @@ export async function listKeys(user?: UserPrincipal): Promise<PublicKey[]> {
           .orderBy(desc(schema.apiKeys.createdAt))
       : await baseQuery.orderBy(desc(schema.apiKeys.createdAt));
 
-  return rows.map((row) => toPublicKey(row.key, row.userName ?? undefined));
+  const allReferencedSpaceIds = rows.flatMap((row) => [
+    ...extractSpaceIds(row.key),
+    ...extractBoundPrefixSpaceIds(row.key.pathPrefixes),
+  ]);
+  const spaceById = await resolveSpaceMetaMap(db, allReferencedSpaceIds);
+
+  let visibleRows = rows;
+  if (user && isAdminRole(user.role) && !isOwnerRole(user.role)) {
+    const memberRoleBySpaceId = await loadMemberRolesForUser(db, user.userId);
+    visibleRows = rows.filter(
+      (row) => evaluateAdminKeyAccess(user, row.key, spaceById, memberRoleBySpaceId).canList,
+    );
+  }
+
+  const spaceSlugById = new Map<string, string>();
+  for (const [id, meta] of spaceById) {
+    spaceSlugById.set(id, meta.slug);
+  }
+
+  return visibleRows.map((row) => toPublicKey(row.key, row.userName ?? undefined, spaceSlugById));
 }
 
 export async function issueKey(
@@ -98,12 +356,95 @@ export async function issueKey(
   if (input.pathPrefixes.length === 0 || input.pathPrefixes.length > 20) {
     throw new DocsError('bad_request', 'Give 1 to 20 path prefixes, e.g. content/docs/* or main/mcp/*');
   }
-  const pathPrefixes = input.pathPrefixes.map((prefix) => {
+  for (const prefix of input.pathPrefixes) {
     if (typeof prefix !== 'string' || prefix.includes('\0') || prefix.trim() === '') {
       throw new DocsError('bad_request', 'A path prefix cannot be blank or contain NUL bytes');
     }
-    return normalizePathPrefix(prefix);
-  });
+  }
+
+  const db = await ensureDbReady();
+
+  // Resolve and authorize target spaces. Default strictly to ['space_main'].
+  const requestedIds: string[] = [];
+  if (input.spaceIds !== undefined) {
+    requestedIds.push(...dedupeCleanStrings(input.spaceIds, 'spaceIds'));
+  }
+
+  const slugMap = new Map<string, string>();
+  if (input.spaceSlugs !== undefined) {
+    const cleanedSlugs = dedupeCleanStrings(input.spaceSlugs, 'spaceSlugs').map((s) => s.toLowerCase());
+    const slugRows = await db
+      .select({
+        id: schema.spaces.id,
+        slug: schema.spaces.slug,
+        visibility: schema.spaces.visibility,
+      })
+      .from(schema.spaces)
+      .where(inArray(schema.spaces.slug, cleanedSlugs));
+
+    const bySlug = new Map(slugRows.map((row) => [row.slug, row]));
+    for (const slug of cleanedSlugs) {
+      const found = bySlug.get(slug);
+      if (!found) {
+        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      }
+      requestedIds.push(found.id);
+      slugMap.set(found.id, found.slug);
+    }
+  }
+
+  const dedupedSpaceIds =
+    input.spaceIds === undefined && input.spaceSlugs === undefined
+      ? [DEFAULT_SPACE_ID]
+      : Array.from(new Set(requestedIds));
+
+  if (dedupedSpaceIds.length === 0 || dedupedSpaceIds.length > MAX_SPACES_PER_KEY) {
+    throw new DocsError('bad_request', '"spaceIds" must contain 1 to 50 spaces');
+  }
+
+  const targetSpaces = await db
+    .select({
+      id: schema.spaces.id,
+      slug: schema.spaces.slug,
+      visibility: schema.spaces.visibility,
+    })
+    .from(schema.spaces)
+    .where(inArray(schema.spaces.id, dedupedSpaceIds));
+
+  const spaceById = new Map(targetSpaces.map((space) => [space.id, space]));
+
+  const membershipRows = await db
+    .select({
+      spaceId: schema.spaceMembers.spaceId,
+      role: schema.spaceMembers.role,
+    })
+    .from(schema.spaceMembers)
+    .where(
+      and(
+        eq(schema.spaceMembers.userId, creator.userId),
+        inArray(schema.spaceMembers.spaceId, dedupedSpaceIds),
+      ),
+    );
+  const memberRoleBySpaceId = new Map<string, SpaceRole>(
+    membershipRows.map((row) => [row.spaceId, row.role]),
+  );
+
+  const orderedTargetSpaces: SpaceMeta[] = [];
+  for (const spaceId of dedupedSpaceIds) {
+    const space = spaceById.get(spaceId);
+    if (!space) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    const memberRole = memberRoleBySpaceId.get(space.id) ?? null;
+    if (!canReadSpaceWithRole(creator, space, memberRole)) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    slugMap.set(space.id, space.slug);
+    orderedTargetSpaces.push(space);
+  }
+
+  // Immutably bind all pathPrefixes to `space:<spaceId>:<relPrefix>` at issuance time.
+  const boundPathPrefixes = bindPathPrefixes(input.pathPrefixes, orderedTargetSpaces);
 
   const token = `sk_doc_${randomBytes(32).toString('base64url')}`;
   const id = `key_${randomBytes(6).toString('hex')}`;
@@ -111,7 +452,6 @@ export async function issueKey(
   const keyHash = digestHex(token);
   const now = new Date();
 
-  const db = await ensureDbReady();
   const [inserted] = await db
     .insert(schema.apiKeys)
     .values({
@@ -121,14 +461,15 @@ export async function issueKey(
       keyPrefix,
       keyHash,
       scopes,
-      pathPrefixes,
+      pathPrefixes: boundPathPrefixes,
+      spaceIds: dedupedSpaceIds,
       createdAt: now,
     })
     .returning();
 
   return {
     token,
-    key: toPublicKey(inserted, creator.name),
+    key: toPublicKey(inserted, creator.name, slugMap),
   };
 }
 
@@ -149,8 +490,28 @@ export async function revokeKey(actor: UserPrincipal, id: string): Promise<Publi
     throw new DocsError('not_found', 'Unknown key');
   }
 
-  if (!isAdminRole(actor.role) && found.key.userId !== actor.userId) {
-    throw new DocsError('forbidden', 'You can only revoke your own API keys');
+  const referencedSpaceIds = [
+    ...extractSpaceIds(found.key),
+    ...extractBoundPrefixSpaceIds(found.key.pathPrefixes),
+  ];
+  const spaceById = await resolveSpaceMetaMap(db, referencedSpaceIds);
+
+  if (!isOwnerRole(actor.role)) {
+    const memberRoleBySpaceId = isAdminRole(actor.role)
+      ? await loadMemberRolesForUser(db, actor.userId)
+      : new Map<string, SpaceRole>();
+    const access = evaluateAdminKeyAccess(actor, found.key, spaceById, memberRoleBySpaceId);
+    if (!access.canRevoke) {
+      if (access.denyReason === 'not_found') {
+        throw new DocsError('not_found', 'Unknown key');
+      }
+      throw new DocsError(
+        'forbidden',
+        isAdminRole(actor.role)
+          ? 'You do not have permission to revoke API keys outside your manageable spaces'
+          : 'You can only revoke your own API keys',
+      );
+    }
   }
 
   const revokedAt = found.key.revokedAt ?? new Date();
@@ -160,7 +521,11 @@ export async function revokeKey(actor: UserPrincipal, id: string): Promise<Publi
     .where(eq(schema.apiKeys.id, id))
     .returning();
 
-  return toPublicKey(updated, found.userName ?? undefined);
+  const spaceSlugById = new Map<string, string>();
+  for (const [spaceId, meta] of spaceById) {
+    spaceSlugById.set(spaceId, meta.slug);
+  }
+  return toPublicKey(updated, found.userName ?? undefined, spaceSlugById);
 }
 
 /**
@@ -198,6 +563,9 @@ export async function verifyToken(token: string): Promise<ApiKeyPrincipal | null
   if (found.key.revokedAt || found.ownerDisabledAt !== null) return null;
 
   const ownerRole = isValidUserRole(found.ownerRole) ? found.ownerRole : 'member';
+  const spaceIds = Array.isArray(found.key.spaceIds)
+    ? found.key.spaceIds.filter((id): id is string => typeof id === 'string')
+    : ['space_main'];
   const principal = createApiKeyPrincipal({
     keyId: found.key.id,
     keyName: found.key.name,
@@ -205,9 +573,10 @@ export async function verifyToken(token: string): Promise<ApiKeyPrincipal | null
     userRole: ownerRole,
     scopes: found.key.scopes,
     pathPrefixes: found.key.pathPrefixes,
+    spaceIds,
   });
 
-  if (principal.scopes.length === 0) return null;
+  if (principal.scopes.length === 0 || principal.spaceIds.length === 0) return null;
 
   const now = Date.now();
   if (!found.key.lastUsedAt || now - found.key.lastUsedAt.getTime() > 60_000) {

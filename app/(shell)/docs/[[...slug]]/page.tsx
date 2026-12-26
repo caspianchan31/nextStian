@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import { notFound, redirect } from 'next/navigation';
+import { notFound, redirect, unstable_rethrow } from 'next/navigation';
 import { ChevronRight } from 'lucide-react';
 import { DocActions } from '@/components/doc-actions';
 import { EmbeddedToc } from '@/components/embedded-toc';
@@ -35,18 +35,19 @@ async function loadPageForRoute(slug: readonly string[] | undefined) {
   try {
     source = await getSource(principal, parsed.spaceSlug);
   } catch (error) {
+    unstable_rethrow(error);
     if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) {
       notFound();
     }
     throw error;
   }
 
-  return { parsed, source };
+  return { principal, parsed, source };
 }
 
 export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   const { slug } = await props.params;
-  const { parsed, source } = await loadPageForRoute(slug);
+  const { principal, parsed, source } = await loadPageForRoute(slug);
 
   if (!parsed.hasExplicitSpace) {
     if (parsed.docSlug.length === 0) {
@@ -86,6 +87,14 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
     { label: '协议', value: 'HTTP / MCP' },
   ];
 
+  const actorDisplayName =
+    principal.kind === 'anonymous'
+      ? summary.lastActor.type === 'api_key'
+        ? 'AI Agent'
+        : '维护者'
+      : summary.lastActor.name;
+  const showAgentSuffix = principal.kind !== 'anonymous' && summary.lastActor.type === 'api_key';
+
   return (
     <div className="mx-auto flex w-full max-w-[1080px] flex-1 gap-10 px-5 py-7 sm:px-10 sm:py-9">
       {/* Main editorial reading column */}
@@ -124,8 +133,8 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
           <span className="font-medium text-[var(--lg-text)]">v{summary.version} 实时同步</span>
           <span className="opacity-35">·</span>
           <span>
-            最近由 <strong className="font-medium text-[var(--lg-text)]">{summary.lastActor.name}</strong>
-            {summary.lastActor.type === 'api_key' ? '（Agent）' : ''} ·{' '}
+            最近由 <strong className="font-medium text-[var(--lg-text)]">{actorDisplayName}</strong>
+            {showAgentSuffix ? '（Agent）' : ''} ·{' '}
             {actionLabels[summary.lastAction] ?? summary.lastAction}
           </span>
           <span className="opacity-35 max-sm:hidden">·</span>

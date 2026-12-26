@@ -16,10 +16,15 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   return asUser(request, async (user) => {
     const body = await readBody(request);
+    const spaceIds = body.spaceIds !== undefined ? strings(body.spaceIds, 'spaceIds') : undefined;
+    const spaceSlugs =
+      body.spaceSlugs !== undefined ? strings(body.spaceSlugs, 'spaceSlugs') : undefined;
     return issueKey(user, {
       name: str(body, 'name'),
       scopes: strings(body.scopes, 'scopes'),
       pathPrefixes: strings(body.pathPrefixes, 'pathPrefixes'),
+      ...(spaceIds !== undefined ? { spaceIds } : {}),
+      ...(spaceSlugs !== undefined ? { spaceSlugs } : {}),
     });
   });
 }

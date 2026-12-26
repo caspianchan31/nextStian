@@ -10,10 +10,29 @@ import {
   createUserPrincipal,
   isAdminRole,
   isValidUserRole,
+  type AnonymousPrincipal,
   type ApiKeyPrincipal,
   type Principal,
   type UserPrincipal,
 } from './types';
+
+/**
+ * Tracks anonymous `Principal` instances created for requests that carried a
+ * non-empty `Authorization` header (e.g. invalid, malformed, or revoked token)
+ * so `cacheControlFor` always emits `private, no-store`.
+ */
+const privateAnonymousPrincipals = new WeakSet<Principal>();
+
+export function createPrivateAnonymousPrincipal(): AnonymousPrincipal {
+  const principal: AnonymousPrincipal = {
+    kind: 'anonymous',
+    actor: { ...ANONYMOUS_PRINCIPAL.actor },
+    scopes: [...ANONYMOUS_PRINCIPAL.scopes],
+    pathPrefixes: [...ANONYMOUS_PRINCIPAL.pathPrefixes],
+  };
+  privateAnonymousPrincipals.add(principal);
+  return principal;
+}
 
 async function resolveHeaders(request?: Request | Headers): Promise<Headers> {
   if (request instanceof Request) return request.headers;
@@ -40,11 +59,17 @@ function extractBearerToken(hdrs: Headers): string | null {
 export async function resolvePrincipal(request?: Request | Headers): Promise<Principal> {
   const hdrs = await resolveHeaders(request);
 
-  // 1. Explicit Authorization: Bearer ... takes precedence and never falls back to cookies.
-  const bearer = extractBearerToken(hdrs);
-  if (bearer !== null) {
+  // 1. Any explicit Authorization header takes precedence and NEVER falls back to cookies
+  //    (even if the header is blank, malformed, revoked, or non-Bearer), and always emits
+  //    `Cache-Control: private, no-store`.
+  const authHeader = hdrs.get('authorization');
+  if (authHeader !== null) {
+    const bearer = extractBearerToken(hdrs);
+    if (!bearer) {
+      return createPrivateAnonymousPrincipal();
+    }
     const keyPrincipal = await verifyToken(bearer);
-    return keyPrincipal ?? ANONYMOUS_PRINCIPAL;
+    return keyPrincipal ?? createPrivateAnonymousPrincipal();
   }
 
   // 2. Better Auth session cookie -> re-fetch live user role from DB.
@@ -110,7 +135,13 @@ export async function requireAdmin(request?: Request | Headers): Promise<UserPri
   return user;
 }
 
-/** Returns `private, no-store` when principal is authenticated, else `no-store`. */
+/**
+ * Returns `private, no-store` when principal is authenticated OR carried a non-empty
+ * Authorization header (even if invalid/revoked), else `no-store`.
+ */
 export function cacheControlFor(principal: Principal): string {
-  return principal.kind === 'anonymous' ? 'no-store' : 'private, no-store';
+  if (principal.kind !== 'anonymous' || privateAnonymousPrincipals.has(principal)) {
+    return 'private, no-store';
+  }
+  return 'no-store';
 }

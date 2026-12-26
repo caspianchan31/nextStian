@@ -2,7 +2,6 @@ import { createMcpHandler } from '@modelcontextprotocol/server';
 import { verifyToken } from '@/lib/auth/keys';
 import { assertTrustedRequest } from '@/lib/auth/network';
 import type { Principal } from '@/lib/auth/types';
-import { countToolCall } from '@/lib/docs/revisions';
 import { DocsError } from '@/lib/errors';
 import { createDocsMcpServer } from '@/lib/mcp/server';
 
@@ -19,27 +18,12 @@ const handler = createMcpHandler(
   },
 );
 
-async function isToolCallRequest(request: Request): Promise<boolean> {
-  if (request.method !== 'POST') return false;
-  const contentLength = request.headers.get('content-length');
-  if (contentLength !== null && Number(contentLength) > MAX_BODY_BYTES) {
-    return false;
-  }
-  try {
-    const raw = await request.clone().text();
-    if (Buffer.byteLength(raw, 'utf8') > MAX_BODY_BYTES) return false;
-    const body = JSON.parse(raw) as { method?: unknown };
-    return body?.method === 'tools/call';
-  } catch {
-    return false;
-  }
-}
-
 const PRIVATE_NO_STORE = 'private, no-store';
 
 function withPrivateNoStore(response: Response): Response {
   const headers = new Headers(response.headers);
   headers.set('Cache-Control', PRIVATE_NO_STORE);
+  headers.set('Vary', 'Authorization');
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -78,10 +62,8 @@ async function handle(request: Request) {
     );
   }
 
-  if (await isToolCallRequest(request)) {
-    await countToolCall();
-  }
-
+  // Tool call counting happens inside `lib/mcp/server.ts` per authorized target `spaceId`
+  // so private space calls never increment `space_main` and failed/enumerating calls are not miscounted.
   const clientId =
     principal.actor.type === 'api_key'
       ? principal.actor.keyId

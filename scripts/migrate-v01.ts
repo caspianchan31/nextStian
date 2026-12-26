@@ -162,6 +162,14 @@ function stripBom(text: string): string {
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
 
+function normalizeForStarterHash(text: string): string {
+  return stripBom(text).replace(/\r\n?/g, '\n');
+}
+
+function hashNormalizedStarterContent(text: string): string {
+  return hashContent(normalizeForStarterHash(text));
+}
+
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) {
     return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
@@ -773,7 +781,7 @@ export async function migrateV01(options: MigrateV01Options): Promise<MigrateV01
             const raw = await readFile(path.join(builtInStarterDir, rel), 'utf8');
             starterContentHashes.set(
               normPath.toLowerCase(),
-              createHash('sha256').update(raw, 'utf8').digest('hex'),
+              hashNormalizedStarterContent(raw),
             );
           } catch {
             // Ignore unreadable or non-canonical files in starter directory.
@@ -879,7 +887,10 @@ export async function migrateV01(options: MigrateV01Options): Promise<MigrateV01
         return false;
       }
       const expectedStarterHash = starterContentHashes.get(existingLive.path.toLowerCase());
-      return expectedStarterHash !== undefined && existingLive.contentHash === expectedStarterHash;
+      return (
+        expectedStarterHash !== undefined &&
+        hashNormalizedStarterContent(existingLive.content) === expectedStarterHash
+      );
     };
 
     // Pre-flight conflict check: if a live document in v0.2 was modified by a human/API key

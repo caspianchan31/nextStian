@@ -1,12 +1,19 @@
 import type { Metadata } from 'next';
-import { notFound } from 'next/navigation';
+import Link from 'next/link';
+import { notFound, unstable_rethrow } from 'next/navigation';
+import { ShieldAlert } from 'lucide-react';
 import { AdminGate } from '@/components/admin-gate';
 import { Editor } from '@/components/editor';
 import { ViewPage } from '@/components/view-page';
 import { resolvePrincipal } from '@/lib/auth/principal';
+import { canWriteSpaceWithRole } from '@/lib/auth/types';
 import { ensureDbReady } from '@/lib/db';
 import { DEFAULT_SPACE_SLUG, parseDocsRouteSlug } from '@/lib/docs/paths';
-import { listVisibleSpaceSlugs, resolveAuthorizedSpace } from '@/lib/docs/service';
+import {
+  listVisibleSpaceSlugs,
+  resolveAuthorizedSpaceWithRole,
+  type AuthorizedSpaceResult,
+} from '@/lib/docs/service';
 import { getSource } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
 
@@ -25,38 +32,78 @@ export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
     notFound();
   }
 
+  let authSpace: AuthorizedSpaceResult;
+
   // Never leak private space existence: an invisible private space and a non-existent space
   // both fall through `!hasExplicitSpace` and return 404 unless a matching doc exists in `main`.
   if (parsed.hasExplicitSpace) {
     try {
-      await resolveAuthorizedSpace(db, principal, parsed.spaceSlug, 'read');
+      authSpace = await resolveAuthorizedSpaceWithRole(db, principal, parsed.spaceSlug, 'read');
     } catch (error) {
+      unstable_rethrow(error);
       if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) {
         notFound();
       }
       throw error;
     }
-  } else if (parsed.docSlug.length > 0) {
-    let source;
+  } else {
     try {
-      source = await getSource(principal, DEFAULT_SPACE_SLUG);
+      authSpace = await resolveAuthorizedSpaceWithRole(db, principal, DEFAULT_SPACE_SLUG, 'read');
     } catch (error) {
+      unstable_rethrow(error);
       if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) {
         notFound();
       }
       throw error;
     }
-    if (!source.getPage(parsed.docSlug)) {
-      notFound();
+
+    if (parsed.docSlug.length > 0) {
+      let source;
+      try {
+        source = await getSource(principal, DEFAULT_SPACE_SLUG);
+      } catch (error) {
+        unstable_rethrow(error);
+        if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) {
+          notFound();
+        }
+        throw error;
+      }
+      if (!source.getPage(parsed.docSlug)) {
+        notFound();
+      }
     }
   }
 
   const initialUrl = ['/docs', parsed.spaceSlug, ...parsed.docSlug].join('/');
+  const canEdit =
+    principal.kind !== 'user' ||
+    canWriteSpaceWithRole(principal, authSpace.space, 'write', authSpace.memberRole);
 
   return (
     <ViewPage compact>
       <AdminGate>
-        <Editor initialUrl={initialUrl} />
+        {canEdit ? (
+          <Editor initialUrl={initialUrl} />
+        ) : (
+          <div className="flex flex-1 items-center justify-center p-8">
+            <div className="lg-float flex max-w-[440px] flex-col items-center gap-3.5 p-7 text-center">
+              <span className="grid h-11 w-11 place-items-center rounded-2xl bg-[var(--lg-amber-soft)] text-[var(--lg-amber)]">
+                <ShieldAlert className="h-5 w-5" strokeWidth={1.8} />
+              </span>
+              <div>
+                <h2 className="text-[16px] font-semibold text-[var(--lg-text)]">当前空间仅限只读访问</h2>
+                <p className="mt-1 text-[13px] leading-relaxed text-[var(--lg-text-2)]">
+                  你在空间 <code className="lg-mono">{authSpace.space.slug}</code> 中没有编辑权限（需要{' '}
+                  <code className="lg-mono">editor</code>、<code className="lg-mono">admin</code> 或{' '}
+                  <code className="lg-mono">owner</code> 角色）。
+                </p>
+              </div>
+              <Link href={initialUrl} className="lg-btn lg-btn-sm">
+                返回文档阅读页
+              </Link>
+            </div>
+          </div>
+        )}
       </AdminGate>
     </ViewPage>
   );

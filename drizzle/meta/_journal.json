@@ -15,6 +15,13 @@
       "when": 1798262632034,
       "tag": "0001_graceful_scourge",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798272721655,
+      "tag": "0002_silly_silver_sable",
+      "breakpoints": true
     }
   ]
 }

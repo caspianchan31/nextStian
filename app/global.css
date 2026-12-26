@@ -54,6 +54,17 @@
   --lg-red-dot: #ff3b30;
   --lg-red-soft: rgba(255, 59, 48, 0.08);
 
+  /* v0.3 Space Visibility Badges — Light */
+  --lg-vis-public-bg: #ecfdf5;
+  --lg-vis-public-fg: #15803d;
+  --lg-vis-public-border: rgba(21, 128, 61, 0.14);
+  --lg-vis-internal-bg: #f4f4f5;
+  --lg-vis-internal-fg: #52525b;
+  --lg-vis-internal-border: rgba(0, 0, 0, 0.06);
+  --lg-vis-private-bg: #f1f5f9;
+  --lg-vis-private-fg: #475569;
+  --lg-vis-private-border: rgba(71, 85, 105, 0.12);
+
   --lg-spring: cubic-bezier(0.32, 1.38, 0.58, 1);
   --lg-ease: cubic-bezier(0.22, 1, 0.36, 1);
 
@@ -125,6 +136,17 @@
   --lg-red: #ff453a;
   --lg-red-dot: #ff453a;
   --lg-red-soft: rgba(255, 69, 58, 0.14);
+
+  /* v0.3 Space Visibility Badges — Obsidian Dark */
+  --lg-vis-public-bg: rgba(16, 185, 129, 0.15);
+  --lg-vis-public-fg: #6ee7b7;
+  --lg-vis-public-border: rgba(110, 231, 183, 0.18);
+  --lg-vis-internal-bg: rgba(255, 255, 255, 0.08);
+  --lg-vis-internal-fg: #d4d4d8;
+  --lg-vis-internal-border: rgba(255, 255, 255, 0.1);
+  --lg-vis-private-bg: rgba(100, 116, 139, 0.15);
+  --lg-vis-private-fg: #cbd5e1;
+  --lg-vis-private-border: rgba(203, 213, 225, 0.16);
 
   --color-fd-background: #090a0d;
   --color-fd-foreground: #f4f4f5;
@@ -805,6 +827,39 @@ body {
     border-color: rgba(255, 59, 48, 0.2);
     background: var(--lg-red-soft);
     color: var(--lg-red);
+  }
+
+  /* v0.3 Restrained Space Visibility Badges */
+  .lg-vis-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    font-size: 11px;
+    font-weight: 550;
+    line-height: 1.35;
+    letter-spacing: -0.005em;
+  }
+
+  .lg-vis-badge[data-visibility='public'] {
+    background: var(--lg-vis-public-bg);
+    color: var(--lg-vis-public-fg);
+    border-color: var(--lg-vis-public-border);
+  }
+
+  .lg-vis-badge[data-visibility='internal'] {
+    background: var(--lg-vis-internal-bg);
+    color: var(--lg-vis-internal-fg);
+    border-color: var(--lg-vis-internal-border);
+  }
+
+  .lg-vis-badge[data-visibility='private'] {
+    background: var(--lg-vis-private-bg);
+    color: var(--lg-vis-private-fg);
+    border-color: var(--lg-vis-private-border);
   }
 
   .lg-float {

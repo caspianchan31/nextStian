@@ -1,10 +1,11 @@
 'use client';
 
 import NumberFlow from '@number-flow/react';
+import { DEFAULT_SPACE_SLUG } from '@/lib/client/spaces';
 import { useStats } from '@/lib/client/stats';
 
-export function SidebarMetrics() {
-  const stats = useStats();
+export function SidebarMetrics({ spaceSlug = DEFAULT_SPACE_SLUG }: { spaceSlug?: string }) {
+  const stats = useStats(spaceSlug);
   const items = [
     { label: '开放 Tools', value: stats?.tools ?? 0 },
     { label: 'Agent 调用', value: stats?.calls ?? 0 },
@@ -19,6 +20,11 @@ export function SidebarMetrics() {
           <span className="lg-status-dot !h-1.5 !w-1.5" />
           MCP 实时状态 · 在线
         </span>
+        {spaceSlug && spaceSlug !== DEFAULT_SPACE_SLUG && (
+          <span className="lg-mono max-w-[74px] truncate text-[10.5px] text-[var(--lg-text-3)]">
+            {spaceSlug}
+          </span>
+        )}
       </div>
 
       <div className="grid grid-cols-2 gap-x-3 gap-y-3">

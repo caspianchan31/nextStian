@@ -3,18 +3,41 @@ import { z } from 'zod';
 import { sanitizeErrorForLog } from '../auth/guard';
 import { hasScope, type Principal } from '../auth/types';
 import { DocsError } from '../errors';
-import { DEFAULT_SPACE_SLUG, isWithinPrefixes, parseSpaceFolderPath } from '../docs/paths';
+import {
+  DEFAULT_SPACE_SLUG,
+  isWithinPrefixes,
+  normalizeFolderPath,
+  normalizeSpaceSlug,
+  parseSpaceFolderPath,
+} from '../docs/paths';
+import { countToolCall } from '../docs/revisions';
 import * as docs from '../docs/service';
-import { buildSource, createLlms, searchServer } from '../docs/source';
+import {
+  buildSource,
+  createLlms,
+  getSourceMeta,
+  listReadableSpaces,
+  searchServer,
+  serveLlmsText,
+} from '../docs/source';
 import { assertNoNul } from '../docs/validate';
 
 const ok = (value: unknown): CallToolResult => ({
   content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
 });
 
-async function run(task: () => Promise<unknown>): Promise<CallToolResult> {
+async function run(
+  task: (onSpace: (spaceId: string) => void) => Promise<unknown>,
+): Promise<CallToolResult> {
+  let targetSpaceId: string | null = null;
   try {
-    return ok(await task());
+    const result = await task((spaceId) => {
+      targetSpaceId = spaceId;
+    });
+    if (targetSpaceId) {
+      await countToolCall(targetSpaceId);
+    }
+    return ok(result);
   } catch (error) {
     if (error instanceof DocsError) return { ...ok(error.toJSON()), isError: true };
     console.error('MCP tool failed:', sanitizeErrorForLog(error));
@@ -24,7 +47,15 @@ async function run(task: () => Promise<unknown>): Promise<CallToolResult> {
 
 const path = z
   .string()
-  .describe('Document path, e.g. "mcp/overview", "main/mcp/overview.mdx", or "<space>/<path>"');
+  .describe(
+    'Document path. When "space" is provided, pass a pure space-relative path (e.g. "index.mdx", "mcp/overview.mdx", "guide/intro.mdx") and do NOT repeat the "<space>/" prefix. Without "space", you may pass "<space>/<path>" or a main-space path.',
+  );
+const optionalSpace = z
+  .string()
+  .optional()
+  .describe(
+    'Optional target space slug (defaults to "main" for single-document tools). When provided, "path", "folder", and "pathPrefix" are treated strictly as paths relative to this space (do NOT repeat the "<space>/" prefix).',
+  );
 const version = z.number().int().positive();
 const optionalVersion = version.optional().describe('Reject the write if the document is no longer at this version');
 const optionalFolderVersion = z
@@ -34,30 +65,83 @@ const optionalFolderVersion = z
   .optional()
   .describe('Reject the reorder if folder metadata is no longer at this version');
 
-async function search(principal: Principal, query: string, pathPrefix: string | undefined, limit: number) {
+async function search(
+  principal: Principal,
+  query: string,
+  pathPrefix: string | undefined,
+  space: string | undefined,
+  limit: number,
+  onSpace?: (spaceId: string) => void,
+) {
   if (!hasScope(principal, 'read')) throw new DocsError('forbidden', 'This key lacks the "read" scope');
   assertNoNul(query, 'Search query');
   assertNoNul(pathPrefix, 'Path prefix');
-  const visibleSpaces = await docs.listVisibleSpaceSlugs(principal);
-  const parsed = pathPrefix
-    ? parseSpaceFolderPath(pathPrefix.replace(/\/?\*+$/, ''), visibleSpaces)
-    : { spaceSlug: DEFAULT_SPACE_SLUG, folder: '' };
-  const source = await buildSource(principal, parsed.spaceSlug);
-  const pages = new Map(source.getPages().map((page) => [page.url, page.data.summary]));
-  const results = await searchServer(source).search(query, { limit: 30 });
-  const hits = results.flatMap((result) => {
-    const page = pages.get(result.url.split('#')[0]);
-    if (!page || !isWithinPrefixes(page.path, [parsed.folder])) return [];
-    return [
-      {
+  assertNoNul(space, 'Space');
+
+  const cleanedPrefix = pathPrefix?.replace(/\/?\*+$/, '').trim();
+  const trimmedSpace = space?.trim();
+
+  let targetSpaces: Array<{ slug: string; folder: string }>;
+  if (trimmedSpace) {
+    const normalizedSpace = normalizeSpaceSlug(trimmedSpace);
+    const folder = cleanedPrefix ? normalizeFolderPath(cleanedPrefix) : '';
+    targetSpaces = [{ slug: normalizedSpace, folder }];
+  } else if (cleanedPrefix) {
+    const visibleSpaces = await docs.listVisibleSpaceSlugs(principal);
+    const visibleSet = new Set(visibleSpaces.map((slug) => slug.toLowerCase()));
+    const firstSegment = cleanedPrefix.replace(/^\/+/, '').split('/')[0]?.toLowerCase() ?? '';
+    if (firstSegment && visibleSet.has(firstSegment)) {
+      const parsed = parseSpaceFolderPath(cleanedPrefix, visibleSpaces);
+      targetSpaces = [{ slug: parsed.spaceSlug, folder: parsed.folder }];
+    } else {
+      const readableSpaces = await listReadableSpaces(principal);
+      const folder = normalizeFolderPath(cleanedPrefix);
+      targetSpaces = readableSpaces.map((s) => ({ slug: s.slug, folder }));
+    }
+  } else {
+    const readableSpaces = await listReadableSpaces(principal);
+    targetSpaces = readableSpaces.map((s) => ({ slug: s.slug, folder: '' }));
+  }
+
+  const hits: Array<{
+    space: string;
+    path: string;
+    url: string;
+    version: number;
+    anchor?: string;
+    type: string;
+    text: string;
+  }> = [];
+
+  const builtSpaceIds: string[] = [];
+  for (const target of targetSpaces) {
+    const source = await buildSource(principal, target.slug);
+    const meta = getSourceMeta(source);
+    if (meta?.spaceId) builtSpaceIds.push(meta.spaceId);
+    const pages = new Map(source.getPages().map((page) => [page.url, page.data.summary]));
+    const results = await searchServer(source).search(query, { limit: Math.max(limit, 30) });
+    for (const result of results) {
+      const [baseUrl, anchor] = result.url.split('#');
+      const page = pages.get(baseUrl);
+      if (!page || !isWithinPrefixes(page.path, [target.folder])) continue;
+      hits.push({
+        space: page.spaceSlug,
         path: page.path,
+        url: page.url,
         version: page.version,
-        anchor: result.url.split('#')[1],
+        anchor,
         type: result.type,
         text: result.content,
-      },
-    ];
-  });
+      });
+    }
+  }
+
+  // Only attribute MCP call count when search targeted a single authorized space;
+  // multi-space enumeration must never pollute `space_main`'s call counter.
+  if (builtSpaceIds.length === 1) {
+    onSpace?.(builtSpaceIds[0]);
+  }
+
   return { query, hits: hits.slice(0, limit) };
 }
 
@@ -68,13 +152,18 @@ async function search(principal: Principal, query: string, pathPrefix: string | 
 async function resolveGetPageTarget(
   principal: Principal,
   rawUrl: string,
+  explicitSpace?: string,
 ): Promise<{ spaceSlug: string; canonicalPath: string; isMd: boolean } | null> {
   const pathname = rawUrl.trim().replace(/[?#].*$/, '').replace(/\/+$/, '') || '/';
+  const trimmedSpace = explicitSpace?.trim();
+  const normalizedExplicit = trimmedSpace ? normalizeSpaceSlug(trimmedSpace) : undefined;
+  const fallbackSpace = normalizedExplicit ?? DEFAULT_SPACE_SLUG;
+
   if (pathname === '/docs') {
-    return { spaceSlug: DEFAULT_SPACE_SLUG, canonicalPath: `/docs/${DEFAULT_SPACE_SLUG}`, isMd: false };
+    return { spaceSlug: fallbackSpace, canonicalPath: `/docs/${fallbackSpace}`, isMd: false };
   }
   if (pathname === '/docs.md') {
-    return { spaceSlug: DEFAULT_SPACE_SLUG, canonicalPath: `/docs/${DEFAULT_SPACE_SLUG}.md`, isMd: true };
+    return { spaceSlug: fallbackSpace, canonicalPath: `/docs/${fallbackSpace}.md`, isMd: true };
   }
   if (!pathname.startsWith('/docs/')) {
     return null;
@@ -82,7 +171,7 @@ async function resolveGetPageTarget(
 
   const rest = pathname.slice('/docs/'.length);
   if (!rest) {
-    return { spaceSlug: DEFAULT_SPACE_SLUG, canonicalPath: `/docs/${DEFAULT_SPACE_SLUG}`, isMd: false };
+    return { spaceSlug: fallbackSpace, canonicalPath: `/docs/${fallbackSpace}`, isMd: false };
   }
 
   const isMd = rest.toLowerCase().endsWith('.md');
@@ -90,10 +179,17 @@ async function resolveGetPageTarget(
   const segments = bare.split('/').filter(Boolean);
   if (segments.length === 0) {
     return {
-      spaceSlug: DEFAULT_SPACE_SLUG,
-      canonicalPath: `/docs/${DEFAULT_SPACE_SLUG}${isMd ? '.md' : ''}`,
+      spaceSlug: fallbackSpace,
+      canonicalPath: `/docs/${fallbackSpace}${isMd ? '.md' : ''}`,
       isMd,
     };
+  }
+
+  if (normalizedExplicit) {
+    const docSegments =
+      segments[0].toLowerCase() === normalizedExplicit ? segments.slice(1) : segments;
+    const canonicalPath = `${['/docs', normalizedExplicit, ...docSegments].join('/')}${isMd ? '.md' : ''}`;
+    return { spaceSlug: normalizedExplicit, canonicalPath, isMd };
   }
 
   const visibleSpaces = await docs.listVisibleSpaceSlugs(principal);
@@ -113,28 +209,41 @@ async function resolveGetPageTarget(
 /** A server instance bound to one authenticated principal; built fresh for every request. */
 export function createDocsMcpServer(principal: Principal) {
   const mcp = new McpServer(
-    { name: 'nextstian', version: '0.2.0' },
+    { name: 'nextstian', version: '0.3.0' },
     {
       instructions:
-        'Read with get_tree, get_doc_outline and read_section. Before patch_section, read the current version and pass it as expectedVersion; on version_conflict read again and retry. Content is GFM Markdown plus the Fumadocs components Callout, Cards, Card, Steps, Step, Tabs, Tab, Accordions, Accordion with quoted string attributes only.',
+        'Read with get_tree, get_doc_outline and read_section. Path rules: (1) When "space" is provided, pass a pure space-relative path (e.g. "index.mdx", "mcp/overview.mdx", "guide/intro.mdx") and do NOT repeat the "<space>/" prefix. (2) When "space" is omitted on write operations, bare nested paths do not guess-create new top-level folders in "main"; pass "space" explicitly or prefix with "main/...". Before patch_section, read the current version and pass it as expectedVersion; on version_conflict read again and retry. Content is GFM Markdown plus the Fumadocs components Callout, Cards, Card, Steps, Step, Tabs, Tab, Accordions, Accordion with quoted string attributes only.',
     },
   );
 
   if (hasScope(principal, 'read')) {
-    const defaultSource = () => buildSource(principal);
-    const defaultLlms = createLlms(defaultSource);
-
     mcp.registerTool(
       'list_pages',
       {
         title: 'List Pages',
-        description: 'List all docs pages with their pathnames (URLs)',
-        inputSchema: z.object({}),
+        description: 'List all docs pages with their pathnames (URLs) across authorized spaces or a specific space',
+        inputSchema: z.object({ space: optionalSpace }),
       },
-      async () => {
+      async ({ space }) => {
         try {
+          assertNoNul(space, 'Space');
+          const trimmedSpace = space?.trim() || undefined;
+          if (trimmedSpace) {
+            const source = await buildSource(principal, trimmedSpace);
+            const response = await createLlms(() => Promise.resolve(source)).serve('/llms.txt');
+            const text = response ? await response.text() : '';
+            const meta = getSourceMeta(source);
+            if (meta?.spaceId) await countToolCall(meta.spaceId);
+            return { content: [{ type: 'text', text }] };
+          }
+          const readableSpaces = await listReadableSpaces(principal);
+          const response = await serveLlmsText(principal, 'index');
+          const text = await response.text();
+          if (readableSpaces.length === 1) {
+            await countToolCall(readableSpaces[0].id);
+          }
           return {
-            content: [{ type: 'text', text: await defaultLlms.index() }],
+            content: [{ type: 'text', text }],
           };
         } catch (error) {
           if (error instanceof DocsError) return { ...ok(error.toJSON()), isError: true };
@@ -152,12 +261,13 @@ export function createDocsMcpServer(principal: Principal) {
       {
         title: 'Get Page',
         description: 'Get the Markdown content of a docs page by its pathname (URL)',
-        inputSchema: z.object({ url: z.string() }),
+        inputSchema: z.object({ url: z.string(), space: optionalSpace }),
       },
-      async ({ url }) => {
+      async ({ url, space }) => {
         try {
           assertNoNul(url, 'URL');
-          const resolved = await resolveGetPageTarget(principal, url);
+          assertNoNul(space, 'Space');
+          const resolved = await resolveGetPageTarget(principal, url, space);
           if (!resolved) {
             throw new DocsError('not_found', docs.NOT_FOUND_MESSAGE);
           }
@@ -172,6 +282,8 @@ export function createDocsMcpServer(principal: Principal) {
           if (text === undefined) {
             throw new DocsError('not_found', docs.NOT_FOUND_MESSAGE);
           }
+          const meta = getSourceMeta(loader);
+          if (meta?.spaceId) await countToolCall(meta.spaceId);
           return { content: [{ type: 'text', text }] };
         } catch (error) {
           if (error instanceof DocsError) return { ...ok(error.toJSON()), isError: true };
@@ -189,52 +301,83 @@ export function createDocsMcpServer(principal: Principal) {
     'get_tree',
     {
       description: 'The document tree with titles and versions, limited to the spaces and paths this key may access',
-      inputSchema: z.object({ folder: z.string().optional() }),
+      inputSchema: z.object({
+        folder: z
+          .string()
+          .optional()
+          .describe('Optional folder path; when "space" is provided, pass a space-relative folder without repeating "<space>/"'),
+        space: optionalSpace,
+      }),
     },
-    async ({ folder }) => run(async () => ({ tree: await docs.getTree(principal, folder) })),
+    async ({ folder, space }) =>
+      run(async (onSpace) => ({
+        tree: await docs.getTree(principal, folder, space, { onAuthorizedSpace: onSpace }),
+      })),
   );
   mcp.registerTool(
     'get_doc_outline',
-    { description: 'Headings of a document with their ids and the current version', inputSchema: z.object({ path }) },
-    async (args) => run(() => docs.getOutline(principal, args.path)),
+    {
+      description: 'Headings of a document with their ids and the current version',
+      inputSchema: z.object({ path, space: optionalSpace }),
+    },
+    async (args) =>
+      run((onSpace) => docs.getOutline(principal, args.path, args.space, { onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'read_doc',
-    { description: 'Full source of a document, including frontmatter, and its version', inputSchema: z.object({ path }) },
-    async (args) => run(() => docs.readDoc(principal, args.path)),
+    {
+      description: 'Full source of a document, including frontmatter, and its version',
+      inputSchema: z.object({ path, space: optionalSpace }),
+    },
+    async (args) =>
+      run((onSpace) => docs.readDoc(principal, args.path, args.space, { onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'read_section',
     {
       description: 'Text of one section, subsections included',
-      inputSchema: z.object({ path, heading: z.string().describe('Heading id or exact title') }),
+      inputSchema: z.object({
+        path,
+        heading: z.string().describe('Heading id or exact title'),
+        space: optionalSpace,
+      }),
     },
-    async (args) => run(() => docs.readSection(principal, args.path, args.heading)),
+    async (args) =>
+      run((onSpace) =>
+        docs.readSection(principal, args.path, args.heading, args.space, { onAuthorizedSpace: onSpace }),
+      ),
   );
   mcp.registerTool(
     'search_docs',
     {
-      description: 'Full text search over the documents this key may read',
+      description: 'Full text search over the documents this key may read across authorized spaces',
       inputSchema: z.object({
         query: z.string().min(1).max(200),
-        pathPrefix: z.string().optional(),
+        pathPrefix: z
+          .string()
+          .optional()
+          .describe('Optional folder prefix; when "space" is provided, pass a space-relative folder without repeating "<space>/"'),
+        space: optionalSpace,
         limit: z.number().int().min(1).max(30).default(10),
       }),
     },
-    async (args) => run(() => search(principal, args.query, args.pathPrefix, args.limit)),
+    async (args) =>
+      run((onSpace) => search(principal, args.query, args.pathPrefix, args.space, args.limit, onSpace)),
   );
   mcp.registerTool(
     'create_doc',
     {
-      description: 'Create a new .mdx or .md document. Fails if it exists.',
+      description: 'Create a new .mdx or .md document. Fails if it exists or if MCP writes are disabled.',
       inputSchema: z.object({
         path,
+        space: optionalSpace,
         title: z.string().optional().describe('Required unless content starts with frontmatter'),
         description: z.string().optional(),
         content: z.string(),
       }),
     },
-    async (args) => run(() => docs.createDoc(principal, args)),
+    async (args) =>
+      run((onSpace) => docs.createDoc(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'patch_section',
@@ -242,21 +385,30 @@ export function createDocsMcpServer(principal: Principal) {
       description: 'Change the text under one heading. The heading line is kept; subsections are part of the section.',
       inputSchema: z.object({
         path,
+        space: optionalSpace,
         heading: z.string().describe('Heading id or exact title'),
         content: z.string(),
         mode: z.enum(['replace', 'append', 'prepend']).default('replace'),
         expectedVersion: version.describe('The version you read; the write is rejected if it has changed'),
       }),
     },
-    async (args) => run(() => docs.patchSection(principal, args)),
+    async (args) =>
+      run((onSpace) => docs.patchSection(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'replace_doc',
     {
       description: 'Replace a whole document, frontmatter included, at the version you read',
-      inputSchema: z.object({ path, content: z.string(), expectedVersion: version, summary: z.string().optional() }),
+      inputSchema: z.object({
+        path,
+        space: optionalSpace,
+        content: z.string(),
+        expectedVersion: version,
+        summary: z.string().optional(),
+      }),
     },
-    async (args) => run(() => docs.replaceDoc(principal, args)),
+    async (args) =>
+      run((onSpace) => docs.replaceDoc(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'update_frontmatter',
@@ -264,52 +416,76 @@ export function createDocsMcpServer(principal: Principal) {
       description: 'Set frontmatter fields; a null value removes the field',
       inputSchema: z.object({
         path,
+        space: optionalSpace,
         set: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null(), z.array(z.string())])),
         expectedVersion: optionalVersion,
       }),
     },
-    async (args) => run(() => docs.updateFrontmatter(principal, args)),
+    async (args) =>
+      run((onSpace) =>
+        docs.updateFrontmatter(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace }),
+      ),
   );
   mcp.registerTool(
     'move_doc',
     {
-      description: 'Move or rename a document; its history stays isolated by space',
-      inputSchema: z.object({ from: path, to: path, expectedVersion: optionalVersion }),
+      description: 'Move or rename a document within the same space',
+      inputSchema: z.object({
+        from: path,
+        to: path,
+        space: optionalSpace,
+        expectedVersion: optionalVersion,
+      }),
     },
-    async (args) => run(() => docs.moveDoc(principal, args)),
+    async (args) =>
+      run((onSpace) => docs.moveDoc(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'reorder_tree',
     {
       description: 'Set the order of a folder in its folder metadata',
       inputSchema: z.object({
-        folder: z.string().describe('Folder path, "" or "main" for the root of the default space'),
+        folder: z
+          .string()
+          .describe(
+            'Folder path; when "space" is provided, pass a space-relative folder ("" for space root) without repeating "<space>/"',
+          ),
+        space: optionalSpace,
         pages: z.array(z.string()).describe('Child names in order; "..." stands for the rest'),
         expectedVersion: optionalFolderVersion,
       }),
     },
-    async (args) => run(() => docs.reorderTree(principal, args)),
+    async (args) =>
+      run((onSpace) => docs.reorderTree(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'delete_doc',
     {
       description: 'Soft delete a document; restore_revision brings it back',
-      inputSchema: z.object({ path, expectedVersion: optionalVersion }),
+      inputSchema: z.object({ path, space: optionalSpace, expectedVersion: optionalVersion }),
     },
-    async (args) => run(() => docs.deleteDoc(principal, args)),
+    async (args) =>
+      run((onSpace) => docs.deleteDoc(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
   );
   mcp.registerTool(
     'list_revisions',
-    { description: 'History of a document, newest first', inputSchema: z.object({ path }) },
-    async (args) => run(() => docs.listRevisions(principal, args.path)),
+    {
+      description: 'History of a document, newest first',
+      inputSchema: z.object({ path, space: optionalSpace }),
+    },
+    async (args) =>
+      run((onSpace) =>
+        docs.listRevisions(principal, args.path, args.space, { onAuthorizedSpace: onSpace }),
+      ),
   );
   mcp.registerTool(
     'restore_revision',
     {
       description: 'Restore the content of an older revision as a new version. Needs the admin scope.',
-      inputSchema: z.object({ path, version, expectedVersion: optionalVersion }),
+      inputSchema: z.object({ path, space: optionalSpace, version, expectedVersion: optionalVersion }),
     },
-    async (args) => run(() => docs.restoreRevision(principal, args)),
+    async (args) =>
+      run((onSpace) => docs.restoreRevision(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
   );
 
   return mcp;

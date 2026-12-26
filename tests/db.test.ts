@@ -2,18 +2,28 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PGlite } from '@electric-sql/pglite';
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   ANONYMOUS_PRINCIPAL,
+  canAssignSpaceRole,
+  canManageSpace,
   canReadSpace,
+  canReadSpaceWithRole,
   canWriteSpace,
+  canWriteSpaceWithRole,
   createApiKeyPrincipal,
   createUserPrincipal,
+  effectiveSpaceRole,
   hasScope,
   intersectScopes,
+  intersectSpaceKeyScopes,
+  isValidSpaceRole,
+  SPACE_ROLES,
+  spaceRoleScopes,
 } from '@/lib/auth/types';
 import {
   closeDb,
@@ -38,7 +48,10 @@ import {
   parseDocsRouteSlug,
   parseSpaceDocPath,
   parseSpaceFolderPath,
+  RESERVED_SPACE_SLUGS,
+  SPACE_SLUG_REGEX,
   spaceDocUrl,
+  validateSpaceSlug,
 } from '@/lib/docs/paths';
 
 const prevSkipStarterSeed = process.env.NEXTSTIAN_SKIP_STARTER_SEED;
@@ -561,5 +574,305 @@ describe('Wave R1 database hardening (migration 0001, stem index, directory lock
       errorSpy.mockRestore();
       await pool.end();
     }
+  });
+});
+
+describe('v0.3 Wave 1: migration 0002, space_members backfill, space RBAC contracts & space slug validation', () => {
+  it('smoothly upgrades a v0.2 database (0000+0001) to v0.3 (0002), backfilling space_members and defaulting api_keys.space_ids to ["space_main"]', async () => {
+    const pglite = new PGlite('memory://');
+    const drizzleDir = path.join(process.cwd(), 'drizzle');
+    const execMigrationFile = async (fileName: string) => {
+      const content = readFileSync(path.join(drizzleDir, fileName), 'utf8');
+      for (const stmt of content.split('--> statement-breakpoint')) {
+        const trimmed = stmt.trim();
+        if (trimmed) await pglite.exec(trimmed);
+      }
+    };
+
+    try {
+      // 1. Apply v0.2 schema (0000 + 0001)
+      await execMigrationFile('0000_sloppy_domino.sql');
+      await execMigrationFile('0001_graceful_scourge.sql');
+
+      // Seed existing v0.2 data: main space, owner/admin/member users, and a legacy v0.2 API key
+      await pglite.exec(`
+        INSERT INTO "spaces" ("id", "slug", "name", "description", "visibility", "version")
+        VALUES ('space_main', 'main', 'Main', 'Default', 'public', 1);
+
+        INSERT INTO "user" ("id", "name", "email", "email_verified", "role") VALUES
+          ('u_v02_owner', 'Owner', 'owner@example.com', true, 'owner'),
+          ('u_v02_admin', 'Admin', 'admin@example.com', true, 'admin'),
+          ('u_v02_member', 'Member', 'member@example.com', true, 'member');
+
+        INSERT INTO "api_keys" ("id", "user_id", "name", "key_prefix", "key_hash", "scopes", "path_prefixes")
+        VALUES ('key_v02_legacy', 'u_v02_owner', 'Legacy Bot', 'sk_doc_leg1', 'hash_legacy_001', '["read","write"]'::jsonb, '[""]'::jsonb);
+      `);
+
+      // 2. Apply v0.3 migration (0002)
+      await execMigrationFile('0002_silly_silver_sable.sql');
+
+      // Verify spaces defaults
+      const spaceRes = await pglite.query<{ allow_mcp_write: boolean; created_by: string | null }>(
+        `SELECT "allow_mcp_write", "created_by" FROM "spaces" WHERE "id" = 'space_main'`,
+      );
+      expect(spaceRes.rows[0]).toEqual({ allow_mcp_write: true, created_by: null });
+
+      // Verify legacy API key defaulted strictly to ["space_main"]
+      const keyRes = await pglite.query<{ space_ids: string[] }>(
+        `SELECT "space_ids" FROM "api_keys" WHERE "id" = 'key_v02_legacy'`,
+      );
+      expect(keyRes.rows[0]?.space_ids).toEqual(['space_main']);
+
+      // Verify space_members backfill mapping: owner->owner, admin->admin, member->editor
+      const membersRes = await pglite.query<{ user_id: string; role: string }>(
+        `SELECT "user_id", "role" FROM "space_members" WHERE "space_id" = 'space_main' ORDER BY "user_id"`,
+      );
+      expect(membersRes.rows).toEqual([
+        { user_id: 'u_v02_admin', role: 'admin' },
+        { user_id: 'u_v02_member', role: 'editor' },
+        { user_id: 'u_v02_owner', role: 'owner' },
+      ]);
+
+      // Verify backfill statement is idempotent and preserves customized roles
+      await pglite.exec(
+        `UPDATE "space_members" SET "role" = 'viewer' WHERE "space_id" = 'space_main' AND "user_id" = 'u_v02_member'`,
+      );
+      await pglite.exec(`
+        INSERT INTO "space_members" ("space_id", "user_id", "role")
+        SELECT s."id", u."id",
+          CASE u."role" WHEN 'owner' THEN 'owner' WHEN 'admin' THEN 'admin' ELSE 'editor' END
+        FROM "user" u
+        INNER JOIN "spaces" s ON s."id" = 'space_main'
+        ON CONFLICT ("space_id", "user_id") DO NOTHING;
+      `);
+      const afterIdempotent = await pglite.query<{ role: string }>(
+        `SELECT "role" FROM "space_members" WHERE "space_id" = 'space_main' AND "user_id" = 'u_v02_member'`,
+      );
+      expect(afterIdempotent.rows[0]?.role).toBe('viewer');
+    } finally {
+      await pglite.close();
+    }
+  });
+
+  it('idempotently syncs site owners into space_members during ensureDefaultSpace() without overwriting existing roles', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    await db.insert(schema.user).values([
+      {
+        id: 'u_seed_owner',
+        name: 'Seed Owner',
+        email: 'seed-owner@example.com',
+        emailVerified: true,
+        role: 'owner',
+      },
+      {
+        id: 'u_seed_member',
+        name: 'Seed Member',
+        email: 'seed-member@example.com',
+        emailVerified: true,
+        role: 'member',
+      },
+    ]);
+
+    await ensureDefaultSpace(db);
+    await ensureDefaultSpace(db);
+
+    const rows = await db
+      .select()
+      .from(schema.spaceMembers)
+      .where(eq(schema.spaceMembers.spaceId, DEFAULT_SPACE_ID));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].userId).toBe('u_seed_owner');
+    expect(rows[0].role).toBe('owner');
+
+    // If a member row already exists on main, ensureDefaultSpace must NOT overwrite its role
+    await db
+      .update(schema.spaceMembers)
+      .set({ role: 'admin' })
+      .where(
+        and(
+          eq(schema.spaceMembers.spaceId, DEFAULT_SPACE_ID),
+          eq(schema.spaceMembers.userId, 'u_seed_owner'),
+        ),
+      );
+    await ensureDefaultSpace(db);
+    const [preserved] = await db
+      .select()
+      .from(schema.spaceMembers)
+      .where(
+        and(
+          eq(schema.spaceMembers.spaceId, DEFAULT_SPACE_ID),
+          eq(schema.spaceMembers.userId, 'u_seed_owner'),
+        ),
+      );
+    expect(preserved.role).toBe('admin');
+  });
+
+  it('enforces pure space RBAC contracts (effectiveSpaceRole, intersectSpaceKeyScopes, canRead/Write/Manage/Assign)', () => {
+    expect(SPACE_ROLES).toEqual(['owner', 'admin', 'editor', 'viewer']);
+    expect(isValidSpaceRole('owner')).toBe(true);
+    expect(isValidSpaceRole('editor')).toBe(true);
+    expect(isValidSpaceRole('member')).toBe(false);
+
+    expect(spaceRoleScopes('viewer')).toEqual(['read']);
+    expect(spaceRoleScopes('editor')).toEqual(['read', 'write', 'tree', 'delete']);
+    expect(spaceRoleScopes('admin')).toEqual(['read', 'write', 'tree', 'delete', 'admin']);
+    expect(spaceRoleScopes('owner')).toEqual(['read', 'write', 'tree', 'delete', 'admin']);
+
+    // Site owner always resolves to space 'owner'; site admin/member do NOT bypass private space membership
+    expect(effectiveSpaceRole('owner', null)).toBe('owner');
+    expect(effectiveSpaceRole('owner', 'viewer')).toBe('owner');
+    expect(effectiveSpaceRole('admin', null)).toBeNull();
+    expect(effectiveSpaceRole('admin', 'editor')).toBe('editor');
+    expect(effectiveSpaceRole('member', null)).toBeNull();
+    expect(effectiveSpaceRole('member', 'admin')).toBe('admin');
+
+    const siteOwner = createUserPrincipal({
+      id: 'u_o',
+      email: 'o@example.com',
+      name: 'Owner',
+      role: 'owner',
+    });
+    const siteAdmin = createUserPrincipal({
+      id: 'u_a',
+      email: 'a@example.com',
+      name: 'Admin',
+      role: 'admin',
+    });
+    const siteMember = createUserPrincipal({
+      id: 'u_m',
+      email: 'm@example.com',
+      name: 'Member',
+      role: 'member',
+    });
+
+    const publicSpace = { id: 'space_main', visibility: 'public' as const, allowMcpWrite: true };
+    const internalSpace = { id: 'space_int', visibility: 'internal' as const, allowMcpWrite: true };
+    const privateSpace = { id: 'space_priv', visibility: 'private' as const, allowMcpWrite: false };
+
+    // Read checks
+    expect(canReadSpaceWithRole(ANONYMOUS_PRINCIPAL, publicSpace, null)).toBe(true);
+    expect(canReadSpaceWithRole(ANONYMOUS_PRINCIPAL, internalSpace, null)).toBe(false);
+    expect(canReadSpaceWithRole(ANONYMOUS_PRINCIPAL, privateSpace, null)).toBe(false);
+
+    expect(canReadSpaceWithRole(siteMember, internalSpace, null)).toBe(true);
+    expect(canReadSpaceWithRole(siteMember, privateSpace, null)).toBe(false);
+    expect(canReadSpaceWithRole(siteAdmin, privateSpace, null)).toBe(false);
+    expect(canReadSpaceWithRole(siteAdmin, privateSpace, 'viewer')).toBe(true);
+    expect(canReadSpaceWithRole(siteOwner, privateSpace, null)).toBe(true);
+
+    // Default API key spaceIds = ['space_main'] cannot touch newly created spaces
+    const defaultKey = createApiKeyPrincipal({
+      keyId: 'k_default',
+      keyName: 'Legacy Key',
+      userId: siteOwner.userId,
+      userRole: 'owner',
+      scopes: ['admin'],
+      pathPrefixes: [''],
+    });
+    expect(defaultKey.spaceIds).toEqual(['space_main']);
+    expect(canReadSpaceWithRole(defaultKey, publicSpace, 'owner')).toBe(true);
+    expect(canReadSpaceWithRole(defaultKey, privateSpace, null)).toBe(false);
+    expect(intersectSpaceKeyScopes(defaultKey, privateSpace, 'owner', false)).toEqual([]);
+
+    // API key explicitly scoped to privateSpace with allowMcpWrite=false
+    const adminScopedKey = createApiKeyPrincipal({
+      keyId: 'k_scoped',
+      keyName: 'Scoped Key',
+      userId: siteAdmin.userId,
+      userRole: 'admin',
+      scopes: ['admin'],
+      pathPrefixes: [''],
+      spaceIds: ['space_main', 'space_int', 'space_priv'],
+    });
+
+    // Non-member creator on privateSpace -> []
+    expect(intersectSpaceKeyScopes(adminScopedKey, privateSpace, null, false)).toEqual([]);
+    expect(canReadSpaceWithRole(adminScopedKey, privateSpace, null)).toBe(false);
+
+    // Non-member creator on internalSpace -> read only
+    expect(intersectSpaceKeyScopes(adminScopedKey, internalSpace, null, false)).toEqual(['read']);
+    expect(canReadSpaceWithRole(adminScopedKey, internalSpace, null)).toBe(true);
+    expect(canWriteSpaceWithRole(adminScopedKey, internalSpace, 'write', null, false)).toBe(false);
+
+    // Editor/owner creator on privateSpace (allowMcpWrite=false):
+    // allow_mcp_write=false strips all non-read scopes for API keys regardless of viaMcp (MCP AND REST)!
+    expect(intersectSpaceKeyScopes(adminScopedKey, privateSpace, 'editor', false)).toEqual(['read']);
+    expect(intersectSpaceKeyScopes(adminScopedKey, privateSpace, 'owner', false)).toEqual(['read']);
+    expect(intersectSpaceKeyScopes(adminScopedKey, privateSpace, 'owner', true)).toEqual(['read']);
+    expect(canWriteSpaceWithRole(adminScopedKey, privateSpace, 'write', 'owner', true)).toBe(false);
+    expect(canWriteSpaceWithRole(adminScopedKey, privateSpace, 'admin', 'owner', true)).toBe(false);
+    expect(canWriteSpaceWithRole(adminScopedKey, privateSpace, 'write', 'editor', false)).toBe(false);
+    expect(canWriteSpaceWithRole(adminScopedKey, privateSpace, 'admin', 'editor', false)).toBe(false);
+
+    // When allowMcpWrite=true, editor creator on private space still grants write/tree/delete to API key
+    const privateWritableSpace = { id: 'space_priv', visibility: 'private' as const, allowMcpWrite: true };
+    expect(intersectSpaceKeyScopes(adminScopedKey, privateWritableSpace, 'editor', false)).toEqual([
+      'read',
+      'write',
+      'tree',
+      'delete',
+    ]);
+    expect(canWriteSpaceWithRole(adminScopedKey, privateWritableSpace, 'write', 'editor', false)).toBe(true);
+    expect(canWriteSpaceWithRole(adminScopedKey, privateWritableSpace, 'admin', 'editor', false)).toBe(false);
+
+    // User write checks
+    expect(canWriteSpaceWithRole(ANONYMOUS_PRINCIPAL, publicSpace, 'write', null)).toBe(false);
+    expect(canWriteSpaceWithRole(siteMember, publicSpace, 'write', null)).toBe(false);
+    expect(canWriteSpaceWithRole(siteMember, publicSpace, 'write', 'viewer')).toBe(false);
+    expect(canWriteSpaceWithRole(siteMember, publicSpace, 'write', 'editor')).toBe(true);
+    expect(canWriteSpaceWithRole(siteMember, publicSpace, 'admin', 'editor')).toBe(false);
+    expect(canWriteSpaceWithRole(siteMember, publicSpace, 'admin', 'admin')).toBe(true);
+    expect(canWriteSpaceWithRole(siteOwner, privateSpace, 'admin', null, false)).toBe(true);
+
+    // Governance & role assignment checks
+    expect(canManageSpace(siteOwner, null)).toBe(true);
+    expect(canManageSpace(siteAdmin, null)).toBe(false);
+    expect(canManageSpace(siteAdmin, 'editor')).toBe(false);
+    expect(canManageSpace(siteMember, 'admin')).toBe(true);
+    expect(canManageSpace(siteMember, 'owner')).toBe(true);
+    expect(canManageSpace(defaultKey, 'owner')).toBe(false);
+    expect(canManageSpace(ANONYMOUS_PRINCIPAL, null)).toBe(false);
+
+    expect(canAssignSpaceRole('owner', null, 'owner')).toBe(true);
+    expect(canAssignSpaceRole('owner', null, 'admin')).toBe(true);
+    expect(canAssignSpaceRole('member', 'owner', 'admin')).toBe(true);
+    expect(canAssignSpaceRole('member', 'admin', 'editor')).toBe(true);
+    expect(canAssignSpaceRole('member', 'admin', 'viewer')).toBe(true);
+    expect(canAssignSpaceRole('member', 'admin', 'admin')).toBe(false);
+    expect(canAssignSpaceRole('member', 'admin', 'owner')).toBe(false);
+    expect(canAssignSpaceRole('admin', null, 'viewer')).toBe(false);
+    expect(canAssignSpaceRole('member', 'editor', 'viewer')).toBe(false);
+  });
+
+  it('validates space slugs strictly against SPACE_SLUG_REGEX and RESERVED_SPACE_SLUGS', () => {
+    expect(SPACE_SLUG_REGEX.test('engineering-wiki')).toBe(true);
+    expect(validateSpaceSlug('main')).toBe('main');
+    expect(validateSpaceSlug('engineering-wiki')).toBe('engineering-wiki');
+    expect(validateSpaceSlug('a')).toBe('a');
+    expect(validateSpaceSlug(`a${'0'.repeat(62)}`)).toBe(`a${'0'.repeat(62)}`);
+
+    const invalidInputs = [
+      '',
+      ' ',
+      'Main',
+      'ENG-WIKI',
+      'eng\0wiki',
+      '-leading-hyphen',
+      'eng_wiki',
+      'eng.wiki',
+      'eng/wiki',
+      'a'.repeat(64),
+    ];
+    for (const bad of invalidInputs) {
+      expect(() => validateSpaceSlug(bad)).toThrow();
+    }
+
+    for (const reserved of RESERVED_SPACE_SLUGS) {
+      expect(() => validateSpaceSlug(reserved)).toThrow();
+    }
+    expect(RESERVED_SPACE_SLUGS.has('spaces')).toBe(true);
+    expect(RESERVED_SPACE_SLUGS.has('llms.txt')).toBe(true);
+    expect(RESERVED_SPACE_SLUGS.has('admin')).toBe(true);
   });
 });
