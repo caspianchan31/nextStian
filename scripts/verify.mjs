@@ -63,6 +63,29 @@ function buildForgedHeaderZipBomb() {
   return patched;
 }
 
+/**
+ * Builds a valid >10 MiB (~11.3 MiB) uncompressed (STORE) ZIP archive composed of
+ * 50 valid .mdx files (~225 KiB each, under validate.ts's 256 KiB per-doc limit)
+ * to prove production `next start` accepts >10 MiB uploads to POST /api/admin/import.
+ */
+function buildOver10MiBValidZip() {
+  const line = `${'x'.repeat(99)}\n`;
+  const bodyBlock = line.repeat(2250); // ~225 KiB (< 256 KiB validate.ts doc limit)
+  const files = {};
+  for (let i = 1; i <= 50; i += 1) {
+    const num = String(i).padStart(2, '0');
+    files[`large-upload/doc-${num}.mdx`] = strToU8(
+      `---\ntitle: Large Upload Doc ${num}\n---\n\n\`\`\`text\n${bodyBlock}\`\`\`\n`,
+    );
+  }
+  const zipBytes = zipSync(files, { level: 0 });
+  assert.ok(
+    zipBytes.byteLength > 10 * 1024 * 1024 && zipBytes.byteLength < 25 * 1024 * 1024,
+    `expected 10-25 MiB ZIP, got ${zipBytes.byteLength} bytes`,
+  );
+  return zipBytes;
+}
+
 const tempDataDir = await mkdtemp(path.join(os.tmpdir(), 'nextstian-verify-v02-'));
 const port = await freePort();
 const base = `http://127.0.0.1:${port}`;
@@ -71,6 +94,7 @@ const authSecret = `verify-secret-${randomBytes(24).toString('hex')}`;
 const setupToken = `verify-setup-${randomBytes(18).toString('hex')}`; // >24 chars
 const ownerPassword = `OwnerPass!${randomBytes(8).toString('hex')}`;
 const memberPassword = `MemberPass!${randomBytes(8).toString('hex')}`;
+const memberResetPassword = `MemberReset!${randomBytes(8).toString('hex')}`;
 
 const nextBin = createRequire(import.meta.url).resolve('next/dist/bin/next');
 const serverEnv = {
@@ -148,7 +172,7 @@ const statusWithHost = (urlPath, host) =>
   });
 
 const issuedTokens = [];
-const secretStringsToScan = [authSecret, setupToken, ownerPassword, memberPassword];
+const secretStringsToScan = [authSecret, setupToken, ownerPassword, memberPassword, memberResetPassword];
 const mcpClients = [];
 
 async function issueMcpClient(sessionCookie, name, scopes, pathPrefixes) {
@@ -421,6 +445,73 @@ try {
       body: { email: 'bob@example.com', password: memberPassword },
     });
     assert.equal(relogin.status, 403);
+
+    // Owner re-enables Bob; Bob signs in and issues a new key; Owner resets Bob's password -> old key & session immediately 401
+    const reenabled = await jsonReq('/api/admin/users', {
+      method: 'PATCH',
+      cookie: ownerCookie,
+      body: { id: memberUser.id, action: 'enable' },
+    });
+    assert.equal(reenabled.status, 200, reenabled.text);
+
+    const bobLogin2 = await jsonReq('/api/admin/session', {
+      method: 'POST',
+      body: { email: 'bob@example.com', password: memberPassword },
+    });
+    assert.equal(bobLogin2.status, 200, bobLogin2.text);
+    const bobCookie2 = extractCookies(bobLogin2.headers);
+    assert.ok(bobCookie2.length > 0);
+
+    const bobKey2Res = await jsonReq('/api/admin/keys', {
+      method: 'POST',
+      cookie: bobCookie2,
+      body: { name: 'bob-pre-reset-key', scopes: ['read'], pathPrefixes: ['content/docs/*'] },
+    });
+    assert.equal(bobKey2Res.status, 200, bobKey2Res.text);
+    const bobToken2 = bobKey2Res.body.token;
+    issuedTokens.push(bobToken2);
+    secretStringsToScan.push(bobToken2);
+
+    const mcpBeforeReset = await fetch(`${base}/api/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${bobToken2}`,
+      },
+      body: rpcList,
+    });
+    assert.equal(mcpBeforeReset.status, 200);
+
+    const resetRes = await jsonReq('/api/admin/users', {
+      method: 'PATCH',
+      cookie: ownerCookie,
+      body: { id: memberUser.id, action: 'reset-password', password: memberResetPassword },
+    });
+    assert.equal(resetRes.status, 200, resetRes.text);
+
+    // Old session and old API key are immediately revoked after password reset
+    const bobSessionPostReset = await jsonReq('/api/admin/session', { cookie: bobCookie2 });
+    assert.equal(bobSessionPostReset.status, 200);
+    assert.equal(bobSessionPostReset.body.signedIn, false);
+
+    const mcpPostReset = await fetch(`${base}/api/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${bobToken2}`,
+      },
+      body: rpcList,
+    });
+    assert.equal(mcpPostReset.status, 401);
+
+    // New password works cleanly
+    const bobLogin3 = await jsonReq('/api/admin/session', {
+      method: 'POST',
+      body: { email: 'bob@example.com', password: memberResetPassword },
+    });
+    assert.equal(bobLogin3.status, 200, bobLogin3.text);
   });
 
   // -------------------------------------------------------------------------
@@ -594,6 +685,18 @@ try {
     assert.equal(exportAgain.status, 200);
     const entriesAgain = unzipSync(new Uint8Array(await exportAgain.arrayBuffer()));
     assert.equal(strFromU8(entriesAgain['index.mdx']), strFromU8(entries['index.mdx']));
+
+    // (f) >10 MiB (~11.4 MiB) valid ZIP upload succeeds with 200 under production next start
+    const over10MiBZip = buildOver10MiBValidZip();
+    const largeImportRes = await uploadZip(over10MiBZip, 'over-10mib.zip', { mode: 'merge' });
+    assert.equal(
+      largeImportRes.status,
+      200,
+      `expected 200 on >10 MiB ZIP (${over10MiBZip.byteLength} bytes), got ${largeImportRes.status}: ${await largeImportRes.clone().text()}`,
+    );
+    const largeImportBody = await largeImportRes.json();
+    assert.equal(largeImportBody.errors.length, 0);
+    assert.equal(largeImportBody.importedDocs, 50);
   });
 
   // -------------------------------------------------------------------------
@@ -838,10 +941,39 @@ try {
   });
 
   // -------------------------------------------------------------------------
-  // 9. Login rate limiting (429) immune to X-Forwarded-For spoofing
+  // 9. Failure-only login rate limiting (429), XFF spoofing defense & clear on success
   // -------------------------------------------------------------------------
-  await check('repeated wrong logins trigger 429 even when rotating X-Forwarded-For', async () => {
-    const targetEmail = 'ratelimit-target@example.com';
+  await check('failure-only rate limiting clears on login success, triggers 429 on repeated wrong passwords (ignoring XFF), and does not lock out legitimate Owner', async () => {
+    // 3 wrong passwords for Owner (< pairMax=5), then 1 valid login clears failure counter
+    for (let i = 0; i < 3; i += 1) {
+      const wrong = await jsonReq('/api/admin/session', {
+        method: 'POST',
+        body: { email: 'owner@example.com', password: 'WrongPassword123!' },
+      });
+      assert.equal(wrong.status, 401);
+    }
+    const ownerOk1 = await jsonReq('/api/admin/session', {
+      method: 'POST',
+      body: { email: 'owner@example.com', password: ownerPassword },
+    });
+    assert.equal(ownerOk1.status, 200, `owner login should succeed before pairMax: ${ownerOk1.text}`);
+
+    // 4 more wrong passwords still return 401 (proving previous 3 failures were cleared)
+    for (let i = 0; i < 4; i += 1) {
+      const wrong = await jsonReq('/api/admin/session', {
+        method: 'POST',
+        body: { email: 'owner@example.com', password: 'WrongPassword456!' },
+      });
+      assert.equal(wrong.status, 401, `attempt ${i + 1} after clear should be 401, got ${wrong.status}`);
+    }
+    const ownerOk2 = await jsonReq('/api/admin/session', {
+      method: 'POST',
+      body: { email: 'owner@example.com', password: ownerPassword },
+    });
+    assert.equal(ownerOk2.status, 200, `owner login after 4 failures should still succeed & clear: ${ownerOk2.text}`);
+
+    // Repeated wrong logins for an unknown target email trigger 429 even when rotating X-Forwarded-For
+    const targetEmail = `ratelimit-target-${randomBytes(4).toString('hex')}@example.com`;
     let got429 = false;
     let retryAfterHeader = null;
 
@@ -861,6 +993,17 @@ try {
 
     assert.equal(got429, true, 'expected 429 Too Many Requests after repeated failed logins');
     assert.ok(retryAfterHeader && Number(retryAfterHeader) > 0, 'Retry-After header should be present');
+
+    // Legitimate Owner is NOT locked out by the unknown-email brute-force probe
+    const ownerStillWorks = await jsonReq('/api/admin/session', {
+      method: 'POST',
+      body: { email: 'owner@example.com', password: ownerPassword },
+    });
+    assert.equal(
+      ownerStillWorks.status,
+      200,
+      `unknown-email probe must not lock out legitimate Owner: ${ownerStillWorks.text}`,
+    );
   });
 
   // -------------------------------------------------------------------------
