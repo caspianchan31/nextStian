@@ -461,7 +461,7 @@ describe('16 MCP tools end-to-end via InMemoryTransport', () => {
       const toolNames = tools.map((t) => t.name).sort();
       const expectedNames = TOOL_CATALOG.map((t) => t.name).sort();
       expect(toolNames).toEqual(expectedNames);
-      expect(toolNames).toHaveLength(16);
+      expect(toolNames).toHaveLength(17);
 
       // 1. create_doc
       const c1 = await callMcpTool<{ path: string; version: number }>(client, 'create_doc', {

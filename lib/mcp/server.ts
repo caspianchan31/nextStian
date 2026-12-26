@@ -21,6 +21,7 @@ import {
   serveLlmsText,
 } from '../docs/source';
 import { assertNoNul } from '../docs/validate';
+import * as proposals from '../proposals/service';
 
 const ok = (value: unknown): CallToolResult => ({
   content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
@@ -477,6 +478,37 @@ export function createDocsMcpServer(principal: Principal) {
       run((onSpace) =>
         docs.listRevisions(principal, args.path, args.space, { onAuthorizedSpace: onSpace }),
       ),
+  );
+  mcp.registerTool(
+    'list_proposals',
+    {
+      description:
+        'List change proposals and their review status within the spaces and path prefixes this key may read',
+      inputSchema: z.object({
+        space: optionalSpace,
+        status: z
+          .enum(['all', 'pending', 'approved', 'rejected', 'stale'])
+          .optional()
+          .describe('Optional status filter (defaults to "all")'),
+      }),
+    },
+    async (args) =>
+      run(async (onSpace) => {
+        if (principal.kind === 'api_key') {
+          return proposals.listProposalsForApiKey(principal, {
+            spaceSlug: args.space,
+            status: args.status,
+            onAuthorizedSpace: onSpace,
+          });
+        }
+        if (principal.kind === 'user') {
+          return proposals.listProposals(principal, {
+            spaceSlug: args.space,
+            status: args.status,
+          });
+        }
+        throw new DocsError('unauthorized', 'Authentication required');
+      }),
   );
   mcp.registerTool(
     'restore_revision',

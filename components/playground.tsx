@@ -69,6 +69,7 @@ export function buildPlaygroundTemplate(
     list_pages: { space },
     get_page: { space, url: docUrl },
     list_revisions: { space, path },
+    list_proposals: { space, status: 'pending' },
     create_doc: { space, path: sandboxPath, title: 'Hello', content: '## 问候\n\n来自 MCP 演练台。' },
     patch_section: {
       space,

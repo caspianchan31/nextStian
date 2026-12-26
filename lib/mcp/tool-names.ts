@@ -7,6 +7,7 @@ export const TOOL_CATALOG = [
   { name: 'list_pages', scope: 'read' },
   { name: 'get_page', scope: 'read' },
   { name: 'list_revisions', scope: 'read' },
+  { name: 'list_proposals', scope: 'read' },
   { name: 'create_doc', scope: 'write' },
   { name: 'patch_section', scope: 'write' },
   { name: 'replace_doc', scope: 'write' },

@@ -1,5 +1,6 @@
 import { asUser, readBody, str } from '@/lib/auth/guard';
 import { issueKey, listKeys, revokeKey } from '@/lib/auth/keys';
+import { isValidApiKeyWriteMode, type ApiKeyWriteMode } from '@/lib/auth/types';
 import { DocsError } from '@/lib/errors';
 
 const strings = (value: unknown, key: string): string[] => {
@@ -19,12 +20,21 @@ export async function POST(request: Request) {
     const spaceIds = body.spaceIds !== undefined ? strings(body.spaceIds, 'spaceIds') : undefined;
     const spaceSlugs =
       body.spaceSlugs !== undefined ? strings(body.spaceSlugs, 'spaceSlugs') : undefined;
+    let writeMode: ApiKeyWriteMode | undefined;
+    if (body.writeMode !== undefined) {
+      const rawWriteMode = str(body, 'writeMode');
+      if (!isValidApiKeyWriteMode(rawWriteMode)) {
+        throw new DocsError('bad_request', 'Invalid "writeMode": expected "direct" or "propose"');
+      }
+      writeMode = rawWriteMode;
+    }
     return issueKey(user, {
       name: str(body, 'name'),
       scopes: strings(body.scopes, 'scopes'),
       pathPrefixes: strings(body.pathPrefixes, 'pathPrefixes'),
       ...(spaceIds !== undefined ? { spaceIds } : {}),
       ...(spaceSlugs !== undefined ? { spaceSlugs } : {}),
+      ...(writeMode !== undefined ? { writeMode } : {}),
     });
   });
 }
