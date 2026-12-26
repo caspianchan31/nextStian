@@ -6,12 +6,7 @@ import {
   invitationTokenDigest,
 } from '@/lib/auth/invitations';
 import { assertTrustedRequest } from '@/lib/auth/network';
-import {
-  checkRateLimit,
-  clearRateLimitFailure,
-  rateLimitResponse,
-  recordRateLimitFailure,
-} from '@/lib/auth/rate-limit';
+import { rateLimitResponse, reserveRateLimit } from '@/lib/auth/rate-limit';
 import { DocsError } from '@/lib/errors';
 
 /**
@@ -44,30 +39,21 @@ export async function POST(request: Request) {
     const targetKey = token.trim() ? invitationTokenDigest(token.trim()) : 'empty';
 
     if (action === 'verify') {
-      const limit = checkRateLimit({
+      const reservation = reserveRateLimit({
         scope: 'invite_verify',
         headers: request.headers,
         targetKey,
       });
-      if (!limit.allowed) {
-        return rateLimitResponse(limit.retryAfter);
+      if (!reservation.allowed) {
+        return rateLimitResponse(reservation.retryAfterSeconds);
       }
 
       if (!token.trim()) {
-        recordRateLimitFailure({
-          scope: 'invite_verify',
-          headers: request.headers,
-          targetKey,
-        });
         throw new DocsError('bad_request', 'Missing invitation token');
       }
       const info = await inspectInvitation(token);
-      if (!info.valid) {
-        recordRateLimitFailure({
-          scope: 'invite_verify',
-          headers: request.headers,
-          targetKey,
-        });
+      if (info.valid) {
+        reservation.release();
       }
       return Response.json(info, { headers: { 'Cache-Control': 'private, no-store' } });
     }
@@ -76,42 +62,27 @@ export async function POST(request: Request) {
       throw new DocsError('bad_request', 'Action must be "verify" or "accept"');
     }
 
-    const limit = checkRateLimit({
+    const reservation = reserveRateLimit({
       scope: 'invite_accept',
       headers: request.headers,
       targetKey,
     });
-    if (!limit.allowed) {
-      return rateLimitResponse(limit.retryAfter);
+    if (!reservation.allowed) {
+      return rateLimitResponse(reservation.retryAfterSeconds);
     }
 
-    let createdUser;
-    let password: string;
-    try {
-      const email = str(body, 'email');
-      const name = str(body, 'name');
-      password = str(body, 'password');
+    const email = str(body, 'email');
+    const name = str(body, 'name');
+    const password = str(body, 'password');
 
-      createdUser = await acceptInvitation({
-        token,
-        email,
-        name,
-        password,
-      });
-    } catch (acceptError) {
-      recordRateLimitFailure({
-        scope: 'invite_accept',
-        headers: request.headers,
-        targetKey,
-      });
-      throw acceptError;
-    }
-
-    clearRateLimitFailure({
-      scope: 'invite_accept',
-      headers: request.headers,
-      targetKey,
+    const createdUser = await acceptInvitation({
+      token,
+      email,
+      name,
+      password,
     });
+
+    reservation.resetSuccess();
 
     const auth = await getAuth(request);
     const signInResponse = await auth.api.signInEmail({

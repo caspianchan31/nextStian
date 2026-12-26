@@ -26,7 +26,12 @@ import {
 import { POST as betterAuthPost } from '@/app/api/auth/[...all]/route';
 import { GET as getInviteRoute, POST as postInviteRoute } from '@/app/api/auth/invite/route';
 import { GET as getSetupRoute, POST as postSetupRoute } from '@/app/api/auth/setup/route';
-import { getAuth, getEnabledOAuthProviders, resetAuthCache } from '@/lib/auth/better-auth';
+import {
+  createSanitizedAuthLogger,
+  getAuth,
+  getEnabledOAuthProviders,
+  resetAuthCache,
+} from '@/lib/auth/better-auth';
 import { errorResponse, sanitizeErrorForLog } from '@/lib/auth/guard';
 import { issueKey, listKeys, revokeKey, verifyToken } from '@/lib/auth/keys';
 import { assertTrustedRequest, isHttpsRequest } from '@/lib/auth/network';
@@ -54,6 +59,7 @@ const ENV_KEYS = [
   'NEXTSTIAN_SETUP_TOKEN',
   'NEXTSTIAN_ALLOWED_HOSTS',
   'NEXTSTIAN_TRUST_PROXY',
+  'NEXTSTIAN_TRUST_PROXY_HEADER',
   'NEXTSTIAN_TRUST_PROXY_HOPS',
   'GITHUB_CLIENT_ID',
   'GITHUB_CLIENT_SECRET',
@@ -1802,5 +1808,158 @@ describe('Wave R2A: NUL byte rejection, Cache-Control on errors & zero-leak erro
     );
     expect(sanitizedConn).not.toContain('SuperSecretPass');
     expect(sanitizedConn).toContain('postgresql://***@db.internal:5432/prod');
+  });
+
+  it('atomically reserves login quota under 24 concurrent Promise.all requests (strictly <= threshold 401s, rest 429) and blocks a trailing valid password', async () => {
+    process.env.NEXTSTIAN_SETUP_TOKEN = 'setup-token-concurrent-rl-24-reqs';
+    process.env.NEXTSTIAN_TRUST_PROXY = '1';
+    resetRateLimitsForTests();
+    resetAuthCache();
+
+    const setupRes = await postSetupRoute(
+      makeRequest('/api/auth/setup', {
+        body: {
+          setupToken: 'setup-token-concurrent-rl-24-reqs',
+          email: 'owner@example.com',
+          name: 'Owner',
+          password: 'OwnerPassword123!',
+        },
+      }),
+    );
+    expect(setupRes.status).toBe(201);
+
+    // 24 concurrent wrong-password attempts against the exact same account & IP
+    const burst = await Promise.all(
+      Array.from({ length: 24 }, (_, idx) =>
+        signInSessionRoute(
+          makeRequest('/api/admin/session', {
+            headers: { 'x-forwarded-for': '198.51.100.77' },
+            body: { email: 'owner@example.com', password: `WrongBurstPass${idx}!` },
+          }),
+        ),
+      ),
+    );
+
+    const statuses = burst.map((r) => r.status);
+    const count401 = statuses.filter((s) => s === 401).length;
+    const count429 = statuses.filter((s) => s === 429).length;
+    expect(count401).toBeGreaterThanOrEqual(1);
+    expect(count401).toBeLessThanOrEqual(5);
+    expect(count401 + count429).toBe(24);
+    expect(count429).toBeGreaterThanOrEqual(19);
+
+    // A valid-password attempt immediately after the exhausted burst must ALSO be blocked with 429
+    const trailingValid = await signInSessionRoute(
+      makeRequest('/api/admin/session', {
+        headers: { 'x-forwarded-for': '198.51.100.77' },
+        body: { email: 'owner@example.com', password: 'OwnerPassword123!' },
+      }),
+    );
+    expect(trailingValid.status).toBe(429);
+
+    // After resetting limits, a valid login consumes 0 quota and clears prior failures
+    resetRateLimitsForTests();
+    for (let i = 0; i < 3; i += 1) {
+      const failRes = await signInSessionRoute(
+        makeRequest('/api/admin/session', {
+          headers: { 'x-forwarded-for': '198.51.100.77' },
+          body: { email: 'owner@example.com', password: 'WrongPassword!' },
+        }),
+      );
+      expect(failRes.status).toBe(401);
+    }
+    const okRes = await signInSessionRoute(
+      makeRequest('/api/admin/session', {
+        headers: { 'x-forwarded-for': '198.51.100.77' },
+        body: { email: 'owner@example.com', password: 'OwnerPassword123!' },
+      }),
+    );
+    expect(okRes.status).toBe(200);
+
+    // 4 more failures still return 401 (proving previous 3 failures were cleared and okRes refunded its slot)
+    for (let i = 0; i < 4; i += 1) {
+      const failAfterOk = await signInSessionRoute(
+        makeRequest('/api/admin/session', {
+          headers: { 'x-forwarded-for': '198.51.100.77' },
+          body: { email: 'owner@example.com', password: 'WrongPassword!' },
+        }),
+      );
+      expect(failAfterOk.status).toBe(401);
+    }
+  });
+
+  it('strictly honors NEXTSTIAN_TRUST_PROXY_HEADER=x-real-ip and ignores spoofed X-Forwarded-For headers', async () => {
+    process.env.NEXTSTIAN_SETUP_TOKEN = 'setup-token-x-real-ip-header-test';
+    process.env.NEXTSTIAN_TRUST_PROXY = '1';
+    process.env.NEXTSTIAN_TRUST_PROXY_HEADER = 'x-real-ip';
+    resetRateLimitsForTests();
+    resetAuthCache();
+
+    expect(
+      resolveClientIp(
+        new Headers({
+          'x-forwarded-for': '203.0.113.99',
+          'x-real-ip': '198.51.100.42',
+        }),
+      ),
+    ).toBe('198.51.100.42');
+
+    // Even when rotating X-Forwarded-For AND rotating unknown emails, the fixed X-Real-IP
+    // hits the per-IP limit (ipMax=10) on the 11th failure and returns 429.
+    for (let i = 1; i <= 10; i += 1) {
+      const res = await signInSessionRoute(
+        makeRequest('/api/admin/session', {
+          headers: {
+            'x-forwarded-for': `203.0.113.${i}`,
+            'x-real-ip': '198.51.100.42',
+          },
+          body: { email: `spoof-${i}@example.com`, password: 'WrongPassword123!' },
+        }),
+      );
+      expect(res.status).toBe(401);
+    }
+
+    const blocked = await signInSessionRoute(
+      makeRequest('/api/admin/session', {
+        headers: {
+          'x-forwarded-for': '203.0.113.250',
+          'x-real-ip': '198.51.100.42',
+        },
+        body: { email: 'spoof-final@example.com', password: 'WrongPassword123!' },
+      }),
+    );
+    expect(blocked.status).toBe(429);
+    expect(Number(blocked.headers.get('retry-after'))).toBeGreaterThanOrEqual(1);
+  });
+
+  it('sanitizes Better Auth custom logger errors so Drizzle params, tokens, and password hashes never leak', () => {
+    const logger = createSanitizedAuthLogger();
+    const secretToken = 'sess_tok_super_secret_value_999';
+    const secretHash = 'scrypt$hidden_password_hash_888';
+    const errWithParams = Object.assign(
+      new Error(
+        `Failed query: insert into "session" ("token", "password") values ($1, $2)\nparams: ${secretToken},${secretHash}`,
+      ),
+      { name: 'DrizzleQueryError', code: '23505' },
+    );
+
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      logger.log('error', 'Adapter failure', errWithParams, {
+        params: [secretToken, secretHash],
+        token: secretToken,
+        model: 'session',
+      });
+
+      expect(spy).toHaveBeenCalledTimes(1);
+      const output = spy.mock.calls[0].map(String).join(' ');
+      expect(output).toContain('[Better Auth]');
+      expect(output).toContain('[23505]');
+      expect(output).not.toContain(secretToken);
+      expect(output).not.toContain(secretHash);
+      expect(output).not.toContain('params:');
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

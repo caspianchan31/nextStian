@@ -2,12 +2,7 @@ import { copySetCookieHeaders, getAuth, getEnabledOAuthProviders } from '@/lib/a
 import { errorResponse, readBody, str } from '@/lib/auth/guard';
 import { assertTrustedRequest } from '@/lib/auth/network';
 import { cacheControlFor, resolvePrincipal } from '@/lib/auth/principal';
-import {
-  checkRateLimit,
-  clearRateLimitFailure,
-  rateLimitResponse,
-  recordRateLimitFailure,
-} from '@/lib/auth/rate-limit';
+import { rateLimitResponse, reserveRateLimit } from '@/lib/auth/rate-limit';
 import { isSetupTokenConfigured, needsInitialSetup, normalizeEmail } from '@/lib/auth/setup';
 import { DocsError } from '@/lib/errors';
 
@@ -51,13 +46,15 @@ export async function POST(request: Request) {
     const email = normalizeEmail(str(body, 'email'));
     const password = str(body, 'password');
 
-    const limit = checkRateLimit({
+    // Synchronously reserve 1 quota slot before any async password verification so
+    // concurrent burst attacks cannot bypass the threshold.
+    const reservation = reserveRateLimit({
       scope: 'login',
       headers: request.headers,
       targetKey: email,
     });
-    if (!limit.allowed) {
-      return rateLimitResponse(limit.retryAfter);
+    if (!reservation.allowed) {
+      return rateLimitResponse(reservation.retryAfterSeconds);
     }
 
     const auth = await getAuth(request);
@@ -71,7 +68,6 @@ export async function POST(request: Request) {
     } catch (error) {
       const errObj = error as { statusCode?: number; status?: string | number };
       if (errObj?.statusCode === 403 || errObj?.status === 'FORBIDDEN' || errObj?.status === 403) {
-        recordRateLimitFailure({ scope: 'login', headers: request.headers, targetKey: email });
         throw new DocsError('forbidden', 'Account has been disabled');
       }
       if (
@@ -79,6 +75,7 @@ export async function POST(request: Request) {
         errObj?.status === 'TOO_MANY_REQUESTS' ||
         errObj?.status === 429
       ) {
+        reservation.release();
         return rateLimitResponse(60);
       }
       if (
@@ -86,7 +83,6 @@ export async function POST(request: Request) {
         errObj?.status === 'UNAUTHORIZED' ||
         errObj?.status === 401
       ) {
-        recordRateLimitFailure({ scope: 'login', headers: request.headers, targetKey: email });
         throw new DocsError('unauthorized', 'Invalid email or password');
       }
       throw error;
@@ -94,19 +90,19 @@ export async function POST(request: Request) {
 
     if (!signInResponse.ok) {
       if (signInResponse.status === 403) {
-        recordRateLimitFailure({ scope: 'login', headers: request.headers, targetKey: email });
         throw new DocsError('forbidden', 'Account has been disabled');
       }
       if (signInResponse.status === 429) {
+        reservation.release();
         const retryHeader =
           signInResponse.headers.get('retry-after') ?? signInResponse.headers.get('x-retry-after');
         return rateLimitResponse(Number(retryHeader) || 60);
       }
-      recordRateLimitFailure({ scope: 'login', headers: request.headers, targetKey: email });
       throw new DocsError('unauthorized', 'Invalid email or password');
     }
 
-    clearRateLimitFailure({ scope: 'login', headers: request.headers, targetKey: email });
+    // Refund this reservation and clear prior failure debt for this account.
+    reservation.resetSuccess();
 
     const payload = (await signInResponse.json().catch(() => null)) as {
       user?: { id: string; email: string; name: string; role?: string };

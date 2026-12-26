@@ -198,7 +198,7 @@ docker compose up -d --build
 
 浏览器打开 `http://127.0.0.1:3000/setup`，凭 `NEXTSTIAN_SETUP_TOKEN` 创建首个 Owner 管理员账号；完成后请从 `.env` 中清空 `NEXTSTIAN_SETUP_TOKEN` 并重启 `nextstian`。
 
-> **HTTPS 反向代理与限流说明：** `docker-compose.yml` 默认仅绑定 `127.0.0.1:3000`。对外提供服务时，请在 Nginx、Caddy 或 Traefik 层终止 HTTPS，透传 `Host`、`X-Forwarded-Proto: https`，并确保反代将真实客户端 IP **覆写或追加到 `X-Forwarded-For` 最右侧**（或配置可信的 `X-Real-IP`）。同时设置 `BETTER_AUTH_URL=https://docs.example.com`、`NEXTSTIAN_ALLOWED_HOSTS=docs.example.com`、`NEXTSTIAN_TRUST_PROXY=1`，按需设置 `NEXTSTIAN_TRUST_PROXY_HOPS`（单层反代默认 `1`；若前置 CDN + 网关多层串联，设为可信反代跳数），使登录与初始化限流从 `X-Forwarded-For` 最右侧提取真实客户端 IP、防止客户端伪造左侧头部绕过限流；直连部署时保持 `NEXTSTIAN_TRUST_PROXY` 未设置。
+> **HTTPS 反向代理与限流说明：** `docker-compose.yml` 默认仅绑定 `127.0.0.1:3000`。公网部署**必须**置于 Nginx、Caddy 或 Traefik 反向代理之后终止 HTTPS，透传 `Host` 与 `X-Forwarded-Proto: https`，并设置 `BETTER_AUTH_URL=https://docs.example.com`、`NEXTSTIAN_ALLOWED_HOSTS=docs.example.com` 与 `NEXTSTIAN_TRUST_PROXY=1`。按反代实际透传的客户端 IP 头选择 `NEXTSTIAN_TRUST_PROXY_HEADER`：反代向 `X-Forwarded-For` 最右侧追加客户端 IP 时设为 `x-forwarded-for`（默认，可配 `NEXTSTIAN_TRUST_PROXY_HOPS` 指定可信反代跳数，默认 `1`）；反代覆写 `X-Real-IP` 时设为 `x-real-ip`（仅读取 `X-Real-IP`，完全忽略客户端伪造的 `X-Forwarded-For`）。本地直连部署时保持 `NEXTSTIAN_TRUST_PROXY` 未设置，系统将忽略所有客户端代理头。
 
 ### 2. 常用 CLI 命令（迁移、初始化、导入与导出）
 

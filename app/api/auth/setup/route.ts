@@ -1,12 +1,7 @@
 import { copySetCookieHeaders, getAuth, getEnabledOAuthProviders } from '@/lib/auth/better-auth';
 import { errorResponse, readBody, str } from '@/lib/auth/guard';
 import { assertTrustedRequest } from '@/lib/auth/network';
-import {
-  checkRateLimit,
-  clearRateLimitFailure,
-  rateLimitResponse,
-  recordRateLimitFailure,
-} from '@/lib/auth/rate-limit';
+import { rateLimitResponse, reserveRateLimit } from '@/lib/auth/rate-limit';
 import { createInitialOwner, isSetupTokenConfigured, needsInitialSetup } from '@/lib/auth/setup';
 
 export async function GET(request: Request) {
@@ -28,13 +23,14 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   try {
     assertTrustedRequest(request.headers);
-    const limit = checkRateLimit({
+    // Synchronously reserve 1 quota slot before any async body/token/DB work.
+    const reservation = reserveRateLimit({
       scope: 'setup',
       headers: request.headers,
       targetKey: 'global',
     });
-    if (!limit.allowed) {
-      return rateLimitResponse(limit.retryAfter);
+    if (!reservation.allowed) {
+      return rateLimitResponse(reservation.retryAfterSeconds);
     }
 
     const body = await readBody(request);
@@ -43,29 +39,15 @@ export async function POST(request: Request) {
     const name = str(body, 'name');
     const password = str(body, 'password');
 
-    let owner;
-    try {
-      owner = await createInitialOwner({
-        setupToken,
-        email,
-        name,
-        password,
-        skipTokenCheck: false,
-      });
-    } catch (setupError) {
-      recordRateLimitFailure({
-        scope: 'setup',
-        headers: request.headers,
-        targetKey: 'global',
-      });
-      throw setupError;
-    }
-
-    clearRateLimitFailure({
-      scope: 'setup',
-      headers: request.headers,
-      targetKey: 'global',
+    const owner = await createInitialOwner({
+      setupToken,
+      email,
+      name,
+      password,
+      skipTokenCheck: false,
     });
+
+    reservation.resetSuccess();
 
     const auth = await getAuth(request);
     const signInResponse = await auth.api.signInEmail({

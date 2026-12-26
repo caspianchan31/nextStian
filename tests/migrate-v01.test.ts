@@ -8,6 +8,7 @@ import { verifyToken } from '@/lib/auth/keys';
 import { createUserPrincipal } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema } from '@/lib/db';
 import { seedStarterDocsIfEmpty } from '@/lib/docs/bootstrap';
+import { importFromDirectory } from '@/lib/docs/import-export';
 import * as docsService from '@/lib/docs/service';
 import { migrateV01, parseMigrateArgs } from '@/scripts/migrate-v01';
 
@@ -586,5 +587,57 @@ describe('migrate-v01 CLI', () => {
     expect(intactMcp.content).toContain('Important human edit in v0.2.');
     expect(intactMcp.version).toBe(2);
     expect(await db.select().from(schema.apiKeys)).toHaveLength(0);
+  });
+
+  it('refuses to overwrite docs imported via docs:import (CLI Import) even at v1 when content diverges from v0.1', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    const fixture = createSampleV01Fixture();
+
+    await db.insert(schema.user).values({
+      id: 'u_owner_cli_import',
+      name: 'Owner',
+      email: 'owner@example.com',
+      emailVerified: true,
+      role: 'owner',
+    });
+
+    // Simulate `npm run docs:import` importing a custom index.mdx (actorName='CLI Import')
+    const cliDir = makeTempDir('nextstian-cli-import-');
+    const customIndexContent =
+      '---\ntitle: Custom CLI Imported Home\n---\n\nImportant content imported via docs:import CLI.\n';
+    writeFileSync(path.join(cliDir, 'index.mdx'), customIndexContent, 'utf8');
+
+    const importRes = await importFromDirectory(cliDir, {
+      spaceSlug: 'main',
+      mode: 'merge',
+      actor: { type: 'system', id: null, name: 'CLI Import' },
+      db,
+    });
+    expect(importRes.importedDocs).toBe(1);
+    expect(importRes.errors).toEqual([]);
+
+    // Running migrate:v01 must abort with version_conflict rather than treating CLI Import as starter seed
+    await expect(migrateV01({ fromDir: fixture.root, db })).rejects.toMatchObject({
+      code: 'version_conflict',
+      status: 409,
+    });
+
+    // CLI-imported document and its revision must remain completely intact
+    const [intactDoc] = await db
+      .select()
+      .from(schema.documents)
+      .where(and(eq(schema.documents.path, 'index.mdx'), isNull(schema.documents.deletedAt)));
+    expect(intactDoc).toBeDefined();
+    expect(intactDoc.content).toBe(customIndexContent);
+    expect(intactDoc.updatedByName).toBe('CLI Import');
+
+    const intactRevs = await db
+      .select()
+      .from(schema.revisions)
+      .where(eq(schema.revisions.documentId, intactDoc.id));
+    expect(intactRevs).toHaveLength(1);
+    expect(intactRevs[0].actorName).toBe('CLI Import');
+    expect(intactRevs[0].content).toBe(customIndexContent);
   });
 });

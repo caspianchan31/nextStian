@@ -60,8 +60,11 @@ services:
       BETTER_AUTH_URL: ${BETTER_AUTH_URL:-http://127.0.0.1:3000}
       NEXTSTIAN_SETUP_TOKEN: ${NEXTSTIAN_SETUP_TOKEN:-}
       NEXTSTIAN_ALLOWED_HOSTS: ${NEXTSTIAN_ALLOWED_HOSTS:-}
-      # Set NEXTSTIAN_TRUST_PROXY=1 ONLY when running behind a trusted reverse proxy that overwrites X-Forwarded-For / X-Real-IP
+      # Public deployments MUST sit behind a trusted reverse proxy and set NEXTSTIAN_TRUST_PROXY=1
+      # plus NEXTSTIAN_TRUST_PROXY_HEADER (x-forwarded-for or x-real-ip) matching your proxy config.
       NEXTSTIAN_TRUST_PROXY: ${NEXTSTIAN_TRUST_PROXY:-}
+      NEXTSTIAN_TRUST_PROXY_HEADER: ${NEXTSTIAN_TRUST_PROXY_HEADER:-}
+      NEXTSTIAN_TRUST_PROXY_HOPS: ${NEXTSTIAN_TRUST_PROXY_HOPS:-}
       NEXTSTIAN_SKIP_STARTER_SEED: ${NEXTSTIAN_SKIP_STARTER_SEED:-}
       # Optional OAuth providers (enabled automatically when both ID and secret are set)
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}

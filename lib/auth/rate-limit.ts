@@ -1,5 +1,7 @@
 export type RateLimitScope = 'login' | 'setup' | 'invite_verify' | 'invite_accept';
 
+export type TrustProxyHeader = 'x-forwarded-for' | 'x-real-ip';
+
 export interface RateLimitRule {
   ipMax: number;
   ipWindowSec: number;
@@ -11,6 +13,14 @@ export interface RateLimitResult {
   allowed: boolean;
   remaining: number;
   retryAfter: number;
+}
+
+export interface RateLimitReservation extends RateLimitResult {
+  retryAfterSeconds: number;
+  /** Refunds this reservation (e.g. when a request succeeds without failure). Idempotent. */
+  release: () => void;
+  /** Refunds this reservation AND clears the per-(source, target) failure bucket. Idempotent. */
+  resetSuccess: () => void;
 }
 
 export interface RateLimitInput {
@@ -88,6 +98,18 @@ export function isTrustProxyEnabled(): boolean {
 }
 
 /**
+ * Which reverse-proxy header carries the trusted client IP when `NEXTSTIAN_TRUST_PROXY=1`.
+ * - `'x-forwarded-for'` (default): extracts the rightmost `NEXTSTIAN_TRUST_PROXY_HOPS`-th entry
+ *   from `X-Forwarded-For`, falling back to `X-Real-IP` only when `X-Forwarded-For` is absent.
+ * - `'x-real-ip'`: reads ONLY `X-Real-IP` and completely ignores `X-Forwarded-For` so
+ *   client-supplied `X-Forwarded-For` headers can never override an Nginx/Caddy `X-Real-IP`.
+ */
+export function getTrustedProxyHeader(): TrustProxyHeader {
+  const raw = process.env.NEXTSTIAN_TRUST_PROXY_HEADER?.trim().toLowerCase();
+  return raw === 'x-real-ip' ? 'x-real-ip' : 'x-forwarded-for';
+}
+
+/**
  * Number of trusted reverse-proxy hops appending to `X-Forwarded-For` from the right.
  * Defaults to `1` (the rightmost entry is the client IP observed by the edge proxy).
  */
@@ -111,13 +133,18 @@ function sanitizeIpToken(raw: string | null | undefined): string | null {
 /**
  * Resolves the client IP bucket key.
  * - When `NEXTSTIAN_TRUST_PROXY` is not `'1'`, ignores proxy headers and returns `'direct'`.
- * - When `NEXTSTIAN_TRUST_PROXY=1`, extracts the rightmost `NEXTSTIAN_TRUST_PROXY_HOPS`-th
- *   entry from `X-Forwarded-For` (preventing left-side spoofing like `<fake>, <real>`),
- *   falling back to `X-Real-IP`, then `'direct'`.
+ * - When `NEXTSTIAN_TRUST_PROXY=1` and `NEXTSTIAN_TRUST_PROXY_HEADER=x-real-ip`, reads ONLY
+ *   `X-Real-IP` and ignores `X-Forwarded-For` completely.
+ * - Otherwise (`x-forwarded-for`, default), extracts the rightmost `NEXTSTIAN_TRUST_PROXY_HOPS`-th
+ *   entry from `X-Forwarded-For`, falling back to `X-Real-IP`, then `'direct'`.
  */
 export function resolveClientIp(headers: Headers): string {
   if (!isTrustProxyEnabled()) {
     return 'direct';
+  }
+
+  if (getTrustedProxyHeader() === 'x-real-ip') {
+    return sanitizeIpToken(headers.get('x-real-ip')) ?? 'direct';
   }
 
   const forwardedHeader = headers.get('x-forwarded-for');
@@ -237,16 +264,111 @@ function resolveBucketKeys(input: RateLimitInput): {
 }
 
 /**
- * Checks whether the caller is currently rate-limited without incrementing counters.
+ * Synchronously checks and atomically reserves 1 quota slot across all applicable buckets
+ * BEFORE any async credential/token verification runs, preventing concurrent burst bypasses
+ * (e.g. 24+ parallel `Promise.all` requests racing past scrypt/DB checks).
  *
- * Strategy:
- * - Strict per-IP bucket (`ipMax`) is ONLY enforced when a distinct trusted client IP
- *   is available (`NEXTSTIAN_TRUST_PROXY=1`), so random-email floods in default direct
- *   mode never exhaust a shared `'direct'` bucket and lock out legitimate administrators.
- * - Per-`(source, target)` bucket (`pairMax`) protects each target against brute-force
- *   from that source without letting one attacker IP lock out an owner on a different IP.
- * - Call `recordRateLimitFailure()` ONLY on failed attempts and `clearRateLimitFailure()`
- *   on successful authentication so valid requests never accumulate rate-limit debt.
+ * - On verification **success**: call `release()` to refund the reserved slot (or
+ *   `resetSuccess()` to refund AND clear prior failures on the `(source, target)` bucket).
+ * - On verification **failure** (or error): do not release — the reserved slot remains
+ *   recorded as a failure.
+ */
+export function reserveRateLimit(input: RateLimitInput): RateLimitReservation {
+  const rule = DEFAULT_RULES[input.scope];
+  const now = Date.now();
+  const store = getStore();
+  pruneStore(store, now);
+
+  const { ipKey, pairKey } = resolveBucketKeys(input);
+  const buckets: Array<{ key: string; max: number; windowSec: number }> = [];
+  if (ipKey) {
+    buckets.push({ key: ipKey, max: rule.ipMax, windowSec: rule.ipWindowSec });
+  }
+  if (pairKey) {
+    buckets.push({ key: pairKey, max: rule.pairMax, windowSec: rule.pairWindowSec });
+  }
+
+  const noop = () => {};
+  if (buckets.length === 0) {
+    return {
+      allowed: true,
+      remaining: rule.pairMax,
+      retryAfter: 0,
+      retryAfterSeconds: 0,
+      release: noop,
+      resetSuccess: noop,
+    };
+  }
+
+  // Phase 1: check every bucket synchronously before mutating any counter.
+  const peeks = buckets.map((bucket) =>
+    peekRateLimitBucket(bucket.key, bucket.max, bucket.windowSec, now),
+  );
+  if (peeks.some((p) => !p.allowed)) {
+    const retryAfter = Math.max(...peeks.filter((p) => !p.allowed).map((p) => p.retryAfter));
+    return {
+      allowed: false,
+      remaining: 0,
+      retryAfter,
+      retryAfterSeconds: retryAfter,
+      release: noop,
+      resetSuccess: noop,
+    };
+  }
+
+  // Phase 2: atomically increment each bucket and keep exact entry references for safe rollback.
+  const reservedEntries: Array<{ key: string; entry: BucketEntry }> = [];
+  const remainingValues: number[] = [];
+
+  for (const bucket of buckets) {
+    const windowMs = Math.max(1, bucket.windowSec) * 1000;
+    const existing = store.get(bucket.key);
+    if (!existing || now >= existing.resetAt) {
+      const created: BucketEntry = { count: 1, resetAt: now + windowMs };
+      store.set(bucket.key, created);
+      reservedEntries.push({ key: bucket.key, entry: created });
+      remainingValues.push(Math.max(0, bucket.max - 1));
+    } else {
+      existing.count += 1;
+      reservedEntries.push({ key: bucket.key, entry: existing });
+      remainingValues.push(Math.max(0, bucket.max - existing.count));
+    }
+  }
+
+  let settled = false;
+  const release = () => {
+    if (settled) return;
+    settled = true;
+    const activeStore = getStore();
+    for (const { key, entry } of reservedEntries) {
+      if (activeStore.get(key) !== entry) continue;
+      if (entry.count > 1) {
+        entry.count -= 1;
+      } else {
+        activeStore.delete(key);
+      }
+    }
+  };
+
+  const resetSuccess = () => {
+    release();
+    if (pairKey) {
+      clearRateLimitBucket(pairKey);
+    }
+  };
+
+  return {
+    allowed: true,
+    remaining: Math.min(...remainingValues),
+    retryAfter: 0,
+    retryAfterSeconds: 0,
+    release,
+    resetSuccess,
+  };
+}
+
+/**
+ * Checks whether the caller is currently rate-limited without incrementing counters.
  */
 export function checkRateLimit(input: RateLimitInput): RateLimitResult {
   const rule = DEFAULT_RULES[input.scope];

@@ -4,16 +4,69 @@ import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { APIError, createAuthMiddleware } from 'better-auth/api';
 import { eq } from 'drizzle-orm';
 import { ensureDbReady, schema, type AppDb } from '@/lib/db';
+import { sanitizeErrorForLog } from './guard';
 import { getTrustedOrigins, isHttpsRequest, resolveRequestOrigin } from './network';
 import {
-  checkRateLimit,
-  clearRateLimitFailure,
   createBetterAuthRateLimitStorage,
+  getTrustedProxyHeader,
   getTrustedProxyHops,
   isTrustProxyEnabled,
-  recordRateLimitFailure,
+  reserveRateLimit,
+  type RateLimitReservation,
 } from './rate-limit';
 import { normalizeEmail, normalizeUserName } from './setup';
+
+const SENSITIVE_LOG_KEY_RE = /(?:param|password|token|secret|hash|cookie|authorization|key)/i;
+
+function sanitizeLogArg(arg: unknown): string {
+  if (arg instanceof Error) {
+    return sanitizeErrorForLog(arg);
+  }
+  if (typeof arg === 'string') {
+    return sanitizeErrorForLog(new Error(arg)).replace(/^Error:\s*/, '');
+  }
+  if (arg && typeof arg === 'object') {
+    const obj = arg as Record<string, unknown>;
+    if (typeof obj.message === 'string') {
+      const synthetic = Object.assign(new Error(obj.message), {
+        name: typeof obj.name === 'string' ? obj.name : 'Error',
+        code: typeof obj.code === 'string' ? obj.code : undefined,
+      });
+      return sanitizeErrorForLog(synthetic);
+    }
+    const safePairs: string[] = [];
+    for (const [k, v] of Object.entries(obj)) {
+      if (SENSITIVE_LOG_KEY_RE.test(k)) {
+        safePairs.push(`${k}=[REDACTED]`);
+      } else if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+        safePairs.push(`${k}=${String(v).slice(0, 80)}`);
+      }
+      if (safePairs.length >= 6) break;
+    }
+    return safePairs.length > 0 ? `{${safePairs.join(', ')}}` : '[object]';
+  }
+  return String(arg);
+}
+
+/**
+ * Custom Better Auth logger that sanitizes every message and error argument via
+ * `sanitizeErrorForLog` so raw Drizzle SQL `params:` (tokens, password hashes) never reach logs.
+ */
+export function createSanitizedAuthLogger() {
+  return {
+    log(level: 'info' | 'warn' | 'error' | 'debug', message: string, ...args: unknown[]) {
+      const safeMessage = sanitizeLogArg(message);
+      const safeArgs = args.map(sanitizeLogArg);
+      const line = `[Better Auth] ${safeMessage}${safeArgs.length > 0 ? ` ${safeArgs.join(' ')}` : ''}`;
+      if (level === 'error') console.error(line);
+      else if (level === 'warn') console.warn(line);
+      else if (level === 'debug') console.debug(line);
+      else console.info(line);
+    },
+  };
+}
+
+const activeSignInReservations = new WeakMap<Request, RateLimitReservation>();
 
 export type OAuthProviderId = 'github' | 'google';
 
@@ -83,6 +136,7 @@ function computeEnvFingerprint(): string {
     process.env.GOOGLE_CLIENT_ID?.trim() ? 'gg:1' : 'gg:0',
     process.env.GOOGLE_CLIENT_SECRET?.trim() ? 'ggs:1' : 'ggs:0',
     isTrustProxyEnabled() ? 'tp:1' : 'tp:0',
+    `hdr:${getTrustedProxyHeader()}`,
     `hops:${getTrustedProxyHops()}`,
     process.env.NODE_ENV ?? '',
   ].join('|');
@@ -161,12 +215,14 @@ function isErrorResult(returned: unknown): { isError: boolean; statusCode?: numb
 function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean) {
   const socialProviders = buildSocialProviders();
   const trustProxy = isTrustProxyEnabled();
+  const proxyHeader = getTrustedProxyHeader();
 
   return betterAuth({
     database: drizzleAdapter(db, {
       provider: 'pg',
       schema,
     }),
+    logger: createSanitizedAuthLogger(),
     secret: resolveAuthSecret(),
     baseURL,
     trustedOrigins: (request) => getTrustedOrigins(request?.headers, request?.url),
@@ -211,7 +267,12 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
       useSecureCookies,
       ipAddress: {
         // Ignore X-Forwarded-For / X-Real-IP unless NEXTSTIAN_TRUST_PROXY=1 is explicitly set.
-        ipAddressHeaders: trustProxy ? ['x-forwarded-for', 'x-real-ip'] : [],
+        // When NEXTSTIAN_TRUST_PROXY_HEADER=x-real-ip, never read X-Forwarded-For.
+        ipAddressHeaders: trustProxy
+          ? proxyHeader === 'x-real-ip'
+            ? ['x-real-ip']
+            : ['x-forwarded-for', 'x-real-ip']
+          : [],
       },
     },
     hooks: {
@@ -224,17 +285,17 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
               message: 'Input must not contain NUL bytes',
             });
           }
-          // Enforce unified failure-only rate limit for HTTP calls to /api/auth/sign-in/email
-          // matching POST /api/admin/session (rightmost XFF when TRUST_PROXY=1, no narrow direct lock).
+          // Atomically reserve 1 quota slot synchronously before password verification
+          // so concurrent burst requests cannot bypass the rate limit.
           if (ctx.request) {
             const normalized = rawEmail.trim().toLowerCase();
-            const limit = checkRateLimit({
+            const reservation = reserveRateLimit({
               scope: 'login',
               headers: ctx.request.headers,
               targetKey: normalized || undefined,
             });
-            if (!limit.allowed) {
-              const retryAfter = Math.max(1, Math.ceil(limit.retryAfter));
+            if (!reservation.allowed) {
+              const retryAfter = reservation.retryAfterSeconds;
               throw new APIError(
                 'TOO_MANY_REQUESTS',
                 {
@@ -249,6 +310,7 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
                 },
               );
             }
+            activeSignInReservations.set(ctx.request, reservation);
           }
         }
 
@@ -279,24 +341,15 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
       }),
       after: createAuthMiddleware(async (ctx) => {
         if (ctx.path === '/sign-in/email' && ctx.request) {
-          const rawEmail = typeof ctx.body?.email === 'string' ? ctx.body.email : '';
-          const normalized = rawEmail.trim().toLowerCase();
+          const reservation = activeSignInReservations.get(ctx.request);
+          activeSignInReservations.delete(ctx.request);
           const result = isErrorResult(ctx.context.returned);
-          if (result.isError) {
-            if (result.statusCode !== 429) {
-              recordRateLimitFailure({
-                scope: 'login',
-                headers: ctx.request.headers,
-                targetKey: normalized || undefined,
-              });
-            }
-          } else {
-            clearRateLimitFailure({
-              scope: 'login',
-              headers: ctx.request.headers,
-              targetKey: normalized || undefined,
-            });
+          if (!result.isError) {
+            reservation?.resetSuccess();
+          } else if (result.statusCode === 429) {
+            reservation?.release();
           }
+          // All other errors (401/403/etc.): keep the reserved slot consumed as a failure.
         }
       }),
     },

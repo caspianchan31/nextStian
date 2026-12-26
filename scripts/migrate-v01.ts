@@ -12,7 +12,7 @@ import {
   MAX_IMPORT_TOTAL_BYTES,
   validateFolderMeta,
 } from '../lib/docs/import-export';
-import { normalizeDocPath, normalizeFolderPath, normalizePathPrefix, normalizeSpaceSlug } from '../lib/docs/paths';
+import { docsDir, normalizeDocPath, normalizeFolderPath, normalizePathPrefix, normalizeSpaceSlug } from '../lib/docs/paths';
 import { contentSignature } from '../lib/docs/signature';
 import { readFrontmatter, splitFrontmatter, validateDocument, type Frontmatter } from '../lib/docs/validate';
 import { DocsError } from '../lib/errors';
@@ -753,6 +753,37 @@ export async function migrateV01(options: MigrateV01Options): Promise<MigrateV01
     throw new DocsError('bad_request', `v0.1 content/docs validation failed: ${summary}`, { errors });
   }
 
+  // Compute exact SHA-256 hashes of the repository's built-in starter content/docs/ files
+  // so we can strictly verify whether an existing v0.2 document is an unmodified starter seed.
+  const starterContentHashes = new Map<string, string>();
+  const builtInStarterDir = docsDir();
+  const starterInfo = await lstat(builtInStarterDir).catch(() => null);
+  if (starterInfo?.isDirectory()) {
+    const walkStarter = async (relFolder = ''): Promise<void> => {
+      const fullDir = relFolder ? path.join(builtInStarterDir, relFolder) : builtInStarterDir;
+      const entries = await readdir(fullDir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const rel = relFolder ? `${relFolder}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          await walkStarter(rel);
+        } else if (entry.isFile() && /\.(mdx|md)$/i.test(entry.name)) {
+          try {
+            const normPath = normalizeDocPath(rel);
+            const raw = await readFile(path.join(builtInStarterDir, rel), 'utf8');
+            starterContentHashes.set(
+              normPath.toLowerCase(),
+              createHash('sha256').update(raw, 'utf8').digest('hex'),
+            );
+          } catch {
+            // Ignore unreadable or non-canonical files in starter directory.
+          }
+        }
+      }
+    };
+    await walkStarter();
+  }
+
   const manifestGroups = await scanV01Revisions(v01DataDir, owner, now);
   const v01Keys = await scanV01ApiKeys(v01DataDir, spaceSlug, now);
   const v01McpCalls = await scanV01Stats(v01DataDir);
@@ -813,6 +844,7 @@ export async function migrateV01(options: MigrateV01Options): Promise<MigrateV01
         version: schema.revisions.version,
         action: schema.revisions.action,
         actorType: schema.revisions.actorType,
+        actorName: schema.revisions.actorName,
         contentHash: schema.revisions.contentHash,
         createdAt: schema.revisions.createdAt,
       })
@@ -826,15 +858,28 @@ export async function migrateV01(options: MigrateV01Options): Promise<MigrateV01
       else existingRevsByDocId.set(rev.documentId, [rev]);
     }
 
+    // Strict 3-condition check matching bootstrap.ts SYSTEM_ACTOR so documents imported via
+    // `docs:import` (actorName='CLI Import') or edited by users are NEVER treated as starter seeds.
     const isUntouchedStarterDoc = (existingLive: (typeof allExistingDocs)[number]): boolean => {
-      if (existingLive.version !== 1 || existingLive.updatedByType !== 'system') return false;
+      if (
+        existingLive.version !== 1 ||
+        existingLive.updatedByType !== 'system' ||
+        existingLive.updatedByName !== 'system'
+      ) {
+        return false;
+      }
       const revs = existingRevsByDocId.get(existingLive.id) ?? [];
-      return (
-        revs.length === 1 &&
-        revs[0].version === 1 &&
-        revs[0].actorType === 'system' &&
-        revs[0].action === 'import'
-      );
+      if (
+        revs.length !== 1 ||
+        revs[0].version !== 1 ||
+        revs[0].action !== 'import' ||
+        revs[0].actorType !== 'system' ||
+        revs[0].actorName !== 'system'
+      ) {
+        return false;
+      }
+      const expectedStarterHash = starterContentHashes.get(existingLive.path.toLowerCase());
+      return expectedStarterHash !== undefined && existingLive.contentHash === expectedStarterHash;
     };
 
     // Pre-flight conflict check: if a live document in v0.2 was modified by a human/API key
