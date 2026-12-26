@@ -1,11 +1,11 @@
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
-import { registerSourceTools } from 'fumadocs-core/mcp';
 import { z } from 'zod';
 import { hasScope, type Principal } from '../auth/types';
 import { DocsError } from '../errors';
 import { DEFAULT_SPACE_SLUG, isWithinPrefixes, parseSpaceFolderPath } from '../docs/paths';
 import * as docs from '../docs/service';
 import { buildSource, createLlms, searchServer } from '../docs/source';
+import { assertNoNul } from '../docs/validate';
 
 const ok = (value: unknown): CallToolResult => ({
   content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
@@ -35,9 +35,11 @@ const optionalFolderVersion = z
 
 async function search(principal: Principal, query: string, pathPrefix: string | undefined, limit: number) {
   if (!hasScope(principal, 'read')) throw new DocsError('forbidden', 'This key lacks the "read" scope');
-  const knownSpaces = await docs.listKnownSpaceSlugs();
+  assertNoNul(query, 'Search query');
+  assertNoNul(pathPrefix, 'Path prefix');
+  const visibleSpaces = await docs.listVisibleSpaceSlugs(principal);
   const parsed = pathPrefix
-    ? parseSpaceFolderPath(pathPrefix.replace(/\/?\*+$/, ''), knownSpaces)
+    ? parseSpaceFolderPath(pathPrefix.replace(/\/?\*+$/, ''), visibleSpaces)
     : { spaceSlug: DEFAULT_SPACE_SLUG, folder: '' };
   const source = await buildSource(principal, parsed.spaceSlug);
   const pages = new Map(source.getPages().map((page) => [page.url, page.data.summary]));
@@ -58,6 +60,55 @@ async function search(principal: Principal, query: string, pathPrefix: string | 
   return { query, hits: hits.slice(0, limit) };
 }
 
+/**
+ * Resolves a `get_page` URL (canonical `/docs/<space>/...` or legacy v0.1 `/docs` / `/docs/<slug>`)
+ * using only spaces visible to `principal` so hidden spaces never leak via side channels.
+ */
+async function resolveGetPageTarget(
+  principal: Principal,
+  rawUrl: string,
+): Promise<{ spaceSlug: string; canonicalPath: string; isMd: boolean } | null> {
+  const pathname = rawUrl.trim().replace(/[?#].*$/, '').replace(/\/+$/, '') || '/';
+  if (pathname === '/docs') {
+    return { spaceSlug: DEFAULT_SPACE_SLUG, canonicalPath: `/docs/${DEFAULT_SPACE_SLUG}`, isMd: false };
+  }
+  if (pathname === '/docs.md') {
+    return { spaceSlug: DEFAULT_SPACE_SLUG, canonicalPath: `/docs/${DEFAULT_SPACE_SLUG}.md`, isMd: true };
+  }
+  if (!pathname.startsWith('/docs/')) {
+    return null;
+  }
+
+  const rest = pathname.slice('/docs/'.length);
+  if (!rest) {
+    return { spaceSlug: DEFAULT_SPACE_SLUG, canonicalPath: `/docs/${DEFAULT_SPACE_SLUG}`, isMd: false };
+  }
+
+  const isMd = rest.toLowerCase().endsWith('.md');
+  const bare = isMd ? rest.slice(0, -3) : rest;
+  const segments = bare.split('/').filter(Boolean);
+  if (segments.length === 0) {
+    return {
+      spaceSlug: DEFAULT_SPACE_SLUG,
+      canonicalPath: `/docs/${DEFAULT_SPACE_SLUG}${isMd ? '.md' : ''}`,
+      isMd,
+    };
+  }
+
+  const visibleSpaces = await docs.listVisibleSpaceSlugs(principal);
+  const visibleSet = new Set(visibleSpaces.map((slug) => slug.toLowerCase()));
+  const firstLower = segments[0].toLowerCase();
+
+  if (visibleSet.has(firstLower)) {
+    const docSegments = segments.slice(1);
+    const canonicalPath = `${['/docs', firstLower, ...docSegments].join('/')}${isMd ? '.md' : ''}`;
+    return { spaceSlug: firstLower, canonicalPath, isMd };
+  }
+
+  const canonicalPath = `${['/docs', DEFAULT_SPACE_SLUG, ...segments].join('/')}${isMd ? '.md' : ''}`;
+  return { spaceSlug: DEFAULT_SPACE_SLUG, canonicalPath, isMd };
+}
+
 /** A server instance bound to one authenticated principal; built fresh for every request. */
 export function createDocsMcpServer(principal: Principal) {
   const mcp = new McpServer(
@@ -69,8 +120,57 @@ export function createDocsMcpServer(principal: Principal) {
   );
 
   if (hasScope(principal, 'read')) {
-    const source = () => buildSource(principal);
-    registerSourceTools(mcp, source, createLlms(source));
+    const defaultSource = () => buildSource(principal);
+    const defaultLlms = createLlms(defaultSource);
+
+    mcp.registerTool(
+      'list_pages',
+      {
+        title: 'List Pages',
+        description: 'List all docs pages with their pathnames (URLs)',
+        inputSchema: z.object({}),
+      },
+      async () => ({
+        content: [{ type: 'text', text: await defaultLlms.index() }],
+      }),
+    );
+
+    mcp.registerTool(
+      'get_page',
+      {
+        title: 'Get Page',
+        description: 'Get the Markdown content of a docs page by its pathname (URL)',
+        inputSchema: z.object({ url: z.string() }),
+      },
+      async ({ url }) => {
+        try {
+          assertNoNul(url, 'URL');
+          const resolved = await resolveGetPageTarget(principal, url);
+          if (!resolved) {
+            throw new DocsError('not_found', docs.NOT_FOUND_MESSAGE);
+          }
+          const loader = await buildSource(principal, resolved.spaceSlug);
+          const llms = createLlms(() => Promise.resolve(loader));
+          const page = loader.getPageByUrl(resolved.canonicalPath);
+          const text = page
+            ? await llms.page(page)
+            : resolved.isMd
+              ? await (await llms.serve(resolved.canonicalPath))?.text()
+              : undefined;
+          if (text === undefined) {
+            throw new DocsError('not_found', docs.NOT_FOUND_MESSAGE);
+          }
+          return { content: [{ type: 'text', text }] };
+        } catch (error) {
+          if (error instanceof DocsError) return { ...ok(error.toJSON()), isError: true };
+          console.error('MCP tool failed:', error);
+          return {
+            ...ok({ error: 'internal_error', message: 'The tool failed, see the server log' }),
+            isError: true,
+          };
+        }
+      },
+    );
   }
 
   mcp.registerTool(

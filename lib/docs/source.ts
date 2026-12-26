@@ -1,4 +1,5 @@
 import { cache } from 'react';
+import { unstable_rethrow } from 'next/navigation';
 import { connection } from 'next/server';
 import { and, asc, eq, isNull } from 'drizzle-orm';
 import { loader, llms, type MetaData, type PageData, type StaticSource } from 'fumadocs-core/source';
@@ -8,13 +9,15 @@ import { hasScope, type Principal } from '../auth/types';
 import { DEFAULT_SPACE_SLUG, ensureDbReady, schema } from '../db';
 import { DocsError } from '../errors';
 import { registerStarterDocsBootstrap } from './bootstrap';
+import { sanitizeFolderMeta } from './meta-schema';
 import { isWithinSpacePrefixes, parseDocsRouteSlug, spaceDocUrl } from './paths';
 
 registerStarterDocsBootstrap();
 import { rowToActor } from './revisions';
 import {
-  listKnownSpaceSlugs,
   listVisibleSpaces,
+  listVisibleSpaceSlugs,
+  NOT_FOUND_MESSAGE,
   resolveAuthorizedSpace,
   type DocSummary,
 } from './service';
@@ -55,6 +58,17 @@ export function getSourceMeta(source: Loader): SourceMeta | undefined {
   return sourceMetaMap.get(source);
 }
 
+function canonicalSlugKey(docPath: string): string {
+  const segments = docPath
+    .replace(/\.mdx?$/i, '')
+    .split('/')
+    .filter((segment) => segment !== '' && !/^\(.+\)$/.test(segment));
+  if (segments.length > 0 && segments[segments.length - 1].toLowerCase() === 'index') {
+    segments.pop();
+  }
+  return segments.map((segment) => segment.toLowerCase()).join('/');
+}
+
 /**
  * Builds a Fumadocs loader over DB rows for a single space, strictly scoped to `principal`.
  * `principal` is MANDATORY (no default admin fallback) to guarantee private space isolation.
@@ -69,7 +83,7 @@ export async function buildSource(
 
   const db = await ensureDbReady();
   const space = await resolveAuthorizedSpace(db, principal, spaceSlug, 'read');
-  const knownSpaces = await listKnownSpaceSlugs(db);
+  const visibleSpaces = await listVisibleSpaceSlugs(principal, db);
 
   const [docRows, metaRows] = await Promise.all([
     db
@@ -108,9 +122,23 @@ export async function buildSource(
       .orderBy(asc(schema.folderMeta.folder)),
   ]);
 
-  const visibleDocs = docRows.filter((row) =>
-    isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, knownSpaces),
-  );
+  const seenSlugs = new Map<string, string>();
+  const visibleDocs: typeof docRows = [];
+  for (const row of docRows) {
+    if (!isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, visibleSpaces)) {
+      continue;
+    }
+    const slugKey = canonicalSlugKey(row.path);
+    const existingPath = seenSlugs.get(slugKey);
+    if (existingPath !== undefined) {
+      console.warn(
+        `[docs/source] Skipping duplicate slug "${slugKey || '(root)'}" in space "${space.slug}": "${row.path}" conflicts with "${existingPath}"`,
+      );
+      continue;
+    }
+    seenSlugs.set(slugKey, row.path);
+    visibleDocs.push(row);
+  }
 
   const visibleFolders = new Set<string>(['']);
   for (const doc of visibleDocs) {
@@ -125,10 +153,11 @@ export async function buildSource(
   for (const metaRow of metaRows) {
     if (!visibleFolders.has(metaRow.folder)) continue;
     const metaPath = metaRow.folder ? `${metaRow.folder}/meta.json` : 'meta.json';
+    const cleanMeta = sanitizeFolderMeta(metaRow.meta);
     files.push({
       type: 'meta',
       path: metaPath,
-      data: (metaRow.meta ?? {}) as MetaData,
+      data: cleanMeta as MetaData,
     });
   }
 
@@ -185,7 +214,8 @@ export const getSource = cache(
   async (principal: Principal, spaceSlug: string = DEFAULT_SPACE_SLUG): Promise<Loader> => {
     try {
       await connection();
-    } catch {
+    } catch (error) {
+      unstable_rethrow(error);
       // Allow direct invocation in unit tests outside Next.js request context
     }
     return buildSource(principal, spaceSlug);
@@ -293,11 +323,13 @@ export async function serveLlmsMarkdown(
     slugParts = parts;
   }
 
-  const knownSpaces = await listKnownSpaceSlugs();
-  const { spaceSlug, docSlug } = parseDocsRouteSlug(slugParts, knownSpaces);
+  const visibleSpaces = await listVisibleSpaceSlugs(principal);
+  const { spaceSlug, docSlug } = parseDocsRouteSlug(slugParts, visibleSpaces);
   const canonicalMdPath = `${['/docs', spaceSlug, ...docSlug].join('/')}.md`;
   const response = await createLlmsForPrincipal(principal, spaceSlug).serve(canonicalMdPath);
-  if (!response) return new Response('Not found', { status: 404 });
+  if (!response) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
   return response;
 }
 

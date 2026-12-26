@@ -34,6 +34,9 @@ export function normalizeSpaceSlug(input: string): string {
   if (typeof input !== 'string') {
     throw new DocsError('bad_request', 'Space slug must be a string');
   }
+  if (input.includes('\0')) {
+    throw new DocsError('bad_request', 'Space slug must not contain NUL bytes');
+  }
   const slug = input.trim().toLowerCase();
   if (!spaceSlugPattern.test(slug)) {
     throw new DocsError(
@@ -91,8 +94,9 @@ export function normalizePathPrefix(input: string): string {
 }
 
 export function isWithinPrefixes(relativePath: string, prefixes: readonly string[]): boolean {
-  const target = relativePath;
-  return prefixes.some((rule) => {
+  const target = relativePath.normalize('NFC').replace(/^\/+|\/+$/g, '');
+  return prefixes.some((rawRule) => {
+    const rule = rawRule.normalize('NFC').trim().replace(/^\/+|\/+$/g, '').replace(/\/?\*+$/, '');
     if (rule === '') return true;
     if (target === rule || target.startsWith(`${rule}/`)) return true;
     return target === `${rule}.md` || target === `${rule}.mdx`;
@@ -163,19 +167,20 @@ export function isWithinSpacePrefixes(
   knownSpaces: readonly string[] = [DEFAULT_SPACE_SLUG],
 ): boolean {
   const normalizedSpace = spaceSlug.toLowerCase();
+  const target = relativePath.normalize('NFC').replace(/^\/+|\/+$/g, '');
   const known = new Set([...knownSpaces.map((s) => s.toLowerCase()), normalizedSpace]);
   return prefixes.some((rawRule) => {
-    const rule = rawRule.replace(/^\/+|\/+$/g, '');
+    const rule = rawRule.normalize('NFC').trim().replace(/^\/+|\/+$/g, '').replace(/\/?\*+$/, '');
     if (rule === '') return true;
     const slash = rule.indexOf('/');
     const head = (slash === -1 ? rule : rule.slice(0, slash)).toLowerCase();
     if (known.has(head)) {
       if (head !== normalizedSpace) return false;
       const rest = slash === -1 ? '' : rule.slice(slash + 1);
-      return isWithinPrefixes(relativePath, [rest]);
+      return isWithinPrefixes(target, [rest]);
     }
     if (normalizedSpace !== DEFAULT_SPACE_SLUG) return false;
-    return isWithinPrefixes(relativePath, [rule]);
+    return isWithinPrefixes(target, [rule]);
   });
 }
 

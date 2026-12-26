@@ -1,6 +1,8 @@
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { and, eq } from 'drizzle-orm';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { POST as mcpPost } from '@/app/api/mcp/route';
+import { issueKey } from '@/lib/auth/keys';
 import {
   ANONYMOUS_PRINCIPAL,
   createApiKeyPrincipal,
@@ -8,6 +10,8 @@ import {
   type Principal,
 } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema } from '@/lib/db';
+import { FolderMetaSchema, sanitizeFolderMeta, validateFolderMeta } from '@/lib/docs/meta-schema';
+import { parseDocsRouteSlug } from '@/lib/docs/paths';
 import { countToolCall, readCallCount } from '@/lib/docs/revisions';
 import * as docs from '@/lib/docs/service';
 import {
@@ -366,13 +370,13 @@ describe('DB-backed docs service, transactions & optimistic locking', () => {
     const deletedList = await docs.listDeleted(adminUser);
     expect(deletedList.map((d) => d.path)).toContain('dst/b-moved.mdx');
 
-    // Recreate same path with different casing -> succeeds due to partial unique index
+    // Recreate same path with different casing -> succeeds with monotonic version > deleted v3
     const recreated = await docs.createDoc(adminUser, {
       path: 'DST/B-Moved.mdx',
       title: 'Recreated B',
       content: 'Fresh start',
     });
-    expect(recreated.version).toBe(1);
+    expect(recreated.version).toBe(4);
     expect(recreated.docId).not.toBe(moved.docId);
 
     const readNew = await docs.readDoc(ANONYMOUS_PRINCIPAL, 'dst/b-moved.mdx');
@@ -705,5 +709,613 @@ describe('P0 security: mandatory principal & private/internal space isolation', 
     expect(declassifiedHistory.revisions).toHaveLength(1);
     expect(declassifiedHistory.revisions[0].action).toBe('move');
     expect(declassifiedHistory.revisions[0].spaceId).toBe(DEFAULT_SPACE_ID);
+  });
+});
+
+describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, side-channel, monotonic version, NUL, MCP', () => {
+  it('blocks same-stem .md/.mdx conflicts in createDoc and moveDoc with 409 already_exists, and tolerates duplicate slugs in buildSource', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    await docs.createDoc(adminUser, {
+      path: 'dup/a.md',
+      title: 'Dup MD',
+      content: 'Markdown doc.',
+    });
+    await docs.createDoc(adminUser, {
+      path: 'dup/other.mdx',
+      title: 'Other MDX',
+      content: 'Other doc.',
+    });
+
+    // createDoc same stem with .mdx -> 409 already_exists
+    const createErr = await expectDocsError(
+      docs.createDoc(adminUser, {
+        path: 'dup/a.mdx',
+        title: 'Dup MDX',
+        content: 'Conflicting mdx.',
+      }),
+      'already_exists',
+    );
+    expect(createErr.status).toBe(409);
+
+    // createDoc mixed case stem -> 409 already_exists
+    const createCaseErr = await expectDocsError(
+      docs.createDoc(adminUser, {
+        path: 'DUP/A.mdx',
+        title: 'Dup Case',
+        content: 'Conflicting case.',
+      }),
+      'already_exists',
+    );
+    expect(createCaseErr.status).toBe(409);
+
+    // moveDoc onto existing stem -> 409 already_exists
+    const moveErr = await expectDocsError(
+      docs.moveDoc(adminUser, {
+        from: 'dup/other.mdx',
+        to: 'dup/a.mdx',
+        expectedVersion: 1,
+      }),
+      'already_exists',
+    );
+    expect(moveErr.status).toBe(409);
+
+    // Simulate legacy dirty data (two different paths mapping to the same Fumadocs slug: dup/a.md vs dup/a/index.mdx)
+    await db.insert(schema.documents).values({
+      id: 'd_dirty_slug_dup',
+      spaceId: DEFAULT_SPACE_ID,
+      path: 'dup/a/index.mdx',
+      title: 'Dirty Duplicate Slug',
+      description: '',
+      content: docContent('Dirty Duplicate Slug', 'Should be skipped without crashing.'),
+      frontmatter: { title: 'Dirty Duplicate Slug' },
+      contentHash: 'dirty_hash',
+      version: 1,
+    });
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const source = await buildSource(ANONYMOUS_PRINCIPAL, 'main');
+      expect(source.getPages().some((p) => p.url === '/docs/main/dup/a')).toBe(true);
+      expect(warnSpy).toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('validates folder_meta strictly with FolderMetaSchema and sanitizes corrupt DB meta in buildSource without 500', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    expect(FolderMetaSchema.safeParse({ pages: [123] }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ pages: 5 }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ pages: ['[x](javascript:alert(1))'] }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ pages: ['http://evil.example/x'] }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ title: 'bad\0title' }).success).toBe(false);
+    expect(FolderMetaSchema.safeParse({ unknownKey: true }).success).toBe(false);
+
+    expect(
+      FolderMetaSchema.safeParse({
+        title: 'Docs',
+        description: 'Section',
+        icon: 'book',
+        root: false,
+        defaultOpen: true,
+        pages: ['index', 'sub/page', '---Guides---', '...', '...extra', '!draft'],
+      }).success,
+    ).toBe(true);
+
+    expect(() => validateFolderMeta({ pages: [123] })).toThrow(DocsError);
+    expect(() => validateFolderMeta({ pages: ['[x](javascript:alert(1))'] })).toThrow(DocsError);
+
+    // sanitizeFolderMeta drops corrupt values without throwing
+    expect(
+      sanitizeFolderMeta({
+        title: { bad: true },
+        description: 'ok\0bad',
+        root: 'yes',
+        pages: [123, 'good', '[x](javascript:alert(1))', 'http://evil', '---Section---', '...'],
+        evil: 'drop-me',
+      }),
+    ).toEqual({
+      pages: ['good', '---Section---', '...'],
+    });
+    expect(sanitizeFolderMeta({ pages: [123] })).toEqual({});
+    expect(sanitizeFolderMeta({ pages: 5 })).toEqual({});
+
+    // Insert corrupt folder_meta rows directly into DB and verify buildSource + llms + search succeed
+    await docs.createDoc(adminUser, {
+      path: 'brk/page.mdx',
+      title: 'Healthy Page',
+      content: '## Body\n\nStill works.',
+    });
+    await db.insert(schema.folderMeta).values([
+      {
+        spaceId: DEFAULT_SPACE_ID,
+        folder: '',
+        meta: { title: 'Main', pages: ['brk', '[x](javascript:alert(1))', 123 as unknown as string] },
+        version: 1,
+      },
+      {
+        spaceId: DEFAULT_SPACE_ID,
+        folder: 'brk',
+        meta: { pages: [123] } as unknown as Record<string, unknown>,
+        version: 1,
+      },
+    ]);
+
+    const source = await buildSource(ANONYMOUS_PRINCIPAL, 'main');
+    expect(source.getPages().map((p) => p.url)).toContain('/docs/main/brk/page');
+    const llmsTxt = await (await serveLlmsText(ANONYMOUS_PRINCIPAL, 'index')).text();
+    expect(llmsTxt).toContain('Healthy Page');
+    expect(llmsTxt).not.toContain('javascript:alert');
+
+    // reorderTree also rejects link injection with 400 bad_request
+    const reorderBad = await expectDocsError(
+      docs.reorderTree(adminUser, {
+        folder: 'brk',
+        pages: ['[x](javascript:alert(1))'],
+      }),
+      'bad_request',
+    );
+    expect(reorderBad.status).toBe(400);
+  });
+
+  it('prevents API key pathPrefix case-bypass via lower(path) lookup across all read/write/move/revision operations', async () => {
+    await docs.createDoc(adminUser, {
+      path: 'Team/secret.mdx',
+      title: 'Team Secret',
+      content: '## Private\n\nTop secret team info.',
+    });
+
+    const lowercaseTeamKey = createApiKeyPrincipal({
+      keyId: 'key_team_lower',
+      keyName: 'Lowercase Team Bot',
+      userId: adminUser.userId,
+      userRole: 'admin',
+      scopes: ['admin'],
+      pathPrefixes: ['team'],
+    });
+
+    // Attempting to access DB row `Team/secret.mdx` via lowercase `team/secret` must be 403 forbidden
+    expect((await expectDocsError(docs.readDoc(lowercaseTeamKey, 'team/secret'), 'forbidden')).status).toBe(403);
+    expect((await expectDocsError(docs.getOutline(lowercaseTeamKey, 'team/secret'), 'forbidden')).status).toBe(403);
+    expect(
+      (await expectDocsError(docs.readSection(lowercaseTeamKey, 'team/secret', 'Private'), 'forbidden')).status,
+    ).toBe(403);
+    expect(
+      (
+        await expectDocsError(
+          docs.patchSection(lowercaseTeamKey, {
+            path: 'team/secret',
+            heading: 'Private',
+            content: 'Hijacked',
+            expectedVersion: 1,
+          }),
+          'forbidden',
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await expectDocsError(
+          docs.replaceDoc(lowercaseTeamKey, {
+            path: 'team/secret',
+            content: docContent('Hijacked', 'Overwritten'),
+            expectedVersion: 1,
+          }),
+          'forbidden',
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await expectDocsError(
+          docs.updateFrontmatter(lowercaseTeamKey, {
+            path: 'team/secret',
+            set: { title: 'Hijacked' },
+          }),
+          'forbidden',
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await expectDocsError(
+          docs.moveDoc(lowercaseTeamKey, {
+            from: 'team/secret',
+            to: 'team/stolen',
+          }),
+          'forbidden',
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (await expectDocsError(docs.deleteDoc(lowercaseTeamKey, { path: 'team/secret' }), 'forbidden')).status,
+    ).toBe(403);
+    expect((await expectDocsError(docs.listRevisions(lowercaseTeamKey, 'team/secret'), 'forbidden')).status).toBe(403);
+    expect(
+      (await expectDocsError(docs.getRevision(lowercaseTeamKey, 'team/secret', 1), 'forbidden')).status,
+    ).toBe(403);
+    expect(
+      (
+        await expectDocsError(
+          docs.restoreRevision(lowercaseTeamKey, { path: 'team/secret', version: 1 }),
+          'forbidden',
+        )
+      ).status,
+    ).toBe(403);
+
+    // Ensure the document was untouched
+    const intact = await docs.readDoc(adminUser, 'Team/secret.mdx');
+    expect(intact.version).toBe(1);
+    expect(intact.content).toContain('Top secret team info.');
+  });
+
+  it('eliminates private space existence side-channels between invisible space "vault" and nonexistent "no-such-space"', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    await db.insert(schema.spaces).values({
+      id: 'space_vault',
+      slug: 'vault',
+      name: 'Vault',
+      description: 'Private vault',
+      visibility: 'private',
+      version: 1,
+    });
+    await db.insert(schema.spaceStats).values({
+      spaceId: 'space_vault',
+      version: 1,
+      docCount: 0,
+      revisionCount: 0,
+      mcpCallCount: 0,
+      contentSignature: '',
+    });
+    await docs.createDoc(adminUser, {
+      path: 'vault/secret.mdx',
+      title: 'Vault Secret',
+      content: 'Classified.',
+    });
+
+    // Visible space slugs & route parsing treat vault identically to no-such-space for anonymous callers
+    const anonVisible = await docs.listVisibleSpaceSlugs(ANONYMOUS_PRINCIPAL, db);
+    expect(anonVisible).not.toContain('vault');
+    expect(parseDocsRouteSlug(['vault'], anonVisible)).toEqual({
+      spaceSlug: 'main',
+      docSlug: ['vault'],
+      hasExplicitSpace: false,
+    });
+    expect(parseDocsRouteSlug(['no-such-space'], anonVisible)).toEqual({
+      spaceSlug: 'main',
+      docSlug: ['no-such-space'],
+      hasExplicitSpace: false,
+    });
+
+    // Service layer returns identical 404 code & message for vault vs no-such-space
+    const readVault = await expectDocsError(docs.readDoc(ANONYMOUS_PRINCIPAL, 'vault/secret'), 'not_found');
+    const readMissing = await expectDocsError(
+      docs.readDoc(ANONYMOUS_PRINCIPAL, 'no-such-space/secret'),
+      'not_found',
+    );
+    expect(readVault.status).toBe(404);
+    expect(readMissing.status).toBe(404);
+    expect(readVault.message).toBe(readMissing.message);
+    expect(readVault.message).toBe(docs.NOT_FOUND_MESSAGE);
+
+    const treeVault = await expectDocsError(docs.getTree(ANONYMOUS_PRINCIPAL, 'vault'), 'not_found');
+    const treeMissing = await expectDocsError(docs.getTree(ANONYMOUS_PRINCIPAL, 'no-such-space'), 'not_found');
+    expect(treeVault.message).toBe(treeMissing.message);
+
+    const statsVault = await expectDocsError(docs.getSpaceStats(ANONYMOUS_PRINCIPAL, 'vault'), 'not_found');
+    const statsMissing = await expectDocsError(
+      docs.getSpaceStats(ANONYMOUS_PRINCIPAL, 'no-such-space'),
+      'not_found',
+    );
+    expect(statsVault.message).toBe(statsMissing.message);
+
+    const llmsVault = await expectDocsError(
+      serveLlmsMarkdown(ANONYMOUS_PRINCIPAL, ['docs', 'vault', 'secret.md']),
+      'not_found',
+    );
+    const llmsMissing = await expectDocsError(
+      serveLlmsMarkdown(ANONYMOUS_PRINCIPAL, ['docs', 'no-such-space', 'secret.md']),
+      'not_found',
+    );
+    expect(llmsVault.message).toBe(llmsMissing.message);
+
+    // MCP layer returns identical error code & message for vault vs no-such-space
+    const memberReadKey = createApiKeyPrincipal({
+      keyId: 'key_member_sidechannel',
+      keyName: 'Member Reader',
+      userId: memberUser.userId,
+      userRole: 'member',
+      scopes: ['read'],
+      pathPrefixes: [''],
+    });
+    const server = createDocsMcpServer(memberReadKey);
+    const client = new Client({ name: 'sidechannel-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const mcpReadVault = await callMcpTool<{ error: string; message: string }>(client, 'read_doc', {
+        path: 'vault/secret',
+      });
+      const mcpReadMissing = await callMcpTool<{ error: string; message: string }>(client, 'read_doc', {
+        path: 'no-such-space/secret',
+      });
+      expect(mcpReadVault.isError).toBe(true);
+      expect(mcpReadMissing.isError).toBe(true);
+      expect(mcpReadVault.data).toEqual(mcpReadMissing.data);
+
+      const mcpGetPageVault = await callMcpTool<{ error: string; message: string }>(client, 'get_page', {
+        url: '/docs/vault/secret',
+      });
+      const mcpGetPageMissing = await callMcpTool<{ error: string; message: string }>(client, 'get_page', {
+        url: '/docs/no-such-space/secret',
+      });
+      expect(mcpGetPageVault.isError).toBe(true);
+      expect(mcpGetPageMissing.isError).toBe(true);
+      expect(mcpGetPageVault.data).toEqual(mcpGetPageMissing.data);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('monotonically increases version when recreating a path after delete so stale expectedVersion: 1 fails', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    // Case 1: soft-deleted v1 row directly in DB -> recreated starts at v2
+    const v1 = await docs.createDoc(adminUser, {
+      path: 'mono/direct.mdx',
+      title: 'Direct v1',
+      content: 'Original v1.',
+    });
+    expect(v1.version).toBe(1);
+    await db
+      .update(schema.documents)
+      .set({ deletedAt: new Date() })
+      .where(eq(schema.documents.id, v1.docId));
+
+    const recreatedV2 = await docs.createDoc(adminUser, {
+      path: 'mono/direct.mdx',
+      title: 'Direct recreated',
+      content: 'Fresh v2.',
+    });
+    expect(recreatedV2.version).toBe(2);
+
+    const staleDirectErr = await expectDocsError(
+      docs.replaceDoc(adminUser, {
+        path: 'mono/direct.mdx',
+        content: docContent('Stale Overwrite', 'Should fail'),
+        expectedVersion: 1,
+      }),
+      'version_conflict',
+    );
+    expect(staleDirectErr.details?.currentVersion).toBe(2);
+
+    // Case 2: standard createDoc (v1) -> deleteDoc (v2) -> createDoc (v3) -> stale expectedVersion: 1 fails
+    const created = await docs.createDoc(adminUser, {
+      path: 'mono/lifecycle.mdx',
+      title: 'Lifecycle v1',
+      content: 'Initial.',
+    });
+    expect(created.version).toBe(1);
+
+    const deleted = await docs.deleteDoc(adminUser, {
+      path: 'mono/lifecycle.mdx',
+      expectedVersion: 1,
+    });
+    expect(deleted.version).toBe(2);
+
+    const recreated = await docs.createDoc(adminUser, {
+      path: 'mono/lifecycle.md', // same stem, different extension
+      title: 'Lifecycle Recreated',
+      content: 'Recreated.',
+    });
+    expect(recreated.version).toBe(3);
+
+    const staleErr = await expectDocsError(
+      docs.replaceDoc(adminUser, {
+        path: 'mono/lifecycle.md',
+        content: docContent('Stale', 'Should fail'),
+        expectedVersion: 1,
+      }),
+      'version_conflict',
+    );
+    expect(staleErr.details?.currentVersion).toBe(3);
+  });
+
+  it('rejects NUL bytes in path, title, YAML-escaped frontmatter, body, and summary with 400 bad_request', async () => {
+    expect(
+      (
+        await expectDocsError(
+          docs.createDoc(adminUser, { path: 'bad\0path.mdx', title: 'Ok', content: 'Body' }),
+          'bad_request',
+        )
+      ).status,
+    ).toBe(400);
+
+    expect(
+      (
+        await expectDocsError(
+          docs.createDoc(adminUser, { path: 'nulcheck/title.mdx', title: 'Bad\0Title', content: 'Body' }),
+          'bad_request',
+        )
+      ).status,
+    ).toBe(400);
+
+    // YAML escaped \0 in frontmatter title (P2-6 regression)
+    expect(
+      (
+        await expectDocsError(
+          docs.createDoc(adminUser, {
+            path: 'nulcheck/yaml-escape.mdx',
+            content: '---\ntitle: "a\\0b"\n---\n\nHello\n',
+          }),
+          'bad_request',
+        )
+      ).status,
+    ).toBe(400);
+
+    expect(
+      (
+        await expectDocsError(
+          docs.createDoc(adminUser, { path: 'nulcheck/body.mdx', title: 'Ok', content: 'Body with \0 nul' }),
+          'bad_request',
+        )
+      ).status,
+    ).toBe(400);
+
+    await docs.createDoc(adminUser, { path: 'nulcheck/ok.mdx', title: 'Ok', content: 'Clean body.' });
+    expect(
+      (
+        await expectDocsError(
+          docs.replaceDoc(adminUser, {
+            path: 'nulcheck/ok.mdx',
+            content: docContent('Ok', 'Still clean.'),
+            expectedVersion: 1,
+            summary: 'bad\0summary',
+          }),
+          'bad_request',
+        )
+      ).status,
+    ).toBe(400);
+
+    expect(
+      (
+        await expectDocsError(
+          docs.updateFrontmatter(adminUser, {
+            path: 'nulcheck/ok.mdx',
+            set: { description: 'bad\0desc' },
+          }),
+          'bad_request',
+        )
+      ).status,
+    ).toBe(400);
+  });
+
+  it('supports backward-compatible legacy URLs in MCP get_page (/docs and /docs/mcp/overview)', async () => {
+    await docs.createDoc(adminUser, {
+      path: 'index.mdx',
+      title: 'Home',
+      content: '## Welcome\n\nLegacy root content.',
+    });
+    await docs.createDoc(adminUser, {
+      path: 'mcp/overview.mdx',
+      title: 'MCP Overview',
+      content: '## Protocol\n\nLegacy overview content.',
+    });
+
+    const server = createDocsMcpServer(adminApiKey);
+    const client = new Client({ name: 'compat-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const legacyOverview = await callMcpTool<string>(client, 'get_page', { url: '/docs/mcp/overview' });
+      expect(legacyOverview.isError).toBe(false);
+      expect(legacyOverview.data).toContain('Legacy overview content.');
+
+      const canonicalOverview = await callMcpTool<string>(client, 'get_page', {
+        url: '/docs/main/mcp/overview',
+      });
+      expect(canonicalOverview.isError).toBe(false);
+      expect(canonicalOverview.data).toContain('Legacy overview content.');
+
+      const legacyRoot = await callMcpTool<string>(client, 'get_page', { url: '/docs' });
+      expect(legacyRoot.isError).toBe(false);
+      expect(legacyRoot.data).toContain('Legacy root content.');
+
+      const legacyMd = await callMcpTool<string>(client, 'get_page', { url: '/docs/mcp/overview.md' });
+      expect(legacyMd.isError).toBe(false);
+      expect(legacyMd.data).toContain('Legacy overview content.');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('sets Cache-Control: private, no-store on /api/mcp responses (tools/list, tools/call, 401, 403)', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    await db.insert(schema.user).values({
+      id: adminUser.userId,
+      name: adminUser.name,
+      email: adminUser.email,
+      emailVerified: true,
+      role: 'admin',
+    });
+    const issued = await issueKey(adminUser, {
+      name: 'MCP Header Test Key',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['content/docs/*'],
+    });
+    await docs.createDoc(adminUser, {
+      path: 'mcp/overview.mdx',
+      title: 'Overview',
+      content: 'MCP cache header test.',
+    });
+
+    // 403 untrusted host
+    const res403 = await mcpPost(
+      new Request('http://evil.example/api/mcp', {
+        method: 'POST',
+        headers: { host: 'evil.example', 'content-type': 'application/json' },
+        body: '{}',
+      }),
+    );
+    expect(res403.status).toBe(403);
+    expect(res403.headers.get('cache-control')).toBe('private, no-store');
+
+    // 401 missing auth
+    const res401 = await mcpPost(
+      new Request('http://127.0.0.1:3000/api/mcp', {
+        method: 'POST',
+        headers: { host: '127.0.0.1:3000', 'content-type': 'application/json' },
+        body: '{}',
+      }),
+    );
+    expect(res401.status).toBe(401);
+    expect(res401.headers.get('cache-control')).toBe('private, no-store');
+
+    // 200 tools/list
+    const resList = await mcpPost(
+      new Request('http://127.0.0.1:3000/api/mcp', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:3000',
+          authorization: `Bearer ${issued.token}`,
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      }),
+    );
+    expect(resList.status).toBe(200);
+    expect(resList.headers.get('cache-control')).toBe('private, no-store');
+    expect(await resList.text()).toContain('read_doc');
+
+    // 200 tools/call
+    const resCall = await mcpPost(
+      new Request('http://127.0.0.1:3000/api/mcp', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:3000',
+          authorization: `Bearer ${issued.token}`,
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'read_doc', arguments: { path: 'mcp/overview' } },
+        }),
+      }),
+    );
+    expect(resCall.status).toBe(200);
+    expect(resCall.headers.get('cache-control')).toBe('private, no-store');
+    expect(await resCall.text()).toContain('MCP cache header test.');
   });
 });

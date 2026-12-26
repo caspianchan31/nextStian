@@ -6,7 +6,7 @@ import { EmbeddedToc } from '@/components/embedded-toc';
 import { resolvePrincipal } from '@/lib/auth/principal';
 import { parseDocsRouteSlug } from '@/lib/docs/paths';
 import { renderMarkdown } from '@/lib/docs/render';
-import { listKnownSpaceSlugs } from '@/lib/docs/service';
+import { listVisibleSpaceSlugs } from '@/lib/docs/service';
 import { getSource, type Loader } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
 
@@ -23,10 +23,10 @@ const actionLabels: Record<string, string> = {
 
 async function loadPageForRoute(slug: readonly string[] | undefined) {
   const principal = await resolvePrincipal();
-  const knownSpaces = await listKnownSpaceSlugs();
+  const visibleSpaces = await listVisibleSpaceSlugs(principal);
   let parsed: ReturnType<typeof parseDocsRouteSlug>;
   try {
-    parsed = parseDocsRouteSlug(slug, knownSpaces);
+    parsed = parseDocsRouteSlug(slug, visibleSpaces);
   } catch {
     notFound();
   }
@@ -46,30 +46,20 @@ async function loadPageForRoute(slug: readonly string[] | undefined) {
 
 export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   const { slug } = await props.params;
-  const knownSpaces = await listKnownSpaceSlugs();
-  let parsed: ReturnType<typeof parseDocsRouteSlug>;
-  try {
-    parsed = parseDocsRouteSlug(slug, knownSpaces);
-  } catch {
-    notFound();
-  }
+  const { parsed, source } = await loadPageForRoute(slug);
 
   if (!parsed.hasExplicitSpace) {
+    if (parsed.docSlug.length === 0) {
+      redirect(`/docs/${parsed.spaceSlug}`);
+    }
+    // Only redirect legacy default-space URLs when the page actually exists in the default space;
+    // otherwise return 404 identically for both invisible private spaces and non-existent paths.
+    const legacyPage = source.getPage(parsed.docSlug);
+    if (!legacyPage) notFound();
     const target = ['/docs', parsed.spaceSlug, ...parsed.docSlug.map((segment) => encodeURIComponent(segment))].join(
       '/',
     );
     redirect(target);
-  }
-
-  const principal = await resolvePrincipal();
-  let source: Loader;
-  try {
-    source = await getSource(principal, parsed.spaceSlug);
-  } catch (error) {
-    if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) {
-      notFound();
-    }
-    throw error;
   }
 
   const page = source.getPage(parsed.docSlug);

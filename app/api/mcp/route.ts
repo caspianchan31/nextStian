@@ -35,11 +35,32 @@ async function isToolCallRequest(request: Request): Promise<boolean> {
   }
 }
 
+const PRIVATE_NO_STORE = 'private, no-store';
+
+function withPrivateNoStore(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.set('Cache-Control', PRIVATE_NO_STORE);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 async function handle(request: Request) {
   try {
     assertTrustedRequest(request.headers);
   } catch (error) {
-    return Response.json((error as DocsError).toJSON(), { status: 403 });
+    if (error instanceof DocsError) {
+      return Response.json(error.toJSON(), {
+        status: error.status,
+        headers: { 'Cache-Control': PRIVATE_NO_STORE },
+      });
+    }
+    return Response.json(
+      { error: 'forbidden', message: 'Untrusted request' },
+      { status: 403, headers: { 'Cache-Control': PRIVATE_NO_STORE } },
+    );
   }
 
   const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get('authorization') ?? '')?.[1];
@@ -51,7 +72,7 @@ async function handle(request: Request) {
         status: 401,
         headers: {
           'WWW-Authenticate': 'Bearer realm="nextstian"',
-          'Cache-Control': 'private, no-store',
+          'Cache-Control': PRIVATE_NO_STORE,
         },
       },
     );
@@ -68,7 +89,7 @@ async function handle(request: Request) {
         ? principal.keyId
         : 'api_key';
 
-  return handler.fetch(request, {
+  const upstream = await handler.fetch(request, {
     authInfo: {
       token,
       clientId,
@@ -76,6 +97,7 @@ async function handle(request: Request) {
       extra: { principal },
     },
   });
+  return withPrivateNoStore(upstream);
 }
 
 export { handle as GET, handle as POST, handle as DELETE };
