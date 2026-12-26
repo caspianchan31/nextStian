@@ -13,6 +13,20 @@ export type SpaceRole = (typeof SPACE_ROLES)[number];
 export const ACTOR_TYPES = ['user', 'api_key', 'system'] as const;
 export type ActorType = (typeof ACTOR_TYPES)[number];
 
+export const API_KEY_WRITE_MODES = ['direct', 'propose'] as const;
+export type ApiKeyWriteMode = (typeof API_KEY_WRITE_MODES)[number];
+
+export const PROPOSAL_ACTIONS = [
+  'create',
+  'patch_section',
+  'replace',
+  'update_frontmatter',
+] as const;
+export type ProposalAction = (typeof PROPOSAL_ACTIONS)[number];
+
+export const PROPOSAL_STATUSES = ['pending', 'approved', 'rejected', 'stale'] as const;
+export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number];
+
 export interface ActorInfo {
   type: ActorType;
   id: string | null;
@@ -48,6 +62,7 @@ export interface ApiKeyPrincipal {
   scopes: readonly Scope[];
   pathPrefixes: readonly string[];
   spaceIds: readonly string[];
+  writeMode: ApiKeyWriteMode;
 }
 
 export type Principal = AnonymousPrincipal | UserPrincipal | ApiKeyPrincipal;
@@ -82,6 +97,18 @@ export function isValidSpaceVisibility(value: unknown): value is SpaceVisibility
 
 export function isValidSpaceRole(value: unknown): value is SpaceRole {
   return typeof value === 'string' && (SPACE_ROLES as readonly string[]).includes(value);
+}
+
+export function isValidApiKeyWriteMode(value: unknown): value is ApiKeyWriteMode {
+  return typeof value === 'string' && (API_KEY_WRITE_MODES as readonly string[]).includes(value);
+}
+
+export function isValidProposalAction(value: unknown): value is ProposalAction {
+  return typeof value === 'string' && (PROPOSAL_ACTIONS as readonly string[]).includes(value);
+}
+
+export function isValidProposalStatus(value: unknown): value is ProposalStatus {
+  return typeof value === 'string' && (PROPOSAL_STATUSES as readonly string[]).includes(value);
 }
 
 export function spaceRoleScopes(role: SpaceRole): Scope[] {
@@ -153,6 +180,7 @@ export function createApiKeyPrincipal(input: {
   scopes: readonly Scope[];
   pathPrefixes: readonly string[];
   spaceIds?: readonly string[];
+  writeMode?: ApiKeyWriteMode;
 }): ApiKeyPrincipal {
   return {
     kind: 'api_key',
@@ -164,6 +192,7 @@ export function createApiKeyPrincipal(input: {
     scopes: intersectScopes(input.scopes, input.userRole),
     pathPrefixes: [...input.pathPrefixes],
     spaceIds: input.spaceIds !== undefined ? [...input.spaceIds] : ['space_main'],
+    writeMode: isValidApiKeyWriteMode(input.writeMode) ? input.writeMode : 'direct',
   };
 }
 

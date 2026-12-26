@@ -537,6 +537,8 @@ export async function createSpace(
 
       // If `main` has not been seeded yet on a fresh instance, also guard against top-level
       // starter files/folders in `content/docs` so creating e.g. `mcp` or `index` cannot clash later.
+      // When starter seeding is explicitly disabled (`NEXTSTIAN_SKIP_STARTER_SEED=1`) and `main`
+      // has no active documents, skip this guard so blank deployments can use those slugs.
       const [mainSpace] = await tx
         .select({ seededAt: schema.spaces.seededAt })
         .from(schema.spaces)
@@ -544,12 +546,29 @@ export async function createSpace(
         .limit(1);
 
       if (mainSpace && mainSpace.seededAt === null) {
-        const starterNames = await listStarterTopLevelNames();
-        if (starterNames.has(slugLower)) {
-          throw new DocsError(
-            'already_exists',
-            `Space slug "${slug}" conflicts with a starter page or directory in the "main" space`,
-          );
+        let skipStarterCheck = false;
+        if (process.env.NEXTSTIAN_SKIP_STARTER_SEED === '1') {
+          const [anyLiveMainDoc] = await tx
+            .select({ id: schema.documents.id })
+            .from(schema.documents)
+            .where(
+              and(
+                eq(schema.documents.spaceId, DEFAULT_SPACE_ID),
+                isNull(schema.documents.deletedAt),
+              ),
+            )
+            .limit(1);
+          skipStarterCheck = !anyLiveMainDoc;
+        }
+
+        if (!skipStarterCheck) {
+          const starterNames = await listStarterTopLevelNames();
+          if (starterNames.has(slugLower)) {
+            throw new DocsError(
+              'already_exists',
+              `Space slug "${slug}" conflicts with a starter page or directory in the "main" space`,
+            );
+          }
         }
       }
 
@@ -713,6 +732,8 @@ export async function deleteSpace(
       }
 
       // Remove this space from all API keys & strip bound pathPrefixes.
+      // Lock keys in deterministic ID order (`FOR UPDATE`) to prevent concurrent deletes of
+      // two spaces from racing and leaving an orphan active key referencing deleted spaces.
       // Revoke any key whose remaining spaceIds becomes empty OR whose non-empty
       // pathPrefixes becomes empty (preventing accidental widening into an unrestricted key).
       const allKeys = await tx
@@ -722,7 +743,9 @@ export async function deleteSpace(
           pathPrefixes: schema.apiKeys.pathPrefixes,
           revokedAt: schema.apiKeys.revokedAt,
         })
-        .from(schema.apiKeys);
+        .from(schema.apiKeys)
+        .orderBy(asc(schema.apiKeys.id))
+        .for('update');
 
       for (const key of allKeys) {
         const currentSpaceIds = Array.isArray(key.spaceIds)

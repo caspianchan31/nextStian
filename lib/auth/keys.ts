@@ -574,6 +574,7 @@ export async function verifyToken(token: string): Promise<ApiKeyPrincipal | null
     scopes: found.key.scopes,
     pathPrefixes: found.key.pathPrefixes,
     spaceIds,
+    writeMode: found.key.writeMode ?? 'direct',
   });
 
   if (principal.scopes.length === 0 || principal.spaceIds.length === 0) return null;

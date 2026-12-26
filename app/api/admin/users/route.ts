@@ -71,6 +71,8 @@ async function syncMainSpaceRoleForSiteRoleTx(
   nextSiteRole: UserRole,
   now: Date,
 ): Promise<void> {
+  if (previousSiteRole === nextSiteRole) return;
+
   // Follow global lock order: lock `spaces` row before mutating `space_members` / `space_stats`.
   const [mainSpace] = await tx
     .select({ id: schema.spaces.id })

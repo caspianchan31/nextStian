@@ -2020,10 +2020,11 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
     expect(revokedRow?.revokedAt).not.toBeNull();
   }, 20_000);
 
-  it('blocks creating spaces colliding with starter content/docs names on a fresh unseeded DB (409)', async () => {
+  it('blocks starter content/docs slugs on unseeded DB when seeding is enabled, and allows them when NEXTSTIAN_SKIP_STARTER_SEED=1 with empty main', async () => {
     const prevSkip = process.env.NEXTSTIAN_SKIP_STARTER_SEED;
-    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
     try {
+      // 1. Seeding enabled (env unset) & space_main unseeded -> blocks starter top-level names (409)
+      delete process.env.NEXTSTIAN_SKIP_STARTER_SEED;
       await resetDbForTests({ dataDir: 'memory://' });
       const owner = await setupOwner();
 
@@ -2034,7 +2035,6 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
         .where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
       expect(mainSpace?.seededAt).toBeNull();
 
-      // Top-level starter directory (`mcp`) and starter page (`index`) must return 409 before seeding
       for (const collidingSlug of ['mcp', 'index', 'ai', 'architecture']) {
         const res = await createSpaceRoute(
           makeRequest('/api/admin/spaces', {
@@ -2053,6 +2053,17 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
         }),
       );
       expect(okRes.status).toBe(201);
+
+      // 2. NEXTSTIAN_SKIP_STARTER_SEED=1 & space_main has no active documents -> skips starter guard and allows `mcp`
+      process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+      const mcpSpaceRes = await createSpaceRoute(
+        makeRequest('/api/admin/spaces', {
+          cookie: owner.cookie,
+          body: { slug: 'mcp', name: 'MCP Space' },
+        }),
+      );
+      expect(mcpSpaceRes.status).toBe(201);
+      expect((await mcpSpaceRes.json()).space.slug).toBe('mcp');
     } finally {
       if (prevSkip === undefined) {
         delete process.env.NEXTSTIAN_SKIP_STARTER_SEED;
@@ -2062,7 +2073,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
     }
   }, 20_000);
 
-  it('does not promote a viewer in space_main to editor on PATCH /api/admin/users role: member, while still demoting site admin -> member', async () => {
+  it('does not touch space_main membership or version when previousSiteRole === nextSiteRole, while still demoting site admin -> member', async () => {
     const owner = await setupOwner();
     const db = getDb();
 
@@ -2109,7 +2120,61 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       );
     expect(viewerRoleAfter?.role).toBe('viewer');
 
-    // Case 2: Demoting a site admin whose space_main role is 'admin' downgrades them to 'editor'
+    // Case 2: No-op PATCH role: 'admin' on a site admin who was explicitly set to 'viewer' in space_main
+    // must NOT re-promote them to 'admin' and must NOT bump space_main.version
+    const setAdminToViewerRes = await patchSpaceMemberRoute(
+      makeRequest('/api/admin/spaces/main/members', {
+        method: 'PATCH',
+        cookie: owner.cookie,
+        body: { userId: siteAdmin.user.id, role: 'viewer' },
+      }),
+      slugContext('main'),
+    );
+    expect(setAdminToViewerRes.status).toBe(200);
+
+    const [mainBeforeNoop] = await db
+      .select({ version: schema.spaces.version })
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+
+    const noopAdminPatch = await patchUserRoute(
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: owner.cookie,
+        body: { id: siteAdmin.user.id, action: 'role', role: 'admin' },
+      }),
+    );
+    expect(noopAdminPatch.status).toBe(200);
+
+    const [adminNoopRoleAfter] = await db
+      .select({ role: schema.spaceMembers.role })
+      .from(schema.spaceMembers)
+      .where(
+        and(
+          eq(schema.spaceMembers.spaceId, DEFAULT_SPACE_ID),
+          eq(schema.spaceMembers.userId, siteAdmin.user.id),
+        ),
+      );
+    expect(adminNoopRoleAfter?.role).toBe('viewer');
+
+    const [mainAfterNoop] = await db
+      .select({ version: schema.spaces.version })
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+    expect(mainAfterNoop?.version).toBe(mainBeforeNoop?.version);
+
+    // Restore siteAdmin to 'admin' in space_main before testing demotion to site 'member'
+    const restoreAdminRes = await patchSpaceMemberRoute(
+      makeRequest('/api/admin/spaces/main/members', {
+        method: 'PATCH',
+        cookie: owner.cookie,
+        body: { userId: siteAdmin.user.id, role: 'admin' },
+      }),
+      slugContext('main'),
+    );
+    expect(restoreAdminRes.status).toBe(200);
+
+    // Case 3: Demoting a site admin whose space_main role is 'admin' downgrades them to 'editor'
     const demoteAdminRes = await patchUserRoute(
       makeRequest('/api/admin/users', {
         method: 'PATCH',
@@ -2130,7 +2195,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       );
     expect(demotedRoleAfter?.role).toBe('editor');
 
-    // Case 3: Site admin explicitly downgraded to 'viewer' in space_main, then demoted to site 'member' -> stays 'viewer'
+    // Case 4: Site admin explicitly downgraded to 'viewer' in space_main, then demoted to site 'member' -> stays 'viewer'
     const adminAsViewer = await inviteUser(owner.cookie, {
       email: 'admin-viewer@example.com',
       name: 'Admin Viewer',
@@ -2165,5 +2230,88 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
         ),
       );
     expect(adminViewerRoleAfter?.role).toBe('viewer');
+  }, 20_000);
+
+  it('concurrently deleting two spaces locks api_keys in deterministic order and revokes shared keys with zero orphans', async () => {
+    const owner = await setupOwner();
+
+    const alphaRes = await createSpaceRoute(
+      makeRequest('/api/admin/spaces', {
+        cookie: owner.cookie,
+        body: { slug: 'alpha-del', name: 'Alpha Delete' },
+      }),
+    );
+    expect(alphaRes.status).toBe(201);
+    const alpha = (await alphaRes.json()).space;
+
+    const betaRes = await createSpaceRoute(
+      makeRequest('/api/admin/spaces', {
+        cookie: owner.cookie,
+        body: { slug: 'beta-del', name: 'Beta Delete' },
+      }),
+    );
+    expect(betaRes.status).toBe(201);
+    const beta = (await betaRes.json()).space;
+
+    // Issue a key bound strictly to [alpha, beta] and verify default writeMode === 'direct'
+    const sharedKeyRes = await issueKeyRoute(
+      makeRequest('/api/admin/keys', {
+        cookie: owner.cookie,
+        body: {
+          name: 'Shared Alpha Beta Key',
+          scopes: ['read', 'write'],
+          pathPrefixes: ['alpha-del/*', 'beta-del/*'],
+          spaceIds: [alpha.id, beta.id],
+        },
+      }),
+    );
+    expect(sharedKeyRes.status).toBe(200);
+    const sharedKey = await sharedKeyRes.json();
+
+    const verifiedBefore = await verifyToken(sharedKey.token);
+    expect(verifiedBefore).not.toBeNull();
+    expect(verifiedBefore?.writeMode).toBe('direct');
+
+    // Update writeMode directly in DB to verify verifyToken passes through 'propose'
+    const db = getDb();
+    await db
+      .update(schema.apiKeys)
+      .set({ writeMode: 'propose' })
+      .where(eq(schema.apiKeys.id, sharedKey.key.id));
+    expect((await verifyToken(sharedKey.token))?.writeMode).toBe('propose');
+
+    // Concurrently delete both spaces
+    const [delAlphaRes, delBetaRes] = await Promise.all([
+      deleteSpaceRoute(
+        makeRequest('/api/admin/spaces/alpha-del', {
+          method: 'DELETE',
+          cookie: owner.cookie,
+        }),
+        slugContext('alpha-del'),
+      ),
+      deleteSpaceRoute(
+        makeRequest('/api/admin/spaces/beta-del', {
+          method: 'DELETE',
+          cookie: owner.cookie,
+        }),
+        slugContext('beta-del'),
+      ),
+    ]);
+    expect(delAlphaRes.status).toBe(200);
+    expect(delBetaRes.status).toBe(200);
+
+    // Shared key must be fully revoked with empty spaceIds & pathPrefixes (never left orphaned/active)
+    expect(await verifyToken(sharedKey.token)).toBeNull();
+    const [keyAfter] = await db
+      .select({
+        spaceIds: schema.apiKeys.spaceIds,
+        pathPrefixes: schema.apiKeys.pathPrefixes,
+        revokedAt: schema.apiKeys.revokedAt,
+      })
+      .from(schema.apiKeys)
+      .where(eq(schema.apiKeys.id, sharedKey.key.id));
+    expect(keyAfter?.spaceIds).toEqual([]);
+    expect(keyAfter?.pathPrefixes).toEqual([]);
+    expect(keyAfter?.revokedAt).not.toBeNull();
   }, 20_000);
 });
