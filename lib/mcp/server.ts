@@ -1,5 +1,6 @@
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import { z } from 'zod';
+import * as assets from '../assets/service';
 import { sanitizeErrorForLog } from '../auth/guard';
 import { hasScope, type Principal } from '../auth/types';
 import { DocsError } from '../errors';
@@ -21,6 +22,7 @@ import {
   serveLlmsText,
 } from '../docs/source';
 import { assertNoNul } from '../docs/validate';
+import * as proposals from '../proposals/service';
 
 const ok = (value: unknown): CallToolResult => ({
   content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
@@ -209,7 +211,7 @@ async function resolveGetPageTarget(
 /** A server instance bound to one authenticated principal; built fresh for every request. */
 export function createDocsMcpServer(principal: Principal) {
   const mcp = new McpServer(
-    { name: 'nextstian', version: '0.3.0' },
+    { name: 'nextstian', version: '0.4.0' },
     {
       instructions:
         'Read with get_tree, get_doc_outline and read_section. Path rules: (1) When "space" is provided, pass a pure space-relative path (e.g. "index.mdx", "mcp/overview.mdx", "guide/intro.mdx") and do NOT repeat the "<space>/" prefix. (2) When "space" is omitted on write operations, bare nested paths do not guess-create new top-level folders in "main"; pass "space" explicitly or prefix with "main/...". Before patch_section, read the current version and pass it as expectedVersion; on version_conflict read again and retry. Content is GFM Markdown plus the Fumadocs components Callout, Cards, Card, Steps, Step, Tabs, Tab, Accordions, Accordion with quoted string attributes only.',
@@ -477,6 +479,100 @@ export function createDocsMcpServer(principal: Principal) {
       run((onSpace) =>
         docs.listRevisions(principal, args.path, args.space, { onAuthorizedSpace: onSpace }),
       ),
+  );
+  mcp.registerTool(
+    'list_proposals',
+    {
+      description:
+        'List change proposals and their review status within the spaces and path prefixes this key may read',
+      inputSchema: z.object({
+        space: optionalSpace,
+        status: z
+          .enum(['all', 'pending', 'approved', 'rejected', 'stale'])
+          .optional()
+          .describe('Optional status filter (defaults to "all")'),
+      }),
+    },
+    async (args) =>
+      run(async (onSpace) => {
+        if (principal.kind === 'api_key') {
+          return proposals.listProposalsForApiKey(principal, {
+            spaceSlug: args.space,
+            status: args.status,
+            onAuthorizedSpace: onSpace,
+          });
+        }
+        if (principal.kind === 'user') {
+          return proposals.listProposals(principal, {
+            spaceSlug: args.space,
+            status: args.status,
+          });
+        }
+        throw new DocsError('unauthorized', 'Authentication required');
+      }),
+  );
+  mcp.registerTool(
+    'create_asset_upload',
+    {
+      description:
+        'Issue a short-lived, single-use upload URL for an image asset (PNG, JPEG, WebP, GIF, or AVIF <= 10 MiB) in the target space. Requires write permission and respects allow_mcp_write.',
+      inputSchema: z.object({
+        space: optionalSpace,
+        filename: z.string().min(1).max(200).describe('Image filename, e.g. "architecture.png"'),
+        alt: z.string().max(160).optional().describe('Optional Markdown alt text for the returned markdownRef'),
+        ttlSeconds: z
+          .number()
+          .int()
+          .min(60)
+          .max(600)
+          .optional()
+          .describe('Upload token TTL in seconds (60-600, default 300)'),
+      }),
+    },
+    async (args) =>
+      run(async (onSpace) => {
+        assertNoNul(args.space, 'Space');
+        assertNoNul(args.filename, 'Filename');
+        assertNoNul(args.alt, 'Alt text');
+        const targetSpace = args.space?.trim() || DEFAULT_SPACE_SLUG;
+        const issued = await assets.issueAssetUploadToken(principal, targetSpace, {
+          filename: args.filename,
+          alt: args.alt,
+          ttlSeconds: args.ttlSeconds,
+          onAuthorizedSpace: onSpace,
+        });
+        return {
+          uploadUrl: issued.uploadUrl,
+          uploadToken: issued.uploadToken,
+          assetId: issued.assetId,
+          space: issued.spaceSlug,
+          filename: issued.filename,
+          maxBytes: issued.maxBytes,
+          expiresAt: issued.expiresAt,
+          markdownRef: issued.markdownRef,
+        };
+      }),
+  );
+  mcp.registerTool(
+    'list_assets',
+    {
+      description: 'List uploaded image assets in the target space (PNG, JPEG, WebP, GIF, AVIF)',
+      inputSchema: z.object({
+        space: optionalSpace,
+      }),
+    },
+    async (args) =>
+      run(async (onSpace) => {
+        assertNoNul(args.space, 'Space');
+        const targetSpace = args.space?.trim() || DEFAULT_SPACE_SLUG;
+        const items = await assets.listAssets(principal, targetSpace, {
+          onAuthorizedSpace: onSpace,
+        });
+        return {
+          space: normalizeSpaceSlug(targetSpace),
+          assets: items,
+        };
+      }),
   );
   mcp.registerTool(
     'restore_revision',

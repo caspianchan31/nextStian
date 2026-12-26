@@ -1,6 +1,7 @@
 @import 'tailwindcss';
 @import 'fumadocs-ui/css/neutral.css';
 @import 'fumadocs-ui/css/preset.css';
+@import 'katex/dist/katex.min.css';
 
 :root {
   /* Fumadocs Architectural Purity + Apple iOS 26 Liquid Glass — Light */
@@ -64,6 +65,14 @@
   --lg-vis-private-bg: #f1f5f9;
   --lg-vis-private-fg: #475569;
   --lg-vis-private-border: rgba(71, 85, 105, 0.12);
+
+  /* v0.4 Side-by-Side Diff Soft Tints — Light */
+  --lg-diff-del-bg: #fef2f2;
+  --lg-diff-del-fg: #991b1b;
+  --lg-diff-del-sign: #dc2626;
+  --lg-diff-add-bg: #f0fdf4;
+  --lg-diff-add-fg: #166534;
+  --lg-diff-add-sign: #16a34a;
 
   --lg-spring: cubic-bezier(0.32, 1.38, 0.58, 1);
   --lg-ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -147,6 +156,14 @@
   --lg-vis-private-bg: rgba(100, 116, 139, 0.15);
   --lg-vis-private-fg: #cbd5e1;
   --lg-vis-private-border: rgba(203, 213, 225, 0.16);
+
+  /* v0.4 Side-by-Side Diff Soft Tints — Obsidian Dark */
+  --lg-diff-del-bg: rgba(239, 68, 68, 0.12);
+  --lg-diff-del-fg: #fca5a5;
+  --lg-diff-del-sign: #f87171;
+  --lg-diff-add-bg: rgba(16, 185, 129, 0.12);
+  --lg-diff-add-fg: #86efac;
+  --lg-diff-add-sign: #4ade80;
 
   --color-fd-background: #090a0d;
   --color-fd-foreground: #f4f4f5;
@@ -950,6 +967,250 @@ body {
     text-align: center;
     font-size: 13px;
     color: var(--lg-text-2);
+  }
+
+  /* ---------- v0.4 Screen D: KaTeX Math & Mermaid Architectural Containers ---------- */
+
+  .nextstian-math-block {
+    margin: 1.25rem 0;
+    padding: 20px 24px;
+    border-radius: 14px;
+    border: 1px solid var(--lg-border);
+    background: var(--lg-code-bg);
+    color: var(--lg-text);
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .nextstian-math-block .katex-display {
+    margin: 0;
+    color: var(--lg-text);
+  }
+
+  .nextstian-math-block .katex {
+    font-size: 1.12em;
+    color: var(--lg-text);
+  }
+
+  .nextstian-math-inline {
+    display: inline-block;
+    max-width: 100%;
+    vertical-align: baseline;
+    color: var(--lg-text);
+  }
+
+  .nextstian-math-inline .katex {
+    font-size: 1.02em;
+    color: var(--lg-text);
+  }
+
+  .nextstian-mermaid-block {
+    margin: 1.35rem 0;
+    max-width: 100%;
+    border-radius: 16px;
+    border: 1px solid var(--lg-border);
+    background: var(--lg-code-bg);
+    overflow: hidden;
+  }
+
+  .nextstian-mermaid-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--lg-hairline);
+    background: transparent;
+  }
+
+  .nextstian-mermaid-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--lg-hairline);
+    background: var(--lg-surface-subtle);
+    color: var(--lg-text-3);
+    font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.01em;
+    line-height: 1.45;
+  }
+
+  .dark .nextstian-mermaid-badge {
+    background: rgba(255, 255, 255, 0.04);
+    border-color: rgba(255, 255, 255, 0.08);
+    color: var(--lg-text-2);
+  }
+
+  .nextstian-mermaid-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .nextstian-mermaid-action-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--lg-text-3);
+    cursor: pointer;
+    transition:
+      background-color 0.15s ease,
+      color 0.15s ease,
+      border-color 0.15s ease,
+      transform 0.15s var(--lg-spring);
+  }
+
+  .nextstian-mermaid-action-btn:hover:not(:disabled) {
+    color: var(--lg-text);
+    background: var(--lg-accent-soft);
+    border-color: var(--lg-hairline);
+  }
+
+  .nextstian-mermaid-action-btn:active:not(:disabled) {
+    transform: scale(0.95);
+  }
+
+  .nextstian-mermaid-action-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+
+  .nextstian-mermaid-action-btn:focus-visible {
+    outline: 2px solid var(--lg-focus-ring);
+    outline-offset: 2px;
+  }
+
+  .nextstian-mermaid-zoom-label {
+    min-width: 44px;
+    text-align: center;
+    color: var(--lg-text-2);
+    font-size: 11.5px;
+  }
+
+  .nextstian-mermaid-canvas {
+    padding: 24px 20px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .nextstian-mermaid-svg {
+    display: flex;
+    justify-content: center;
+    width: max-content;
+    min-width: 100%;
+  }
+
+  .nextstian-mermaid-svg svg {
+    max-width: none;
+    height: auto;
+    display: block;
+    margin-inline: auto;
+  }
+
+  @media (max-width: 640px) {
+    .nextstian-mermaid-canvas {
+      padding: 18px 14px;
+    }
+
+    .nextstian-mermaid-svg {
+      justify-content: flex-start;
+      min-width: 560px;
+    }
+
+    .nextstian-mermaid-svg svg {
+      margin-inline: 0;
+    }
+  }
+
+  .nextstian-mermaid-loading {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 116px;
+    padding: 24px;
+    color: var(--lg-text-3);
+  }
+
+  .nextstian-mermaid-fallback {
+    padding: 14px 16px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .nextstian-mermaid-error {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 11px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 59, 48, 0.2);
+    background: var(--lg-red-soft);
+    color: var(--lg-red);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .nextstian-mermaid-source {
+    margin: 0 !important;
+    padding: 12px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--lg-hairline);
+    background: var(--lg-surface-subtle);
+    color: var(--lg-text-2);
+    font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.6;
+    overflow-x: auto;
+  }
+
+  .nextstian-mermaid-lightbox-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(9, 10, 13, 0.36);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    animation: lg-pop 0.2s var(--lg-ease);
+  }
+
+  .dark .nextstian-mermaid-lightbox-backdrop {
+    background: rgba(0, 0, 0, 0.72);
+  }
+
+  .nextstian-mermaid-lightbox-panel {
+    display: flex;
+    flex-direction: column;
+    width: min(1080px, 94vw);
+    max-height: 88vh;
+    overflow: hidden;
+  }
+
+  .nextstian-mermaid-lightbox-stage {
+    flex: 1;
+    overflow: auto;
+    padding: 32px;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    background: var(--lg-code-bg);
+  }
+
+  .nextstian-mermaid-lightbox-stage .nextstian-mermaid-svg {
+    justify-content: center;
   }
 }
 

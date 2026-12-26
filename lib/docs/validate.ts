@@ -4,6 +4,9 @@ import remarkGfm from 'remark-gfm';
 import remarkMdx from 'remark-mdx';
 import { parse as parseYaml } from 'yaml';
 import { DocsError } from '../errors';
+import { MAX_MATH_EXPRESSIONS, remarkStrictMath } from './math-plugin';
+
+export { MAX_MATH_EXPRESSIONS };
 
 export const MAX_DOC_BYTES = 256 * 1024;
 const MAX_DEPTH = 40;
@@ -44,7 +47,9 @@ const urlAttributes = new Set(['href']);
 export function isSafeUrl(url: string): boolean {
   const compact = url.replace(/[\u0000-\u0020]+/g, '');
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(compact)?.[1]?.toLowerCase();
-  if (compact.startsWith('//')) return false;
+  if (compact.startsWith('//') || compact.startsWith('/\\') || compact.startsWith('\\')) {
+    return false;
+  }
   return scheme === undefined || scheme === 'http' || scheme === 'https' || scheme === 'mailto';
 }
 
@@ -117,8 +122,8 @@ function reject(node: MdNode, reason: string, lineOffset: number): never {
 }
 
 /* No frontmatter plugin: it is split off first, so a second `---` block is checked like any content. */
-const mdxParser = unified().use(remarkParse).use(remarkGfm).use(remarkMdx).freeze();
-const mdParser = unified().use(remarkParse).use(remarkGfm).freeze();
+const mdxParser = unified().use(remarkParse).use(remarkGfm).use(remarkStrictMath).use(remarkMdx).freeze();
+const mdParser = unified().use(remarkParse).use(remarkGfm).use(remarkStrictMath).freeze();
 
 const isOnlyComments = (html: string) => html.replace(/<!--(?!-?>)(?:(?!--!>)[\s\S])*?-->/g, '').trim() === '';
 
@@ -135,13 +140,33 @@ export function parseBody(body: string, format: 'md' | 'mdx'): MdNode {
   }
 }
 
+interface CheckState {
+  mathCount: number;
+}
+
 /** `parent` is the nearest enclosing component, as some components only render inside another. */
-function checkNode(node: MdNode, depth: number, lineOffset: number, parent?: MdNode) {
+function checkNode(node: MdNode, depth: number, lineOffset: number, state: CheckState, parent?: MdNode) {
   if (depth > MAX_DEPTH) reject(node, 'content is nested too deeply', lineOffset);
   let enclosing = parent;
   const has = (target: MdNode | undefined, key: string) => target?.attributes?.some((item) => item.name === key);
 
   switch (node.type) {
+    case 'math':
+    case 'inlineMath': {
+      /* Rendered server-side via KaTeX with trust: false (no JS/HTML execution). */
+      state.mathCount += 1;
+      if (state.mathCount > MAX_MATH_EXPRESSIONS) {
+        const line = node.position ? node.position.start.line + lineOffset : undefined;
+        throw new DocsError(
+          'bad_request',
+          line
+            ? `Line ${line}: document exceeds maximum of ${MAX_MATH_EXPRESSIONS} math expressions`
+            : `Document exceeds maximum of ${MAX_MATH_EXPRESSIONS} math expressions`,
+          line ? { line, limit: MAX_MATH_EXPRESSIONS } : { limit: MAX_MATH_EXPRESSIONS },
+        );
+      }
+      break;
+    }
     case 'mdxjsEsm':
       reject(node, 'import/export statements are not allowed', lineOffset);
       break;
@@ -196,7 +221,7 @@ function checkNode(node: MdNode, depth: number, lineOffset: number, parent?: MdN
       break;
     }
   }
-  for (const child of node.children ?? []) checkNode(child, depth + 1, lineOffset, enclosing);
+  for (const child of node.children ?? []) checkNode(child, depth + 1, lineOffset, state, enclosing);
 }
 
 /** Throws unless the whole file is safe to store and render. */
@@ -208,6 +233,6 @@ export function validateDocument(source: string, format: 'md' | 'mdx'): { data: 
   const { yaml, body } = splitFrontmatter(source);
   const data = checkFrontmatter(readFrontmatter(yaml));
   const lineOffset = source.slice(0, source.length - body.length).split('\n').length - 1;
-  checkNode(parseBody(body, format), 0, lineOffset);
+  checkNode(parseBody(body, format), 0, lineOffset, { mathCount: 0 });
   return { data, body };
 }

@@ -108,6 +108,8 @@ const serverEnv = {
 };
 delete serverEnv.NEXTSTIAN_SKIP_STARTER_SEED;
 delete serverEnv.NEXTSTIAN_PGLITE_DATA_DIR;
+delete serverEnv.NEXTSTIAN_ASSETS_DIR;
+delete serverEnv.NEXTSTIAN_S3_BUCKET;
 delete serverEnv.NEXTSTIAN_TRUST_PROXY;
 
 const server = spawn(
@@ -175,7 +177,7 @@ const issuedTokens = [];
 const secretStringsToScan = [authSecret, setupToken, ownerPassword, memberPassword, memberResetPassword];
 const mcpClients = [];
 
-async function issueMcpClient(sessionCookie, name, scopes, pathPrefixes, spaceIds) {
+async function issueMcpClient(sessionCookie, name, scopes, pathPrefixes, spaceIds, writeMode) {
   const res = await jsonReq('/api/admin/keys', {
     method: 'POST',
     cookie: sessionCookie,
@@ -184,6 +186,7 @@ async function issueMcpClient(sessionCookie, name, scopes, pathPrefixes, spaceId
       scopes,
       pathPrefixes,
       ...(spaceIds ? { spaceIds } : {}),
+      ...(writeMode ? { writeMode } : {}),
     },
   });
   assert.equal(res.status, 200, `issueKey ${name} failed: ${res.text}`);
@@ -864,9 +867,9 @@ try {
     }
   });
 
-  await check('MCP exposes and executes all 16 tools, rejects same-stem .md/.mdx conflicts, and locks reorder_tree', async () => {
+  await check('MCP exposes and executes all 19 tools, rejects same-stem .md/.mdx conflicts, and locks reorder_tree', async () => {
     const { tools } = await boss.client.listTools();
-    assert.equal(tools.length, 16, `expected 16 tools, got ${tools.length}: ${tools.map((t) => t.name).join(',')}`);
+    assert.equal(tools.length, 19, `expected 19 tools, got ${tools.length}: ${tools.map((t) => t.name).join(',')}`);
 
     // 1. list_pages & 2. get_page
     const pagesListing = await reader.ok('list_pages');
@@ -1721,7 +1724,628 @@ try {
   });
 
   // -------------------------------------------------------------------------
-  // 12. Zero secret or SQL params leakage in captured server stdout/stderr
+  // 12. v0.4 E2E: AI Proposal approval workflow, stale 409 persistence & stats
+  // -------------------------------------------------------------------------
+  await check('v0.4 AI proposal workflow, dual-actor merge, stale 409 persistence, and /proposals page work', async () => {
+    const proposeKey = await issueMcpClient(
+      ownerCookie,
+      'v04-propose-bot',
+      ['read', 'write', 'tree', 'delete'],
+      ['content/docs/*'],
+      ['space_main'],
+      'propose',
+    );
+    assert.equal(proposeKey.key.writeMode, 'propose');
+
+    const propPath = 'v04-verify/proposal-demo.mdx';
+    const createdProp = await proposeKey.ok('create_doc', {
+      space: 'main',
+      path: propPath,
+      title: 'V04 Proposal Demo',
+      content: '## Overview\n\nInitial proposed draft.\n',
+    });
+    assert.equal(createdProp.proposed, true, `expected proposed: true, got ${JSON.stringify(createdProp)}`);
+    const prop1Id = createdProp.proposalId;
+    assert.ok(typeof prop1Id === 'string' && prop1Id.length > 0, `missing proposalId in ${JSON.stringify(createdProp)}`);
+
+    // Live doc must NOT exist yet
+    await proposeKey.denied('read_doc', { space: 'main', path: propPath }, 'not_found');
+
+    // Destructive / tree ops blocked for propose-mode keys
+    await proposeKey.denied('delete_doc', { space: 'main', path: 'index.mdx' }, 'forbidden');
+    await proposeKey.denied(
+      'move_doc',
+      { space: 'main', from: 'index.mdx', to: 'index-moved.mdx' },
+      'forbidden',
+    );
+
+    // list_proposals returns the pending proposal
+    const listedProps = await proposeKey.ok('list_proposals', { space: 'main', status: 'pending' });
+    assert.ok(listedProps.proposals.some((p) => p.id === prop1Id), 'list_proposals missing pending proposal');
+
+    // /api/stats exposes pendingProposals to signed-in owner and 0 to anonymous
+    const ownerStats = await jsonReq('/api/stats?space=main', { cookie: ownerCookie });
+    assert.equal(ownerStats.status, 200);
+    assert.ok(ownerStats.body.pendingProposals >= 1, 'owner stats missing pendingProposals');
+    const anonStats = await jsonReq('/api/stats?space=main');
+    assert.equal(anonStats.status, 200);
+    assert.equal(anonStats.body.pendingProposals, 0, 'anonymous stats must not leak pendingProposals');
+
+    // /proposals UI route renders cleanly
+    const proposalsPage = await fetch(`${base}/proposals`);
+    assert.equal(proposalsPage.status, 200);
+
+    // API key cannot approve or reject proposals (401/403)
+    const keyApprove = await jsonReq(`/api/admin/proposals/${encodeURIComponent(prop1Id)}/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${proposeKey.token}` },
+      body: { reviewNote: 'self-approve attempt' },
+    });
+    assert.ok(keyApprove.status === 401 || keyApprove.status === 403, `expected 401/403, got ${keyApprove.status}`);
+
+    // Human Owner approves -> 200, doc created at v1 with dual-actor attribution
+    const approved1 = await jsonReq(`/api/admin/proposals/${encodeURIComponent(prop1Id)}/approve`, {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { reviewNote: 'LGTM' },
+    });
+    assert.equal(approved1.status, 200, approved1.text);
+    assert.equal(approved1.body.proposal.status, 'approved');
+    assert.equal(approved1.body.document.version, 1);
+
+    const revs = await jsonReq(`/api/admin/revisions?space=main&path=${encodeURIComponent(propPath)}`, {
+      cookie: ownerCookie,
+    });
+    assert.equal(revs.status, 200, revs.text);
+    assert.ok(revs.body.revisions[0].actor.name.includes('Alice Owner'));
+    assert.ok(revs.body.revisions[0].actor.name.includes('v04-propose-bot'));
+
+    // Submit a second proposal (patch_section at v1), then update live doc directly to v2 before approving
+    const patchedProp = await proposeKey.ok('patch_section', {
+      space: 'main',
+      path: propPath,
+      heading: 'Overview',
+      content: 'Stale agent append.',
+      mode: 'append',
+      expectedVersion: 1,
+    });
+    assert.equal(patchedProp.proposed, true);
+    const prop2Id = patchedProp.proposalId;
+    assert.ok(typeof prop2Id === 'string' && prop2Id.length > 0, `missing proposalId in ${JSON.stringify(patchedProp)}`);
+
+    const liveUpdate = await jsonReq('/api/admin/doc', {
+      method: 'PUT',
+      cookie: ownerCookie,
+      body: {
+        space: 'main',
+        path: propPath,
+        content: '---\ntitle: V04 Proposal Demo\n---\n\n## Overview\n\nLIVE_OWNER_V2_CONTENT\n',
+        expectedVersion: 1,
+      },
+    });
+    assert.equal(liveUpdate.status, 200, liveUpdate.text);
+    assert.equal(liveUpdate.body.version, 2);
+
+    // Approving stale proposal returns 409 AND persists status='stale' in DB without overwriting v2
+    const staleApprove = await jsonReq(`/api/admin/proposals/${encodeURIComponent(prop2Id)}/approve`, {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: {},
+    });
+    assert.equal(staleApprove.status, 409, staleApprove.text);
+    assert.equal(staleApprove.body.error, 'version_conflict');
+    assert.equal(staleApprove.body.proposal.status, 'stale');
+
+    const recheckStale = await jsonReq(`/api/admin/proposals/${encodeURIComponent(prop2Id)}`, {
+      cookie: ownerCookie,
+    });
+    assert.equal(recheckStale.status, 200, recheckStale.text);
+    assert.equal(recheckStale.body.proposal.status, 'stale');
+
+    const liveAfterStale = await jsonReq(`/api/admin/doc?space=main&path=${encodeURIComponent(propPath)}`, {
+      cookie: ownerCookie,
+    });
+    assert.equal(liveAfterStale.status, 200);
+    assert.equal(liveAfterStale.body.version, 2);
+    assert.ok(liveAfterStale.body.content.includes('LIVE_OWNER_V2_CONTENT'));
+
+    // Cleanup proposal demo doc
+    const delDemo = await jsonReq('/api/admin/doc', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+      body: { space: 'main', path: propPath, expectedVersion: 2 },
+    });
+    assert.equal(delDemo.status, 200, delDemo.text);
+  });
+
+  // -------------------------------------------------------------------------
+  // 13. v0.4 E2E: Asset media library security matrix & MCP short-lived upload
+  // -------------------------------------------------------------------------
+  const TINY_PNG_BYTES = Uint8Array.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41,
+    0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
+    0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+    0x44, 0xae, 0x42, 0x60, 0x82,
+  ]);
+
+  await check('v0.4 asset media library enforces magic bytes (no SVG/HTML), 404 private isolation, security headers, and MCP single-use upload', async () => {
+    const createPriv = await jsonReq('/api/admin/spaces', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { slug: 'v04-media', name: 'V04 Private Media', visibility: 'private' },
+    });
+    assert.equal(createPriv.status, 201, createPriv.text);
+    const privSpace = createPriv.body.space;
+
+    const uploadMultipart = async (spaceSlug, bytes, filename, mime, cookie) => {
+      const form = new FormData();
+      form.set('file', new Blob([bytes], { type: mime }), filename);
+      return fetch(`${base}/api/spaces/${encodeURIComponent(spaceSlug)}/assets`, {
+        method: 'POST',
+        headers: cookie ? { Cookie: cookie } : {},
+        body: form,
+      });
+    };
+
+    // Valid PNG -> 201
+    const okPng = await uploadMultipart('v04-media', TINY_PNG_BYTES, 'diagram.png', 'image/png', ownerCookie);
+    assert.equal(okPng.status, 201, await okPng.clone().text());
+    const uploaded1 = await okPng.json();
+    assert.equal(uploaded1.asset.mimeType, 'image/png');
+
+    // Spoofed SVG as .png, raw SVG, and HTML -> rejected 400
+    const svgPayload = strToU8('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+    const fakePng = await uploadMultipart('v04-media', svgPayload, 'spoof.png', 'image/png', ownerCookie);
+    assert.equal(fakePng.status, 400, `spoofed SVG expected 400, got ${fakePng.status}`);
+
+    const rawSvg = await uploadMultipart('v04-media', svgPayload, 'icon.svg', 'image/svg+xml', ownerCookie);
+    assert.equal(rawSvg.status, 400, `raw SVG expected 400, got ${rawSvg.status}`);
+
+    const htmlPayload = strToU8('<!doctype html><html><body><script>alert(1)</script></body></html>');
+    const htmlUpload = await uploadMultipart('v04-media', htmlPayload, 'evil.html', 'text/html', ownerCookie);
+    assert.equal(htmlUpload.status, 400, `HTML expected 400, got ${htmlUpload.status}`);
+
+    const assetUrl = `/api/spaces/v04-media/assets/${encodeURIComponent(uploaded1.asset.id)}`;
+
+    // Anonymous, non-member Bob, and invalid Bearer + Owner Cookie combo -> unified 404
+    assert.equal((await fetch(`${base}${assetUrl}`)).status, 404);
+    assert.equal((await fetch(`${base}${assetUrl}`, { headers: { Cookie: memberCookie } })).status, 404);
+    assert.equal(
+      (await fetch(`${base}${assetUrl}`, {
+        headers: { Authorization: 'Bearer sk_doc_invalid_asset_probe', Cookie: ownerCookie },
+      })).status,
+      404,
+    );
+
+    // Owner GET returns 200 + strict security headers + exact bytes
+    const ownerGet = await fetch(`${base}${assetUrl}`, { headers: { Cookie: ownerCookie } });
+    assert.equal(ownerGet.status, 200);
+    assert.equal(ownerGet.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(ownerGet.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+    assert.equal(ownerGet.headers.get('cache-control'), 'private, no-store');
+    assert.deepEqual(new Uint8Array(await ownerGet.arrayBuffer()), TINY_PNG_BYTES);
+
+    // MCP create_asset_upload -> PUT /api/assets/upload/[token] -> replay rejected -> GET bytes -> list_assets
+    const mediaKey = await issueMcpClient(
+      ownerCookie,
+      'v04-media-bot',
+      ['read', 'write'],
+      ['v04-media/*'],
+      [privSpace.id],
+    );
+    const ticket = await mediaKey.ok('create_asset_upload', {
+      space: 'v04-media',
+      filename: 'mcp-shot.png',
+      alt: 'MCP Architecture',
+    });
+    assert.ok(ticket.uploadUrl.startsWith('/api/assets/upload/'));
+    secretStringsToScan.push(ticket.uploadToken);
+
+    const putTokenRes = await fetch(`${base}${ticket.uploadUrl}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'image/png' },
+      body: TINY_PNG_BYTES,
+    });
+    assert.equal(putTokenRes.status, 201, await putTokenRes.clone().text());
+
+    // Replay same single-use token must fail (410/404/401)
+    const replayRes = await fetch(`${base}${ticket.uploadUrl}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'image/png' },
+      body: TINY_PNG_BYTES,
+    });
+    assert.ok(
+      replayRes.status === 410 || replayRes.status === 404 || replayRes.status === 401,
+      `expected 410/404/401 on token replay, got ${replayRes.status}`,
+    );
+
+    const mcpAssetGet = await fetch(`${base}/api/spaces/v04-media/assets/${encodeURIComponent(ticket.assetId)}`, {
+      headers: { Cookie: ownerCookie },
+    });
+    assert.equal(mcpAssetGet.status, 200);
+    assert.deepEqual(new Uint8Array(await mcpAssetGet.arrayBuffer()), TINY_PNG_BYTES);
+
+    const listedAssets = await mediaKey.ok('list_assets', { space: 'v04-media' });
+    assert.ok(listedAssets.assets.some((a) => a.id === ticket.assetId), 'list_assets missing MCP uploaded asset');
+    assert.ok(listedAssets.assets.some((a) => a.id === uploaded1.asset.id), 'list_assets missing multipart asset');
+
+    // Cleanup assets and private media space
+    for (const id of [uploaded1.asset.id, ticket.assetId]) {
+      const delAsset = await jsonReq(`/api/spaces/v04-media/assets/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        cookie: ownerCookie,
+      });
+      assert.equal(delAsset.status, 200, delAsset.text);
+    }
+    const delPriv = await jsonReq('/api/admin/spaces/v04-media', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+    });
+    assert.equal(delPriv.status, 200, delPriv.text);
+  });
+
+  // -------------------------------------------------------------------------
+  // 14. v0.4 E2E: Mermaid & KaTeX page rendering + MDX sandbox blocking
+  // -------------------------------------------------------------------------
+  await check('v0.4 Mermaid, KaTeX (trust: false), and native asset images render safely while blocking JS/script payloads', async () => {
+    const form = new FormData();
+    form.set('file', new Blob([TINY_PNG_BYTES], { type: 'image/png' }), 'arch-main.png');
+    const mainUpload = await fetch(`${base}/api/spaces/main/assets`, {
+      method: 'POST',
+      headers: { Cookie: ownerCookie },
+      body: form,
+    });
+    assert.equal(mainUpload.status, 201, await mainUpload.clone().text());
+    const mainAsset = (await mainUpload.json()).asset;
+
+    const renderPath = 'v04-verify/tech-render.mdx';
+    const richContent = [
+      '## Formula & Architecture',
+      '',
+      'Inline complexity $O(\\log n)$ and display probability:',
+      '',
+      '$$P(x) = \\frac{1}{n}$$',
+      '',
+      'Untrusted KaTeX link neutralized: $\\href{javascript:alert(1)}{click}$',
+      '',
+      '```mermaid',
+      'graph LR',
+      '  A[Agent] --> B[NextStian]',
+      '```',
+      '',
+      `![arch](${mainAsset.url})`,
+      '',
+    ].join('\n');
+
+    const createdDoc = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { space: 'main', path: renderPath, title: 'Tech Render Verify', content: richContent },
+    });
+    assert.equal(createdDoc.status, 201, createdDoc.text);
+
+    const renderedRes = await fetch(`${base}/docs/main/v04-verify/tech-render`);
+    assert.equal(renderedRes.status, 200);
+    const html = await renderedRes.text();
+    assert.ok(html.includes('katex'), 'rendered HTML missing KaTeX output');
+    assert.ok(html.includes('data-mermaid-block'), 'rendered HTML missing MermaidBlock marker');
+    assert.ok(html.includes('<img') && html.includes(mainAsset.url), 'rendered HTML missing native <img> asset');
+    assert.ok(!/javascript:alert\(1\)/i.test(html), 'KaTeX leaked javascript: payload into HTML');
+
+    // MDX sandbox still rejects JS expressions and raw <script> tags
+    const exprRes = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: {
+        space: 'main',
+        path: 'v04-verify/evil-expr.mdx',
+        title: 'Evil Expr',
+        content: 'Leak {process.env.SECRET}',
+      },
+    });
+    assert.ok(exprRes.status === 400 || exprRes.status === 422, `expected 400/422 for JS expr, got ${exprRes.status}`);
+
+    const scriptRes = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: {
+        space: 'main',
+        path: 'v04-verify/evil-script.mdx',
+        title: 'Evil Script',
+        content: '<script>alert(1)</script>',
+      },
+    });
+    assert.ok(scriptRes.status === 400 || scriptRes.status === 422, `expected 400/422 for <script>, got ${scriptRes.status}`);
+
+    // Cleanup tech-render doc and main asset
+    const delDoc = await jsonReq('/api/admin/doc', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+      body: { space: 'main', path: renderPath, expectedVersion: 1 },
+    });
+    assert.equal(delDoc.status, 200, delDoc.text);
+
+    const delAsset = await jsonReq(`/api/spaces/main/assets/${encodeURIComponent(mainAsset.id)}`, {
+      method: 'DELETE',
+      cookie: ownerCookie,
+    });
+    assert.equal(delAsset.status, 200, delAsset.text);
+  });
+
+  // -------------------------------------------------------------------------
+  // 15. v0.4 Wave R2 E2E: 5-way concurrent approve race on same pending Proposal
+  // -------------------------------------------------------------------------
+  await check('v0.4 concurrent 5-way approve race allows strictly 1 winner (200), 4 conflicts (409), zero 500, and increments doc version once', async () => {
+    const racePath = 'v04-verify/concurrent-approve.mdx';
+    const createdTarget = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: {
+        space: 'main',
+        path: racePath,
+        title: 'Concurrent Approve Target',
+        content: '## Race\n\nInitial version 1 body.\n',
+      },
+    });
+    assert.equal(createdTarget.status, 201, createdTarget.text);
+    assert.equal(createdTarget.body.version, 1);
+
+    const raceProposeKey = await issueMcpClient(
+      ownerCookie,
+      'v04-race-propose-bot',
+      ['read', 'write'],
+      ['*'],
+      ['space_main'],
+      'propose',
+    );
+    const pendingProp = await raceProposeKey.ok('replace_doc', {
+      space: 'main',
+      path: racePath,
+      content: '---\ntitle: Concurrent Approve Target\n---\n\n## Race\n\nApproved atomically once.\n',
+      expectedVersion: 1,
+      summary: '5-way concurrent approve race test',
+    });
+    assert.equal(pendingProp.proposed, true);
+    const racePropId = pendingProp.proposalId;
+    assert.ok(typeof racePropId === 'string' && racePropId.length > 0, `missing proposalId: ${JSON.stringify(pendingProp)}`);
+
+    const raceResponses = await Promise.all(
+      Array.from({ length: 5 }, (_, idx) =>
+        jsonReq(`/api/admin/proposals/${encodeURIComponent(racePropId)}/approve`, {
+          method: 'POST',
+          cookie: ownerCookie,
+          body: { reviewNote: `concurrent-approve-${idx + 1}` },
+        }),
+      ),
+    );
+
+    const raceStatuses = raceResponses.map((r) => r.status).sort((a, b) => a - b);
+    assert.deepEqual(
+      raceStatuses,
+      [200, 409, 409, 409, 409],
+      `expected strictly [200, 409, 409, 409, 409] with zero 500, got ${JSON.stringify(
+        raceResponses.map((r) => ({ status: r.status, body: r.body })),
+      )}`,
+    );
+
+    const winner = raceResponses.find((r) => r.status === 200);
+    assert.equal(winner.body.proposal.status, 'approved');
+    assert.equal(winner.body.document.version, 2);
+
+    const liveAfterRace = await jsonReq(`/api/admin/doc?space=main&path=${encodeURIComponent(racePath)}`, {
+      cookie: ownerCookie,
+    });
+    assert.equal(liveAfterRace.status, 200, liveAfterRace.text);
+    assert.equal(liveAfterRace.body.version, 2, 'target document version must increment strictly once');
+    assert.ok(liveAfterRace.body.content.includes('Approved atomically once.'));
+
+    const delRaceDoc = await jsonReq('/api/admin/doc', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+      body: { space: 'main', path: racePath, expectedVersion: 2 },
+    });
+    assert.equal(delRaceDoc.status, 200, delRaceDoc.text);
+  });
+
+  // -------------------------------------------------------------------------
+  // 16. v0.4 Wave R2 E2E: Dual-review security boundaries, headers, Pandoc math & non-member proposals
+  // -------------------------------------------------------------------------
+  await check('v0.4 Wave R2 security boundaries: restricted/propose keys (403), fake token, evil.svg PNG headers, Pandoc math anchors, and non-member public proposals (403)', async () => {
+    // (a) Upload a valid PNG named "evil.svg" into public space `main`
+    const evilSvgForm = new FormData();
+    evilSvgForm.set('file', new Blob([TINY_PNG_BYTES], { type: 'image/png' }), 'evil.svg');
+    const evilSvgUpload = await fetch(`${base}/api/spaces/main/assets`, {
+      method: 'POST',
+      headers: { Cookie: ownerCookie },
+      body: evilSvgForm,
+    });
+    assert.equal(evilSvgUpload.status, 201, await evilSvgUpload.clone().text());
+    const evilSvgAsset = (await evilSvgUpload.json()).asset;
+    assert.equal(evilSvgAsset.mimeType, 'image/png');
+
+    // Public anonymous download must return Cache-Control: public, max-age=60, must-revalidate (no immutable)
+    // and Content-Disposition normalized to .png (never .svg)
+    const anonDownload = await fetch(`${base}/api/spaces/main/assets/${encodeURIComponent(evilSvgAsset.id)}`);
+    assert.equal(anonDownload.status, 200);
+    const anonCacheControl = anonDownload.headers.get('cache-control') ?? '';
+    assert.equal(
+      anonCacheControl,
+      'public, max-age=60, must-revalidate',
+      `unexpected public asset Cache-Control: ${anonCacheControl}`,
+    );
+    assert.ok(!/immutable/i.test(anonCacheControl), `Cache-Control must not include immutable: ${anonCacheControl}`);
+    const disposition = anonDownload.headers.get('content-disposition') ?? '';
+    assert.match(disposition, /\.png"?$/i, `Content-Disposition must end in .png: ${disposition}`);
+    assert.ok(!/\.svg/i.test(disposition), `Content-Disposition must not contain .svg: ${disposition}`);
+    assert.equal(anonDownload.headers.get('content-type'), 'image/png');
+    assert.deepEqual(new Uint8Array(await anonDownload.arrayBuffer()), TINY_PNG_BYTES);
+
+    // (b) Path-prefix-restricted key (`main/mcp`) -> 403 on POST assets, MCP create_asset_upload, and DELETE asset
+    const prefixRestrictedKey = await issueMcpClient(
+      ownerCookie,
+      'v04-prefix-restricted',
+      ['read', 'write', 'delete'],
+      ['main/mcp/*'],
+      ['space_main'],
+    );
+    const prefixForm = new FormData();
+    prefixForm.set('file', new Blob([TINY_PNG_BYTES], { type: 'image/png' }), 'prefix-blocked.png');
+    const prefixPostAsset = await fetch(`${base}/api/spaces/main/assets`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${prefixRestrictedKey.token}` },
+      body: prefixForm,
+    });
+    assert.equal(prefixPostAsset.status, 403, `prefix key POST assets expected 403, got ${prefixPostAsset.status}`);
+    await prefixRestrictedKey.denied(
+      'create_asset_upload',
+      { space: 'main', filename: 'prefix-mcp-blocked.png' },
+      'forbidden',
+    );
+    const prefixDeleteAsset = await fetch(
+      `${base}/api/spaces/main/assets/${encodeURIComponent(evilSvgAsset.id)}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${prefixRestrictedKey.token}` },
+      },
+    );
+    assert.equal(prefixDeleteAsset.status, 403, `prefix key DELETE asset expected 403, got ${prefixDeleteAsset.status}`);
+
+    // (c) `propose` key -> 403 on REST POST/PUT /api/admin/doc, POST /api/spaces/main/assets, and MCP create_asset_upload
+    const proposeBoundaryKey = await issueMcpClient(
+      ownerCookie,
+      'v04-propose-boundary',
+      ['read', 'write', 'delete'],
+      ['*'],
+      ['space_main'],
+      'propose',
+    );
+    const proposeRestPost = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${proposeBoundaryKey.token}` },
+      body: { space: 'main', path: 'v04-verify/propose-rest-post.mdx', title: 'Blocked', content: 'No' },
+    });
+    assert.equal(proposeRestPost.status, 403, `propose key REST POST /api/admin/doc expected 403, got ${proposeRestPost.status}`);
+
+    const indexDoc = await jsonReq('/api/admin/doc?space=main&path=index.mdx', { cookie: ownerCookie });
+    assert.equal(indexDoc.status, 200, indexDoc.text);
+    const proposeRestPut = await jsonReq('/api/admin/doc', {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${proposeBoundaryKey.token}` },
+      body: {
+        space: 'main',
+        path: 'index.mdx',
+        content: indexDoc.body.content,
+        expectedVersion: indexDoc.body.version,
+      },
+    });
+    assert.equal(proposeRestPut.status, 403, `propose key REST PUT /api/admin/doc expected 403, got ${proposeRestPut.status}`);
+
+    const proposeAssetForm = new FormData();
+    proposeAssetForm.set('file', new Blob([TINY_PNG_BYTES], { type: 'image/png' }), 'propose-blocked.png');
+    const proposePostAsset = await fetch(`${base}/api/spaces/main/assets`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${proposeBoundaryKey.token}` },
+      body: proposeAssetForm,
+    });
+    assert.equal(proposePostAsset.status, 403, `propose key POST assets expected 403, got ${proposePostAsset.status}`);
+    await proposeBoundaryKey.denied(
+      'create_asset_upload',
+      { space: 'main', filename: 'propose-mcp-blocked.png' },
+      'forbidden',
+    );
+
+    // (d) Fake upload token -> 404/401
+    const fakeTokenRes = await fetch(`${base}/api/assets/upload/nonexistent-fake-token`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'image/png' },
+      body: TINY_PNG_BYTES,
+    });
+    assert.ok(
+      fakeTokenRes.status === 404 || fakeTokenRes.status === 401,
+      `fake upload token expected 404/401, got ${fakeTokenRes.status}`,
+    );
+
+    // Cleanup evil.svg PNG asset
+    const delEvilSvg = await jsonReq(`/api/spaces/main/assets/${encodeURIComponent(evilSvgAsset.id)}`, {
+      method: 'DELETE',
+      cookie: ownerCookie,
+    });
+    assert.equal(delEvilSvg.status, 200, delEvilSvg.text);
+
+    // (e) Pandoc strict math ($5/$10, MDX Callout boundary, distinct heading anchor IDs for $O(n)$ vs $O(n^2)$)
+    const mathAnchorPath = 'v04-verify/pandoc-math-anchors.mdx';
+    const mathAnchorContent = [
+      'Costs $5 and $10 in normal pricing prose.',
+      '',
+      'From $5 <Callout title="x">to $10</Callout> across MDX component boundaries.',
+      '',
+      '## 复杂度 $O(n)$',
+      '',
+      'Linear time $O(n)$.',
+      '',
+      '## 复杂度 $O(n^2)$',
+      '',
+      'Quadratic time $O(n^2)$.',
+      '',
+    ].join('\n');
+
+    const mathDocCreate = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: {
+        space: 'main',
+        path: mathAnchorPath,
+        title: 'Pandoc Math & Heading Anchors',
+        content: mathAnchorContent,
+      },
+    });
+    assert.equal(mathDocCreate.status, 201, `expected 201 (never 422) for Pandoc math doc: ${mathDocCreate.text}`);
+
+    const mathPageRes = await fetch(`${base}/docs/main/v04-verify/pandoc-math-anchors`);
+    assert.equal(mathPageRes.status, 200, `expected 200 on Pandoc math page, got ${mathPageRes.status}`);
+    const mathHtml = await mathPageRes.text();
+    assert.ok(mathHtml.includes('$5') && mathHtml.includes('$10'), 'currency prose $5/$10 must render intact');
+    assert.ok(mathHtml.includes('katex'), 'math expressions must render with KaTeX');
+
+    const mathOutline = await boss.ok('get_doc_outline', { space: 'main', path: mathAnchorPath });
+    assert.equal(mathOutline.outline.length, 2, `expected 2 headings in outline, got ${JSON.stringify(mathOutline.outline)}`);
+    const [h1Id, h2Id] = mathOutline.outline.map((h) => h.id);
+    assert.ok(h1Id && h2Id && h1Id !== h2Id, `math headings must produce distinct anchor IDs: ${h1Id} vs ${h2Id}`);
+    assert.ok(mathHtml.includes(`id="${h1Id}"`), `rendered HTML missing heading anchor id="${h1Id}"`);
+    assert.ok(mathHtml.includes(`id="${h2Id}"`), `rendered HTML missing heading anchor id="${h2Id}"`);
+
+    const delMathDoc = await jsonReq('/api/admin/doc', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+      body: { space: 'main', path: mathAnchorPath, expectedVersion: 1 },
+    });
+    assert.equal(delMathDoc.status, 200, delMathDoc.text);
+
+    // (f) Non-space-member logged-in user accessing `public` space proposals -> 403
+    const removeOutsiderFromMain = await jsonReq('/api/admin/spaces/main/members', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+      body: { userId: outsiderUser.id },
+    });
+    assert.equal(removeOutsiderFromMain.status, 200, removeOutsiderFromMain.text);
+
+    const nonMemberPublicProposals = await jsonReq('/api/admin/proposals?space=main', {
+      cookie: outsiderCookie,
+    });
+    assert.equal(
+      nonMemberPublicProposals.status,
+      403,
+      `non-member GET /api/admin/proposals?space=main expected 403, got ${nonMemberPublicProposals.status}: ${nonMemberPublicProposals.text}`,
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // 17. Zero secret or SQL params leakage in captured server stdout/stderr
   // -------------------------------------------------------------------------
   await check('server stdout/stderr contains zero secrets, passwords, tokens, or raw SQL params dumps', async () => {
     for (const secret of secretStringsToScan) {
@@ -1730,7 +2354,7 @@ try {
     assert.ok(!/\bparams:\s*\[/i.test(serverLog), 'Detected raw Drizzle SQL params dump in server logs!');
   });
 
-  console.log(`\nAll ${passed} v0.3 end-to-end checks passed!`);
+  console.log(`\nAll ${passed} v0.4 end-to-end checks passed!`);
 } catch (error) {
   console.error(`\nFAILED after ${passed} checks:`, error);
   console.error('--- SERVER LOG TAIL ---');

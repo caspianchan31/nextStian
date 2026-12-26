@@ -4,6 +4,7 @@ import defaultMdxComponents from 'fumadocs-ui/mdx';
 import { Step, Steps } from 'fumadocs-ui/components/steps';
 import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 import { Accordion, Accordions } from 'fumadocs-ui/components/accordion';
+import { MermaidBlock } from './mermaid-block';
 
 const splitItems = (value: unknown) =>
   typeof value === 'string'
@@ -43,16 +44,18 @@ function MarkdownAccordions({ type, ...props }: { type?: string; children?: Reac
 export function getMDXComponents() {
   return {
     ...defaultMdxComponents,
-    /* Markdown images carry no dimensions, which next/image requires. */
+    /* Native <img> preserves browser session cookies for private space assets (never next/image). */
     img: ({ src, alt, title }: ComponentProps<'img'>) => (
       <img
         src={src}
         alt={alt ?? ''}
         title={title}
         loading="lazy"
-        className="rounded-2xl border border-[var(--lg-border)] shadow-sm"
+        decoding="async"
+        className="my-5 max-w-full h-auto rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] shadow-sm"
       />
     ),
+    MermaidBlock,
     Steps,
     Step,
     Tabs: MarkdownTabs,

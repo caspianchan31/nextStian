@@ -9,6 +9,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   ANONYMOUS_PRINCIPAL,
+  API_KEY_WRITE_MODES,
   canAssignSpaceRole,
   canManageSpace,
   canReadSpace,
@@ -21,7 +22,12 @@ import {
   hasScope,
   intersectScopes,
   intersectSpaceKeyScopes,
+  isValidApiKeyWriteMode,
+  isValidProposalAction,
+  isValidProposalStatus,
   isValidSpaceRole,
+  PROPOSAL_ACTIONS,
+  PROPOSAL_STATUSES,
   SPACE_ROLES,
   spaceRoleScopes,
 } from '@/lib/auth/types';
@@ -874,5 +880,251 @@ describe('v0.3 Wave 1: migration 0002, space_members backfill, space RBAC contra
     expect(RESERVED_SPACE_SLUGS.has('spaces')).toBe(true);
     expect(RESERVED_SPACE_SLUGS.has('llms.txt')).toBe(true);
     expect(RESERVED_SPACE_SLUGS.has('admin')).toBe(true);
+  });
+});
+
+describe('v0.4 Wave 1: migration 0003, api_keys.write_mode & proposals/assets/asset_upload_tokens schema', () => {
+  it('smoothly upgrades a v0.3 DB (0000+0001+0002) to v0.4 (0003), defaulting api_keys.write_mode to direct', async () => {
+    const pglite = new PGlite('memory://');
+    const drizzleDir = path.join(process.cwd(), 'drizzle');
+    const execMigrationFile = async (fileName: string) => {
+      const content = readFileSync(path.join(drizzleDir, fileName), 'utf8');
+      for (const stmt of content.split('--> statement-breakpoint')) {
+        const trimmed = stmt.trim();
+        if (trimmed) await pglite.exec(trimmed);
+      }
+    };
+
+    try {
+      await execMigrationFile('0000_sloppy_domino.sql');
+      await execMigrationFile('0001_graceful_scourge.sql');
+      await execMigrationFile('0002_silly_silver_sable.sql');
+
+      await pglite.exec(`
+        INSERT INTO "spaces" ("id", "slug", "name", "description", "visibility", "version")
+        VALUES ('space_main', 'main', 'Main', 'Default', 'public', 1);
+
+        INSERT INTO "user" ("id", "name", "email", "email_verified", "role")
+        VALUES ('u_v03_owner', 'Owner', 'owner@example.com', true, 'owner');
+
+        INSERT INTO "api_keys" ("id", "user_id", "name", "key_prefix", "key_hash", "scopes", "path_prefixes", "space_ids")
+        VALUES ('key_v03_legacy', 'u_v03_owner', 'Legacy Key', 'sk_doc_v03a', 'hash_v03_001', '["read","write"]'::jsonb, '["space:space_main:"]'::jsonb, '["space_main"]'::jsonb);
+      `);
+
+      await execMigrationFile('0003_bitter_sinister_six.sql');
+
+      const keyRes = await pglite.query<{ write_mode: string }>(
+        `SELECT "write_mode" FROM "api_keys" WHERE "id" = 'key_v03_legacy'`,
+      );
+      expect(keyRes.rows[0]?.write_mode).toBe('direct');
+
+      // Verify proposals, assets, and asset_upload_tokens tables & defaults
+      await pglite.exec(`
+        INSERT INTO "proposals" ("id", "space_id", "path", "action", "proposed_content", "author_key_id", "author_name")
+        VALUES ('prop_001', 'space_main', 'guides/intro.mdx', 'create', '---\ntitle: Intro\n---\n', 'key_v03_legacy', 'Legacy Key');
+
+        INSERT INTO "assets" ("id", "space_id", "filename", "mime_type", "size_bytes", "sha256", "storage_key", "uploaded_by_type", "uploaded_by_id", "uploaded_by_name")
+        VALUES ('ast_001', 'space_main', 'diagram.png', 'image/png', 1024, 'abc123', 'space_main/ast_001.png', 'user', 'u_v03_owner', 'Owner');
+
+        INSERT INTO "asset_upload_tokens" ("id", "token_hash", "space_id", "asset_id", "filename", "principal_type", "principal_id", "principal_name", "expires_at")
+        VALUES ('aut_001', 'tok_hash_001', 'space_main', 'ast_002', 'photo.webp', 'api_key', 'key_v03_legacy', 'Legacy Key', now() + interval '5 minutes');
+      `);
+
+      const propRow = await pglite.query<{ status: string; title: string; summary: string }>(
+        `SELECT "status", "title", "summary" FROM "proposals" WHERE "id" = 'prop_001'`,
+      );
+      expect(propRow.rows[0]).toEqual({ status: 'pending', title: '', summary: '' });
+
+      const tokRow = await pglite.query<{ max_bytes: number; used_at: string | null }>(
+        `SELECT "max_bytes", "used_at" FROM "asset_upload_tokens" WHERE "id" = 'aut_001'`,
+      );
+      expect(tokRow.rows[0]).toEqual({ max_bytes: 10485760, used_at: null });
+
+      // Duplicate token_hash must fail with unique violation
+      await expect(
+        pglite.exec(`
+          INSERT INTO "asset_upload_tokens" ("id", "token_hash", "space_id", "asset_id", "filename", "principal_type", "principal_id", "principal_name", "expires_at")
+          VALUES ('aut_002', 'tok_hash_001', 'space_main', 'ast_003', 'dup.png', 'user', 'u_v03_owner', 'Owner', now() + interval '5 minutes');
+        `),
+      ).rejects.toThrow();
+    } finally {
+      await pglite.close();
+    }
+  });
+
+  it('runs migration 0003 cleanly in directory-backed PGlite and enforces FK cascades & set-null semantics', async () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'nextstian-v04-m0003-'));
+    try {
+      const db = await resetDbForTests({ dataDir: tempDir });
+
+      await db.insert(schema.user).values([
+        {
+          id: 'u_author',
+          name: 'Author User',
+          email: 'author@example.com',
+          emailVerified: true,
+          role: 'owner',
+        },
+        {
+          id: 'u_reviewer',
+          name: 'Reviewer User',
+          email: 'reviewer@example.com',
+          emailVerified: true,
+          role: 'admin',
+        },
+      ]);
+
+      await db.insert(schema.spaces).values({
+        id: 'space_lab',
+        slug: 'lab',
+        name: 'Lab Space',
+        visibility: 'private',
+      });
+
+      await db.insert(schema.documents).values({
+        id: 'doc_lab_1',
+        spaceId: 'space_lab',
+        path: 'notes.mdx',
+        title: 'Notes',
+        content: '---\ntitle: Notes\n---\n\nInitial',
+        frontmatter: { title: 'Notes' },
+        contentHash: 'h_lab_1',
+        version: 1,
+      });
+
+      await db.insert(schema.apiKeys).values({
+        id: 'key_propose_1',
+        userId: 'u_author',
+        name: 'Propose Bot',
+        keyPrefix: 'sk_doc_prp1',
+        keyHash: 'hash_propose_001',
+        scopes: ['read', 'write'],
+        pathPrefixes: ['space:space_lab:'],
+        spaceIds: ['space_lab'],
+        writeMode: 'propose',
+      });
+
+      const [insertedKey] = await db
+        .select()
+        .from(schema.apiKeys)
+        .where(eq(schema.apiKeys.id, 'key_propose_1'));
+      expect(insertedKey.writeMode).toBe('propose');
+
+      await db.insert(schema.proposals).values({
+        id: 'prop_lab_1',
+        spaceId: 'space_lab',
+        documentId: 'doc_lab_1',
+        path: 'notes.mdx',
+        title: 'Notes',
+        action: 'replace',
+        baseVersion: 1,
+        proposedContent: '---\ntitle: Notes\n---\n\nUpdated',
+        summary: 'Update notes',
+        authorKeyId: 'key_propose_1',
+        authorName: 'Propose Bot',
+        reviewerId: 'u_reviewer',
+        reviewerName: 'Reviewer User',
+      });
+
+      await db.insert(schema.assets).values({
+        id: 'ast_lab_1',
+        spaceId: 'space_lab',
+        filename: 'arch.png',
+        mimeType: 'image/png',
+        sizeBytes: 2048,
+        sha256: 'deadbeef',
+        storageKey: 'space_lab/ast_lab_1.png',
+        uploadedByType: 'user',
+        uploadedById: 'u_author',
+        uploadedByName: 'Author User',
+      });
+
+      await db.insert(schema.assetUploadTokens).values({
+        id: 'aut_lab_1',
+        tokenHash: 'hash_aut_lab_1',
+        spaceId: 'space_lab',
+        assetId: 'ast_lab_2',
+        filename: 'chart.webp',
+        principalType: 'api_key',
+        principalId: 'key_propose_1',
+        principalName: 'Propose Bot',
+        creatorUserId: 'u_author',
+        expiresAt: new Date(Date.now() + 300_000),
+      });
+
+      // Reopen the directory-backed PGlite to confirm migration 0003 is idempotent and data persists
+      await closeDb();
+      const dbReopened = await resetDbForTests({ dataDir: tempDir });
+
+      // Deleting document, api_key, and reviewer sets proposal FKs to NULL without deleting the proposal
+      await dbReopened.delete(schema.documents).where(eq(schema.documents.id, 'doc_lab_1'));
+      await dbReopened.delete(schema.apiKeys).where(eq(schema.apiKeys.id, 'key_propose_1'));
+      await dbReopened.delete(schema.user).where(eq(schema.user.id, 'u_reviewer'));
+
+      const [propAfterNulls] = await dbReopened
+        .select()
+        .from(schema.proposals)
+        .where(eq(schema.proposals.id, 'prop_lab_1'));
+      expect(propAfterNulls).toBeDefined();
+      expect(propAfterNulls.documentId).toBeNull();
+      expect(propAfterNulls.authorKeyId).toBeNull();
+      expect(propAfterNulls.reviewerId).toBeNull();
+      expect(propAfterNulls.authorName).toBe('Propose Bot');
+
+      // Deleting the space cascades to proposals, assets, and asset_upload_tokens
+      await dbReopened.delete(schema.spaces).where(eq(schema.spaces.id, 'space_lab'));
+
+      expect(
+        await dbReopened.select().from(schema.proposals).where(eq(schema.proposals.spaceId, 'space_lab')),
+      ).toHaveLength(0);
+      expect(
+        await dbReopened.select().from(schema.assets).where(eq(schema.assets.spaceId, 'space_lab')),
+      ).toHaveLength(0);
+      expect(
+        await dbReopened
+          .select()
+          .from(schema.assetUploadTokens)
+          .where(eq(schema.assetUploadTokens.spaceId, 'space_lab')),
+      ).toHaveLength(0);
+    } finally {
+      await closeDb();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('exports v0.4 writeMode & proposal type guards and defaults ApiKeyPrincipal.writeMode to direct', () => {
+    expect(API_KEY_WRITE_MODES).toEqual(['direct', 'propose']);
+    expect(isValidApiKeyWriteMode('direct')).toBe(true);
+    expect(isValidApiKeyWriteMode('propose')).toBe(true);
+    expect(isValidApiKeyWriteMode('readonly')).toBe(false);
+
+    expect(PROPOSAL_ACTIONS).toEqual(['create', 'patch_section', 'replace', 'update_frontmatter']);
+    expect(isValidProposalAction('patch_section')).toBe(true);
+    expect(isValidProposalAction('delete')).toBe(false);
+
+    expect(PROPOSAL_STATUSES).toEqual(['pending', 'approved', 'rejected', 'stale']);
+    expect(isValidProposalStatus('stale')).toBe(true);
+    expect(isValidProposalStatus('merged')).toBe(false);
+
+    const defaultPrincipal = createApiKeyPrincipal({
+      keyId: 'k_1',
+      keyName: 'Default Key',
+      userId: 'u_1',
+      userRole: 'owner',
+      scopes: ['read', 'write'],
+      pathPrefixes: [''],
+    });
+    expect(defaultPrincipal.writeMode).toBe('direct');
+
+    const proposePrincipal = createApiKeyPrincipal({
+      keyId: 'k_2',
+      keyName: 'Propose Key',
+      userId: 'u_1',
+      userRole: 'owner',
+      scopes: ['read', 'write'],
+      pathPrefixes: [''],
+      writeMode: 'propose',
+    });
+    expect(proposePrincipal.writeMode).toBe('propose');
   });
 });

@@ -16,7 +16,14 @@ export interface Section {
 }
 
 export function headingText(node: MdNode): string {
-  if (node.type === 'text' || node.type === 'inlineCode') return node.value ?? '';
+  if (
+    node.type === 'text' ||
+    node.type === 'inlineCode' ||
+    node.type === 'inlineMath' ||
+    node.type === 'math'
+  ) {
+    return node.value ?? '';
+  }
   return (node.children ?? []).map(headingText).join('');
 }
 
@@ -37,9 +44,10 @@ export function listSections(body: string, format: 'md' | 'mdx'): Section[] {
   const sections = allHeadings(root).flatMap((node) => {
     const start = node.position!.start.offset!;
     const contentStart = node.position!.end.offset!;
-    const custom = /\s*\[#([^\]]+)\]\s*$/.exec(headingText(node));
-    const title = headingText(node).replace(/\s*\[#([^\]]+)\]\s*$/, '');
-    const id = custom?.[1] ?? slugger.slug(title);
+    const rawTitle = headingText(node);
+    const custom = /\s*\[#([^\]]+)\]\s*$/.exec(rawTitle);
+    const title = rawTitle.replace(/\s*\[#([^\]]+)\]\s*$/, '');
+    const id = custom?.[1] ? (slugger.slug(custom[1]), custom[1]) : slugger.slug(title);
     if (!topLevel.has(node)) return [];
     return [{ id, title, depth: node.depth ?? 1, start, contentStart, end: body.length }];
   });

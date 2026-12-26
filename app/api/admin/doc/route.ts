@@ -1,11 +1,21 @@
 import { assertNoNul, errorResponse, int, readBody, str } from '@/lib/auth/guard';
 import { assertTrustedRequest } from '@/lib/auth/network';
 import { cacheControlFor, requireAuthenticated } from '@/lib/auth/principal';
+import type { Principal } from '@/lib/auth/types';
 import { DEFAULT_SPACE_SLUG } from '@/lib/docs/paths';
 import { createDoc, deleteDoc, listDeleted, readDoc, replaceDoc, summaries } from '@/lib/docs/service';
 import { DocsError } from '@/lib/errors';
 
 export const dynamic = 'force-dynamic';
+
+function assertRestWriteAllowed(principal: Principal): void {
+  if (principal.kind === 'api_key' && principal.writeMode === 'propose') {
+    throw new DocsError(
+      'forbidden',
+      'Propose-only API keys must submit proposals via /api/mcp rather than REST /api/admin/doc',
+    );
+  }
+}
 
 function optionalSpaceField(body: Record<string, unknown>): string | undefined {
   if (body.space === undefined) return undefined;
@@ -43,6 +53,7 @@ export async function POST(request: Request) {
   try {
     assertTrustedRequest(request.headers);
     const principal = await requireAuthenticated(request);
+    assertRestWriteAllowed(principal);
     const body = await readBody(request);
     const result = await createDoc(principal, {
       path: str(body, 'path'),
@@ -67,9 +78,14 @@ export async function PUT(request: Request) {
   try {
     assertTrustedRequest(request.headers);
     const principal = await requireAuthenticated(request);
+    assertRestWriteAllowed(principal);
     const body = await readBody(request);
     const summary =
-      typeof body.summary === 'string' && body.summary.trim() ? body.summary : 'Web 在线编辑保存';
+      typeof body.summary === 'string' && body.summary.trim()
+        ? body.summary
+        : principal.kind === 'api_key'
+          ? undefined
+          : 'Web 在线编辑保存';
     const result = await replaceDoc(principal, {
       path: str(body, 'path'),
       space: optionalSpaceField(body),

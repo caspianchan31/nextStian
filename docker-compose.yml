@@ -52,10 +52,22 @@ services:
       # For public/LAN deployment, place Nginx, Caddy, or Traefik in front with HTTPS,
       # forward X-Forwarded-Proto and Host headers, and set BETTER_AUTH_URL + NEXTSTIAN_ALLOWED_HOSTS.
       - "127.0.0.1:${PORT:-3000}:3000"
+    volumes:
+      # Persistent local data directory (reused by uploaded assets under /app/.nextstian/assets).
+      # No bundled MinIO required; configure optional NEXTSTIAN_S3_* vars below for S3/R2 storage.
+      - nextstian_data:/app/.nextstian
     environment:
       NODE_ENV: production
       PORT: "3000"
       DATABASE_URL: postgresql://${POSTGRES_USER:-nextstian}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-nextstian}
+      NEXTSTIAN_DATA_DIR: /app/.nextstian
+      NEXTSTIAN_ASSETS_DIR: ${NEXTSTIAN_ASSETS_DIR:-/app/.nextstian/assets}
+      # Optional S3 / Cloudflare R2 asset storage (uses Node native SigV4 + fetch; no MinIO required)
+      NEXTSTIAN_S3_BUCKET: ${NEXTSTIAN_S3_BUCKET:-}
+      NEXTSTIAN_S3_ENDPOINT: ${NEXTSTIAN_S3_ENDPOINT:-}
+      NEXTSTIAN_S3_ACCESS_KEY_ID: ${NEXTSTIAN_S3_ACCESS_KEY_ID:-}
+      NEXTSTIAN_S3_SECRET_ACCESS_KEY: ${NEXTSTIAN_S3_SECRET_ACCESS_KEY:-}
+      NEXTSTIAN_S3_REGION: ${NEXTSTIAN_S3_REGION:-}
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?Set BETTER_AUTH_SECRET (>=32 chars) in .env}
       BETTER_AUTH_URL: ${BETTER_AUTH_URL:-http://127.0.0.1:3000}
       NEXTSTIAN_SETUP_TOKEN: ${NEXTSTIAN_SETUP_TOKEN:-}
@@ -86,3 +98,4 @@ services:
 
 volumes:
   postgres_data:
+  nextstian_data:

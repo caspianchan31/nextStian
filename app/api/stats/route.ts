@@ -12,6 +12,7 @@ import { ensureDbReady, schema } from '@/lib/db';
 import { DEFAULT_SPACE_SLUG } from '@/lib/docs/paths';
 import { getSpaceStats } from '@/lib/docs/service';
 import { TOOL_CATALOG } from '@/lib/mcp/tool-names';
+import { countPendingProposalsForSpace } from '@/lib/proposals/service';
 
 export const dynamic = 'force-dynamic';
 
@@ -53,6 +54,7 @@ export async function GET(request: Request) {
       getSpaceStats(principal, spaceParam),
       countVisibleActiveKeys(principal),
     ]);
+    const pendingProposals = await countPendingProposalsForSpace(principal, stats.spaceId);
 
     return Response.json(
       {
@@ -62,6 +64,7 @@ export async function GET(request: Request) {
         calls: stats.calls,
         keys: activeKeys,
         revisions: stats.revisions,
+        pendingProposals,
         docs: stats.docs.map(({ path, url, title, heading, version, lastActor }) => ({
           path,
           url,

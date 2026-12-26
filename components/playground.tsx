@@ -20,6 +20,7 @@ import { TOOL_CATALOG } from '@/lib/mcp/tool-names';
 import { GlassTooltip, PrimaryActionButton, SegmentedControl } from './ui/liquid-primitives';
 
 type ToolName = (typeof TOOL_CATALOG)[number]['name'];
+const PLAYGROUND_TOOLS = TOOL_CATALOG;
 
 const SCOPE_DOTS = {
   read: 'bg-[#34C759] dark:bg-[#30D158]',
@@ -33,11 +34,49 @@ interface Target {
   path: string;
   url: string;
   version: number;
+  title?: string;
   heading?: string;
 }
 
 function normalizeRelativePath(rawPath: string): string {
   return rawPath.trim().replace(/^\/+|\/+$/g, '') || 'index.mdx';
+}
+
+function cleanHeading(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.replace(/\s*\[#([^\]]+)\]\s*$/, '').trim();
+  return cleaned || undefined;
+}
+
+function extractFirstHeadingFromMarkdown(source: string): string | undefined {
+  const withoutFrontmatter = source.replace(/^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '');
+  const match = /^#{1,6}[ \t]+(.+?)[ \t]*$/m.exec(withoutFrontmatter);
+  return cleanHeading(match?.[1]);
+}
+
+function extractHeadingFromUnfoldedRpc(toolName: string, unfolded: any): string | undefined {
+  const content = unfolded?.result?.content;
+  if (!Array.isArray(content)) return undefined;
+  for (const item of content) {
+    const payload = item?.json;
+    if (!payload || typeof payload !== 'object') continue;
+    if (toolName === 'get_doc_outline' && Array.isArray(payload.outline)) {
+      const first = payload.outline.find(
+        (entry: unknown) =>
+          entry &&
+          typeof entry === 'object' &&
+          (typeof (entry as { title?: unknown }).title === 'string' ||
+            typeof (entry as { id?: unknown }).id === 'string'),
+      ) as { title?: string; id?: string } | undefined;
+      const found = cleanHeading(first?.title) ?? cleanHeading(first?.id);
+      if (found) return found;
+    }
+    if (toolName === 'read_doc' && typeof payload.content === 'string') {
+      const found = extractFirstHeadingFromMarkdown(payload.content);
+      if (found) return found;
+    }
+  }
+  return undefined;
 }
 
 function renamedRelativePath(relPath: string): string {
@@ -51,14 +90,19 @@ export function buildPlaygroundTemplate(
   name: ToolName,
   doc: Target | undefined,
   spaceSlug: string,
+  resolvedHeading?: string,
 ): Record<string, unknown> {
   const space = spaceSlug.trim() || DEFAULT_SPACE_SLUG;
   const path = normalizeRelativePath(doc?.path ?? 'index.mdx');
-  const heading = doc?.heading ?? '';
+  const heading =
+    cleanHeading(resolvedHeading) ??
+    cleanHeading(doc?.heading) ??
+    cleanHeading(doc?.title) ??
+    'Overview';
   const version = doc?.version ?? 1;
   const docUrl = doc?.url ?? `/docs/${space}`;
   const sandboxPath = 'sandbox/hello';
-  const folder = space === DEFAULT_SPACE_SLUG ? 'mcp' : '';
+  const folder = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
 
   const templates: Record<ToolName, Record<string, unknown>> = {
     get_tree: { space },
@@ -69,6 +113,7 @@ export function buildPlaygroundTemplate(
     list_pages: { space },
     get_page: { space, url: docUrl },
     list_revisions: { space, path },
+    list_proposals: { space, status: 'pending' },
     create_doc: { space, path: sandboxPath, title: 'Hello', content: '## 问候\n\n来自 MCP 演练台。' },
     patch_section: {
       space,
@@ -85,9 +130,11 @@ export function buildPlaygroundTemplate(
     reorder_tree: {
       space,
       folder,
-      pages: space === DEFAULT_SPACE_SLUG ? ['tools', 'overview'] : ['index', '...'],
+      pages: ['...'],
     },
     delete_doc: { space, path: sandboxPath },
+    create_asset_upload: { space, filename: 'diagram.png' },
+    list_assets: { space },
   };
   return templates[name];
 }
@@ -135,6 +182,7 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
   const [showKey, setShowKey] = useState(false);
   const [tool, setTool] = useState<ToolName>('get_tree');
   const [docPath, setDocPath] = useState('mcp/overview.mdx');
+  const [outlineHeadings, setOutlineHeadings] = useState<Record<string, string>>({});
   const [args, setArgs] = useState('{}');
   const [result, setResult] = useState('');
   const [status, setStatus] = useState<number | null>(null);
@@ -203,11 +251,60 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
   }, [spaces]);
 
   const doc = stats?.docs.find((item) => item.path === docPath) ?? stats?.docs[0];
-  const currentTool = TOOL_CATALOG.find((item) => item.name === tool) ?? TOOL_CATALOG[0];
+  const currentTool = PLAYGROUND_TOOLS.find((item) => item.name === tool) ?? PLAYGROUND_TOOLS[0];
+  const activeDocKey = doc ? `${spaceSlug}:${doc.path}` : null;
+  const resolvedHeading = activeDocKey ? outlineHeadings[activeDocKey] : undefined;
 
   useEffect(() => {
-    setArgs(JSON.stringify(buildPlaygroundTemplate(tool, doc, spaceSlug), null, 2));
-  }, [tool, doc?.path, spaceSlug]); // eslint-disable-line react-hooks/exhaustive-deps
+    setArgs(JSON.stringify(buildPlaygroundTemplate(tool, doc, spaceSlug, resolvedHeading), null, 2));
+  }, [tool, doc?.path, doc?.heading, doc?.title, resolvedHeading, spaceSlug]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (
+      (tool !== 'read_section' && tool !== 'patch_section') ||
+      !doc ||
+      !activeDocKey ||
+      resolvedHeading ||
+      cleanHeading(doc.heading) ||
+      !key.trim()
+    ) {
+      return;
+    }
+
+    const controller = new AbortController();
+    const targetPath = doc.path;
+    const targetSpace = spaceSlug;
+    fetch('/api/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${key.trim()}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'get_doc_outline', arguments: { space: targetSpace, path: targetPath } },
+      }),
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) return;
+        const payload = await readRpc(response);
+        const found = extractHeadingFromUnfoldedRpc('get_doc_outline', unfold(payload));
+        if (found) {
+          setOutlineHeadings((prev) =>
+            prev[activeDocKey] === found ? prev : { ...prev, [activeDocKey]: found },
+          );
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      controller.abort();
+    };
+  }, [tool, doc, activeDocKey, resolvedHeading, key, spaceSlug]);
 
   useEffect(() => {
     if (!doc) return;
@@ -262,14 +359,26 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
         body: JSON.stringify(body),
       });
       const payload = (await readRpc(response)) as any;
+      const unfolded = unfold(payload);
       const elapsed = Math.max(1, Math.round(performance.now() - start));
       setLatencyMs(elapsed);
       setStatus(response.status);
-      setResult(JSON.stringify(unfold(payload), null, 2));
+      setResult(JSON.stringify(unfolded, null, 2));
       if (!response.ok) toast.error(`HTTP ${response.status}`, { description: payload?.message });
       else if (payload?.error || payload?.result?.isError) {
         toast.error('调用被拒绝', { description: payload?.error?.message ?? '详情见返回结果' });
-      } else toast.success(`MCP 调用成功 · ${label} · ${elapsed} ms`);
+      } else {
+        const discovered = extractHeadingFromUnfoldedRpc(label, unfolded);
+        if (discovered && parsed && typeof parsed.path === 'string') {
+          const targetSpace =
+            typeof parsed.space === 'string' && parsed.space.trim() ? parsed.space.trim() : spaceSlug;
+          const targetKey = `${targetSpace}:${normalizeRelativePath(parsed.path)}`;
+          setOutlineHeadings((prev) =>
+            prev[targetKey] === discovered ? prev : { ...prev, [targetKey]: discovered },
+          );
+        }
+        toast.success(`MCP 调用成功 · ${label} · ${elapsed} ms`);
+      }
       await refreshStats(spaceSlug);
       router.refresh();
     } catch (error) {
@@ -368,10 +477,10 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
         {/* Left: Available Tools */}
         <div className="flex flex-col p-5">
           <div className="mb-3 px-2 text-[12.5px] font-semibold text-[var(--lg-text)]">
-            可用 Tools · {TOOL_CATALOG.length}
+            可用 Tools · {PLAYGROUND_TOOLS.length}
           </div>
           <div className="flex max-h-[540px] flex-col gap-0.5 overflow-y-auto pe-0.5">
-            {TOOL_CATALOG.map((item) => {
+            {PLAYGROUND_TOOLS.map((item) => {
               const active = tool === item.name;
               return (
                 <button

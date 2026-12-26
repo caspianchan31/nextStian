@@ -10,7 +10,16 @@ import {
   timestamp,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
-import type { ActorType, Scope, SpaceRole, SpaceVisibility, UserRole } from '../auth/types';
+import type {
+  ActorType,
+  ApiKeyWriteMode,
+  ProposalAction,
+  ProposalStatus,
+  Scope,
+  SpaceRole,
+  SpaceVisibility,
+  UserRole,
+} from '../auth/types';
 
 // ---------------------------------------------------------------------------
 // Better Auth core tables (aligned with better-auth@1.7.x + drizzleAdapter)
@@ -208,6 +217,7 @@ export const apiKeys = pgTable(
     scopes: jsonb('scopes').$type<Scope[]>().notNull(),
     pathPrefixes: jsonb('path_prefixes').$type<string[]>().notNull(),
     spaceIds: jsonb('space_ids').$type<string[]>().notNull().default(['space_main']),
+    writeMode: text('write_mode').$type<ApiKeyWriteMode>().notNull().default('direct'),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
@@ -246,6 +256,86 @@ export const spaceStats = pgTable('space_stats', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const proposals = pgTable(
+  'proposals',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    documentId: text('document_id').references(() => documents.id, { onDelete: 'set null' }),
+    path: text('path').notNull(),
+    title: text('title').notNull().default(''),
+    targetHeading: text('target_heading'),
+    action: text('action').$type<ProposalAction>().notNull(),
+    baseVersion: integer('base_version'),
+    proposedContent: text('proposed_content').notNull(),
+    summary: text('summary').notNull().default(''),
+    status: text('status').$type<ProposalStatus>().notNull().default('pending'),
+    authorKeyId: text('author_key_id').references(() => apiKeys.id, { onDelete: 'set null' }),
+    authorName: text('author_name').notNull(),
+    reviewerId: text('reviewer_id').references(() => user.id, { onDelete: 'set null' }),
+    reviewerName: text('reviewer_name'),
+    reviewNote: text('review_note'),
+    mergedVersion: integer('merged_version'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('proposals_space_status_created_idx').on(table.spaceId, table.status, table.createdAt),
+    index('proposals_document_idx').on(table.documentId),
+    index('proposals_author_key_idx').on(table.authorKeyId),
+  ],
+);
+
+export const assets = pgTable(
+  'assets',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    filename: text('filename').notNull(),
+    mimeType: text('mime_type').notNull(),
+    sizeBytes: integer('size_bytes').notNull(),
+    sha256: text('sha256').notNull(),
+    storageKey: text('storage_key').notNull(),
+    uploadedByType: text('uploaded_by_type').$type<ActorType>().notNull(),
+    uploadedById: text('uploaded_by_id'),
+    uploadedByName: text('uploaded_by_name').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('assets_space_created_idx').on(table.spaceId, table.createdAt),
+    index('assets_space_sha256_idx').on(table.spaceId, table.sha256),
+  ],
+);
+
+export const assetUploadTokens = pgTable(
+  'asset_upload_tokens',
+  {
+    id: text('id').primaryKey(),
+    tokenHash: text('token_hash').notNull().unique(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    assetId: text('asset_id').notNull(),
+    filename: text('filename').notNull(),
+    principalType: text('principal_type').$type<ActorType>().notNull(),
+    principalId: text('principal_id').notNull(),
+    principalName: text('principal_name').notNull(),
+    creatorUserId: text('creator_user_id'),
+    maxBytes: integer('max_bytes').notNull().default(10485760),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    usedAt: timestamp('used_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('asset_upload_tokens_space_idx').on(table.spaceId),
+    index('asset_upload_tokens_expires_idx').on(table.expiresAt),
+  ],
+);
+
 export const schema = {
   user,
   session,
@@ -259,6 +349,9 @@ export const schema = {
   apiKeys,
   invitations,
   spaceStats,
+  proposals,
+  assets,
+  assetUploadTokens,
 };
 
 export type Schema = typeof schema;
@@ -282,3 +375,9 @@ export type NewApiKeyRow = typeof apiKeys.$inferInsert;
 export type InvitationRow = typeof invitations.$inferSelect;
 export type NewInvitationRow = typeof invitations.$inferInsert;
 export type SpaceStatsRow = typeof spaceStats.$inferSelect;
+export type ProposalRow = typeof proposals.$inferSelect;
+export type NewProposalRow = typeof proposals.$inferInsert;
+export type AssetRow = typeof assets.$inferSelect;
+export type NewAssetRow = typeof assets.$inferInsert;
+export type AssetUploadTokenRow = typeof assetUploadTokens.$inferSelect;
+export type NewAssetUploadTokenRow = typeof assetUploadTokens.$inferInsert;

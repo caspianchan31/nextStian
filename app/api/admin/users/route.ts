@@ -71,6 +71,8 @@ async function syncMainSpaceRoleForSiteRoleTx(
   nextSiteRole: UserRole,
   now: Date,
 ): Promise<void> {
+  if (previousSiteRole === nextSiteRole) return;
+
   // Follow global lock order: lock `spaces` row before mutating `space_members` / `space_stats`.
   const [mainSpace] = await tx
     .select({ id: schema.spaces.id })
@@ -217,6 +219,23 @@ function assertCanManageNonOwnerAction(
   }
 }
 
+/**
+ * Locks a user's `api_keys` rows in deterministic `id` order (`FOR UPDATE`) before revoking
+ * so lock acquisition order matches `deleteSpace` and eliminates PostgreSQL `40P01` deadlocks.
+ */
+async function revokeUserApiKeysTx(tx: AppTx, targetUserId: string, now: Date): Promise<void> {
+  await tx
+    .select({ id: schema.apiKeys.id })
+    .from(schema.apiKeys)
+    .where(eq(schema.apiKeys.userId, targetUserId))
+    .orderBy(asc(schema.apiKeys.id))
+    .for('update');
+  await tx
+    .update(schema.apiKeys)
+    .set({ revokedAt: now })
+    .where(and(eq(schema.apiKeys.userId, targetUserId), isNull(schema.apiKeys.revokedAt)));
+}
+
 async function removeUserById(actor: UserPrincipal, id: string) {
   const db = await ensureDbReady();
   const now = new Date();
@@ -256,10 +275,7 @@ async function removeUserById(actor: UserPrincipal, id: string) {
       }
 
       await tx.delete(schema.session).where(eq(schema.session.userId, id));
-      await tx
-        .update(schema.apiKeys)
-        .set({ revokedAt: now })
-        .where(and(eq(schema.apiKeys.userId, id), isNull(schema.apiKeys.revokedAt)));
+      await revokeUserApiKeysTx(tx, id, now);
       await revokePendingInvitationsByCreatorTx(tx, id, now);
       await tx.delete(schema.user).where(eq(schema.user.id, id));
     });
@@ -452,10 +468,7 @@ export async function PATCH(request: Request) {
 
           // In the same transaction: terminate all sessions, revoke all API keys, revoke unused invites.
           await tx.delete(schema.session).where(eq(schema.session.userId, id));
-          await tx
-            .update(schema.apiKeys)
-            .set({ revokedAt: now })
-            .where(and(eq(schema.apiKeys.userId, id), isNull(schema.apiKeys.revokedAt)));
+          await revokeUserApiKeysTx(tx, id, now);
           await revokePendingInvitationsByCreatorTx(tx, id, now);
 
           return row;
@@ -506,51 +519,52 @@ export async function PATCH(request: Request) {
       const password = validatePassword(str(body, 'password'));
       const passwordHash = await hashPassword(password);
 
-      await db.transaction(async (tx) => {
-        const [target] = await tx
-          .select({
-            id: schema.user.id,
-            role: schema.user.role,
-          })
-          .from(schema.user)
-          .where(eq(schema.user.id, id))
-          .limit(1);
+      try {
+        await db.transaction(async (tx) => {
+          const [target] = await tx
+            .select({
+              id: schema.user.id,
+              role: schema.user.role,
+            })
+            .from(schema.user)
+            .where(eq(schema.user.id, id))
+            .limit(1);
 
-        if (!target) {
-          throw new DocsError('not_found', 'User not found');
-        }
-        if (target.role === 'owner') {
-          throw new DocsError('forbidden', 'Cannot reset an owner password via member management');
-        }
-        assertCanManageNonOwnerAction(actor, target, 'reset passwords for');
+          if (!target) {
+            throw new DocsError('not_found', 'User not found');
+          }
+          if (target.role === 'owner') {
+            throw new DocsError('forbidden', 'Cannot reset an owner password via member management');
+          }
+          assertCanManageNonOwnerAction(actor, target, 'reset passwords for');
 
-        const updatedAccounts = await tx
-          .update(schema.account)
-          .set({ password: passwordHash, updatedAt: now })
-          .where(and(eq(schema.account.userId, id), eq(schema.account.providerId, 'credential')))
-          .returning({ id: schema.account.id });
+          const updatedAccounts = await tx
+            .update(schema.account)
+            .set({ password: passwordHash, updatedAt: now })
+            .where(and(eq(schema.account.userId, id), eq(schema.account.providerId, 'credential')))
+            .returning({ id: schema.account.id });
 
-        if (updatedAccounts.length === 0) {
-          await tx.insert(schema.account).values({
-            id: `acc_${randomBytes(12).toString('hex')}`,
-            accountId: id,
-            providerId: 'credential',
-            userId: id,
-            password: passwordHash,
-            createdAt: now,
-            updatedAt: now,
-          });
-        }
+          if (updatedAccounts.length === 0) {
+            await tx.insert(schema.account).values({
+              id: `acc_${randomBytes(12).toString('hex')}`,
+              accountId: id,
+              providerId: 'credential',
+              userId: id,
+              password: passwordHash,
+              createdAt: now,
+              updatedAt: now,
+            });
+          }
 
-        // Force re-login and revoke all credentials in the same transaction:
-        // terminate sessions, revoke active API keys, and revoke unused invitations.
-        await tx.delete(schema.session).where(eq(schema.session.userId, id));
-        await tx
-          .update(schema.apiKeys)
-          .set({ revokedAt: now })
-          .where(and(eq(schema.apiKeys.userId, id), isNull(schema.apiKeys.revokedAt)));
-        await revokePendingInvitationsByCreatorTx(tx, id, now);
-      });
+          // Force re-login and revoke all credentials in the same transaction:
+          // terminate sessions, revoke active API keys, and revoke unused invitations.
+          await tx.delete(schema.session).where(eq(schema.session.userId, id));
+          await revokeUserApiKeysTx(tx, id, now);
+          await revokePendingInvitationsByCreatorTx(tx, id, now);
+        });
+      } catch (error) {
+        mapUserTxError(error);
+      }
 
       return { ok: true, userId: id };
     }

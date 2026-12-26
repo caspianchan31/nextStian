@@ -11,10 +11,12 @@ import {
   hasScope,
   isAdminRole,
   isOwnerRole,
+  isValidApiKeyWriteMode,
   isValidScope,
   isValidUserRole,
   SCOPES,
   type ApiKeyPrincipal,
+  type ApiKeyWriteMode,
   type Scope,
   type SpaceRole,
   type SpaceVisibility,
@@ -34,6 +36,7 @@ export interface PublicKey {
   pathPrefixes: string[];
   spaceIds: string[];
   spaceSlugs: string[];
+  writeMode: ApiKeyWriteMode;
   createdAt: string;
   lastUsedAt?: string;
   revokedAt?: string;
@@ -45,6 +48,7 @@ export interface IssueInput {
   pathPrefixes: string[];
   spaceIds?: string[];
   spaceSlugs?: string[];
+  writeMode?: ApiKeyWriteMode;
 }
 
 const digestHex = (token: string) => createHash('sha256').update(token, 'utf8').digest('hex');
@@ -263,6 +267,7 @@ function toPublicKey(
     pathPrefixes: formatPublicPathPrefixes(row.pathPrefixes, spaceIds, spaceSlugById),
     spaceIds,
     spaceSlugs,
+    writeMode: isValidApiKeyWriteMode(row.writeMode) ? row.writeMode : 'direct',
     createdAt: row.createdAt.toISOString(),
     lastUsedAt: row.lastUsedAt ? row.lastUsedAt.toISOString() : undefined,
     revokedAt: row.revokedAt ? row.revokedAt.toISOString() : undefined,
@@ -344,6 +349,11 @@ export async function issueKey(
   const scopes = SCOPES.filter((scope) => input.scopes.includes(scope));
   if (scopes.length === 0 || input.scopes.some((scope) => !isValidScope(scope))) {
     throw new DocsError('bad_request', `Pick scopes from: ${SCOPES.join(', ')}`);
+  }
+
+  const writeMode: ApiKeyWriteMode = input.writeMode === undefined ? 'direct' : input.writeMode;
+  if (!isValidApiKeyWriteMode(writeMode)) {
+    throw new DocsError('bad_request', 'Invalid "writeMode": expected "direct" or "propose"');
   }
 
   // Enforce role ceiling at issuance time (effective intersection is also enforced on verifyToken).
@@ -463,6 +473,7 @@ export async function issueKey(
       scopes,
       pathPrefixes: boundPathPrefixes,
       spaceIds: dedupedSpaceIds,
+      writeMode,
       createdAt: now,
     })
     .returning();
@@ -574,6 +585,7 @@ export async function verifyToken(token: string): Promise<ApiKeyPrincipal | null
     scopes: found.key.scopes,
     pathPrefixes: found.key.pathPrefixes,
     spaceIds,
+    writeMode: found.key.writeMode ?? 'direct',
   });
 
   if (principal.scopes.length === 0 || principal.spaceIds.length === 0) return null;

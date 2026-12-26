@@ -10,10 +10,12 @@ import {
   isPathAllowedInSpace,
   isValidSpaceRole,
   type ActorInfo,
+  type ApiKeyPrincipal,
   type Principal,
   type Scope,
   type SpaceRole,
   type SpaceVisibility,
+  type UserPrincipal,
 } from '../auth/types';
 import {
   DEFAULT_SPACE_ID,
@@ -25,6 +27,7 @@ import {
 } from '../db';
 import type { DocumentRow, FolderMetaRow, SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
+import { createProposal } from '../proposals/service';
 import { registerStarterDocsBootstrap } from './bootstrap';
 import { sanitizeFolderMeta, validateFolderMeta } from './meta-schema';
 import {
@@ -450,8 +453,8 @@ function checkVersion(
   );
 }
 
-async function assertStemFreeTx(
-  tx: AppTx,
+export async function assertStemFreeTx(
+  tx: AppDbOrTx,
   spaceId: string,
   docPath: string,
   excludeDocId?: string,
@@ -477,7 +480,7 @@ async function assertStemFreeTx(
   }
 }
 
-async function bumpSpaceStatsTx(tx: AppTx, spaceId: string, now: Date): Promise<number> {
+export async function bumpSpaceStatsTx(tx: AppTx, spaceId: string, now: Date): Promise<number> {
   const [updatedSpace] = await tx
     .update(schema.spaces)
     .set({
@@ -577,7 +580,7 @@ async function lockFolderMetaRowsTx(
  * Fumadocs leaves a page out of the tree when its folder's `meta.json` lists `pages`
  * without it and without `"..."` / `"z...a"`. Appends new/moved names inside the same transaction.
  */
-async function ensureListedTx(
+export async function ensureListedTx(
   tx: AppTx,
   spaceId: string,
   docPath: string,
@@ -668,6 +671,45 @@ export interface WriteResult {
   url: string;
   version: number;
   docId: string;
+  proposed?: boolean;
+  proposalId?: string;
+  status?: 'pending';
+  baseVersion?: number | null;
+  space?: string;
+}
+
+export interface ProposedWriteResult {
+  proposed: true;
+  proposalId: string;
+  status: 'pending';
+  baseVersion: number | null;
+  path: string;
+  space: string;
+}
+
+export type DocWriteResult = WriteResult;
+
+export function isProposedWriteResult(
+  result: WriteResult,
+): result is WriteResult & ProposedWriteResult {
+  return result.proposed === true;
+}
+
+function asProposedWriteResult(payload: ProposedWriteResult): WriteResult {
+  return payload as unknown as WriteResult;
+}
+
+function isProposeOnlyApiKey(principal: Principal): principal is ApiKeyPrincipal {
+  return principal.kind === 'api_key' && principal.writeMode === 'propose';
+}
+
+function assertNotProposeOnlyKey(principal: Principal): void {
+  if (isProposeOnlyApiKey(principal)) {
+    throw new DocsError(
+      'forbidden',
+      'Propose-only API keys cannot perform structural or destructive writes',
+    );
+  }
 }
 
 export interface DocSummary {
@@ -918,10 +960,20 @@ export interface CreateInput {
 }
 
 export async function createDoc(
+  principal: UserPrincipal,
+  input: CreateInput,
+  options?: WriteOptions,
+): Promise<WriteResult>;
+export async function createDoc(
   principal: Principal,
   input: CreateInput,
   options?: WriteOptions,
-): Promise<WriteResult> {
+): Promise<DocWriteResult>;
+export async function createDoc(
+  principal: Principal,
+  input: CreateInput,
+  options?: WriteOptions,
+): Promise<DocWriteResult> {
   assertNoNul(input.path, 'Document path');
   assertNoNul(input.space, 'Space');
   assertNoNul(input.title, 'Title');
@@ -941,6 +993,28 @@ export async function createDoc(
   const { data: fm } = validateDocument(source, formatOf(docPath));
   const description = typeof fm.description === 'string' ? fm.description : '';
   const contentHash = hashContent(source);
+
+  if (isProposeOnlyApiKey(principal)) {
+    await assertStemFreeTx(db, space.id, docPath);
+    const proposal = await createProposal(principal, {
+      spaceSlug: space.slug,
+      documentId: null,
+      path: docPath,
+      title: fm.title,
+      action: 'create',
+      baseVersion: null,
+      proposedContent: source,
+      summary: '新建文档',
+    });
+    return asProposedWriteResult({
+      proposed: true,
+      proposalId: proposal.id,
+      status: 'pending',
+      baseVersion: null,
+      path: proposal.path,
+      space: space.slug,
+    });
+  }
 
   return runWriteTx(db, space.id, async (tx) => {
     const now = new Date();
@@ -1038,10 +1112,20 @@ export interface PatchInput {
 }
 
 export async function patchSection(
+  principal: UserPrincipal,
+  input: PatchInput,
+  options?: WriteOptions,
+): Promise<WriteResult>;
+export async function patchSection(
   principal: Principal,
   input: PatchInput,
   options?: WriteOptions,
-): Promise<WriteResult> {
+): Promise<DocWriteResult>;
+export async function patchSection(
+  principal: Principal,
+  input: PatchInput,
+  options?: WriteOptions,
+): Promise<DocWriteResult> {
   if (!Number.isSafeInteger(input.expectedVersion)) {
     throw new DocsError('bad_request', 'patch_section requires an integer expectedVersion');
   }
@@ -1055,6 +1139,67 @@ export async function patchSection(
     viaMcp: options?.viaMcp ?? input.viaMcp,
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
+
+  if (isProposeOnlyApiKey(principal)) {
+    const [row] = await db
+      .select()
+      .from(schema.documents)
+      .where(
+        and(
+          eq(schema.documents.spaceId, space.id),
+          sql`lower(${schema.documents.path}) = lower(${docPath})`,
+          isNull(schema.documents.deletedAt),
+        ),
+      )
+      .limit(1);
+
+    if (!row) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    assertWithinSpacePrefixes(space, row.path, principal);
+    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+
+    const { body } = splitFrontmatter(row.content);
+    const format = formatOf(row.path);
+    const sections = listSections(body, format);
+    const section = findSection(sections, input.heading);
+    const nextBody = patchSectionBody(body, section, input.content, input.mode ?? 'replace');
+    const next = row.content.slice(0, row.content.length - body.length) + nextBody;
+    const { data: fm } = validateDocument(next, format);
+
+    const following = sections
+      .filter((other) => other.start >= section.end)
+      .map((other) => other.title);
+    const remaining = listSections(nextBody, format).map((other) => other.title);
+    const tail = remaining.slice(remaining.length - following.length);
+    if (following.length > 0 && following.some((title, index) => tail[index] !== title)) {
+      throw new DocsError(
+        'invalid_content',
+        'The new content would swallow the following sections, check for an unclosed code fence or comment',
+      );
+    }
+
+    const proposal = await createProposal(principal, {
+      spaceSlug: space.slug,
+      documentId: row.id,
+      path: row.path,
+      title: fm.title,
+      targetHeading: section.title,
+      action: 'patch_section',
+      baseVersion: row.version,
+      proposedContent: next,
+      summary: `章节「${section.title}」· ${input.mode ?? 'replace'}`,
+    });
+
+    return asProposedWriteResult({
+      proposed: true,
+      proposalId: proposal.id,
+      status: 'pending',
+      baseVersion: row.version,
+      path: proposal.path,
+      space: space.slug,
+    });
+  }
 
   return runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
@@ -1155,6 +1300,18 @@ export async function patchSection(
 }
 
 export async function replaceDoc(
+  principal: UserPrincipal,
+  input: {
+    path: string;
+    space?: string;
+    content: string;
+    expectedVersion: number;
+    summary?: string;
+    viaMcp?: boolean;
+  },
+  options?: WriteOptions,
+): Promise<WriteResult>;
+export async function replaceDoc(
   principal: Principal,
   input: {
     path: string;
@@ -1165,7 +1322,19 @@ export async function replaceDoc(
     viaMcp?: boolean;
   },
   options?: WriteOptions,
-): Promise<WriteResult> {
+): Promise<DocWriteResult>;
+export async function replaceDoc(
+  principal: Principal,
+  input: {
+    path: string;
+    space?: string;
+    content: string;
+    expectedVersion: number;
+    summary?: string;
+    viaMcp?: boolean;
+  },
+  options?: WriteOptions,
+): Promise<DocWriteResult> {
   if (!Number.isSafeInteger(input.expectedVersion)) {
     throw new DocsError('bad_request', 'replace_doc requires an integer expectedVersion');
   }
@@ -1182,6 +1351,46 @@ export async function replaceDoc(
   const { data: fm } = validateDocument(input.content, formatOf(docPath));
   const description = typeof fm.description === 'string' ? fm.description : '';
   const contentHash = hashContent(input.content);
+
+  if (isProposeOnlyApiKey(principal)) {
+    const [row] = await db
+      .select()
+      .from(schema.documents)
+      .where(
+        and(
+          eq(schema.documents.spaceId, space.id),
+          sql`lower(${schema.documents.path}) = lower(${docPath})`,
+          isNull(schema.documents.deletedAt),
+        ),
+      )
+      .limit(1);
+
+    if (!row) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    assertWithinSpacePrefixes(space, row.path, principal);
+    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+
+    const proposal = await createProposal(principal, {
+      spaceSlug: space.slug,
+      documentId: row.id,
+      path: row.path,
+      title: fm.title,
+      action: 'replace',
+      baseVersion: row.version,
+      proposedContent: input.content,
+      summary: input.summary?.slice(0, 120) || '整篇替换',
+    });
+
+    return asProposedWriteResult({
+      proposed: true,
+      proposalId: proposal.id,
+      status: 'pending',
+      baseVersion: row.version,
+      path: proposal.path,
+      space: space.slug,
+    });
+  }
 
   return runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
@@ -1262,6 +1471,17 @@ export async function replaceDoc(
 }
 
 export async function updateFrontmatter(
+  principal: UserPrincipal,
+  input: {
+    path: string;
+    space?: string;
+    set: Record<string, unknown>;
+    expectedVersion?: number;
+    viaMcp?: boolean;
+  },
+  options?: WriteOptions,
+): Promise<WriteResult>;
+export async function updateFrontmatter(
   principal: Principal,
   input: {
     path: string;
@@ -1271,7 +1491,18 @@ export async function updateFrontmatter(
     viaMcp?: boolean;
   },
   options?: WriteOptions,
-): Promise<WriteResult> {
+): Promise<DocWriteResult>;
+export async function updateFrontmatter(
+  principal: Principal,
+  input: {
+    path: string;
+    space?: string;
+    set: Record<string, unknown>;
+    expectedVersion?: number;
+    viaMcp?: boolean;
+  },
+  options?: WriteOptions,
+): Promise<DocWriteResult> {
   assertNoNul(input.space, 'Space');
   assertNoNul(input.set, 'Frontmatter');
   const db = await ensureDbReady();
@@ -1280,6 +1511,55 @@ export async function updateFrontmatter(
     viaMcp: options?.viaMcp ?? input.viaMcp,
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
+
+  if (isProposeOnlyApiKey(principal)) {
+    const [row] = await db
+      .select()
+      .from(schema.documents)
+      .where(
+        and(
+          eq(schema.documents.spaceId, space.id),
+          sql`lower(${schema.documents.path}) = lower(${docPath})`,
+          isNull(schema.documents.deletedAt),
+        ),
+      )
+      .limit(1);
+
+    if (!row) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    assertWithinSpacePrefixes(space, row.path, principal);
+    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+
+    const { yaml, body } = splitFrontmatter(row.content);
+    const document = parseDocument(yaml);
+    for (const [key, value] of Object.entries(input.set)) {
+      if (value === null) document.delete(key);
+      else document.set(key, value);
+    }
+    const next = `---\n${document.toString()}---\n${body.startsWith('\n') ? '' : '\n'}${body}`;
+    const { data: fm } = validateDocument(next, formatOf(row.path));
+
+    const proposal = await createProposal(principal, {
+      spaceSlug: space.slug,
+      documentId: row.id,
+      path: row.path,
+      title: fm.title,
+      action: 'update_frontmatter',
+      baseVersion: row.version,
+      proposedContent: next,
+      summary: `更新 frontmatter: ${Object.keys(input.set).join(', ')}`,
+    });
+
+    return asProposedWriteResult({
+      proposed: true,
+      proposalId: proposal.id,
+      status: 'pending',
+      baseVersion: row.version,
+      path: proposal.path,
+      space: space.slug,
+    });
+  }
 
   return runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
@@ -1373,6 +1653,7 @@ export async function moveDoc(
   input: { from: string; to: string; space?: string; expectedVersion?: number; viaMcp?: boolean },
   options?: WriteOptions,
 ): Promise<WriteResult> {
+  assertNotProposeOnlyKey(principal);
   assertNoNul(input.space, 'Space');
   const db = await ensureDbReady();
   const viaMcp = options?.viaMcp ?? input.viaMcp;
@@ -1555,6 +1836,7 @@ export async function reorderTree(
   },
   options?: WriteOptions,
 ): Promise<{ folder: string; pages: string[]; version: number }> {
+  assertNotProposeOnlyKey(principal);
   assertNoNul(input.space, 'Space');
   assertNoNul(input.folder, 'Folder');
   assertNoNul(input.pages, 'Pages');
@@ -1694,6 +1976,7 @@ export async function deleteDoc(
   input: { path: string; space?: string; expectedVersion?: number; viaMcp?: boolean },
   options?: WriteOptions,
 ): Promise<WriteResult & { deleted: true }> {
+  assertNotProposeOnlyKey(principal);
   assertNoNul(input.space, 'Space');
   const db = await ensureDbReady();
   const { space, docPath } = await authorizeDoc(db, principal, 'delete', input.path, {
@@ -1901,6 +2184,7 @@ export async function restoreRevision(
   },
   options?: WriteOptions,
 ): Promise<WriteResult> {
+  assertNotProposeOnlyKey(principal);
   if (!Number.isSafeInteger(input.version) || input.version < 1) {
     throw new DocsError('bad_request', 'restore_revision requires a positive integer version');
   }

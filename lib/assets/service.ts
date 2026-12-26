@@ -1,0 +1,768 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import {
+  canReadSpaceWithRole,
+  canWriteSpaceWithRole,
+  createApiKeyPrincipal,
+  createUserPrincipal,
+  isPathAllowedInSpace,
+  isValidSpaceRole,
+  isValidUserRole,
+  type ActorType,
+  type Principal,
+  type SpaceRole,
+  type SpaceVisibility,
+} from '@/lib/auth/types';
+import { ensureDbReady, schema, type AppDbOrTx } from '@/lib/db';
+import type { AssetRow, AssetUploadTokenRow, SpaceRow } from '@/lib/db/schema';
+import { SPACE_SLUG_REGEX } from '@/lib/docs/paths';
+import { DocsError } from '@/lib/errors';
+import {
+  ALLOWED_ASSET_MIME_TYPES,
+  buildAssetMarkdownRef,
+  buildAssetUrl,
+  detectImageMagic,
+  isAllowedAssetMimeType,
+  MAX_ASSET_BYTES,
+  payloadTooLargeError,
+  sanitizeAssetFilename,
+  tokenGoneError,
+  type AllowedAssetMimeType,
+} from './magic';
+import { getAssetStorageDriver } from './storage';
+
+export { ALLOWED_ASSET_MIME_TYPES, MAX_ASSET_BYTES, type AllowedAssetMimeType };
+
+export const ASSET_NOT_FOUND_MESSAGE = 'Document or space not found';
+const DEFAULT_UPLOAD_TOKEN_TTL_SECONDS = 300;
+const MIN_UPLOAD_TOKEN_TTL_SECONDS = 60;
+const MAX_UPLOAD_TOKEN_TTL_SECONDS = 600;
+
+export interface AssetItem {
+  id: string;
+  spaceId: string;
+  spaceSlug: string;
+  filename: string;
+  mimeType: AllowedAssetMimeType;
+  sizeBytes: number;
+  sha256: string;
+  url: string;
+  markdownRef: string;
+  uploadedByType: ActorType;
+  uploadedById: string | null;
+  uploadedByName: string;
+  createdAt: string;
+}
+
+export interface IssuedUploadToken {
+  uploadToken: string;
+  uploadUrl: string;
+  assetId: string;
+  spaceSlug: string;
+  filename: string;
+  maxBytes: number;
+  expiresAt: string;
+  markdownRef: string;
+}
+
+export interface PrecheckedUploadToken {
+  maxBytes: number;
+  expiresAt: string;
+}
+
+function notFoundError(): DocsError {
+  return new DocsError('not_found', ASSET_NOT_FOUND_MESSAGE);
+}
+
+/**
+ * Enforces API-key-specific asset mutation restrictions:
+ * 1. Propose-only keys (`writeMode === 'propose'`) cannot upload, issue/consume upload tokens, or delete assets.
+ * 2. Path-prefix-restricted keys cannot upload, issue/consume upload tokens, or delete space-wide assets;
+ *    only full-space keys (`isPathAllowedInSpace(principal, spaceId, '') === true`) are allowed.
+ */
+function assertApiKeyAssetMutationAllowed(principal: Principal, spaceId: string): void {
+  if (principal.kind !== 'api_key') return;
+  if (principal.writeMode === 'propose') {
+    throw new DocsError('forbidden', 'Propose-only API keys cannot upload or delete assets');
+  }
+  if (!isPathAllowedInSpace(principal, spaceId, '')) {
+    throw new DocsError(
+      'forbidden',
+      'Path-restricted API keys cannot upload or delete space-wide assets',
+    );
+  }
+}
+
+function anonymousUploaderLabel(actorType: ActorType): string {
+  if (actorType === 'api_key') return 'Agent';
+  if (actorType === 'user') return 'Maintainer';
+  return 'System';
+}
+
+export function redactAssetForAnonymous(asset: AssetItem): AssetItem {
+  return {
+    ...asset,
+    uploadedById: null,
+    uploadedByName: anonymousUploaderLabel(asset.uploadedByType),
+  };
+}
+
+function sha256Hex(value: string | Uint8Array): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function normalizeLookupSlug(slug: string): string | null {
+  if (typeof slug !== 'string' || slug.includes('\0')) return null;
+  const normalized = slug.trim().toLowerCase();
+  if (!SPACE_SLUG_REGEX.test(normalized)) return null;
+  return normalized;
+}
+
+async function getMemberRole(
+  db: AppDbOrTx,
+  spaceId: string,
+  userId: string,
+): Promise<SpaceRole | null> {
+  const [row] = await db
+    .select({ role: schema.spaceMembers.role })
+    .from(schema.spaceMembers)
+    .where(and(eq(schema.spaceMembers.spaceId, spaceId), eq(schema.spaceMembers.userId, userId)))
+    .limit(1);
+  return row && isValidSpaceRole(row.role) ? row.role : null;
+}
+
+async function loadReadableSpace(
+  db: AppDbOrTx,
+  principal: Principal,
+  spaceSlug: string,
+): Promise<{ space: SpaceRow; memberRole: SpaceRole | null }> {
+  const normalizedSlug = normalizeLookupSlug(spaceSlug);
+  if (!normalizedSlug) {
+    throw notFoundError();
+  }
+
+  const [space] = await db
+    .select()
+    .from(schema.spaces)
+    .where(eq(schema.spaces.slug, normalizedSlug))
+    .limit(1);
+
+  if (!space) {
+    throw notFoundError();
+  }
+
+  const memberRole =
+    principal.kind === 'anonymous' ? null : await getMemberRole(db, space.id, principal.userId);
+
+  if (!canReadSpaceWithRole(principal, space, memberRole)) {
+    throw notFoundError();
+  }
+
+  return { space, memberRole };
+}
+
+function toAssetItem(
+  row: AssetRow,
+  spaceSlug: string,
+  options?: { altOverride?: string; redactUploader?: boolean },
+): AssetItem {
+  const mimeType: AllowedAssetMimeType = isAllowedAssetMimeType(row.mimeType)
+    ? row.mimeType
+    : 'image/png';
+  const url = buildAssetUrl(spaceSlug, row.id);
+  const markdownRef = buildAssetMarkdownRef(
+    spaceSlug,
+    row.id,
+    options?.altOverride ?? row.filename,
+  );
+
+  const item: AssetItem = {
+    id: row.id,
+    spaceId: row.spaceId,
+    spaceSlug,
+    filename: row.filename,
+    mimeType,
+    sizeBytes: row.sizeBytes,
+    sha256: row.sha256,
+    url,
+    markdownRef,
+    uploadedByType: row.uploadedByType,
+    uploadedById: row.uploadedById ?? null,
+    uploadedByName: row.uploadedByName,
+    createdAt: row.createdAt.toISOString(),
+  };
+
+  return options?.redactUploader ? redactAssetForAnonymous(item) : item;
+}
+
+/**
+ * Pre-flight write authorization check used by HTTP routes BEFORE parsing multipart/form-data bodies.
+ * Enforces unified 404 isolation for unreadable private spaces, 401 for anonymous, and 403 for read-only,
+ * propose-only, or path-prefix-restricted API keys.
+ */
+export async function assertCanUploadAsset(
+  principal: Principal,
+  spaceSlug: string,
+): Promise<{ space: SpaceRow; memberRole: SpaceRole | null }> {
+  const db = await ensureDbReady();
+  const { space, memberRole } = await loadReadableSpace(db, principal, spaceSlug);
+  if (principal.kind === 'anonymous') {
+    throw new DocsError('unauthorized', 'Authentication required');
+  }
+  assertApiKeyAssetMutationAllowed(principal, space.id);
+  if (!canWriteSpaceWithRole(principal, space, 'write', memberRole)) {
+    throw new DocsError('forbidden', 'Write permission required to upload assets');
+  }
+  return { space, memberRole };
+}
+
+export async function listAssetsWithMeta(
+  principal: Principal,
+  spaceSlug: string,
+  options?: { onAuthorizedSpace?: (spaceId: string) => void },
+): Promise<{ assets: AssetItem[]; visibility: SpaceVisibility }> {
+  const db = await ensureDbReady();
+  const { space } = await loadReadableSpace(db, principal, spaceSlug);
+  options?.onAuthorizedSpace?.(space.id);
+
+  const rows = await db
+    .select()
+    .from(schema.assets)
+    .where(eq(schema.assets.spaceId, space.id))
+    .orderBy(desc(schema.assets.createdAt), desc(schema.assets.id));
+
+  const redactUploader = principal.kind === 'anonymous';
+  return {
+    assets: rows.map((row) => toAssetItem(row, space.slug, { redactUploader })),
+    visibility: space.visibility,
+  };
+}
+
+export async function listAssets(
+  principal: Principal,
+  spaceSlug: string,
+  options?: { onAuthorizedSpace?: (spaceId: string) => void },
+): Promise<AssetItem[]> {
+  const { assets } = await listAssetsWithMeta(principal, spaceSlug, options);
+  return assets;
+}
+
+export async function uploadAsset(
+  principal: Principal,
+  spaceSlug: string,
+  input: { filename: string; bytes: Uint8Array; alt?: string },
+): Promise<{ asset: AssetItem; markdownRef: string }> {
+  const db = await ensureDbReady();
+  const { space, memberRole } = await loadReadableSpace(db, principal, spaceSlug);
+
+  if (principal.kind === 'anonymous') {
+    throw new DocsError('unauthorized', 'Authentication required');
+  }
+  assertApiKeyAssetMutationAllowed(principal, space.id);
+  if (!canWriteSpaceWithRole(principal, space, 'write', memberRole)) {
+    throw new DocsError('forbidden', 'Write permission required to upload assets');
+  }
+
+  const magic = detectImageMagic(input.bytes);
+  const sha256 = sha256Hex(input.bytes);
+  const assetId = `ast_${randomBytes(8).toString('hex')}`;
+  const filename = sanitizeAssetFilename(input.filename, magic.ext);
+  // Strictly isolate storage keys by spaceId and assetId (never deduplicate across spaces by sha256).
+  const storageKey = `${space.id}/${assetId}.${magic.ext}`;
+
+  const driver = getAssetStorageDriver();
+  await driver.put(storageKey, input.bytes, magic.mimeType);
+
+  let inserted: AssetRow;
+  try {
+    inserted = await db.transaction(async (tx) => {
+      // Lock space row FOR NO KEY UPDATE to ensure the space still exists and obey global lock order.
+      const [lockedSpace] = await tx
+        .select()
+        .from(schema.spaces)
+        .where(eq(schema.spaces.id, space.id))
+        .for('no key update')
+        .limit(1);
+
+      if (!lockedSpace) {
+        throw notFoundError();
+      }
+
+      if (principal.kind === 'api_key' && !lockedSpace.allowMcpWrite) {
+        throw new DocsError('forbidden', 'MCP/API key writes are disabled for this space');
+      }
+
+      const [row] = await tx
+        .insert(schema.assets)
+        .values({
+          id: assetId,
+          spaceId: lockedSpace.id,
+          filename,
+          mimeType: magic.mimeType,
+          sizeBytes: input.bytes.byteLength,
+          sha256,
+          storageKey,
+          uploadedByType: principal.actor.type,
+          uploadedById: principal.actor.id,
+          uploadedByName: principal.actor.name,
+        })
+        .returning();
+
+      return row;
+    });
+  } catch (error) {
+    await driver.delete(storageKey).catch(() => undefined);
+    throw error;
+  }
+
+  const asset = toAssetItem(inserted, space.slug, { altOverride: input.alt });
+  return { asset, markdownRef: asset.markdownRef };
+}
+
+export async function getAssetContent(
+  principal: Principal,
+  spaceSlug: string,
+  assetId: string,
+): Promise<{ asset: AssetItem; visibility: SpaceVisibility; bytes: Uint8Array }> {
+  const db = await ensureDbReady();
+  const { space } = await loadReadableSpace(db, principal, spaceSlug);
+
+  if (typeof assetId !== 'string' || !assetId || assetId.includes('\0') || assetId.length > 128) {
+    throw notFoundError();
+  }
+
+  const [row] = await db
+    .select()
+    .from(schema.assets)
+    .where(and(eq(schema.assets.spaceId, space.id), eq(schema.assets.id, assetId)))
+    .limit(1);
+
+  if (!row) {
+    throw notFoundError();
+  }
+
+  const driver = getAssetStorageDriver();
+  const bytes = await driver.get(row.storageKey);
+  if (!bytes) {
+    throw notFoundError();
+  }
+
+  return {
+    asset: toAssetItem(row, space.slug, { redactUploader: principal.kind === 'anonymous' }),
+    visibility: space.visibility,
+    bytes,
+  };
+}
+
+export async function deleteAsset(
+  principal: Principal,
+  spaceSlug: string,
+  assetId: string,
+): Promise<{ deleted: true; id: string }> {
+  const db = await ensureDbReady();
+  const { space, memberRole } = await loadReadableSpace(db, principal, spaceSlug);
+
+  if (principal.kind === 'anonymous') {
+    throw new DocsError('unauthorized', 'Authentication required');
+  }
+  assertApiKeyAssetMutationAllowed(principal, space.id);
+  if (!canWriteSpaceWithRole(principal, space, 'delete', memberRole)) {
+    throw new DocsError('forbidden', 'Delete permission required to remove assets');
+  }
+
+  if (typeof assetId !== 'string' || !assetId || assetId.includes('\0') || assetId.length > 128) {
+    throw notFoundError();
+  }
+
+  const deletedRow = await db.transaction(async (tx) => {
+    const [lockedSpace] = await tx
+      .select()
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, space.id))
+      .for('no key update')
+      .limit(1);
+
+    if (!lockedSpace) {
+      throw notFoundError();
+    }
+
+    if (principal.kind === 'api_key' && !lockedSpace.allowMcpWrite) {
+      throw new DocsError('forbidden', 'MCP/API key writes are disabled for this space');
+    }
+
+    const [deleted] = await tx
+      .delete(schema.assets)
+      .where(and(eq(schema.assets.spaceId, lockedSpace.id), eq(schema.assets.id, assetId)))
+      .returning();
+
+    if (!deleted) {
+      throw notFoundError();
+    }
+
+    return deleted;
+  });
+
+  const driver = getAssetStorageDriver();
+  await driver.delete(deletedRow.storageKey).catch(() => undefined);
+
+  return { deleted: true, id: deletedRow.id };
+}
+
+export async function issueAssetUploadToken(
+  principal: Principal,
+  spaceSlug: string,
+  input: {
+    filename: string;
+    alt?: string;
+    ttlSeconds?: number;
+    onAuthorizedSpace?: (spaceId: string) => void;
+  },
+): Promise<IssuedUploadToken> {
+  if (typeof input.alt === 'string' && input.alt.includes('\0')) {
+    throw new DocsError('bad_request', '"alt" must not contain NUL bytes');
+  }
+  const db = await ensureDbReady();
+  const { space, memberRole } = await loadReadableSpace(db, principal, spaceSlug);
+
+  if (principal.kind === 'anonymous') {
+    throw new DocsError('unauthorized', 'Authentication required');
+  }
+  assertApiKeyAssetMutationAllowed(principal, space.id);
+  if (!canWriteSpaceWithRole(principal, space, 'write', memberRole)) {
+    throw new DocsError('forbidden', 'Write permission required to issue upload tokens');
+  }
+
+  const rawTtl = input.ttlSeconds ?? DEFAULT_UPLOAD_TOKEN_TTL_SECONDS;
+  if (
+    typeof rawTtl !== 'number' ||
+    !Number.isFinite(rawTtl) ||
+    rawTtl < MIN_UPLOAD_TOKEN_TTL_SECONDS ||
+    rawTtl > MAX_UPLOAD_TOKEN_TTL_SECONDS
+  ) {
+    throw new DocsError(
+      'bad_request',
+      `Upload token TTL must be between ${MIN_UPLOAD_TOKEN_TTL_SECONDS} and ${MAX_UPLOAD_TOKEN_TTL_SECONDS} seconds`,
+    );
+  }
+  const ttlSeconds = Math.floor(rawTtl);
+
+  const filename = sanitizeAssetFilename(input.filename || 'upload');
+  const rawToken = randomBytes(32).toString('base64url');
+  const tokenHash = sha256Hex(rawToken);
+  const tokenId = `aut_${randomBytes(6).toString('hex')}`;
+  const assetId = `ast_${randomBytes(8).toString('hex')}`;
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
+
+  const principalId = principal.kind === 'user' ? principal.userId : principal.keyId;
+  const creatorUserId = principal.userId;
+
+  await db.transaction(async (tx) => {
+    const [lockedSpace] = await tx
+      .select({ id: schema.spaces.id, allowMcpWrite: schema.spaces.allowMcpWrite })
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, space.id))
+      .for('no key update')
+      .limit(1);
+
+    if (!lockedSpace) {
+      throw notFoundError();
+    }
+    if (principal.kind === 'api_key' && !lockedSpace.allowMcpWrite) {
+      throw new DocsError('forbidden', 'MCP/API key writes are disabled for this space');
+    }
+
+    await tx.insert(schema.assetUploadTokens).values({
+      id: tokenId,
+      tokenHash,
+      spaceId: lockedSpace.id,
+      assetId,
+      filename,
+      principalType: principal.actor.type,
+      principalId,
+      principalName: principal.actor.name,
+      creatorUserId,
+      maxBytes: MAX_ASSET_BYTES,
+      expiresAt,
+      createdAt: now,
+    });
+  });
+
+  input.onAuthorizedSpace?.(space.id);
+
+  const altSource =
+    typeof input.alt === 'string' && input.alt.trim().length > 0 ? input.alt : filename;
+
+  return {
+    uploadToken: rawToken,
+    uploadUrl: `/api/assets/upload/${rawToken}`,
+    assetId,
+    spaceSlug: space.slug,
+    filename,
+    maxBytes: MAX_ASSET_BYTES,
+    expiresAt: expiresAt.toISOString(),
+    markdownRef: buildAssetMarkdownRef(space.slug, assetId, altSource),
+  };
+}
+
+/**
+ * Re-verifies live space existence and issuer write permissions at token consumption time
+ * so revoked keys, disabled accounts, removed members, or toggled `allowMcpWrite = false`
+ * cannot finalize an upload after token issuance.
+ */
+async function verifyLiveTokenIssuer(
+  db: AppDbOrTx,
+  token: AssetUploadTokenRow,
+): Promise<SpaceRow> {
+  const [space] = await db
+    .select()
+    .from(schema.spaces)
+    .where(eq(schema.spaces.id, token.spaceId))
+    .limit(1);
+
+  if (!space) {
+    throw notFoundError();
+  }
+
+  if (token.principalType === 'api_key') {
+    const [found] = await db
+      .select({
+        key: schema.apiKeys,
+        ownerId: schema.user.id,
+        ownerRole: schema.user.role,
+        ownerDisabledAt: schema.user.disabledAt,
+      })
+      .from(schema.apiKeys)
+      .innerJoin(schema.user, eq(schema.apiKeys.userId, schema.user.id))
+      .where(eq(schema.apiKeys.id, token.principalId))
+      .limit(1);
+
+    if (!found || found.key.revokedAt !== null || found.ownerDisabledAt !== null) {
+      throw new DocsError('forbidden', 'API key has been revoked or its owner is disabled');
+    }
+    if (token.creatorUserId && found.ownerId !== token.creatorUserId) {
+      throw new DocsError('forbidden', 'API key ownership mismatch');
+    }
+    if (!space.allowMcpWrite) {
+      throw new DocsError('forbidden', 'MCP/API key writes are disabled for this space');
+    }
+
+    const ownerRole = isValidUserRole(found.ownerRole) ? found.ownerRole : 'member';
+    const spaceIds = Array.isArray(found.key.spaceIds)
+      ? found.key.spaceIds.filter((id): id is string => typeof id === 'string')
+      : [];
+
+    const livePrincipal = createApiKeyPrincipal({
+      keyId: found.key.id,
+      keyName: found.key.name,
+      userId: found.ownerId,
+      userRole: ownerRole,
+      scopes: found.key.scopes,
+      pathPrefixes: found.key.pathPrefixes,
+      spaceIds,
+      writeMode: found.key.writeMode ?? 'direct',
+    });
+
+    const memberRole = await getMemberRole(db, space.id, found.ownerId);
+    if (!canReadSpaceWithRole(livePrincipal, space, memberRole)) {
+      throw notFoundError();
+    }
+    assertApiKeyAssetMutationAllowed(livePrincipal, space.id);
+    if (!canWriteSpaceWithRole(livePrincipal, space, 'write', memberRole)) {
+      throw new DocsError('forbidden', 'Upload token issuer no longer has write permission');
+    }
+    return space;
+  }
+
+  if (token.principalType === 'user') {
+    const [liveUser] = await db
+      .select({
+        id: schema.user.id,
+        email: schema.user.email,
+        name: schema.user.name,
+        role: schema.user.role,
+        disabledAt: schema.user.disabledAt,
+      })
+      .from(schema.user)
+      .where(eq(schema.user.id, token.principalId))
+      .limit(1);
+
+    if (!liveUser || liveUser.disabledAt !== null) {
+      throw new DocsError('forbidden', 'User account is disabled or no longer exists');
+    }
+
+    const livePrincipal = createUserPrincipal({
+      id: liveUser.id,
+      email: liveUser.email,
+      name: liveUser.name,
+      role: isValidUserRole(liveUser.role) ? liveUser.role : 'member',
+    });
+
+    const memberRole = await getMemberRole(db, space.id, liveUser.id);
+    if (!canReadSpaceWithRole(livePrincipal, space, memberRole)) {
+      throw notFoundError();
+    }
+    if (!canWriteSpaceWithRole(livePrincipal, space, 'write', memberRole)) {
+      throw new DocsError('forbidden', 'User no longer has write permission for this space');
+    }
+    return space;
+  }
+
+  throw new DocsError('forbidden', 'Invalid upload token principal');
+}
+
+/**
+ * Read-only pre-flight check for single-use upload tokens, called BEFORE reading or buffering
+ * any request body bytes so bogus, used, or expired tokens cannot consume server memory.
+ */
+export async function precheckAssetUploadToken(
+  rawToken: string,
+): Promise<PrecheckedUploadToken> {
+  if (
+    typeof rawToken !== 'string' ||
+    rawToken.trim().length === 0 ||
+    rawToken.length > 256 ||
+    rawToken.includes('\0')
+  ) {
+    throw new DocsError('not_found', 'Upload token not found');
+  }
+
+  const db = await ensureDbReady();
+  const tokenHash = sha256Hex(rawToken.trim());
+
+  const [existing] = await db
+    .select({
+      usedAt: schema.assetUploadTokens.usedAt,
+      expiresAt: schema.assetUploadTokens.expiresAt,
+      maxBytes: schema.assetUploadTokens.maxBytes,
+      isExpired: sql<boolean>`${schema.assetUploadTokens.expiresAt} <= NOW()`,
+    })
+    .from(schema.assetUploadTokens)
+    .where(eq(schema.assetUploadTokens.tokenHash, tokenHash))
+    .limit(1);
+
+  if (!existing) {
+    throw new DocsError('not_found', 'Upload token not found');
+  }
+  if (existing.usedAt !== null) {
+    throw tokenGoneError('token_used', 'Upload token has already been used');
+  }
+  if (existing.isExpired) {
+    throw tokenGoneError('token_expired', 'Upload token has expired');
+  }
+
+  return {
+    maxBytes: existing.maxBytes,
+    expiresAt: existing.expiresAt.toISOString(),
+  };
+}
+
+export async function consumeAssetUploadToken(
+  rawToken: string,
+  bytes: Uint8Array,
+): Promise<{ asset: AssetItem; markdownRef: string }> {
+  if (
+    typeof rawToken !== 'string' ||
+    rawToken.trim().length === 0 ||
+    rawToken.length > 256 ||
+    rawToken.includes('\0')
+  ) {
+    throw new DocsError('not_found', 'Upload token not found');
+  }
+
+  // Validate size & magic bytes before consuming or touching storage.
+  const magic = detectImageMagic(bytes);
+
+  const db = await ensureDbReady();
+  const tokenHash = sha256Hex(rawToken.trim());
+
+  // Single atomic SQL UPDATE guarantees strictly at most ONE concurrent caller consumes this token.
+  const consumedRows = await db
+    .update(schema.assetUploadTokens)
+    .set({ usedAt: sql`NOW()` })
+    .where(
+      and(
+        eq(schema.assetUploadTokens.tokenHash, tokenHash),
+        isNull(schema.assetUploadTokens.usedAt),
+        sql`${schema.assetUploadTokens.expiresAt} > NOW()`,
+      ),
+    )
+    .returning();
+
+  const token = consumedRows[0];
+  if (!token) {
+    const [existing] = await db
+      .select({
+        usedAt: schema.assetUploadTokens.usedAt,
+        expiresAt: schema.assetUploadTokens.expiresAt,
+      })
+      .from(schema.assetUploadTokens)
+      .where(eq(schema.assetUploadTokens.tokenHash, tokenHash))
+      .limit(1);
+
+    if (!existing) {
+      throw new DocsError('not_found', 'Upload token not found');
+    }
+    if (existing.usedAt !== null) {
+      throw tokenGoneError('token_used', 'Upload token has already been used');
+    }
+    throw tokenGoneError('token_expired', 'Upload token has expired');
+  }
+
+  if (bytes.byteLength > token.maxBytes) {
+    throw payloadTooLargeError(token.maxBytes);
+  }
+
+  // Re-verify live issuer & space permissions after atomic consumption.
+  const space = await verifyLiveTokenIssuer(db, token);
+
+  const sha256 = sha256Hex(bytes);
+  const filename = sanitizeAssetFilename(token.filename, magic.ext);
+  const storageKey = `${space.id}/${token.assetId}.${magic.ext}`;
+
+  const driver = getAssetStorageDriver();
+  await driver.put(storageKey, bytes, magic.mimeType);
+
+  let inserted: AssetRow;
+  try {
+    inserted = await db.transaction(async (tx) => {
+      const [lockedSpace] = await tx
+        .select()
+        .from(schema.spaces)
+        .where(eq(schema.spaces.id, space.id))
+        .for('no key update')
+        .limit(1);
+
+      if (!lockedSpace) {
+        throw notFoundError();
+      }
+      if (token.principalType === 'api_key' && !lockedSpace.allowMcpWrite) {
+        throw new DocsError('forbidden', 'MCP/API key writes are disabled for this space');
+      }
+
+      const [row] = await tx
+        .insert(schema.assets)
+        .values({
+          id: token.assetId,
+          spaceId: lockedSpace.id,
+          filename,
+          mimeType: magic.mimeType,
+          sizeBytes: bytes.byteLength,
+          sha256,
+          storageKey,
+          uploadedByType: token.principalType,
+          uploadedById: token.principalId,
+          uploadedByName: token.principalName,
+        })
+        .returning();
+
+      return row;
+    });
+  } catch (error) {
+    await driver.delete(storageKey).catch(() => undefined);
+    throw error;
+  }
+
+  const asset = toAssetItem(inserted, space.slug);
+  return { asset, markdownRef: asset.markdownRef };
+}
