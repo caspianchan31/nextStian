@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { hashPassword } from 'better-auth/crypto';
 import { sql } from 'drizzle-orm';
-import { ensureDbReady, schema } from '@/lib/db';
+import { DEFAULT_SPACE_ID, ensureDbReady, schema } from '@/lib/db';
 import { DocsError } from '../errors';
 import { createUserPrincipal, type UserPrincipal } from './types';
 
@@ -140,6 +140,17 @@ export async function createInitialOwner(input: CreateInitialOwnerInput): Promis
       createdAt: now,
       updatedAt: now,
     });
+
+    await tx
+      .insert(schema.spaceMembers)
+      .values({
+        spaceId: DEFAULT_SPACE_ID,
+        userId,
+        role: 'owner',
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoNothing({ target: [schema.spaceMembers.spaceId, schema.spaceMembers.userId] });
   });
 
   return createUserPrincipal({

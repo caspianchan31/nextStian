@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { hashPassword } from 'better-auth/crypto';
 import { and, desc, eq, gt, isNull } from 'drizzle-orm';
-import { ensureDbReady, schema, type AppDbOrTx } from '@/lib/db';
+import { DEFAULT_SPACE_ID, ensureDbReady, schema, type AppDbOrTx } from '@/lib/db';
 import type { InvitationRow } from '@/lib/db/schema';
 import { DocsError } from '../errors';
 import { normalizeEmail, normalizeUserName, validatePassword } from './setup';
@@ -372,6 +372,19 @@ export async function acceptInvitation(input: AcceptInvitationInput): Promise<Us
     if (consumed.length === 0) {
       throw new DocsError('forbidden', 'Invitation has already been used or expired');
     }
+
+    // Automatically grant access to the default `main` space only; never auto-join private spaces.
+    const mainSpaceRole = assignedRole === 'admin' ? 'admin' : 'editor';
+    await tx
+      .insert(schema.spaceMembers)
+      .values({
+        spaceId: DEFAULT_SPACE_ID,
+        userId,
+        role: mainSpaceRole,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoNothing({ target: [schema.spaceMembers.spaceId, schema.spaceMembers.userId] });
 
     return assignedRole;
   });
