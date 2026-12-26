@@ -2,11 +2,17 @@ import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { pathToFileURL } from 'node:url';
-import { createInitialOwner, ensureEnvSecrets, needsInitialSetup } from '../lib/auth/setup';
+import {
+  createInitialOwner,
+  ensureEnvSecrets,
+  loadEnvFileIntoProcess,
+  needsInitialSetup,
+} from '../lib/auth/setup';
 import { closeDb, ensureDbReady } from '../lib/db';
 
 export interface SetupCliArgs {
   generateEnv: boolean;
+  writeEnv: boolean;
   force: boolean;
   envFile: string;
   email?: string;
@@ -18,6 +24,7 @@ export interface SetupCliArgs {
 export function parseSetupArgs(argv: readonly string[]): SetupCliArgs {
   const args: SetupCliArgs = {
     generateEnv: false,
+    writeEnv: false,
     force: false,
     envFile: '.env.local',
     help: false,
@@ -27,6 +34,8 @@ export function parseSetupArgs(argv: readonly string[]): SetupCliArgs {
     const token = argv[i];
     if (token === '--generate-env') {
       args.generateEnv = true;
+    } else if (token === '--write-env') {
+      args.writeEnv = true;
     } else if (token === '--force') {
       args.force = true;
     } else if (token === '--help' || token === '-h') {
@@ -55,7 +64,25 @@ export function parseSetupArgs(argv: readonly string[]): SetupCliArgs {
   return args;
 }
 
-export { ensureEnvSecrets };
+/**
+ * Decides whether the CLI should write `.env.local`.
+ * In container/managed environments where `BETTER_AUTH_SECRET` or `DATABASE_URL` is
+ * already injected via process environment, we skip writing `.env.local` unless the
+ * user explicitly passed `--generate-env` or `--write-env` (avoiding EACCES on read-only /app).
+ */
+export function shouldWriteEnvFile(
+  args: Pick<SetupCliArgs, 'generateEnv' | 'writeEnv' | 'email' | 'name' | 'password'>,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (args.generateEnv || args.writeEnv) return true;
+  const wantsOwnerCreation = Boolean(args.email || args.name || args.password);
+  if (wantsOwnerCreation) return false;
+  const hasInjectedRuntimeEnv =
+    (env.BETTER_AUTH_SECRET?.trim().length ?? 0) >= 32 || Boolean(env.DATABASE_URL?.trim());
+  return !hasInjectedRuntimeEnv;
+}
+
+export { ensureEnvSecrets, loadEnvFileIntoProcess };
 
 function printHelp() {
   console.log(`NextStian v0.2 Setup CLI
@@ -67,6 +94,7 @@ Usage:
 
 Options:
   --generate-env        Generate BETTER_AUTH_SECRET and NEXTSTIAN_SETUP_TOKEN in .env.local
+  --write-env           Explicitly write missing secrets to .env.local even when env vars exist
   --force               Overwrite existing non-empty keys in the env file
   --env-path <path>     Target env file path (default: .env.local)
   --email <email>       Initial Owner email address
@@ -74,6 +102,53 @@ Options:
   --password <password> Initial Owner password (min 8 characters)
   -h, --help            Show this help message
 `);
+}
+
+/**
+ * Prompts for a password on a TTY without echoing characters to stdout.
+ */
+async function promptHiddenPassword(promptText: string): Promise<string> {
+  output.write(promptText);
+  const wasRaw = Boolean(input.isRaw);
+  input.setRawMode(true);
+  input.resume();
+  input.setEncoding('utf8');
+
+  return new Promise<string>((resolve, reject) => {
+    let password = '';
+
+    const cleanup = () => {
+      input.removeListener('data', onData);
+      input.setRawMode(wasRaw);
+      input.pause();
+    };
+
+    const onData = (chunk: string) => {
+      for (const ch of chunk) {
+        if (ch === '\u0003') {
+          cleanup();
+          output.write('\n');
+          reject(new Error('Setup cancelled by user'));
+          return;
+        }
+        if (ch === '\r' || ch === '\n') {
+          cleanup();
+          output.write('\n');
+          resolve(password);
+          return;
+        }
+        if (ch === '\u007f' || ch === '\b') {
+          password = password.slice(0, -1);
+          continue;
+        }
+        if (ch >= ' ') {
+          password += ch;
+        }
+      }
+    };
+
+    input.on('data', onData);
+  });
 }
 
 async function promptForMissingOwnerFields(args: SetupCliArgs): Promise<{
@@ -91,32 +166,54 @@ async function promptForMissingOwnerFields(args: SetupCliArgs): Promise<{
     );
   }
 
-  const rl = createInterface({ input, output });
-  try {
-    const email = args.email?.trim() || (await rl.question('Owner email: ')).trim();
-    const name = args.name?.trim() || (await rl.question('Owner display name: ')).trim();
-    const password = args.password || (await rl.question('Owner password (min 8 chars): '));
-    return { email, name, password };
-  } finally {
-    rl.close();
+  let email = args.email?.trim() ?? '';
+  let name = args.name?.trim() ?? '';
+  if (!email || !name) {
+    const rl = createInterface({ input, output });
+    try {
+      if (!email) email = (await rl.question('Owner email: ')).trim();
+      if (!name) name = (await rl.question('Owner display name: ')).trim();
+    } finally {
+      rl.close();
+    }
   }
+
+  const password = args.password || (await promptHiddenPassword('Owner password (min 8 chars, hidden): '));
+  return { email, name, password };
 }
 
-async function main() {
-  const args = parseSetupArgs(process.argv.slice(2));
+export async function runSetupCli(
+  argv: readonly string[],
+  options: {
+    env?: Record<string, string | undefined>;
+    isTTY?: boolean;
+  } = {},
+): Promise<{ wroteEnv: boolean; createdOwner: boolean }> {
+  const args = parseSetupArgs(argv);
   if (args.help) {
     printHelp();
-    return;
+    return { wroteEnv: false, createdOwner: false };
   }
 
-  const wantsOwnerCreation = Boolean(args.email || args.name || args.password);
-  const shouldGenerateEnv = args.generateEnv || !wantsOwnerCreation;
+  const env = options.env ?? process.env;
+  const isTTY = options.isTTY ?? Boolean(input.isTTY);
 
-  if (shouldGenerateEnv) {
+  // Capture whether env vars were injected externally (e.g. Docker/Kubernetes) BEFORE loading .env.local.
+  const writeEnv = shouldWriteEnvFile(args, env);
+
+  // Load .env.local immediately without overriding existing process.env so DATABASE_URL
+  // configured locally is honored before ensureDbReady() runs.
+  await loadEnvFileIntoProcess(args.envFile, env);
+
+  const wantsOwnerCreation = Boolean(args.email || args.name || args.password);
+  let wroteEnv = false;
+
+  if (writeEnv) {
     const envResult = await ensureEnvSecrets({
       envFile: args.envFile,
       force: args.force,
     });
+    wroteEnv = envResult.writtenKeys.length > 0;
     if (envResult.writtenKeys.length > 0) {
       console.log(
         `Updated ${path.basename(envResult.envPath)} with: ${envResult.writtenKeys.join(', ')} (values intentionally omitted from stdout).`,
@@ -133,14 +230,14 @@ async function main() {
     console.log(
       `Open ${args.envFile} locally to read NEXTSTIAN_SETUP_TOKEN for /setup, or re-run with --email/--name/--password to create the Owner directly.`,
     );
-    return;
+    return { wroteEnv, createdOwner: false };
   }
 
-  if (!wantsOwnerCreation && !input.isTTY) {
-    return;
+  if (!wantsOwnerCreation && !isTTY) {
+    return { wroteEnv, createdOwner: false };
   }
 
-  if (!wantsOwnerCreation && input.isTTY) {
+  if (!wantsOwnerCreation && isTTY) {
     const rl = createInterface({ input, output });
     try {
       const answer = (
@@ -149,7 +246,7 @@ async function main() {
         .trim()
         .toLowerCase();
       if (answer !== 'y' && answer !== 'yes') {
-        return;
+        return { wroteEnv, createdOwner: false };
       }
     } finally {
       rl.close();
@@ -160,7 +257,7 @@ async function main() {
     await ensureDbReady();
     if (!(await needsInitialSetup())) {
       console.log('Initial Owner already exists in the database; skipping account creation.');
-      return;
+      return { wroteEnv, createdOwner: false };
     }
 
     const ownerFields = await promptForMissingOwnerFields(args);
@@ -171,6 +268,7 @@ async function main() {
       skipTokenCheck: true,
     });
     console.log(`Created initial Owner account: ${owner.name} <${owner.email}> (role: ${owner.role}).`);
+    return { wroteEnv, createdOwner: true };
   } finally {
     await closeDb();
   }
@@ -181,7 +279,7 @@ const isDirectEntry =
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isDirectEntry) {
-  main().catch((error) => {
+  runSetupCli(process.argv.slice(2)).catch((error) => {
     console.error('Setup failed:', error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
   });

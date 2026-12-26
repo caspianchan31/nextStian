@@ -1,8 +1,15 @@
 import { randomBytes } from 'node:crypto';
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
+import { APIError, createAuthMiddleware } from 'better-auth/api';
+import { eq } from 'drizzle-orm';
 import { ensureDbReady, schema, type AppDb } from '@/lib/db';
 import { getTrustedOrigins, isHttpsRequest, resolveRequestOrigin } from './network';
+import {
+  consumeRateLimitBucket,
+  createBetterAuthRateLimitStorage,
+  isTrustProxyEnabled,
+} from './rate-limit';
 
 export type OAuthProviderId = 'github' | 'google';
 
@@ -71,12 +78,14 @@ function computeEnvFingerprint(): string {
     process.env.GITHUB_CLIENT_SECRET?.trim() ? 'ghs:1' : 'ghs:0',
     process.env.GOOGLE_CLIENT_ID?.trim() ? 'gg:1' : 'gg:0',
     process.env.GOOGLE_CLIENT_SECRET?.trim() ? 'ggs:1' : 'ggs:0',
+    isTrustProxyEnabled() ? 'tp:1' : 'tp:0',
     process.env.NODE_ENV ?? '',
   ].join('|');
 }
 
 function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean) {
   const socialProviders = buildSocialProviders();
+  const trustProxy = isTrustProxyEnabled();
 
   return betterAuth({
     database: drizzleAdapter(db, {
@@ -99,8 +108,19 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
     account: {
       accountLinking: {
         enabled: true,
-        trustedProviders: ['github', 'google'],
       },
+    },
+    rateLimit: {
+      enabled: true,
+      window: 60,
+      max: 30,
+      customRules: {
+        '/sign-in/email': {
+          window: 60,
+          max: 10,
+        },
+      },
+      customStorage: createBetterAuthRateLimitStorage(),
     },
     user: {
       additionalFields: {
@@ -115,6 +135,34 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
     advanced: {
       trustedProxyHeaders: true,
       useSecureCookies,
+      ipAddress: {
+        // Ignore X-Forwarded-For / X-Real-IP unless NEXTSTIAN_TRUST_PROXY=1 is explicitly set.
+        ipAddressHeaders: trustProxy ? ['x-forwarded-for', 'x-real-ip'] : [],
+      },
+    },
+    hooks: {
+      before: createAuthMiddleware(async (ctx) => {
+        if (ctx.path === '/sign-in/email') {
+          const rawEmail = typeof ctx.body?.email === 'string' ? ctx.body.email : '';
+          const rawPassword = typeof ctx.body?.password === 'string' ? ctx.body.password : '';
+          if (rawEmail.includes('\0') || rawPassword.includes('\0')) {
+            throw new APIError('BAD_REQUEST', {
+              message: 'Input must not contain NUL bytes',
+            });
+          }
+          // Enforce independent email-dimension rate limit for HTTP calls to /api/auth/sign-in/email
+          // so rotating X-Forwarded-For even behind a proxy cannot brute-force a single account.
+          if (ctx.request && rawEmail.trim()) {
+            const normalized = rawEmail.trim().toLowerCase();
+            const targetLimit = consumeRateLimitBucket(`login:target:${normalized}`, 5, 60);
+            if (!targetLimit.allowed) {
+              throw new APIError('TOO_MANY_REQUESTS', {
+                message: 'Too many requests. Please try again later.',
+              });
+            }
+          }
+        }
+      }),
     },
     databaseHooks: {
       user: {
@@ -122,6 +170,26 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
           // Block any uninvited user creation through public Better Auth endpoints (e.g. OAuth).
           // Authorized user creation happens transactionally inside setup.ts / invitations.ts.
           before: async () => false,
+        },
+      },
+      session: {
+        create: {
+          // Block session issuance for disabled or deleted users across email/password and OAuth.
+          before: async (sessionData) => {
+            const [target] = await db
+              .select({
+                id: schema.user.id,
+                disabledAt: schema.user.disabledAt,
+              })
+              .from(schema.user)
+              .where(eq(schema.user.id, sessionData.userId))
+              .limit(1);
+            if (!target || target.disabledAt !== null) {
+              throw new APIError('FORBIDDEN', {
+                message: 'Account has been disabled',
+              });
+            }
+          },
         },
       },
     },

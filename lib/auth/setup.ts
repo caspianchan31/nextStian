@@ -8,7 +8,7 @@ import { DocsError } from '../errors';
 import { createUserPrincipal, type UserPrincipal } from './types';
 
 const SETUP_ADVISORY_LOCK_KEY = 428910371;
-const MIN_SETUP_TOKEN_LENGTH = 8;
+export const MIN_SETUP_TOKEN_LENGTH = 24;
 const MIN_PASSWORD_LENGTH = 8;
 const MAX_PASSWORD_LENGTH = 128;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -18,6 +18,9 @@ function sha256(value: string): Buffer {
 }
 
 export function normalizeEmail(input: string): string {
+  if (typeof input !== 'string' || input.includes('\0') || /[\u0000-\u001f]/.test(input)) {
+    throw new DocsError('bad_request', 'Please provide a valid email address');
+  }
   const normalized = input.trim().toLowerCase();
   if (!normalized || normalized.length > 254 || !EMAIL_PATTERN.test(normalized)) {
     throw new DocsError('bad_request', 'Please provide a valid email address');
@@ -26,6 +29,9 @@ export function normalizeEmail(input: string): string {
 }
 
 export function normalizeUserName(input: string): string {
+  if (typeof input !== 'string' || input.includes('\0')) {
+    throw new DocsError('bad_request', 'Name must be 1 to 80 printable characters');
+  }
   const normalized = input.trim();
   if (normalized.length < 1 || normalized.length > 80 || /[\u0000-\u001f]/.test(normalized)) {
     throw new DocsError('bad_request', 'Name must be 1 to 80 printable characters');
@@ -34,20 +40,27 @@ export function normalizeUserName(input: string): string {
 }
 
 export function validatePassword(input: string): string {
-  if (typeof input !== 'string' || input.length < MIN_PASSWORD_LENGTH || input.length > MAX_PASSWORD_LENGTH) {
+  if (
+    typeof input !== 'string' ||
+    input.includes('\0') ||
+    input.length < MIN_PASSWORD_LENGTH ||
+    input.length > MAX_PASSWORD_LENGTH
+  ) {
     throw new DocsError(
       'bad_request',
-      `Password must be between ${MIN_PASSWORD_LENGTH} and ${MAX_PASSWORD_LENGTH} characters`,
+      `Password must be between ${MIN_PASSWORD_LENGTH} and ${MAX_PASSWORD_LENGTH} characters without NUL bytes`,
     );
   }
   return input;
 }
 
 export function isSetupTokenConfigured(): boolean {
-  return (process.env.NEXTSTIAN_SETUP_TOKEN ?? '').trim().length >= MIN_SETUP_TOKEN_LENGTH;
+  const token = (process.env.NEXTSTIAN_SETUP_TOKEN ?? '').trim();
+  return token.length >= MIN_SETUP_TOKEN_LENGTH && !token.includes('\0');
 }
 
 export function verifySetupToken(candidate: string): boolean {
+  if (typeof candidate !== 'string' || candidate.includes('\0')) return false;
   const expected = (process.env.NEXTSTIAN_SETUP_TOKEN ?? '').trim();
   const actual = candidate.trim();
   if (expected.length < MIN_SETUP_TOKEN_LENGTH || actual.length === 0) return false;
@@ -164,6 +177,55 @@ function upsertEnvLine(
   };
 }
 
+export function parseEnvContent(content: string): Record<string, string> {
+  const parsed: Record<string, string> = {};
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eqIndex = line.indexOf('=');
+    if (eqIndex <= 0) continue;
+    let key = line.slice(0, eqIndex).trim();
+    if (key.startsWith('export ')) {
+      key = key.slice('export '.length).trim();
+    }
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    let value = line.slice(eqIndex + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1);
+    }
+    parsed[key] = value;
+  }
+  return parsed;
+}
+
+/**
+ * Loads KEY=VALUE pairs from an env file (default `.env.local`) into `targetEnv`
+ * without overriding any variable that is already defined in `targetEnv`.
+ */
+export async function loadEnvFileIntoProcess(
+  envFile = '.env.local',
+  targetEnv: Record<string, string | undefined> = process.env,
+): Promise<{ envPath: string; loadedKeys: string[] }> {
+  const envPath = path.resolve(/* turbopackIgnore: true */ envFile);
+  const content = await readFile(/* turbopackIgnore: true */ envPath, 'utf8').catch(() => null);
+  if (content === null) {
+    return { envPath, loadedKeys: [] };
+  }
+
+  const parsed = parseEnvContent(content);
+  const loadedKeys: string[] = [];
+  for (const [key, value] of Object.entries(parsed)) {
+    if (targetEnv[key] === undefined) {
+      targetEnv[key] = value;
+      loadedKeys.push(key);
+    }
+  }
+  return { envPath, loadedKeys };
+}
+
 export async function ensureEnvSecrets(options: {
   envFile?: string;
   force?: boolean;
@@ -174,7 +236,7 @@ export async function ensureEnvSecrets(options: {
 
   const entries: Array<[string, string]> = [
     ['BETTER_AUTH_SECRET', randomBytes(32).toString('hex')],
-    ['NEXTSTIAN_SETUP_TOKEN', randomBytes(24).toString('base64url')],
+    ['NEXTSTIAN_SETUP_TOKEN', randomBytes(32).toString('hex')],
   ];
 
   const writtenKeys: string[] = [];

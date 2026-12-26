@@ -20,9 +20,13 @@ import {
   KeyRound,
   Link2,
   Plus,
+  RefreshCw,
+  ShieldBan,
+  ShieldCheck,
   Sparkles,
   Terminal,
   TerminalSquare,
+  Trash2,
   UserPlus,
   Users,
 } from 'lucide-react';
@@ -71,7 +75,21 @@ interface TeamUser {
   email: string;
   role: UserRole;
   activeKeyCount: number;
+  disabledAt: string | null;
   createdAt: string;
+}
+
+function generateTemporaryPassword(length = 16): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*';
+  const bytes = new Uint8Array(length);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
 }
 
 const scopeHelp = [
@@ -173,6 +191,7 @@ const INVITE_STATUS_META: Record<
 };
 
 function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUserRole: UserRole; currentUserId: string }) {
+  const canInviteAdmin = isOwnerRole(currentUserRole);
   const [invitations, setInvitations] = useState<Invitation[]>([]);
   const [users, setUsers] = useState<TeamUser[]>([]);
   const [email, setEmail] = useState('');
@@ -181,11 +200,21 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
   const [createdInvite, setCreatedInvite] = useState<{ url: string; email: string | null; role: UserRole } | null>(null);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const [resetTarget, setResetTarget] = useState<TeamUser | null>(null);
+  const [resetPassword, setResetPassword] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
+  const [copiedResetPwd, setCopiedResetPwd] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [roleBusyId, setRoleBusyId] = useState<string | null>(null);
+  const [memberBusyId, setMemberBusyId] = useState<string | null>(null);
   const [origin, setOrigin] = useState('http://127.0.0.1:3000');
 
   useEffect(() => setOrigin(window.location.origin), []);
+  useEffect(() => {
+    if (!canInviteAdmin && role === 'admin') {
+      setRole('member');
+    }
+  }, [canInviteAdmin, role]);
 
   const loadTeam = useCallback(async () => {
     const [invRes, userRes] = await Promise.all([
@@ -218,19 +247,88 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
 
   async function handleToggleUserRole(target: TeamUser) {
     const nextRole = target.role === 'admin' ? 'member' : 'admin';
-    setRoleBusyId(target.id);
+    setMemberBusyId(target.id);
     try {
-      await api('/api/admin/users', 'PATCH', { id: target.id, role: nextRole });
+      await api('/api/admin/users', 'PATCH', { id: target.id, action: 'role', role: nextRole });
       await loadTeam();
-      toast.success(`已将 ${target.name} 设为 ${nextRole.toUpperCase()}`);
+      toast.success(
+        nextRole === 'member'
+          ? `已将 ${target.name} 降为 MEMBER，并自动撤销其未用邀请`
+          : `已将 ${target.name} 设为 ADMIN`,
+      );
     } catch (error) {
       toast.error((error as Error).message);
     } finally {
-      setRoleBusyId(null);
+      setMemberBusyId(null);
+    }
+  }
+
+  async function handleToggleUserStatus(target: TeamUser) {
+    const isDisabled = Boolean(target.disabledAt);
+    setMemberBusyId(target.id);
+    try {
+      await api('/api/admin/users', 'PATCH', {
+        id: target.id,
+        action: isDisabled ? 'enable' : 'disable',
+      });
+      await loadTeam();
+      toast.success(
+        isDisabled
+          ? `已重新启用成员 ${target.name}`
+          : `已停用成员 ${target.name}（会话、API Key 与未用邀请已全部吊销）`,
+      );
+    } catch (error) {
+      toast.error((error as Error).message);
+    } finally {
+      setMemberBusyId(null);
+    }
+  }
+
+  async function handleRemoveUser(target: TeamUser) {
+    if (confirmRemoveId !== target.id) {
+      setConfirmRemoveId(target.id);
+      return;
+    }
+    setMemberBusyId(target.id);
+    try {
+      await api('/api/admin/users', 'DELETE', { id: target.id });
+      if (resetTarget?.id === target.id) {
+        setResetTarget(null);
+        setResetPassword('');
+      }
+      await loadTeam();
+      toast.success(`已移除成员 ${target.name}`);
+    } catch (error) {
+      toast.error((error as Error).message);
+    } finally {
+      setMemberBusyId(null);
+      setConfirmRemoveId(null);
+    }
+  }
+
+  async function handleResetPasswordSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    if (!resetTarget || resetPassword.length < 8) return;
+    setResetBusy(true);
+    try {
+      await api('/api/admin/users', 'PATCH', {
+        id: resetTarget.id,
+        action: 'reset-password',
+        password: resetPassword,
+      });
+      toast.success(`已重置 ${resetTarget.name} 的密码并强制下线其旧会话`);
+    } catch (error) {
+      toast.error((error as Error).message);
+    } finally {
+      setResetBusy(false);
     }
   }
 
   const canChangeRoles = isOwnerRole(currentUserRole);
+  const canManageMember = (member: TeamUser) =>
+    member.id !== currentUserId &&
+    member.role !== 'owner' &&
+    (isOwnerRole(currentUserRole) || member.role === 'member');
 
   return (
     <section className="flex flex-col gap-5 border-t border-[var(--lg-hairline)] pt-6">
@@ -294,13 +392,20 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
             <span className="text-[12px] font-medium text-[var(--lg-text)]">授予角色</span>
             <SegmentedControl
               value={role}
-              onChange={setRole}
+              onChange={(next) => {
+                if (next === 'admin' && !canInviteAdmin) return;
+                setRole(next);
+              }}
               layoutId="invite-role-pill"
               ariaLabel="选择邀请角色"
-              options={[
-                { id: 'member', label: 'MEMBER' },
-                { id: 'admin', label: 'ADMIN' },
-              ]}
+              options={
+                canInviteAdmin
+                  ? [
+                      { id: 'member', label: 'MEMBER' },
+                      { id: 'admin', label: 'ADMIN' },
+                    ]
+                  : [{ id: 'member', label: 'MEMBER' }]
+              }
             />
           </div>
 
@@ -322,7 +427,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           <span className="text-[12px] text-[var(--lg-text-3)]">
-            仅限一次消费 · 不可签发 Owner 邀请
+            仅限一次消费 · 不可签发 Owner 邀请{canInviteAdmin ? '' : ' · 仅 Owner 可签发 Admin 邀请'}
           </span>
           <PrimaryActionButton type="submit" loading={busy}>
             <UserPlus className="h-3.5 w-3.5" strokeWidth={2} />
@@ -463,14 +568,14 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
             团队成员 · {users.length}
           </div>
           <div className="overflow-x-auto rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-sheet)]">
-            <table className="w-full min-w-[420px] border-separate border-spacing-0">
+            <table className="w-full min-w-[460px] border-separate border-spacing-0">
               <thead>
                 <tr className="bg-[var(--lg-surface-subtle)]">
                   <th className="border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
                     成员
                   </th>
                   <th className="border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
-                    角色 / Keys
+                    状态 / 角色
                   </th>
                   <th className="border-b border-[var(--lg-border)] px-3.5 py-2.5 text-end text-[11.5px] font-semibold text-[var(--lg-text-3)]">
                     管理
@@ -481,8 +586,11 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                 {users.map((member, idx) => {
                   const isLast = idx === users.length - 1;
                   const isSelf = member.id === currentUserId;
+                  const isDisabled = Boolean(member.disabledAt);
+                  const manageable = canManageMember(member);
+                  const isBusy = memberBusyId === member.id;
                   return (
-                    <tr key={member.id}>
+                    <tr key={member.id} className={isDisabled ? 'opacity-65' : ''}>
                       <td className={`px-3.5 py-3 text-[12.5px] ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
                         <div className="flex items-center gap-1.5">
                           <span className="font-semibold text-[var(--lg-text)]">{member.name}</span>
@@ -491,7 +599,13 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                         <div className="lg-mono text-[11px] text-[var(--lg-text-3)]">{member.email}</div>
                       </td>
                       <td className={`px-3.5 py-3 ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className="lg-chip !text-[10.5px]"
+                            data-tone={isDisabled ? 'red' : 'green'}
+                          >
+                            {isDisabled ? '已停用' : '活跃'}
+                          </span>
                           <span
                             className="lg-chip !text-[10.5px] uppercase"
                             data-tone={member.role === 'owner' ? 'green' : member.role === 'admin' ? 'amber' : undefined}
@@ -504,15 +618,61 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                         </div>
                       </td>
                       <td className={`px-3.5 py-3 text-end ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
-                        {canChangeRoles && member.role !== 'owner' && !isSelf ? (
-                          <button
-                            type="button"
-                            className="lg-btn lg-btn-sm"
-                            disabled={roleBusyId === member.id}
-                            onClick={() => void handleToggleUserRole(member)}
-                          >
-                            {member.role === 'admin' ? '降为 Member' : '设为 Admin'}
-                          </button>
+                        {manageable ? (
+                          <div className="flex flex-wrap items-center justify-end gap-1.5">
+                            {canChangeRoles && (
+                              <button
+                                type="button"
+                                className="lg-btn lg-btn-sm"
+                                disabled={isBusy}
+                                onClick={() => void handleToggleUserRole(member)}
+                              >
+                                {member.role === 'admin' ? '降为 Member' : '设为 Admin'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="lg-btn lg-btn-sm"
+                              disabled={isBusy}
+                              onClick={() => void handleToggleUserStatus(member)}
+                            >
+                              {isDisabled ? (
+                                <>
+                                  <ShieldCheck className="h-3 w-3" />
+                                  <span>启用</span>
+                                </>
+                              ) : (
+                                <>
+                                  <ShieldBan className="h-3 w-3" />
+                                  <span>停用</span>
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              className="lg-btn lg-btn-sm"
+                              disabled={isBusy}
+                              onClick={() => {
+                                setResetTarget(member);
+                                setResetPassword(generateTemporaryPassword(16));
+                                setCopiedResetPwd(false);
+                              }}
+                            >
+                              <KeyRound className="h-3 w-3" />
+                              <span>重置密码</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="lg-btn-destructive"
+                              disabled={isBusy}
+                              data-confirming={confirmRemoveId === member.id ? 'true' : 'false'}
+                              onClick={() => void handleRemoveUser(member)}
+                              onBlur={() => setConfirmRemoveId(null)}
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              <span>{confirmRemoveId === member.id ? '确认移除' : '移除'}</span>
+                            </button>
+                          </div>
                         ) : (
                           <span className="text-[11.5px] text-[var(--lg-text-3)]">—</span>
                         )}
@@ -523,6 +683,89 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
               </tbody>
             </table>
           </div>
+
+          {/* Inline Reset Password Panel */}
+          {resetTarget && (
+            <motion.form
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={APPLE_SPRING}
+              onSubmit={handleResetPasswordSubmit}
+              className="flex flex-col gap-3 rounded-[14px] border border-[var(--lg-border-strong)] bg-[var(--lg-surface-subtle)] p-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[13px] font-semibold text-[var(--lg-text)]">
+                  重置密码 · {resetTarget.name}{' '}
+                  <span className="lg-mono text-[11.5px] font-normal text-[var(--lg-text-3)]">
+                    ({resetTarget.email})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="lg-btn lg-btn-sm"
+                  onClick={() => {
+                    setResetTarget(null);
+                    setResetPassword('');
+                  }}
+                >
+                  取消
+                </button>
+              </div>
+
+              <p className="text-[12px] text-[var(--lg-text-2)]">
+                提交后将立即更新该成员密码并终止其全部历史登录会话。请通过安全渠道将临时密码发给成员。
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  required
+                  minLength={8}
+                  maxLength={128}
+                  value={resetPassword}
+                  onChange={(event) => setResetPassword(event.target.value)}
+                  placeholder="输入至少 8 位新密码…"
+                  className="lg-input lg-mono min-w-[200px] flex-1"
+                />
+                <button
+                  type="button"
+                  className="lg-btn lg-btn-sm"
+                  onClick={() => {
+                    setResetPassword(generateTemporaryPassword(16));
+                    setCopiedResetPwd(false);
+                  }}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>随机生成</span>
+                </button>
+                <button
+                  type="button"
+                  className="lg-btn lg-btn-sm"
+                  disabled={!resetPassword}
+                  onClick={() =>
+                    copyText(resetPassword).then(
+                      () => {
+                        setCopiedResetPwd(true);
+                        setTimeout(() => setCopiedResetPwd(false), 1800);
+                        toast.success('临时密码已复制');
+                      },
+                      () => toast.error('复制失败，请手动复制'),
+                    )
+                  }
+                >
+                  {copiedResetPwd ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  <span>{copiedResetPwd ? '已复制' : '复制密码'}</span>
+                </button>
+                <PrimaryActionButton
+                  type="submit"
+                  loading={resetBusy}
+                  disabled={resetPassword.length < 8}
+                >
+                  <span>确认重置</span>
+                </PrimaryActionButton>
+              </div>
+            </motion.form>
+          )}
         </div>
       </div>
     </section>

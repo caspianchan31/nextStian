@@ -1,5 +1,6 @@
 import { eq } from 'drizzle-orm';
 import { headers as nextHeaders } from 'next/headers';
+import { unstable_rethrow } from 'next/navigation';
 import { ensureDbReady, schema } from '@/lib/db';
 import { DocsError } from '../errors';
 import { getAuth } from './better-auth';
@@ -19,7 +20,8 @@ async function resolveHeaders(request?: Request | Headers): Promise<Headers> {
   if (request instanceof Headers) return request;
   try {
     return new Headers(await nextHeaders());
-  } catch {
+  } catch (error) {
+    unstable_rethrow(error);
     return new Headers();
   }
 }
@@ -59,12 +61,13 @@ export async function resolvePrincipal(request?: Request | Headers): Promise<Pri
         email: schema.user.email,
         name: schema.user.name,
         role: schema.user.role,
+        disabledAt: schema.user.disabledAt,
       })
       .from(schema.user)
       .where(eq(schema.user.id, sessionUserId))
       .limit(1);
 
-    if (!liveUser) return ANONYMOUS_PRINCIPAL;
+    if (!liveUser || liveUser.disabledAt !== null) return ANONYMOUS_PRINCIPAL;
 
     return createUserPrincipal({
       id: liveUser.id,
@@ -72,7 +75,8 @@ export async function resolvePrincipal(request?: Request | Headers): Promise<Pri
       name: liveUser.name,
       role: isValidUserRole(liveUser.role) ? liveUser.role : 'member',
     });
-  } catch {
+  } catch (error) {
+    unstable_rethrow(error);
     return ANONYMOUS_PRINCIPAL;
   }
 }

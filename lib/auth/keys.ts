@@ -76,6 +76,9 @@ export async function issueKey(
   creator: UserPrincipal,
   input: IssueInput,
 ): Promise<{ token: string; key: PublicKey }> {
+  if (typeof input.name !== 'string' || input.name.includes('\0')) {
+    throw new DocsError('bad_request', 'Key name must be 1 to 60 printable characters');
+  }
   const name = input.name.trim();
   if (name.length < 1 || name.length > 60 || /[\u0000-\u001f]/.test(name)) {
     throw new DocsError('bad_request', 'Key name must be 1 to 60 printable characters');
@@ -96,7 +99,9 @@ export async function issueKey(
     throw new DocsError('bad_request', 'Give 1 to 20 path prefixes, e.g. content/docs/* or main/mcp/*');
   }
   const pathPrefixes = input.pathPrefixes.map((prefix) => {
-    if (prefix.trim() === '') throw new DocsError('bad_request', 'A path prefix cannot be blank');
+    if (typeof prefix !== 'string' || prefix.includes('\0') || prefix.trim() === '') {
+      throw new DocsError('bad_request', 'A path prefix cannot be blank or contain NUL bytes');
+    }
     return normalizePathPrefix(prefix);
   });
 
@@ -164,7 +169,7 @@ export async function revokeKey(actor: UserPrincipal, id: string): Promise<Publi
  * Effective scopes are always `Key grants ∩ Creator's current role permissions`.
  */
 export async function verifyToken(token: string): Promise<ApiKeyPrincipal | null> {
-  if (!token.startsWith('sk_doc_') || token.length > 200) return null;
+  if (!token.startsWith('sk_doc_') || token.length > 200 || token.includes('\0')) return null;
 
   const candidateHex = digestHex(token);
   const candidateBuf = Buffer.from(candidateHex, 'hex');
@@ -175,6 +180,7 @@ export async function verifyToken(token: string): Promise<ApiKeyPrincipal | null
       key: schema.apiKeys,
       ownerId: schema.user.id,
       ownerRole: schema.user.role,
+      ownerDisabledAt: schema.user.disabledAt,
     })
     .from(schema.apiKeys)
     .innerJoin(schema.user, eq(schema.apiKeys.userId, schema.user.id))
@@ -189,7 +195,7 @@ export async function verifyToken(token: string): Promise<ApiKeyPrincipal | null
     return null;
   }
 
-  if (found.key.revokedAt) return null;
+  if (found.key.revokedAt || found.ownerDisabledAt !== null) return null;
 
   const ownerRole = isValidUserRole(found.ownerRole) ? found.ownerRole : 'member';
   const principal = createApiKeyPrincipal({

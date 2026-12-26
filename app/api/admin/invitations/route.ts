@@ -1,4 +1,4 @@
-import { asAdmin, readBody, str } from '@/lib/auth/guard';
+import { asAdmin, assertNoNul, readBody, str } from '@/lib/auth/guard';
 import { createInvitation, listInvitations, revokeInvitation } from '@/lib/auth/invitations';
 import { DocsError } from '@/lib/errors';
 
@@ -15,7 +15,7 @@ export async function POST(request: Request) {
       body.email === undefined || body.email === null
         ? null
         : typeof body.email === 'string'
-          ? body.email
+          ? assertNoNul(body.email, 'email')
           : (() => {
               throw new DocsError('bad_request', '"email" must be a string or null');
             })();
@@ -23,7 +23,7 @@ export async function POST(request: Request) {
       body.role === undefined
         ? 'member'
         : typeof body.role === 'string'
-          ? body.role
+          ? assertNoNul(body.role, 'role')
           : (() => {
               throw new DocsError('bad_request', '"role" must be a string');
             })();

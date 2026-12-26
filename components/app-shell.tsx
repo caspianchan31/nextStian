@@ -138,7 +138,7 @@ function SidebarBody({
       {/* Quiet Directory Tree */}
       <div className="min-h-0 flex-1 overflow-y-auto pe-0.5">
         <div className="lg-mono mb-2 px-2.5 text-[11.5px] font-medium text-[var(--lg-text-3)]">
-          content/docs
+          space · main
         </div>
         <SidebarTree
           nodes={tree}

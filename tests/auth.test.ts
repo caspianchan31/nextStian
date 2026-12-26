@@ -1,8 +1,8 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { eq } from 'drizzle-orm';
-import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DELETE as deleteInvitationRoute,
   GET as listInvitationsRoute,
@@ -18,11 +18,16 @@ import {
   GET as getSessionRoute,
   POST as signInSessionRoute,
 } from '@/app/api/admin/session/route';
-import { GET as listUsersRoute, PATCH as patchUserRoleRoute } from '@/app/api/admin/users/route';
+import {
+  DELETE as deleteUserRoute,
+  GET as listUsersRoute,
+  PATCH as patchUserRoleRoute,
+} from '@/app/api/admin/users/route';
 import { POST as betterAuthPost } from '@/app/api/auth/[...all]/route';
-import { GET as inspectInviteRoute, POST as acceptInviteRoute } from '@/app/api/auth/invite/route';
+import { GET as getInviteRoute, POST as postInviteRoute } from '@/app/api/auth/invite/route';
 import { GET as getSetupRoute, POST as postSetupRoute } from '@/app/api/auth/setup/route';
 import { getAuth, getEnabledOAuthProviders, resetAuthCache } from '@/lib/auth/better-auth';
+import { errorResponse, sanitizeErrorForLog } from '@/lib/auth/guard';
 import { issueKey, listKeys, revokeKey, verifyToken } from '@/lib/auth/keys';
 import { assertTrustedRequest, isHttpsRequest } from '@/lib/auth/network';
 import {
@@ -32,15 +37,23 @@ import {
   requireUser,
   resolvePrincipal,
 } from '@/lib/auth/principal';
+import { resetRateLimitsForTests } from '@/lib/auth/rate-limit';
+import {
+  ensureEnvSecrets,
+  isSetupTokenConfigured,
+  loadEnvFileIntoProcess,
+} from '@/lib/auth/setup';
 import { ANONYMOUS_PRINCIPAL, hasScope } from '@/lib/auth/types';
-import { closeDb, resetDbForTests, schema } from '@/lib/db';
-import { ensureEnvSecrets } from '@/lib/auth/setup';
+import { closeDb, getDb, resetDbForTests, schema } from '@/lib/db';
+import { DocsError } from '@/lib/errors';
+import { parseSetupArgs, shouldWriteEnvFile } from '@/scripts/setup';
 
 const ENV_KEYS = [
   'BETTER_AUTH_SECRET',
   'BETTER_AUTH_URL',
   'NEXTSTIAN_SETUP_TOKEN',
   'NEXTSTIAN_ALLOWED_HOSTS',
+  'NEXTSTIAN_TRUST_PROXY',
   'GITHUB_CLIENT_ID',
   'GITHUB_CLIENT_SECRET',
   'GOOGLE_CLIENT_ID',
@@ -96,6 +109,7 @@ beforeEach(async () => {
   }
   process.env.BETTER_AUTH_SECRET = 'test-better-auth-secret-nextstian-v02-wave2b-999999';
   resetAuthCache();
+  resetRateLimitsForTests();
   await resetDbForTests({ dataDir: 'memory://' });
 });
 
@@ -105,6 +119,7 @@ afterEach(() => {
     else process.env[key] = savedEnv[key];
   }
   resetAuthCache();
+  resetRateLimitsForTests();
 });
 
 afterAll(async () => {
@@ -307,18 +322,27 @@ describe('one-time invitations end-to-end', () => {
     expect(storedInvitations[0].tokenHash).not.toBe(created.token);
     expect(storedInvitations[0].tokenHash).toMatch(/^[0-9a-f]{64}$/);
 
-    // Inspect valid invitation
-    const inspectRes = await inspectInviteRoute(
-      makeRequest(`/api/auth/invite?token=${encodeURIComponent(created.token)}`),
+    // GET /api/auth/invite?token=... is rejected (405) so tokens never leak into query logs
+    const getRes = await getInviteRoute();
+    expect(getRes.status).toBe(405);
+    expect(getRes.headers.get('allow')).toBe('POST');
+    expect(getRes.headers.get('cache-control')).toBe('private, no-store');
+
+    // Inspect valid invitation via POST JSON body
+    const inspectRes = await postInviteRoute(
+      makeRequest('/api/auth/invite', {
+        body: { action: 'verify', token: created.token },
+      }),
     );
     expect(inspectRes.status).toBe(200);
+    expect(inspectRes.headers.get('cache-control')).toBe('private, no-store');
     const inspected = await inspectRes.json();
     expect(inspected.valid).toBe(true);
     expect(inspected.email).toBe('alice@example.com');
     expect(inspected.role).toBe('member');
 
     // Wrong email on email-bound invite is rejected
-    const wrongEmailRes = await acceptInviteRoute(
+    const wrongEmailRes = await postInviteRoute(
       makeRequest('/api/auth/invite', {
         body: {
           token: created.token,
@@ -331,7 +355,7 @@ describe('one-time invitations end-to-end', () => {
     expect(wrongEmailRes.status).toBe(403);
 
     // Accept invitation with bound email -> creates member + establishes session
-    const acceptRes = await acceptInviteRoute(
+    const acceptRes = await postInviteRoute(
       makeRequest('/api/auth/invite', {
         body: {
           token: created.token,
@@ -347,6 +371,14 @@ describe('one-time invitations end-to-end', () => {
     const aliceCookie = extractCookieHeader(acceptRes);
     expect(aliceCookie).toContain('better-auth.session_token=');
 
+    // Email-bound invitation marks emailVerified = true
+    const [aliceRow] = await db
+      .select({ emailVerified: schema.user.emailVerified })
+      .from(schema.user)
+      .where(eq(schema.user.id, acceptedPayload.user.id))
+      .limit(1);
+    expect(aliceRow?.emailVerified).toBe(true);
+
     // Alice can sign in with her credentials
     const aliceSignIn = await signInSessionRoute(
       makeRequest('/api/admin/session', {
@@ -356,7 +388,7 @@ describe('one-time invitations end-to-end', () => {
     expect(aliceSignIn.status).toBe(200);
 
     // Replaying the same invitation token MUST fail
-    const replayInviteRes = await acceptInviteRoute(
+    const replayInviteRes = await postInviteRoute(
       makeRequest('/api/auth/invite', {
         body: {
           token: created.token,
@@ -368,9 +400,11 @@ describe('one-time invitations end-to-end', () => {
     );
     expect(replayInviteRes.status).toBe(403);
 
-    // Inspecting consumed token reports accepted
-    const inspectAfter = await inspectInviteRoute(
-      makeRequest(`/api/auth/invite?token=${encodeURIComponent(created.token)}`),
+    // Inspecting consumed token via POST reports accepted
+    const inspectAfter = await postInviteRoute(
+      makeRequest('/api/auth/invite', {
+        body: { action: 'verify', token: created.token },
+      }),
     );
     expect(await inspectAfter.json()).toEqual({ valid: false, reason: 'accepted' });
 
@@ -398,7 +432,7 @@ describe('one-time invitations end-to-end', () => {
     );
     expect(revokeRes.status).toBe(200);
 
-    const acceptRevoked = await acceptInviteRoute(
+    const acceptRevoked = await postInviteRoute(
       makeRequest('/api/auth/invite', {
         body: {
           token: inv2.token,
@@ -423,12 +457,14 @@ describe('one-time invitations end-to-end', () => {
       .set({ expiresAt: new Date(Date.now() - 60_000) })
       .where(eq(schema.invitations.id, inv3.invitation.id));
 
-    const inspectExpired = await inspectInviteRoute(
-      makeRequest(`/api/auth/invite?token=${encodeURIComponent(inv3.token)}`),
+    const inspectExpired = await postInviteRoute(
+      makeRequest('/api/auth/invite', {
+        body: { action: 'verify', token: inv3.token },
+      }),
     );
     expect(await inspectExpired.json()).toEqual({ valid: false, reason: 'expired' });
 
-    const acceptExpired = await acceptInviteRoute(
+    const acceptExpired = await postInviteRoute(
       makeRequest('/api/auth/invite', {
         body: {
           token: inv3.token,
@@ -444,11 +480,11 @@ describe('one-time invitations end-to-end', () => {
 
 describe('DB-backed API keys, ownership, Key ∩ Creator intersection & resolvePrincipal', () => {
   it('binds keys to user_id, enforces dynamic Key ∩ Creator scope intersection, and revokes instantaneously', async () => {
-    process.env.NEXTSTIAN_SETUP_TOKEN = 'setup-token-keys-tests';
+    process.env.NEXTSTIAN_SETUP_TOKEN = 'setup-token-keys-tests-0001';
     const ownerRes = await postSetupRoute(
       makeRequest('/api/auth/setup', {
         body: {
-          setupToken: 'setup-token-keys-tests',
+          setupToken: 'setup-token-keys-tests-0001',
           email: 'owner@example.com',
           name: 'Owner',
           password: 'OwnerPassword123!',
@@ -466,7 +502,7 @@ describe('DB-backed API keys, ownership, Key ∩ Creator intersection & resolveP
         }),
       )
     ).json();
-    const adminAccept = await acceptInviteRoute(
+    const adminAccept = await postInviteRoute(
       makeRequest('/api/auth/invite', {
         body: {
           token: adminInv.token,
@@ -487,7 +523,7 @@ describe('DB-backed API keys, ownership, Key ∩ Creator intersection & resolveP
         }),
       )
     ).json();
-    const memberAccept = await acceptInviteRoute(
+    const memberAccept = await postInviteRoute(
       makeRequest('/api/auth/invite', {
         body: {
           token: memberInv.token,
@@ -661,7 +697,7 @@ describe('origin/host allowlist, reverse-proxy HTTPS cookies & setup CLI helper'
     expect(isHttpsRequest(proxyHeaders, 'http://127.0.0.1:3000/api/admin/session')).toBe(true);
 
     // End-to-end reverse-proxy HTTPS sign-in sets Secure cookie
-    process.env.NEXTSTIAN_SETUP_TOKEN = 'proxy-setup-token-12345';
+    process.env.NEXTSTIAN_SETUP_TOKEN = 'proxy-setup-token-12345678';
     const setupRes = await postSetupRoute(
       new Request('http://127.0.0.1:3000/api/auth/setup', {
         method: 'POST',
@@ -673,7 +709,7 @@ describe('origin/host allowlist, reverse-proxy HTTPS cookies & setup CLI helper'
           'content-type': 'application/json',
         },
         body: JSON.stringify({
-          setupToken: 'proxy-setup-token-12345',
+          setupToken: 'proxy-setup-token-12345678',
           email: 'proxy-owner@example.com',
           name: 'Proxy Owner',
           password: 'ProxyPassword123!',
@@ -714,7 +750,7 @@ describe('origin/host allowlist, reverse-proxy HTTPS cookies & setup CLI helper'
 
       const content1 = readFileSync(envFile, 'utf8');
       expect(content1).toMatch(/^BETTER_AUTH_SECRET=[0-9a-f]{64}$/m);
-      expect(content1).toMatch(/^NEXTSTIAN_SETUP_TOKEN=[A-Za-z0-9_-]{32}$/m);
+      expect(content1).toMatch(/^NEXTSTIAN_SETUP_TOKEN=[0-9a-f]{64}$/m);
 
       // Second run without force keeps existing values
       const second = await ensureEnvSecrets({ envFile });
@@ -729,5 +765,835 @@ describe('origin/host allowlist, reverse-proxy HTTPS cookies & setup CLI helper'
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Wave R2A: rate limiting, X-Forwarded-For spoofing defense & setup token policy', () => {
+  async function createOwner() {
+    process.env.NEXTSTIAN_SETUP_TOKEN = 'valid-setup-token-at-least-24-chars';
+    const res = await postSetupRoute(
+      makeRequest('/api/auth/setup', {
+        body: {
+          setupToken: 'valid-setup-token-at-least-24-chars',
+          email: 'owner@example.com',
+          name: 'Owner',
+          password: 'OwnerPassword123!',
+        },
+      }),
+    );
+    expect(res.status).toBe(201);
+    resetRateLimitsForTests();
+    return extractCookieHeader(res);
+  }
+
+  it('rate limits /api/admin/session with 429 + Retry-After + private no-store, ignoring spoofed X-Forwarded-For by default', async () => {
+    await createOwner();
+
+    // Even rotating X-Forwarded-For AND rotating emails without NEXTSTIAN_TRUST_PROXY=1 hits the 'direct' IP bucket
+    for (let i = 1; i <= 10; i += 1) {
+      const res = await signInSessionRoute(
+        makeRequest('/api/admin/session', {
+          headers: { 'x-forwarded-for': `203.0.113.${i}` },
+          body: { email: `probe${i}@example.com`, password: 'WrongPassword123!' },
+        }),
+      );
+      expect(res.status).toBe(401);
+      expect(res.headers.get('cache-control')).toBe('private, no-store');
+    }
+
+    const blocked = await signInSessionRoute(
+      makeRequest('/api/admin/session', {
+        headers: { 'x-forwarded-for': '203.0.113.99' },
+        body: { email: 'probe99@example.com', password: 'WrongPassword123!' },
+      }),
+    );
+    expect(blocked.status).toBe(429);
+    expect(Number(blocked.headers.get('retry-after'))).toBeGreaterThanOrEqual(1);
+    expect(blocked.headers.get('cache-control')).toBe('private, no-store');
+  });
+
+  it('enforces dual-dimension rate limiting when NEXTSTIAN_TRUST_PROXY=1: isolates distinct proxy IPs while still blocking same-email brute force across rotating IPs', async () => {
+    await createOwner();
+    process.env.NEXTSTIAN_TRUST_PROXY = '1';
+
+    // 1. Same email attacked from rotating proxy IPs -> blocked on 6th attempt by email bucket!
+    for (let i = 1; i <= 5; i += 1) {
+      const res = await signInSessionRoute(
+        makeRequest('/api/admin/session', {
+          headers: { 'x-forwarded-for': `198.51.100.${i}` },
+          body: { email: 'owner@example.com', password: 'WrongPassword123!' },
+        }),
+      );
+      expect(res.status).toBe(401);
+    }
+
+    const blockedByEmail = await signInSessionRoute(
+      makeRequest('/api/admin/session', {
+        headers: { 'x-forwarded-for': '198.51.100.250' },
+        body: { email: 'owner@example.com', password: 'WrongPassword123!' },
+      }),
+    );
+    expect(blockedByEmail.status).toBe(429);
+    expect(blockedByEmail.headers.get('cache-control')).toBe('private, no-store');
+
+    // 2. Proxy IP 192.0.2.10 exhausts its IP bucket (10 different emails) -> 11th returns 429
+    resetRateLimitsForTests();
+    for (let i = 1; i <= 10; i += 1) {
+      const res = await signInSessionRoute(
+        makeRequest('/api/admin/session', {
+          headers: { 'x-forwarded-for': '192.0.2.10' },
+          body: { email: `user${i}@example.com`, password: 'WrongPassword123!' },
+        }),
+      );
+      expect(res.status).toBe(401);
+    }
+    const blockedIpA = await signInSessionRoute(
+      makeRequest('/api/admin/session', {
+        headers: { 'x-forwarded-for': '192.0.2.10' },
+        body: { email: 'user11@example.com', password: 'WrongPassword123!' },
+      }),
+    );
+    expect(blockedIpA.status).toBe(429);
+
+    // Meanwhile a different proxy IP 192.0.2.20 trying a fresh email is NOT blocked by IP A
+    const otherIp = await signInSessionRoute(
+      makeRequest('/api/admin/session', {
+        headers: { 'x-forwarded-for': '192.0.2.20' },
+        body: { email: 'fresh-user@example.com', password: 'WrongPassword123!' },
+      }),
+    );
+    expect(otherIp.status).toBe(401);
+  });
+
+  it('rate limits native Better Auth /api/auth/sign-in/email and ignores spoofed X-Forwarded-For by default', async () => {
+    await createOwner();
+    resetAuthCache();
+
+    let got429 = false;
+    for (let i = 1; i <= 12; i += 1) {
+      const res = await betterAuthPost(
+        makeRequest('/api/auth/sign-in/email', {
+          headers: { 'x-forwarded-for': `203.0.113.${i}` },
+          body: { email: `native${i}@example.com`, password: 'WrongPassword123!' },
+        }),
+      );
+      if (res.status === 429) {
+        got429 = true;
+        expect(res.headers.get('cache-control')).toBe('private, no-store');
+        break;
+      }
+    }
+    expect(got429).toBe(true);
+
+    // Even with NEXTSTIAN_TRUST_PROXY=1, hammering the same email via rotating XFF triggers 429
+    resetRateLimitsForTests();
+    process.env.NEXTSTIAN_TRUST_PROXY = '1';
+    resetAuthCache();
+
+    let gotEmail429 = false;
+    for (let i = 1; i <= 7; i += 1) {
+      const res = await betterAuthPost(
+        makeRequest('/api/auth/sign-in/email', {
+          headers: { 'x-forwarded-for': `198.51.100.${i}` },
+          body: { email: 'owner@example.com', password: 'WrongPassword123!' },
+        }),
+      );
+      if (res.status === 429) {
+        gotEmail429 = true;
+        break;
+      }
+    }
+    expect(gotEmail429).toBe(true);
+  });
+
+  it('rate limits /api/auth/setup and /api/auth/invite (verify & accept)', async () => {
+    process.env.NEXTSTIAN_SETUP_TOKEN = 'valid-setup-token-at-least-24-chars';
+
+    for (let i = 1; i <= 5; i += 1) {
+      const res = await postSetupRoute(
+        makeRequest('/api/auth/setup', {
+          headers: { 'x-forwarded-for': `10.1.0.${i}` },
+          body: {
+            setupToken: 'wrong-token-attempt-00000000',
+            email: 'owner@example.com',
+            name: 'Owner',
+            password: 'OwnerPassword123!',
+          },
+        }),
+      );
+      expect(res.status).toBe(403);
+    }
+
+    const setupLimited = await postSetupRoute(
+      makeRequest('/api/auth/setup', {
+        headers: { 'x-forwarded-for': '10.1.0.99' },
+        body: {
+          setupToken: 'valid-setup-token-at-least-24-chars',
+          email: 'owner@example.com',
+          name: 'Owner',
+          password: 'OwnerPassword123!',
+        },
+      }),
+    );
+    expect(setupLimited.status).toBe(429);
+    expect(setupLimited.headers.get('retry-after')).toBeTruthy();
+    expect(setupLimited.headers.get('cache-control')).toBe('private, no-store');
+
+    // Invite verify & accept rate limits
+    resetRateLimitsForTests();
+    const ownerCookie = await createOwner();
+    const inv = await (
+      await createInvitationRoute(
+        makeRequest('/api/admin/invitations', {
+          cookie: ownerCookie,
+          body: { role: 'member' },
+        }),
+      )
+    ).json();
+
+    for (let i = 1; i <= 8; i += 1) {
+      const res = await postInviteRoute(
+        makeRequest('/api/auth/invite', {
+          headers: { 'x-forwarded-for': `10.2.0.${i}` },
+          body: { action: 'verify', token: inv.token },
+        }),
+      );
+      expect(res.status).toBe(200);
+    }
+    const verifyLimited = await postInviteRoute(
+      makeRequest('/api/auth/invite', {
+        headers: { 'x-forwarded-for': '10.2.0.99' },
+        body: { action: 'verify', token: inv.token },
+      }),
+    );
+    expect(verifyLimited.status).toBe(429);
+
+    resetRateLimitsForTests();
+    for (let i = 1; i <= 5; i += 1) {
+      const res = await postInviteRoute(
+        makeRequest('/api/auth/invite', {
+          headers: { 'x-forwarded-for': `10.3.0.${i}` },
+          body: {
+            token: 'inv_nonexistent_token_123456',
+            email: `u${i}@example.com`,
+            name: `User ${i}`,
+            password: 'ValidPassword123!',
+          },
+        }),
+      );
+      expect(res.status).toBe(404);
+    }
+    const acceptLimited = await postInviteRoute(
+      makeRequest('/api/auth/invite', {
+        headers: { 'x-forwarded-for': '10.3.0.99' },
+        body: {
+          token: 'inv_nonexistent_token_123456',
+          email: 'u99@example.com',
+          name: 'User 99',
+          password: 'ValidPassword123!',
+        },
+      }),
+    );
+    expect(acceptLimited.status).toBe(429);
+  });
+
+  it('rejects setup tokens shorter than 24 characters and respects container env + .env.local loading rules', async () => {
+    process.env.NEXTSTIAN_SETUP_TOKEN = 'short-23-char-token-123';
+    expect(isSetupTokenConfigured()).toBe(false);
+
+    const shortRes = await postSetupRoute(
+      makeRequest('/api/auth/setup', {
+        body: {
+          setupToken: 'short-23-char-token-123',
+          email: 'owner@example.com',
+          name: 'Owner',
+          password: 'OwnerPassword123!',
+        },
+      }),
+    );
+    expect(shortRes.status).toBe(403);
+
+    // Container env already has BETTER_AUTH_SECRET or DATABASE_URL -> do not force-write .env.local unless --write-env / --generate-env
+    expect(
+      shouldWriteEnvFile(parseSetupArgs([]), {
+        DATABASE_URL: 'postgresql://u:p@postgres:5432/nextstian',
+      }),
+    ).toBe(false);
+    expect(
+      shouldWriteEnvFile(parseSetupArgs([]), {
+        BETTER_AUTH_SECRET: 'a'.repeat(32),
+      }),
+    ).toBe(false);
+    expect(
+      shouldWriteEnvFile(parseSetupArgs(['--write-env']), {
+        DATABASE_URL: 'postgresql://u:p@postgres:5432/nextstian',
+      }),
+    ).toBe(true);
+    expect(shouldWriteEnvFile(parseSetupArgs([]), {})).toBe(true);
+
+    // loadEnvFileIntoProcess loads missing keys from .env.local without overwriting existing env vars
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'nextstian-env-load-'));
+    try {
+      const envPath = path.join(tempDir, '.env.local');
+      writeFileSync(
+        envPath,
+        '# comment\nDATABASE_URL="postgresql://from-file@localhost:5432/db"\nEXISTING_KEY=from-file\n',
+        'utf8',
+      );
+      const fakeEnv: Record<string, string | undefined> = { EXISTING_KEY: 'from-process' };
+      const loaded = await loadEnvFileIntoProcess(envPath, fakeEnv);
+      expect(loaded.loadedKeys).toEqual(['DATABASE_URL']);
+      expect(fakeEnv.DATABASE_URL).toBe('postgresql://from-file@localhost:5432/db');
+      expect(fakeEnv.EXISTING_KEY).toBe('from-process');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Wave R2A: invitation role policy, demotion revocation, issuer re-verification & OAuth hardening', () => {
+  async function bootstrapOwnerAndAdmin() {
+    process.env.NEXTSTIAN_SETUP_TOKEN = 'setup-token-r2a-invitations-001';
+    const ownerRes = await postSetupRoute(
+      makeRequest('/api/auth/setup', {
+        body: {
+          setupToken: 'setup-token-r2a-invitations-001',
+          email: 'owner@example.com',
+          name: 'Owner',
+          password: 'OwnerPassword123!',
+        },
+      }),
+    );
+    const ownerCookie = extractCookieHeader(ownerRes);
+    const ownerUser = (await ownerRes.json()).user;
+
+    const adminInv = await (
+      await createInvitationRoute(
+        makeRequest('/api/admin/invitations', {
+          cookie: ownerCookie,
+          body: { email: 'admin@example.com', role: 'admin' },
+        }),
+      )
+    ).json();
+    const adminAccept = await postInviteRoute(
+      makeRequest('/api/auth/invite', {
+        body: {
+          token: adminInv.token,
+          email: 'admin@example.com',
+          name: 'Admin User',
+          password: 'AdminPassword123!',
+        },
+      }),
+    );
+    const adminCookie = extractCookieHeader(adminAccept);
+    const adminUser = (await adminAccept.json()).user;
+
+    resetRateLimitsForTests();
+    return { ownerCookie, ownerUser, adminCookie, adminUser };
+  }
+
+  it('restricts admin invitations to owner only, auto-revokes invites on demotion, and re-verifies issuer live role on redemption', async () => {
+    const { ownerCookie, adminCookie, adminUser } = await bootstrapOwnerAndAdmin();
+    const db = getDb();
+
+    // Admin CANNOT issue an admin invitation (403)
+    const adminTriesAdminInv = await createInvitationRoute(
+      makeRequest('/api/admin/invitations', {
+        cookie: adminCookie,
+        body: { role: 'admin' },
+      }),
+    );
+    expect(adminTriesAdminInv.status).toBe(403);
+
+    // Admin CAN issue a member invitation
+    const adminMemberInvRes = await createInvitationRoute(
+      makeRequest('/api/admin/invitations', {
+        cookie: adminCookie,
+        body: { role: 'member' },
+      }),
+    );
+    expect(adminMemberInvRes.status).toBe(200);
+    const adminMemberInv = await adminMemberInvRes.json();
+
+    // Owner demotes Admin -> Member: all pending invitations by Admin are auto-revoked in the same transaction
+    const demoteRes = await patchUserRoleRoute(
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: ownerCookie,
+        body: { id: adminUser.id, role: 'member' },
+      }),
+    );
+    expect(demoteRes.status).toBe(200);
+
+    const [invRow] = await db
+      .select()
+      .from(schema.invitations)
+      .where(eq(schema.invitations.id, adminMemberInv.invitation.id))
+      .limit(1);
+    expect(invRow?.revokedAt).not.toBeNull();
+
+    // Accepting the revoked invitation is rejected (403)
+    const acceptRevoked = await postInviteRoute(
+      makeRequest('/api/auth/invite', {
+        body: {
+          token: adminMemberInv.token,
+          email: 'late-joiner@example.com',
+          name: 'Late Joiner',
+          password: 'JoinerPassword123!',
+        },
+      }),
+    );
+    expect(acceptRevoked.status).toBe(403);
+
+    // Even if an attacker/bypass cleared revokedAt directly in DB, transactional issuer re-verification STILL rejects redemption (403)!
+    await db
+      .update(schema.invitations)
+      .set({ revokedAt: null })
+      .where(eq(schema.invitations.id, adminMemberInv.invitation.id));
+
+    const inspectBypassed = await postInviteRoute(
+      makeRequest('/api/auth/invite', {
+        body: { action: 'verify', token: adminMemberInv.token },
+      }),
+    );
+    expect(await inspectBypassed.json()).toEqual({ valid: false, reason: 'revoked' });
+
+    const acceptBypassed = await postInviteRoute(
+      makeRequest('/api/auth/invite', {
+        body: {
+          token: adminMemberInv.token,
+          email: 'bypass-joiner@example.com',
+          name: 'Bypass Joiner',
+          password: 'JoinerPassword123!',
+        },
+      }),
+    );
+    expect(acceptBypassed.status).toBe(403);
+  });
+
+  it('keeps emailVerified=false for open (email-unbound) invitations and removes OAuth trustedProviders', async () => {
+    const { ownerCookie } = await bootstrapOwnerAndAdmin();
+    const db = getDb();
+
+    // Open invitation (no bound email)
+    const openInv = await (
+      await createInvitationRoute(
+        makeRequest('/api/admin/invitations', {
+          cookie: ownerCookie,
+          body: { email: null, role: 'member' },
+        }),
+      )
+    ).json();
+
+    const openAccept = await postInviteRoute(
+      makeRequest('/api/auth/invite', {
+        body: {
+          token: openInv.token,
+          email: 'open-invitee@example.com',
+          name: 'Open Invitee',
+          password: 'OpenPassword123!',
+        },
+      }),
+    );
+    expect(openAccept.status).toBe(201);
+    const created = (await openAccept.json()).user;
+
+    const [row] = await db
+      .select({ emailVerified: schema.user.emailVerified })
+      .from(schema.user)
+      .where(eq(schema.user.id, created.id))
+      .limit(1);
+    expect(row?.emailVerified).toBe(false);
+
+    // Better Auth config must NOT contain trustedProviders
+    const auth = await getAuth();
+    const linking = auth.options.account?.accountLinking as
+      | { enabled?: boolean; trustedProviders?: string[] }
+      | undefined;
+    expect(linking?.trustedProviders).toBeUndefined();
+  });
+});
+
+describe('Wave R2A: member lifecycle (disable, enable, remove, reset password) & last-owner protection', () => {
+  async function setupTeam() {
+    process.env.NEXTSTIAN_SETUP_TOKEN = 'setup-token-r2a-lifecycle-0001';
+    const ownerRes = await postSetupRoute(
+      makeRequest('/api/auth/setup', {
+        body: {
+          setupToken: 'setup-token-r2a-lifecycle-0001',
+          email: 'owner@example.com',
+          name: 'Owner',
+          password: 'OwnerPassword123!',
+        },
+      }),
+    );
+    const ownerCookie = extractCookieHeader(ownerRes);
+    const ownerUser = (await ownerRes.json()).user;
+
+    const adminInv = await (
+      await createInvitationRoute(
+        makeRequest('/api/admin/invitations', {
+          cookie: ownerCookie,
+          body: { email: 'admin@example.com', role: 'admin' },
+        }),
+      )
+    ).json();
+    const adminAccept = await postInviteRoute(
+      makeRequest('/api/auth/invite', {
+        body: {
+          token: adminInv.token,
+          email: 'admin@example.com',
+          name: 'Admin User',
+          password: 'AdminPassword123!',
+        },
+      }),
+    );
+    const adminCookie = extractCookieHeader(adminAccept);
+    const adminUser = (await adminAccept.json()).user;
+
+    const memberInv = await (
+      await createInvitationRoute(
+        makeRequest('/api/admin/invitations', {
+          cookie: ownerCookie,
+          body: { email: 'member@example.com', role: 'member' },
+        }),
+      )
+    ).json();
+    const memberAccept = await postInviteRoute(
+      makeRequest('/api/auth/invite', {
+        body: {
+          token: memberInv.token,
+          email: 'member@example.com',
+          name: 'Member User',
+          password: 'MemberPassword123!',
+        },
+      }),
+    );
+    const memberCookie = extractCookieHeader(memberAccept);
+    const memberUser = (await memberAccept.json()).user;
+
+    resetRateLimitsForTests();
+    return { ownerCookie, ownerUser, adminCookie, adminUser, memberCookie, memberUser };
+  }
+
+  it('disables a member transactionally (revokes sessions, API keys, pending invites), blocks all auth paths, and restores on re-enable', async () => {
+    const { ownerCookie, adminCookie, adminUser } = await setupTeam();
+    const db = getDb();
+
+    // Admin issues an API key and a pending member invitation
+    const keyRes = await issueKeyRoute(
+      makeRequest('/api/admin/keys', {
+        cookie: adminCookie,
+        body: { name: 'Admin Key', scopes: ['read', 'write'], pathPrefixes: ['content/docs/*'] },
+      }),
+    );
+    expect(keyRes.status).toBe(200);
+    const adminKey = await keyRes.json();
+
+    const pendingInv = await (
+      await createInvitationRoute(
+        makeRequest('/api/admin/invitations', {
+          cookie: adminCookie,
+          body: { role: 'member' },
+        }),
+      )
+    ).json();
+
+    // Sanity check: active before disable
+    expect((await resolvePrincipal(makeRequest('/docs', { cookie: adminCookie }))).kind).toBe('user');
+    expect(await verifyToken(adminKey.token)).not.toBeNull();
+
+    // Owner disables Admin
+    const disableRes = await patchUserRoleRoute(
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: ownerCookie,
+        body: { id: adminUser.id, action: 'disable' },
+      }),
+    );
+    expect(disableRes.status).toBe(200);
+    const disabledPayload = await disableRes.json();
+    expect(disabledPayload.user.disabledAt).toBeTruthy();
+
+    // 1. Existing sessions deleted in DB & resolvePrincipal returns ANONYMOUS_PRINCIPAL
+    const remainingSessions = await db
+      .select()
+      .from(schema.session)
+      .where(eq(schema.session.userId, adminUser.id));
+    expect(remainingSessions).toHaveLength(0);
+    expect(await resolvePrincipal(makeRequest('/docs', { cookie: adminCookie }))).toEqual(
+      ANONYMOUS_PRINCIPAL,
+    );
+
+    // 2. API key revoked & verifyToken returns null
+    expect(await verifyToken(adminKey.token)).toBeNull();
+
+    // 3. Pending invitation issued by disabled user is revoked & cannot be redeemed
+    const [invRow] = await db
+      .select()
+      .from(schema.invitations)
+      .where(eq(schema.invitations.id, pendingInv.invitation.id))
+      .limit(1);
+    expect(invRow?.revokedAt).not.toBeNull();
+    const redeemRes = await postInviteRoute(
+      makeRequest('/api/auth/invite', {
+        body: {
+          token: pendingInv.token,
+          email: 'from-disabled@example.com',
+          name: 'From Disabled',
+          password: 'Password12345!',
+        },
+      }),
+    );
+    expect(redeemRes.status).toBe(403);
+
+    // 4. Disabled user CANNOT sign in via /api/admin/session (403) OR /api/auth/sign-in/email (403)
+    const loginSessionRes = await signInSessionRoute(
+      makeRequest('/api/admin/session', {
+        body: { email: 'admin@example.com', password: 'AdminPassword123!' },
+      }),
+    );
+    expect(loginSessionRes.status).toBe(403);
+    expect(extractCookieHeader(loginSessionRes)).toBe('');
+
+    const loginBetterAuthRes = await betterAuthPost(
+      makeRequest('/api/auth/sign-in/email', {
+        body: { email: 'admin@example.com', password: 'AdminPassword123!' },
+      }),
+    );
+    expect(loginBetterAuthRes.status).toBe(403);
+    expect(
+      await db.select().from(schema.session).where(eq(schema.session.userId, adminUser.id)),
+    ).toHaveLength(0);
+
+    // 5. Re-enabling the user restores sign-in
+    const enableRes = await patchUserRoleRoute(
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: ownerCookie,
+        body: { id: adminUser.id, action: 'enable' },
+      }),
+    );
+    expect(enableRes.status).toBe(200);
+    expect((await enableRes.json()).user.disabledAt).toBeNull();
+
+    resetRateLimitsForTests();
+    const loginAfterEnable = await signInSessionRoute(
+      makeRequest('/api/admin/session', {
+        body: { email: 'admin@example.com', password: 'AdminPassword123!' },
+      }),
+    );
+    expect(loginAfterEnable.status).toBe(200);
+  });
+
+  it('protects the last active owner from demotion, disable, and removal, and enforces admin-vs-owner scope', async () => {
+    const { ownerCookie, ownerUser, adminCookie, adminUser, memberUser } = await setupTeam();
+
+    // Last active owner cannot be demoted, disabled, or removed (by self or by admin)
+    for (const req of [
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: ownerCookie,
+        body: { id: ownerUser.id, action: 'role', role: 'member' },
+      }),
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: ownerCookie,
+        body: { id: ownerUser.id, action: 'disable' },
+      }),
+      makeRequest('/api/admin/users', {
+        method: 'DELETE',
+        cookie: ownerCookie,
+        body: { id: ownerUser.id },
+      }),
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: adminCookie,
+        body: { id: ownerUser.id, action: 'disable' },
+      }),
+      makeRequest('/api/admin/users', {
+        method: 'DELETE',
+        cookie: adminCookie,
+        body: { id: ownerUser.id },
+      }),
+    ]) {
+      const res =
+        req.method === 'DELETE' ? await deleteUserRoute(req) : await patchUserRoleRoute(req);
+      expect(res.status).toBe(403);
+    }
+
+    // Admin cannot reset owner password or remove self
+    const adminResetOwner = await patchUserRoleRoute(
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: adminCookie,
+        body: { id: ownerUser.id, action: 'reset-password', password: 'NewPassword123!' },
+      }),
+    );
+    expect(adminResetOwner.status).toBe(403);
+
+    const adminRemoveSelf = await deleteUserRoute(
+      makeRequest('/api/admin/users', {
+        method: 'DELETE',
+        cookie: adminCookie,
+        body: { id: adminUser.id },
+      }),
+    );
+    expect(adminRemoveSelf.status).toBe(403);
+
+    // Admin CAN remove a member
+    const removeMemberRes = await deleteUserRoute(
+      makeRequest('/api/admin/users', {
+        method: 'DELETE',
+        cookie: adminCookie,
+        body: { id: memberUser.id },
+      }),
+    );
+    expect(removeMemberRes.status).toBe(200);
+
+    const usersAfter = await (
+      await listUsersRoute(makeRequest('/api/admin/users', { cookie: ownerCookie }))
+    ).json();
+    expect(usersAfter.users.map((u: { id: string }) => u.id)).not.toContain(memberUser.id);
+  });
+
+  it('resets a member password, invalidates existing sessions & old password, and allows sign-in with new password', async () => {
+    const { ownerCookie, memberCookie, memberUser } = await setupTeam();
+
+    // Member session initially valid
+    expect((await resolvePrincipal(makeRequest('/docs', { cookie: memberCookie }))).kind).toBe(
+      'user',
+    );
+
+    const resetRes = await patchUserRoleRoute(
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: ownerCookie,
+        body: {
+          id: memberUser.id,
+          action: 'reset-password',
+          password: 'ResetTempPassword99!',
+        },
+      }),
+    );
+    expect(resetRes.status).toBe(200);
+
+    // Old session immediately invalidated
+    expect(await resolvePrincipal(makeRequest('/docs', { cookie: memberCookie }))).toEqual(
+      ANONYMOUS_PRINCIPAL,
+    );
+
+    // Old password rejected
+    const oldPwdLogin = await signInSessionRoute(
+      makeRequest('/api/admin/session', {
+        body: { email: 'member@example.com', password: 'MemberPassword123!' },
+      }),
+    );
+    expect(oldPwdLogin.status).toBe(401);
+
+    // New password succeeds
+    const newPwdLogin = await signInSessionRoute(
+      makeRequest('/api/admin/session', {
+        body: { email: 'member@example.com', password: 'ResetTempPassword99!' },
+      }),
+    );
+    expect(newPwdLogin.status).toBe(200);
+  });
+});
+
+describe('Wave R2A: NUL byte rejection, Cache-Control on errors & zero-leak error logging', () => {
+  it('rejects NUL bytes with 400 across login, setup, invitations, users, and API keys', async () => {
+    process.env.NEXTSTIAN_SETUP_TOKEN = 'setup-token-r2a-nul-byte-tests-1';
+
+    // Setup with NUL in email / name / password -> 400
+    const nulSetup = await postSetupRoute(
+      makeRequest('/api/auth/setup', {
+        body: {
+          setupToken: 'setup-token-r2a-nul-byte-tests-1',
+          email: 'bad\0email@example.com',
+          name: 'Owner',
+          password: 'OwnerPassword123!',
+        },
+      }),
+    );
+    expect(nulSetup.status).toBe(400);
+    expect(nulSetup.headers.get('cache-control')).toBe('private, no-store');
+
+    // Create valid owner
+    const ownerRes = await postSetupRoute(
+      makeRequest('/api/auth/setup', {
+        body: {
+          setupToken: 'setup-token-r2a-nul-byte-tests-1',
+          email: 'owner@example.com',
+          name: 'Owner',
+          password: 'OwnerPassword123!',
+        },
+      }),
+    );
+    const ownerCookie = extractCookieHeader(ownerRes);
+
+    // Login with NUL byte -> 400
+    const nulLogin = await signInSessionRoute(
+      makeRequest('/api/admin/session', {
+        body: { email: 'owner\0@example.com', password: 'OwnerPassword123!' },
+      }),
+    );
+    expect(nulLogin.status).toBe(400);
+
+    // Invitation email with NUL byte -> 400
+    const nulInvite = await createInvitationRoute(
+      makeRequest('/api/admin/invitations', {
+        cookie: ownerCookie,
+        body: { email: 'log\0probe@example.com', role: 'member' },
+      }),
+    );
+    expect(nulInvite.status).toBe(400);
+
+    // API key name with NUL byte -> 400
+    const nulKey = await issueKeyRoute(
+      makeRequest('/api/admin/keys', {
+        cookie: ownerCookie,
+        body: { name: 'Bad\0Key', scopes: ['read'], pathPrefixes: ['content/docs/*'] },
+      }),
+    );
+    expect(nulKey.status).toBe(400);
+  });
+
+  it('adds Cache-Control: private, no-store to all errorResponse outputs and strips Drizzle params/secrets from logs', async () => {
+    const docsErrRes = errorResponse(new DocsError('unauthorized', 'Auth required'));
+    expect(docsErrRes.status).toBe(401);
+    expect(docsErrRes.headers.get('cache-control')).toBe('private, no-store');
+
+    const drizzleLikeError = Object.assign(
+      new Error(
+        'Failed query: insert into "user" ("email", "password") values ($1, $2)\nparams: secret-user@example.com,scrypt$super-secret-hash',
+      ),
+      {
+        name: 'DrizzleQueryError',
+        cause: { code: '22021', message: 'invalid byte sequence' },
+      },
+    );
+
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const internalRes = errorResponse(drizzleLikeError);
+      expect(internalRes.status).toBe(500);
+      expect(internalRes.headers.get('cache-control')).toBe('private, no-store');
+
+      expect(spy).toHaveBeenCalledTimes(1);
+      const loggedArgs = spy.mock.calls[0].map(String).join(' ');
+      expect(loggedArgs).not.toContain('secret-user@example.com');
+      expect(loggedArgs).not.toContain('scrypt$super-secret-hash');
+      expect(loggedArgs).not.toContain('params:');
+      expect(loggedArgs).toContain('[22021]');
+    } finally {
+      spy.mockRestore();
+    }
+
+    const sanitizedConn = sanitizeErrorForLog(
+      new Error('connect failed postgresql://admin:SuperSecretPass@db.internal:5432/prod'),
+    );
+    expect(sanitizedConn).not.toContain('SuperSecretPass');
+    expect(sanitizedConn).toContain('postgresql://***@db.internal:5432/prod');
   });
 });

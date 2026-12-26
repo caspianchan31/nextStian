@@ -542,7 +542,7 @@ export function AcceptInviteForm({
 
   useEffect(() => {
     let active = true;
-    api<InviteInspection>(`/api/auth/invite?token=${encodeURIComponent(token)}`)
+    api<InviteInspection>('/api/auth/invite', 'POST', { action: 'verify', token })
       .then((info) => {
         if (!active) return;
         setInspection(info);

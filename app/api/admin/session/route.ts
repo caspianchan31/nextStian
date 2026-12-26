@@ -2,6 +2,7 @@ import { copySetCookieHeaders, getAuth, getEnabledOAuthProviders } from '@/lib/a
 import { errorResponse, readBody, str } from '@/lib/auth/guard';
 import { assertTrustedRequest } from '@/lib/auth/network';
 import { cacheControlFor, resolvePrincipal } from '@/lib/auth/principal';
+import { checkRateLimit, rateLimitResponse } from '@/lib/auth/rate-limit';
 import { isSetupTokenConfigured, needsInitialSetup, normalizeEmail } from '@/lib/auth/setup';
 import { DocsError } from '@/lib/errors';
 
@@ -45,14 +46,54 @@ export async function POST(request: Request) {
     const email = normalizeEmail(str(body, 'email'));
     const password = str(body, 'password');
 
-    const auth = await getAuth(request);
-    const signInResponse = await auth.api.signInEmail({
-      body: { email, password },
+    const limit = checkRateLimit({
+      scope: 'login',
       headers: request.headers,
-      asResponse: true,
+      targetKey: email,
     });
+    if (!limit.allowed) {
+      return rateLimitResponse(limit.retryAfter);
+    }
+
+    const auth = await getAuth(request);
+    let signInResponse: Response;
+    try {
+      signInResponse = await auth.api.signInEmail({
+        body: { email, password },
+        headers: request.headers,
+        asResponse: true,
+      });
+    } catch (error) {
+      const errObj = error as { statusCode?: number; status?: string | number };
+      if (errObj?.statusCode === 403 || errObj?.status === 'FORBIDDEN' || errObj?.status === 403) {
+        throw new DocsError('forbidden', 'Account has been disabled');
+      }
+      if (
+        errObj?.statusCode === 429 ||
+        errObj?.status === 'TOO_MANY_REQUESTS' ||
+        errObj?.status === 429
+      ) {
+        return rateLimitResponse(60);
+      }
+      if (
+        errObj?.statusCode === 401 ||
+        errObj?.status === 'UNAUTHORIZED' ||
+        errObj?.status === 401
+      ) {
+        throw new DocsError('unauthorized', 'Invalid email or password');
+      }
+      throw error;
+    }
 
     if (!signInResponse.ok) {
+      if (signInResponse.status === 403) {
+        throw new DocsError('forbidden', 'Account has been disabled');
+      }
+      if (signInResponse.status === 429) {
+        const retryHeader =
+          signInResponse.headers.get('retry-after') ?? signInResponse.headers.get('x-retry-after');
+        return rateLimitResponse(Number(retryHeader) || 60);
+      }
       throw new DocsError('unauthorized', 'Invalid email or password');
     }
 

@@ -1,6 +1,7 @@
 import { copySetCookieHeaders, getAuth, getEnabledOAuthProviders } from '@/lib/auth/better-auth';
 import { errorResponse, readBody, str } from '@/lib/auth/guard';
 import { assertTrustedRequest } from '@/lib/auth/network';
+import { checkRateLimit, rateLimitResponse } from '@/lib/auth/rate-limit';
 import { createInitialOwner, isSetupTokenConfigured, needsInitialSetup } from '@/lib/auth/setup';
 
 export async function GET(request: Request) {
@@ -22,6 +23,15 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   try {
     assertTrustedRequest(request.headers);
+    const limit = checkRateLimit({
+      scope: 'setup',
+      headers: request.headers,
+      targetKey: 'global',
+    });
+    if (!limit.allowed) {
+      return rateLimitResponse(limit.retryAfter);
+    }
+
     const body = await readBody(request);
     const setupToken = str(body, 'setupToken');
     const email = str(body, 'email');

@@ -1,11 +1,17 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { hashPassword } from 'better-auth/crypto';
 import { and, desc, eq, gt, isNull } from 'drizzle-orm';
-import { ensureDbReady, schema } from '@/lib/db';
+import { ensureDbReady, schema, type AppDbOrTx } from '@/lib/db';
 import type { InvitationRow } from '@/lib/db/schema';
 import { DocsError } from '../errors';
 import { normalizeEmail, normalizeUserName, validatePassword } from './setup';
-import { createUserPrincipal, isAdminRole, type UserPrincipal, type UserRole } from './types';
+import {
+  createUserPrincipal,
+  isAdminRole,
+  isOwnerRole,
+  type UserPrincipal,
+  type UserRole,
+} from './types';
 
 export type InvitationStatus = 'pending' | 'accepted' | 'revoked' | 'expired';
 export type InvitableRole = 'admin' | 'member';
@@ -35,8 +41,37 @@ export interface InvitationInspection {
 const DEFAULT_EXPIRES_DAYS = 7;
 const MAX_EXPIRES_DAYS = 30;
 
-function tokenDigest(token: string): string {
+export function invitationTokenDigest(token: string): string {
   return createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+function canCreatorIssueRole(creatorRole: UserRole | null | undefined, inviteRole: UserRole): boolean {
+  if (inviteRole === 'admin') return creatorRole === 'owner';
+  if (inviteRole === 'member') return creatorRole === 'owner' || creatorRole === 'admin';
+  return false;
+}
+
+/**
+ * Atomically revokes all pending (unaccepted, unrevoked) invitations issued by `userId`.
+ * Intended to be called inside the same transaction when demoting, disabling, or removing a user.
+ */
+export async function revokePendingInvitationsByCreatorTx(
+  tx: AppDbOrTx,
+  userId: string,
+  now = new Date(),
+): Promise<number> {
+  const revoked = await tx
+    .update(schema.invitations)
+    .set({ revokedAt: now })
+    .where(
+      and(
+        eq(schema.invitations.createdBy, userId),
+        isNull(schema.invitations.acceptedAt),
+        isNull(schema.invitations.revokedAt),
+      ),
+    )
+    .returning({ id: schema.invitations.id });
+  return revoked.length;
 }
 
 function invitationStatus(row: InvitationRow, now = Date.now()): InvitationStatus {
@@ -87,11 +122,19 @@ export async function createInvitation(
   if (requestedRole !== 'admin' && requestedRole !== 'member') {
     throw new DocsError('bad_request', 'Invitation role must be "admin" or "member"');
   }
+  if (requestedRole === 'admin' && !isOwnerRole(actor.role)) {
+    throw new DocsError('forbidden', 'Only the site owner can issue admin invitations');
+  }
   const role: InvitableRole = requestedRole;
 
   let email: string | null = null;
-  if (typeof input.email === 'string' && input.email.trim() !== '') {
-    email = normalizeEmail(input.email);
+  if (typeof input.email === 'string') {
+    if (input.email.includes('\0')) {
+      throw new DocsError('bad_request', 'Please provide a valid email address');
+    }
+    if (input.email.trim() !== '') {
+      email = normalizeEmail(input.email);
+    }
   }
 
   const expiresInDays = input.expiresInDays ?? DEFAULT_EXPIRES_DAYS;
@@ -100,7 +143,7 @@ export async function createInvitation(
   }
 
   const token = `inv_${randomBytes(32).toString('base64url')}`;
-  const hash = tokenDigest(token);
+  const hash = invitationTokenDigest(token);
   const now = new Date();
   const expiresAt = new Date(now.getTime() + expiresInDays * 24 * 60 * 60 * 1000);
   const id = `inv_${randomBytes(8).toString('hex')}`;
@@ -174,24 +217,36 @@ export async function revokeInvitation(actor: UserPrincipal, id: string): Promis
 }
 
 export async function inspectInvitation(token: string): Promise<InvitationInspection> {
+  if (typeof token !== 'string' || token.includes('\0')) {
+    return { valid: false, reason: 'not_found' };
+  }
   const trimmed = token.trim();
   if (!trimmed || trimmed.length > 200) {
     return { valid: false, reason: 'not_found' };
   }
 
   const db = await ensureDbReady();
-  const hash = tokenDigest(trimmed);
+  const hash = invitationTokenDigest(trimmed);
   const rows = await db
-    .select()
+    .select({
+      invitation: schema.invitations,
+      creatorRole: schema.user.role,
+      creatorDisabledAt: schema.user.disabledAt,
+    })
     .from(schema.invitations)
+    .leftJoin(schema.user, eq(schema.invitations.createdBy, schema.user.id))
     .where(eq(schema.invitations.tokenHash, hash))
     .limit(1);
 
-  const inv = rows[0];
-  if (!inv) return { valid: false, reason: 'not_found' };
+  const row = rows[0];
+  if (!row) return { valid: false, reason: 'not_found' };
+  const inv = row.invitation;
   if (inv.revokedAt) return { valid: false, reason: 'revoked' };
   if (inv.acceptedAt) return { valid: false, reason: 'accepted' };
   if (inv.expiresAt.getTime() <= Date.now()) return { valid: false, reason: 'expired' };
+  if (row.creatorDisabledAt !== null || !canCreatorIssueRole(row.creatorRole, inv.role)) {
+    return { valid: false, reason: 'revoked' };
+  }
 
   return {
     valid: true,
@@ -209,6 +264,9 @@ export interface AcceptInvitationInput {
 }
 
 export async function acceptInvitation(input: AcceptInvitationInput): Promise<UserPrincipal> {
+  if (typeof input.token !== 'string' || input.token.includes('\0')) {
+    throw new DocsError('bad_request', 'Invitation token is invalid');
+  }
   const trimmedToken = input.token.trim();
   if (!trimmedToken || trimmedToken.length > 200) {
     throw new DocsError('not_found', 'Invitation link is invalid');
@@ -217,7 +275,7 @@ export async function acceptInvitation(input: AcceptInvitationInput): Promise<Us
   const email = normalizeEmail(input.email);
   const name = normalizeUserName(input.name);
   const password = validatePassword(input.password);
-  const hash = tokenDigest(trimmedToken);
+  const hash = invitationTokenDigest(trimmedToken);
   const passwordHash = await hashPassword(password);
 
   const db = await ensureDbReady();
@@ -240,6 +298,28 @@ export async function acceptInvitation(input: AcceptInvitationInput): Promise<Us
       throw new DocsError('forbidden', 'This invitation is bound to a different email address');
     }
 
+    // Re-verify issuer's live status and role inside the transaction to prevent
+    // demoted or disabled users from minting privileged accounts via stale invites.
+    const [creator] = await tx
+      .select({
+        id: schema.user.id,
+        role: schema.user.role,
+        disabledAt: schema.user.disabledAt,
+      })
+      .from(schema.user)
+      .where(eq(schema.user.id, inv.createdBy))
+      .limit(1);
+
+    if (!creator || creator.disabledAt !== null) {
+      throw new DocsError('forbidden', 'Invitation issuer is no longer active');
+    }
+    if (!canCreatorIssueRole(creator.role, inv.role)) {
+      throw new DocsError(
+        'forbidden',
+        'Invitation issuer no longer has permission to grant this role',
+      );
+    }
+
     const existingUser = await tx
       .select({ id: schema.user.id })
       .from(schema.user)
@@ -250,12 +330,15 @@ export async function acceptInvitation(input: AcceptInvitationInput): Promise<Us
     }
 
     const assignedRole: UserRole = inv.role === 'admin' ? 'admin' : 'member';
+    // Only mark emailVerified=true when the invitation was explicitly bound to this email.
+    // Open (email-unbound) invitations stay emailVerified=false to prevent unverified OAuth hijacking.
+    const emailVerified = inv.email !== null;
 
     await tx.insert(schema.user).values({
       id: userId,
       name,
       email,
-      emailVerified: true,
+      emailVerified,
       role: assignedRole,
       createdAt: now,
       updatedAt: now,

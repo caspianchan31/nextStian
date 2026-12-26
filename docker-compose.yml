@@ -2,10 +2,11 @@
 #
 # Quick start:
 #   1. cp .env.example .env
-#   2. Set POSTGRES_PASSWORD, BETTER_AUTH_SECRET (>=32 chars), and NEXTSTIAN_SETUP_TOKEN in .env
+#   2. Set POSTGRES_PASSWORD, BETTER_AUTH_SECRET (>=32 chars), and NEXTSTIAN_SETUP_TOKEN (>=24 chars) in .env
 #   3. docker compose up -d --build
 #   4. Complete initial Owner setup at http://127.0.0.1:3000/setup using NEXTSTIAN_SETUP_TOKEN
-#      (or run: docker compose exec nextstian npm run setup), then remove NEXTSTIAN_SETUP_TOKEN.
+#      (or run: docker compose exec nextstian npm run setup — uses container env directly without writing .env.local),
+#      then remove NEXTSTIAN_SETUP_TOKEN.
 #
 # Backup & restore (PostgreSQL 19):
 #   Backup:
@@ -59,6 +60,8 @@ services:
       BETTER_AUTH_URL: ${BETTER_AUTH_URL:-http://127.0.0.1:3000}
       NEXTSTIAN_SETUP_TOKEN: ${NEXTSTIAN_SETUP_TOKEN:-}
       NEXTSTIAN_ALLOWED_HOSTS: ${NEXTSTIAN_ALLOWED_HOSTS:-}
+      # Set NEXTSTIAN_TRUST_PROXY=1 ONLY when running behind a trusted reverse proxy that overwrites X-Forwarded-For / X-Real-IP
+      NEXTSTIAN_TRUST_PROXY: ${NEXTSTIAN_TRUST_PROXY:-}
       NEXTSTIAN_SKIP_STARTER_SEED: ${NEXTSTIAN_SKIP_STARTER_SEED:-}
       # Optional OAuth providers (enabled automatically when both ID and secret are set)
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
