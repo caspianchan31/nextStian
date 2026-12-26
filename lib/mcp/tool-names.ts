@@ -1,0 +1,18 @@
+export const TOOL_CATALOG = [
+  { name: 'get_tree', scope: 'read' },
+  { name: 'get_doc_outline', scope: 'read' },
+  { name: 'read_doc', scope: 'read' },
+  { name: 'read_section', scope: 'read' },
+  { name: 'search_docs', scope: 'read' },
+  { name: 'list_pages', scope: 'read' },
+  { name: 'get_page', scope: 'read' },
+  { name: 'list_revisions', scope: 'read' },
+  { name: 'create_doc', scope: 'write' },
+  { name: 'patch_section', scope: 'write' },
+  { name: 'replace_doc', scope: 'write' },
+  { name: 'update_frontmatter', scope: 'write' },
+  { name: 'restore_revision', scope: 'admin' },
+  { name: 'move_doc', scope: 'tree' },
+  { name: 'reorder_tree', scope: 'tree' },
+  { name: 'delete_doc', scope: 'delete' },
+] as const;

@@ -1,0 +1,27 @@
+---
+title: MCP 工具清单
+description: 每个工具需要的权限和用途。
+---
+
+## 读取
+
+| 工具 | 权限 | 用途 |
+| --- | --- | --- |
+| `get_tree` | read | 目录树、标题与版本号 |
+| `get_doc_outline` | read | 单篇大纲 |
+| `read_doc` / `read_section` | read | 整篇或单个章节 |
+| `search_docs` | read | 全文检索 |
+| `list_pages` / `get_page` | read | `fumadocs-core/mcp` 自带工具 |
+| `list_revisions` | read | 版本历史 |
+
+## 写入
+
+| 工具 | 权限 | 用途 |
+| --- | --- | --- |
+| `create_doc` | write | 新建文档 |
+| `patch_section` | write | 改写一个章节，强制 `expectedVersion` |
+| `replace_doc` | write | 整篇替换，强制 `expectedVersion` |
+| `update_frontmatter` | write | 修改标题、描述等字段 |
+| `move_doc` / `reorder_tree` | tree | 移动和排序 |
+| `delete_doc` | delete | 软删除，可恢复 |
+| `restore_revision` | admin | 回滚到历史版本 |

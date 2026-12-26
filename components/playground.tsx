@@ -1,0 +1,451 @@
+'use client';
+
+import { useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import NumberFlow from '@number-flow/react';
+import { Check, Copy, Eye, EyeOff, Play } from 'lucide-react';
+import { toast } from 'sonner';
+import { copyText } from '@/lib/client/api';
+import { getPlaygroundKey, setPlaygroundKey } from '@/lib/client/key-store';
+import { refreshStats, useStats } from '@/lib/client/stats';
+import { TOOL_CATALOG } from '@/lib/mcp/tool-names';
+import { GlassTooltip, PrimaryActionButton, SegmentedControl } from './ui/liquid-primitives';
+
+type ToolName = (typeof TOOL_CATALOG)[number]['name'];
+
+const SCOPE_DOTS = {
+  read: 'bg-[#34C759] dark:bg-[#30D158]',
+  write: 'bg-[#F59E0B] dark:bg-[#FF9F0A]',
+  tree: 'bg-[#71717A]',
+  delete: 'bg-[#FF3B30] dark:bg-[#FF453A]',
+  admin: 'bg-[#71717A]',
+} as const;
+
+interface Target {
+  path: string;
+  url: string;
+  version: number;
+  heading?: string;
+}
+
+function template(name: ToolName, doc: Target): Record<string, unknown> {
+  const path = doc.path.replace(/\.mdx?$/, '');
+  const heading = doc.heading ?? '';
+  const templates: Record<ToolName, Record<string, unknown>> = {
+    get_tree: {},
+    get_doc_outline: { path },
+    read_doc: { path },
+    read_section: { path, heading },
+    search_docs: { query: '乐观锁', limit: 5 },
+    list_pages: {},
+    get_page: { url: doc.url },
+    list_revisions: { path },
+    create_doc: { path: 'sandbox/hello', title: 'Hello', content: '## 问候\n\n来自 MCP 演练台。' },
+    patch_section: {
+      path,
+      heading,
+      content: '通过 MCP 演练台追加的一行。',
+      mode: 'append',
+      expectedVersion: doc.version,
+    },
+    replace_doc: { path, content: '---\ntitle: 新标题\n---\n\n正文', expectedVersion: doc.version },
+    update_frontmatter: { path, set: { description: '由 MCP 更新的描述' }, expectedVersion: doc.version },
+    restore_revision: { path, version: Math.max(1, doc.version - 1), expectedVersion: doc.version },
+    move_doc: { from: path, to: `${path}-renamed` },
+    reorder_tree: { folder: 'mcp', pages: ['tools', 'overview'] },
+    delete_doc: { path: 'sandbox/hello' },
+  };
+  return templates[name];
+}
+
+/** A Streamable HTTP response is either JSON or a short SSE stream. */
+async function readRpc(response: Response): Promise<unknown> {
+  const text = await response.text();
+  if (response.headers.get('content-type')?.includes('text/event-stream')) {
+    const data = text
+      .split('\n')
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trim())
+      .filter(Boolean);
+    return JSON.parse(data.at(-1) ?? 'null');
+  }
+  return text ? JSON.parse(text) : null;
+}
+
+/** Tool results carry JSON as text; unfold it so it reads as JSON. */
+function unfold(payload: any) {
+  const content = payload?.result?.content;
+  if (!Array.isArray(content)) return payload;
+  return {
+    ...payload,
+    result: {
+      ...payload.result,
+      content: content.map((item: { type: string; text?: string }) => {
+        try {
+          return { type: item.type, json: JSON.parse(item.text ?? '') };
+        } catch {
+          return item;
+        }
+      }),
+    },
+  };
+}
+
+export function Playground() {
+  const router = useRouter();
+  const stats = useStats();
+  const [key, setKey] = useState('');
+  const [showKey, setShowKey] = useState(false);
+  const [tool, setTool] = useState<ToolName>('get_tree');
+  const [docPath, setDocPath] = useState('mcp/overview.mdx');
+  const [args, setArgs] = useState('{}');
+  const [result, setResult] = useState('');
+  const [status, setStatus] = useState<number | null>(null);
+  const [latencyMs, setLatencyMs] = useState<number>(0);
+  const [copiedResult, setCopiedResult] = useState(false);
+  const [showEnvelope, setShowEnvelope] = useState(false);
+  const [connectTab, setConnectTab] = useState<'claude' | 'cursor'>('claude');
+  const [copiedConnect, setCopiedConnect] = useState(false);
+  const [origin, setOrigin] = useState('http://127.0.0.1:3000');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setKey(getPlaygroundKey());
+    setOrigin(window.location.origin);
+  }, []);
+
+  const doc = stats?.docs.find((item) => item.path === docPath) ?? stats?.docs[0];
+  const currentTool = TOOL_CATALOG.find((item) => item.name === tool) ?? TOOL_CATALOG[0];
+
+  useEffect(() => {
+    if (doc) setArgs(JSON.stringify(template(tool, doc), null, 2));
+  }, [tool, doc?.path]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!doc) return;
+    setArgs((value) =>
+      value.replace(/("expectedVersion"\s*:\s*)\d+/, (_match, prefix: string) => `${prefix}${doc.version}`),
+    );
+  }, [doc?.version]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const { parsed, argsError } = useMemo(() => {
+    try {
+      const value = JSON.parse(args);
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+        return { parsed: null, argsError: '需为 JSON 对象' };
+      }
+      return { parsed: value as Record<string, unknown>, argsError: null };
+    } catch {
+      return { parsed: null, argsError: 'JSON 语法错误' };
+    }
+  }, [args]);
+
+  const argLines = useMemo(() => Math.max(1, args.split(/\r?\n/).length), [args]);
+  const request = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool, arguments: parsed } };
+
+  const mcpUrl = `${origin}/api/mcp`;
+  const connectSnippet =
+    connectTab === 'claude'
+      ? `claude mcp add --transport http nextstian ${mcpUrl} --header "Authorization: Bearer ${key.trim() || '$NEXTSTIAN_API_KEY'}"`
+      : JSON.stringify(
+          {
+            mcpServers: {
+              nextstian: {
+                url: mcpUrl,
+                headers: { Authorization: `Bearer ${key.trim() || '${env:NEXTSTIAN_API_KEY}'}` },
+              },
+            },
+          },
+          null,
+          2,
+        );
+
+  async function send(body: unknown, label: string) {
+    setBusy(true);
+    const start = performance.now();
+    try {
+      const response = await fetch('/api/mcp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Authorization: `Bearer ${key.trim()}`,
+        },
+        body: JSON.stringify(body),
+      });
+      const payload = (await readRpc(response)) as any;
+      const elapsed = Math.max(1, Math.round(performance.now() - start));
+      setLatencyMs(elapsed);
+      setStatus(response.status);
+      setResult(JSON.stringify(unfold(payload), null, 2));
+      if (!response.ok) toast.error(`HTTP ${response.status}`, { description: payload?.message });
+      else if (payload?.error || payload?.result?.isError) {
+        toast.error('调用被拒绝', { description: payload?.error?.message ?? '详情见返回结果' });
+      } else toast.success(`MCP 调用成功 · ${label} · ${elapsed} ms`);
+      await refreshStats();
+      router.refresh();
+    } catch (error) {
+      toast.error((error as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="flex min-w-0 flex-1 flex-col">
+      {/* Compact single-row connection bar (Design Master 04) */}
+      <div className="flex flex-wrap items-center gap-2.5 border-b border-[var(--lg-hairline)] px-5 pb-5 sm:px-7">
+        <div className="relative min-w-[230px] flex-1 max-w-[340px]">
+          <input
+            id="pg-api-key"
+            aria-label="Bearer API Key"
+            type={showKey ? 'text' : 'password'}
+            autoComplete="off"
+            className="lg-input lg-mono !pe-9"
+            placeholder="sk_doc_…（仅存本页内存）"
+            value={key}
+            onChange={(event) => {
+              setKey(event.target.value);
+              setPlaygroundKey(event.target.value);
+            }}
+          />
+          <button
+            type="button"
+            aria-label={showKey ? '隐藏 Key' : '显示 Key'}
+            className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-[var(--lg-text-3)] hover:text-[var(--lg-text)]"
+            onClick={() => setShowKey((v) => !v)}
+          >
+            {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+          </button>
+        </div>
+
+        <select
+          aria-label="目标文档"
+          className="lg-input !w-auto max-w-[240px]"
+          value={doc?.path ?? ''}
+          onChange={(event) => setDocPath(event.target.value)}
+        >
+          {stats?.docs.map((item) => (
+            <option key={item.path} value={item.path}>
+              {item.path} (v{item.version})
+            </option>
+          ))}
+        </select>
+
+        <GlassTooltip label="向 /api/mcp 发起 tools/list 探活">
+          <button
+            type="button"
+            className="lg-btn !h-[38px]"
+            disabled={busy || !key}
+            onClick={() => send({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, 'tools/list')}
+          >
+            tools/list
+          </button>
+        </GlassTooltip>
+
+        {!key && (
+          <Link
+            href="/keys"
+            className="ms-auto text-[12px] font-medium text-[var(--lg-text-2)] underline decoration-[var(--lg-border-strong)] underline-offset-4 hover:text-[var(--lg-text)]"
+          >
+            去签发 API Key →
+          </Link>
+        )}
+      </div>
+
+      {/* Architectural 2-column split separated by 1px hairline (Design Master 04) */}
+      <div className="grid min-h-[520px] flex-1 divide-y divide-[var(--lg-hairline)] lg:grid-cols-[264px_minmax(0,1fr)] lg:divide-x lg:divide-y-0">
+        {/* Left: Available Tools */}
+        <div className="flex flex-col p-5">
+          <div className="mb-3 px-2 text-[12.5px] font-semibold text-[var(--lg-text)]">
+            可用 Tools · {TOOL_CATALOG.length}
+          </div>
+          <div className="flex max-h-[540px] flex-col gap-0.5 overflow-y-auto pe-0.5">
+            {TOOL_CATALOG.map((item) => {
+              const active = tool === item.name;
+              return (
+                <button
+                  key={item.name}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setTool(item.name)}
+                  className={`flex cursor-pointer items-center justify-between gap-2 rounded-[10px] border px-3 py-2 text-start transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--lg-focus-ring)] ${
+                    active
+                      ? 'border-[var(--lg-border)] bg-[var(--lg-surface-elevated)] text-[var(--lg-text)] shadow-[var(--lg-shadow-xs)]'
+                      : 'border-transparent bg-transparent text-[var(--lg-text-2)] hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]'
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <span className={`h-2 w-2 shrink-0 rounded-full ${SCOPE_DOTS[item.scope]}`} />
+                    <span className={`lg-mono truncate text-[12.5px] ${active ? 'font-semibold' : ''}`}>
+                      {item.name}
+                    </span>
+                  </span>
+                  <span className="text-[11px] text-[var(--lg-text-3)]">{item.scope}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Right: Parameters + JSON Response + Quick Connect */}
+        <div className="flex min-w-0 flex-col gap-5 p-5 pb-10 sm:p-6 sm:pb-12">
+          {/* Tool Header & Actions */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <span className="lg-mono text-[15px] font-bold text-[var(--lg-text)]">{currentTool.name}</span>
+              <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--lg-text-3)]">
+                <span className={`h-1.5 w-1.5 rounded-full ${SCOPE_DOTS[currentTool.scope]}`} />
+                {currentTool.scope}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {argsError && (
+                <span className="lg-chip" data-tone="red">
+                  {argsError}
+                </span>
+              )}
+              <button
+                type="button"
+                className="lg-btn lg-btn-sm"
+                onClick={() => setShowEnvelope((v) => !v)}
+              >
+                {showEnvelope ? '隐藏 RPC' : 'RPC 包络'}
+              </button>
+              <PrimaryActionButton
+                loading={busy}
+                disabled={!key || !parsed}
+                className="lg-btn-sm !h-[32px]"
+                onClick={() => send(request, tool)}
+              >
+                <Play className="h-3 w-3 fill-current" />
+                <span>执行调用</span>
+              </PrimaryActionButton>
+            </div>
+          </div>
+
+          {/* Parameter JSON Editor with line number gutter (Design Master 04) */}
+          <div className="flex overflow-hidden rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-code-bg)] focus-within:border-[var(--lg-ink)] focus-within:ring-2 focus-within:ring-[var(--lg-focus-ring)]">
+            <div
+              aria-hidden
+              className="lg-mono w-10 shrink-0 select-none border-r border-[var(--lg-hairline)] py-3 pe-2.5 text-end text-[11.5px] leading-[1.65] text-[var(--lg-text-3)]"
+            >
+              {Array.from({ length: argLines }).map((_, i) => (
+                <div key={i}>{i + 1}</div>
+              ))}
+            </div>
+            <textarea
+              id="tool-args"
+              aria-label="arguments JSON"
+              className="lg-mono min-h-[76px] w-full flex-1 resize-y bg-transparent px-3.5 py-3 text-[12.5px] leading-[1.65] text-[var(--lg-text)] outline-none"
+              spellCheck={false}
+              rows={Math.min(10, Math.max(2, argLines))}
+              value={args}
+              onChange={(event) => setArgs(event.target.value)}
+              onKeyDown={(event) => {
+                if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && key && parsed && !busy) {
+                  event.preventDefault();
+                  void send(request, tool);
+                }
+              }}
+            />
+          </div>
+
+          {showEnvelope && <pre className="lg-code max-h-44">{JSON.stringify(request, null, 2)}</pre>}
+
+          {/* Response Section */}
+          <div className="flex flex-col gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="text-[13px] font-semibold text-[var(--lg-text)]">响应结果</span>
+                {status !== null && (
+                  <span
+                    className="lg-chip lg-mono"
+                    data-tone={status >= 200 && status < 300 ? 'green' : 'red'}
+                  >
+                    HTTP {status}
+                  </span>
+                )}
+                <span className="lg-mono inline-flex items-baseline gap-0.5 text-[12.5px] text-[var(--lg-text-2)]">
+                  <NumberFlow value={latencyMs} className="font-semibold tabular-nums" />
+                  <span>ms</span>
+                </span>
+              </div>
+
+              <button
+                type="button"
+                className="lg-btn lg-btn-sm"
+                disabled={!result}
+                onClick={() => {
+                  if (!result) return;
+                  copyText(result).then(
+                    () => {
+                      setCopiedResult(true);
+                      setTimeout(() => setCopiedResult(false), 1600);
+                      toast.success('已复制 JSON 响应');
+                    },
+                    () => toast.error('复制失败'),
+                  );
+                }}
+              >
+                {copiedResult ? (
+                  <Check className="h-3.5 w-3.5 text-[var(--lg-green-dot)]" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5 text-[var(--lg-text-2)]" />
+                )}
+                {copiedResult ? '已复制' : '复制 JSON'}
+              </button>
+            </div>
+
+            <pre className="lg-code max-h-[360px] min-h-[190px]" aria-live="polite">
+              {result || '// 输入 Bearer API Key 后点击「执行调用」（或 ⌘↵）查看实时 JSON 响应…'}
+            </pre>
+          </div>
+
+          {/* Subtle Client Quick-Connect Footer */}
+          <div className="mt-auto rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] p-4">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[12.5px] font-semibold text-[var(--lg-text)]">客户端一键接入</span>
+              <div className="flex items-center gap-2">
+                <SegmentedControl
+                  value={connectTab}
+                  onChange={setConnectTab}
+                  layoutId="pg-connect-pill"
+                  ariaLabel="选择接入客户端"
+                  options={[
+                    { id: 'claude', label: 'Claude Code' },
+                    { id: 'cursor', label: 'Cursor' },
+                  ]}
+                />
+                <button
+                  type="button"
+                  className="lg-btn lg-btn-sm"
+                  onClick={() =>
+                    copyText(connectSnippet).then(
+                      () => {
+                        setCopiedConnect(true);
+                        setTimeout(() => setCopiedConnect(false), 1600);
+                        toast.success('已复制接入命令');
+                      },
+                      () => toast.error('复制失败'),
+                    )
+                  }
+                >
+                  {copiedConnect ? (
+                    <Check className="h-3.5 w-3.5 text-[var(--lg-green-dot)]" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5 text-[var(--lg-text-2)]" />
+                  )}
+                  {copiedConnect ? '已复制' : '复制'}
+                </button>
+              </div>
+            </div>
+            <pre className="lg-code !bg-[var(--lg-sheet)]">{connectSnippet}</pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

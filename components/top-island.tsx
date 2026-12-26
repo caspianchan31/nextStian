@@ -1,0 +1,182 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+import Link from 'next/link';
+import { usePathname } from 'next/navigation';
+import { motion } from 'motion/react';
+import { useTheme } from 'fumadocs-ui/provider/base';
+import { Moon, PanelLeft, Search, Sparkles, Sun } from 'lucide-react';
+import { toast } from 'sonner';
+import { APPLE_SPRING } from './ui/liquid-primitives';
+
+export function docSlug(pathname: string) {
+  const match = /^\/(?:docs|edit)(\/.*)?$/.exec(pathname);
+  return match?.[1] ?? '';
+}
+
+export function ThemeSwitch() {
+  const { resolvedTheme, setTheme } = useTheme();
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+  const dark = mounted && resolvedTheme === 'dark';
+
+  const toggle = (next: 'light' | 'dark') => {
+    if ((next === 'dark') === dark) return;
+    setTheme(next);
+    toast.success('外观已切换', {
+      description: next === 'dark' ? '黑曜石深色 Liquid Glass' : '暖雪花浅色 Liquid Glass',
+    });
+  };
+
+  return (
+    <div role="group" aria-label="切换浅色或深色外观" className="lg-theme-pill">
+      <button
+        type="button"
+        aria-label="浅色模式"
+        aria-pressed={!dark}
+        className="lg-theme-opt"
+        data-active={!dark}
+        onClick={() => toggle('light')}
+      >
+        {!dark && <motion.span layoutId="lg-theme-lens" className="lg-tab-lens" transition={APPLE_SPRING} />}
+        <Sun className="relative z-10 h-3.5 w-3.5" strokeWidth={1.9} />
+      </button>
+      <button
+        type="button"
+        aria-label="深色模式"
+        aria-pressed={dark}
+        className="lg-theme-opt"
+        data-active={dark}
+        onClick={() => toggle('dark')}
+      >
+        {dark && <motion.span layoutId="lg-theme-lens" className="lg-tab-lens" transition={APPLE_SPRING} />}
+        <Moon className="relative z-10 h-3.5 w-3.5" strokeWidth={1.9} />
+      </button>
+    </div>
+  );
+}
+
+/** Integrated top bar living inside the top of the right workspace sheet (Design Masters 01–05). */
+export function TopIsland({
+  onToggleSidebar,
+  onSearch,
+  onAskAI,
+  aiOpen = false,
+  sidebarCollapsed = false,
+}: {
+  onToggleSidebar: () => void;
+  onSearch: () => void;
+  onAskAI: () => void;
+  aiOpen?: boolean;
+  sidebarCollapsed?: boolean;
+}) {
+  const pathname = usePathname();
+  const slug = docSlug(pathname);
+  const [refract, setRefract] = useState(false);
+  /* SVG displacement in backdrop-filter only renders in Chromium. */
+  useEffect(() => setRefract('userAgentData' in navigator), []);
+
+  const tabs = [
+    { id: 'docs', label: '文档阅读', shortLabel: '文档', href: `/docs${slug}` },
+    { id: 'edit', label: '在线编辑', shortLabel: '编辑', href: `/edit${slug}` },
+    { id: 'playground', label: 'MCP 演练台', shortLabel: '演练台', href: '/playground' },
+    { id: 'keys', label: 'API Key', shortLabel: 'Keys', href: '/keys' },
+  ];
+  const active = pathname.split('/')[1] || 'docs';
+
+  return (
+    <header className="sticky top-0 z-20 rounded-t-[20px] border-b border-[var(--lg-hairline)] bg-[var(--lg-glass)] px-4 py-2.5 backdrop-blur-xl sm:px-5">
+      <svg aria-hidden width="0" height="0" className="pointer-events-none absolute">
+        <filter id="lg-refraction" x="0%" y="0%" width="100%" height="100%" colorInterpolationFilters="sRGB">
+          <feTurbulence type="fractalNoise" baseFrequency="0.008 0.025" numOctaves="1" seed="7" result="noise" />
+          <feGaussianBlur in="noise" stdDeviation="2.2" result="map" />
+          <feDisplacementMap in="SourceGraphic" in2="map" scale="8" xChannelSelector="R" yChannelSelector="G" />
+        </filter>
+      </svg>
+
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        {/* Left: Sidebar toggle (+ mobile brand identity) */}
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onToggleSidebar}
+            aria-label="切换目录侧栏"
+            className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
+          >
+            <PanelLeft className="h-4 w-4" strokeWidth={1.8} />
+          </button>
+
+          <Link
+            href="/docs"
+            className={`flex items-center gap-2 ${sidebarCollapsed ? '' : 'lg:hidden'}`}
+          >
+            <span className="lg-orb !h-5 !w-5" />
+            <span className="text-[13.5px] font-semibold tracking-[-0.02em] text-[var(--lg-text)]">
+              NextStian
+            </span>
+            <span className="lg-status-dot !h-1.5 !w-1.5" />
+          </Link>
+
+          <span
+            className={`lg-mono hidden text-[12px] text-[var(--lg-text-3)] ${
+              sidebarCollapsed ? '' : 'lg:inline'
+            }`}
+          >
+            content/docs
+          </span>
+        </div>
+
+        {/* Center: Apple iOS 26 Liquid Glass Segmented Lens Nav */}
+        <nav
+          className={`lg-tabs ${refract ? 'lg-refract' : ''} max-[760px]:order-3 max-[760px]:grid max-[760px]:w-full max-[760px]:grid-cols-4`}
+          aria-label="主视图"
+        >
+          {tabs.map(({ id, label, shortLabel, href }) => {
+            const isCurrent = active === id;
+            return (
+              <Link
+                key={id}
+                href={href}
+                className="lg-tab max-[760px]:px-2 max-[760px]:py-1.5 max-[760px]:text-[12px]"
+                aria-current={isCurrent ? 'page' : undefined}
+              >
+                {isCurrent && (
+                  <motion.span layoutId="lg-tab-lens" className="lg-tab-lens" transition={APPLE_SPRING} />
+                )}
+                <span className="relative z-10 max-sm:hidden">{label}</span>
+                <span className="relative z-10 sm:hidden">{shortLabel}</span>
+              </Link>
+            );
+          })}
+        </nav>
+
+        {/* Right: Ask AI frosted pill + Sun/Moon switcher (+ mobile search icon) */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onSearch}
+            aria-label="打开命令面板"
+            className="lg-btn lg-btn-pill lg-btn-icon lg:hidden"
+          >
+            <Search className="h-3.5 w-3.5 text-[var(--lg-text-2)]" strokeWidth={1.9} />
+          </button>
+
+          <button
+            type="button"
+            onClick={onAskAI}
+            aria-label="打开 Ask AI 检索抽屉"
+            aria-expanded={aiOpen}
+            className={`lg-btn lg-btn-pill !h-8 !px-3 max-sm:!w-8 max-sm:!px-0 ${
+              aiOpen ? '!border-transparent !bg-[var(--lg-ink)] !text-[var(--lg-ink-fg)]' : ''
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+            <span className="max-sm:hidden">Ask AI</span>
+          </button>
+
+          <ThemeSwitch />
+        </div>
+      </div>
+    </header>
+  );
+}

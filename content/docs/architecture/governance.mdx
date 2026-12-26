@@ -1,0 +1,34 @@
+---
+title: 读写与安全
+description: 防止写入恶意 MDX，同时支持快照回滚和审计追踪。
+---
+
+## MDX 组件白名单
+
+写入只接受 GFM Markdown 和这些组件：`Callout`、`Cards`、`Card`、`Steps`、`Step`、`Tabs`、`Tab`、`Accordions`、`Accordion`。属性只能是带引号的字符串。`import`、`export`、`{表达式}` 和原始 HTML 一律拒绝。
+
+## 历史快照回滚
+
+每次写入都生成一个版本。回滚本身也是一个新版本，历史不会被改写。
+
+<Steps>
+  <Step>
+
+在「在线编辑 & 回滚」里选择文档。
+
+  </Step>
+  <Step>
+
+在时间轴上查看人类和各个 Agent Key 的修订。
+
+  </Step>
+  <Step>
+
+点击「恢复此版本」。
+
+  </Step>
+</Steps>
+
+## 删除是软删除
+
+`delete_doc` 把文件移出 `content/docs`，快照仍然保留，可以从编辑页恢复。

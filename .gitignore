@@ -1,0 +1,23 @@
+# deps
+/node_modules
+
+# build output
+/.next/
+/out/
+/.source
+*.tsbuildinfo
+next-env.d.ts
+
+# local secrets
+.env*
+!.env.example
+
+# runtime data: API key hashes, revision snapshots, counters
+/.nextstian/
+
+# local tooling downloads
+/.tools/
+
+# logs
+*.log
+.DS_Store

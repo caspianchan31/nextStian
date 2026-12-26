@@ -1,0 +1,18 @@
+---
+title: llms.txt 与内容协商
+description: 浏览器拿到网页，带 Accept text/markdown 的 Agent 拿到 Markdown。
+---
+
+## 三种 AI 消费入口
+
+- `/llms.txt`：全站索引。
+- `/llms-full.txt`：全部正文。
+- `/docs/<页面>.md`：单页 Markdown。
+
+## 内容协商
+
+同一个地址按 `Accept` 请求头返回不同表示：
+
+```bash
+curl -H "Accept: text/markdown" http://127.0.0.1:3000/docs/mcp/overview
+```

@@ -1,0 +1,185 @@
+import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
+import { registerSourceTools } from 'fumadocs-core/mcp';
+import { z } from 'zod';
+import { DocsError } from '../errors';
+import { isWithinPrefixes, normalizeFolderPath } from '../docs/paths';
+import { hasScope, type Principal } from '../docs/principal';
+import * as docs from '../docs/service';
+import { buildSource, createLlms, searchServer } from '../docs/source';
+
+const ok = (value: unknown): CallToolResult => ({
+  content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+});
+
+async function run(task: () => Promise<unknown>): Promise<CallToolResult> {
+  try {
+    return ok(await task());
+  } catch (error) {
+    if (error instanceof DocsError) return { ...ok(error.toJSON()), isError: true };
+    console.error('MCP tool failed:', error);
+    return { ...ok({ error: 'internal_error', message: 'The tool failed, see the server log' }), isError: true };
+  }
+}
+
+const path = z.string().describe('Document path under content/docs, e.g. "mcp/overview" or "mcp/overview.mdx"');
+const version = z.number().int().positive();
+const optionalVersion = version.optional().describe('Reject the write if the document is no longer at this version');
+
+async function search(principal: Principal, query: string, pathPrefix: string | undefined, limit: number) {
+  if (!hasScope(principal, 'read')) throw new DocsError('forbidden', 'This key lacks the "read" scope');
+  const source = await buildSource(principal);
+  const scope = pathPrefix ? normalizeFolderPath(pathPrefix.replace(/\/?\*+$/, '')) : '';
+  const pages = new Map(source.getPages().map((page) => [page.url, page.data.summary]));
+  const results = await searchServer(source).search(query, { limit: 30 });
+  const hits = results.flatMap((result) => {
+    const page = pages.get(result.url.split('#')[0]);
+    if (!page || !isWithinPrefixes(page.path, [scope])) return [];
+    return [{ path: page.path, version: page.version, anchor: result.url.split('#')[1], type: result.type, text: result.content }];
+  });
+  return { query, hits: hits.slice(0, limit) };
+}
+
+/** A server instance bound to one authenticated key; built fresh for every request. */
+export function createDocsMcpServer(principal: Principal) {
+  const mcp = new McpServer(
+    { name: 'nextstian', version: '0.1.0' },
+    {
+      instructions:
+        'Read with get_tree, get_doc_outline and read_section. Before patch_section, read the current version and pass it as expectedVersion; on version_conflict read again and retry. Content is GFM Markdown plus the Fumadocs components Callout, Cards, Card, Steps, Step, Tabs, Tab, Accordions, Accordion with quoted string attributes only.',
+    },
+  );
+
+  if (hasScope(principal, 'read')) {
+    let scoped: ReturnType<typeof buildSource> | undefined;
+    const source = () => (scoped ??= buildSource(principal));
+    registerSourceTools(mcp, source, createLlms(source));
+  }
+
+  mcp.registerTool(
+    'get_tree',
+    {
+      description: 'The content/docs tree with titles and versions, limited to the paths this key may access',
+      inputSchema: z.object({ folder: z.string().optional() }),
+    },
+    async ({ folder }) => run(async () => ({ tree: await docs.getTree(principal, folder) })),
+  );
+  mcp.registerTool(
+    'get_doc_outline',
+    { description: 'Headings of a document with their ids and the current version', inputSchema: z.object({ path }) },
+    async (args) => run(() => docs.getOutline(principal, args.path)),
+  );
+  mcp.registerTool(
+    'read_doc',
+    { description: 'Full source of a document, including frontmatter, and its version', inputSchema: z.object({ path }) },
+    async (args) => run(() => docs.readDoc(principal, args.path)),
+  );
+  mcp.registerTool(
+    'read_section',
+    {
+      description: 'Text of one section, subsections included',
+      inputSchema: z.object({ path, heading: z.string().describe('Heading id or exact title') }),
+    },
+    async (args) => run(() => docs.readSection(principal, args.path, args.heading)),
+  );
+  mcp.registerTool(
+    'search_docs',
+    {
+      description: 'Full text search over the documents this key may read',
+      inputSchema: z.object({
+        query: z.string().min(1).max(200),
+        pathPrefix: z.string().optional(),
+        limit: z.number().int().min(1).max(30).default(10),
+      }),
+    },
+    async (args) => run(() => search(principal, args.query, args.pathPrefix, args.limit)),
+  );
+  mcp.registerTool(
+    'create_doc',
+    {
+      description: 'Create a new .mdx or .md document. Fails if it exists.',
+      inputSchema: z.object({
+        path,
+        title: z.string().optional().describe('Required unless content starts with frontmatter'),
+        description: z.string().optional(),
+        content: z.string(),
+      }),
+    },
+    async (args) => run(() => docs.createDoc(principal, args)),
+  );
+  mcp.registerTool(
+    'patch_section',
+    {
+      description: 'Change the text under one heading. The heading line is kept; subsections are part of the section.',
+      inputSchema: z.object({
+        path,
+        heading: z.string().describe('Heading id or exact title'),
+        content: z.string(),
+        mode: z.enum(['replace', 'append', 'prepend']).default('replace'),
+        expectedVersion: version.describe('The version you read; the write is rejected if it has changed'),
+      }),
+    },
+    async (args) => run(() => docs.patchSection(principal, args)),
+  );
+  mcp.registerTool(
+    'replace_doc',
+    {
+      description: 'Replace a whole document, frontmatter included, at the version you read',
+      inputSchema: z.object({ path, content: z.string(), expectedVersion: version, summary: z.string().optional() }),
+    },
+    async (args) => run(() => docs.replaceDoc(principal, args)),
+  );
+  mcp.registerTool(
+    'update_frontmatter',
+    {
+      description: 'Set frontmatter fields; a null value removes the field',
+      inputSchema: z.object({
+        path,
+        set: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null(), z.array(z.string())])),
+        expectedVersion: optionalVersion,
+      }),
+    },
+    async (args) => run(() => docs.updateFrontmatter(principal, args)),
+  );
+  mcp.registerTool(
+    'move_doc',
+    {
+      description: 'Move or rename a document; its history follows it',
+      inputSchema: z.object({ from: path, to: path, expectedVersion: optionalVersion }),
+    },
+    async (args) => run(() => docs.moveDoc(principal, args)),
+  );
+  mcp.registerTool(
+    'reorder_tree',
+    {
+      description: 'Set the order of a folder in its meta.json',
+      inputSchema: z.object({
+        folder: z.string().describe('Folder under content/docs, "" for the root'),
+        pages: z.array(z.string()).describe('Child names in order; "..." stands for the rest'),
+      }),
+    },
+    async (args) => run(() => docs.reorderTree(principal, args)),
+  );
+  mcp.registerTool(
+    'delete_doc',
+    {
+      description: 'Soft delete a document; restore_revision brings it back',
+      inputSchema: z.object({ path, expectedVersion: optionalVersion }),
+    },
+    async (args) => run(() => docs.deleteDoc(principal, args)),
+  );
+  mcp.registerTool(
+    'list_revisions',
+    { description: 'History of a document, newest first', inputSchema: z.object({ path }) },
+    async (args) => run(() => docs.listRevisions(principal, args.path)),
+  );
+  mcp.registerTool(
+    'restore_revision',
+    {
+      description: 'Restore the content of an older revision as a new version. Needs the admin scope.',
+      inputSchema: z.object({ path, version, expectedVersion: optionalVersion }),
+    },
+    async (args) => run(() => docs.restoreRevision(principal, args)),
+  );
+
+  return mcp;
+}

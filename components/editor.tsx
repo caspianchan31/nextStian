@@ -1,0 +1,873 @@
+'use client';
+
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useRouter } from 'next/navigation';
+import { motion } from 'motion/react';
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  Eye,
+  EyeOff,
+  Info,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+} from 'lucide-react';
+import { toast } from 'sonner';
+import { api, ApiError, copyText, formatTime } from '@/lib/client/api';
+import { refreshStats, useStats } from '@/lib/client/stats';
+import {
+  APPLE_SPRING,
+  GlassTooltip,
+  PrimaryActionButton,
+  SegmentedControl,
+} from './ui/liquid-primitives';
+
+interface Actor {
+  type: 'human' | 'agent';
+  name: string;
+}
+interface DocInfo {
+  path: string;
+  url: string;
+  title: string;
+  version: number;
+}
+interface DeletedDoc {
+  path: string;
+  version: number;
+}
+interface Doc extends DocInfo {
+  content: string;
+}
+interface Revision {
+  version: number;
+  path: string;
+  action: string;
+  actor: Actor;
+  timestamp: string;
+  summary: string;
+}
+
+type ViewMode = 'edit' | 'split' | 'preview';
+
+type PreviewBlock =
+  | { type: 'h1' | 'h2' | 'h3'; text: string }
+  | { type: 'code'; text: string; lang?: string }
+  | { type: 'list'; ordered: boolean; items: string[] }
+  | { type: 'quote'; text: string }
+  | { type: 'table'; headers: string[]; rows: string[][] }
+  | { type: 'callout'; title?: string; body: string }
+  | { type: 'cards'; cards: { title: string; description?: string }[] }
+  | { type: 'p'; text: string };
+
+function parseFrontmatter(source: string): { title?: string; description?: string; body: string } {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n*/.exec(source);
+  if (!match) return { body: source };
+  let title: string | undefined;
+  let description: string | undefined;
+  for (const line of match[1].split(/\r?\n/)) {
+    const kv = /^([a-zA-Z0-9_-]+)\s*:\s*(.+)$/.exec(line.trim());
+    if (!kv) continue;
+    const val = kv[2].trim().replace(/^["']|["']$/g, '');
+    if (kv[1] === 'title') title = val;
+    else if (kv[1] === 'description') description = val;
+  }
+  return { title, description, body: source.slice(match[0].length) };
+}
+
+function readAttr(tag: string, name: string): string | undefined {
+  const match = new RegExp(`${name}=(?:"([^"]*)"|'([^']*)')`).exec(tag);
+  return match?.[1] ?? match?.[2];
+}
+
+function splitTableRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((cell) => cell.trim());
+}
+
+function renderInline(text: string): ReactNode[] {
+  const tokens: ReactNode[] = [];
+  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\(([^)]+)\))/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let idx = 0;
+
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      tokens.push(<Fragment key={idx++}>{text.slice(lastIndex, match.index)}</Fragment>);
+    }
+    const raw = match[0];
+    if (raw.startsWith('`')) {
+      tokens.push(
+        <code
+          key={idx++}
+          className="lg-mono rounded-md border border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] px-1.5 py-0.5 text-[12px] text-[var(--lg-text)]"
+        >
+          {raw.slice(1, -1)}
+        </code>,
+      );
+    } else if (raw.startsWith('**')) {
+      tokens.push(
+        <strong key={idx++} className="font-semibold text-[var(--lg-text)]">
+          {raw.slice(2, -2)}
+        </strong>,
+      );
+    } else if (raw.startsWith('*')) {
+      tokens.push(<em key={idx++}>{raw.slice(1, -1)}</em>);
+    } else if (match[2] && match[3]) {
+      const href = match[3];
+      const safe = /^(?:https?:\/\/|\/|#)/.test(href);
+      tokens.push(
+        safe ? (
+          <a key={idx++} href={href} className="underline decoration-[var(--lg-border-strong)] underline-offset-2 text-[var(--lg-text)]">
+            {match[2]}
+          </a>
+        ) : (
+          <span key={idx++}>{match[2]}</span>
+        ),
+      );
+    }
+    lastIndex = pattern.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    tokens.push(<Fragment key={idx++}>{text.slice(lastIndex)}</Fragment>);
+  }
+  return tokens;
+}
+
+function PreviewCodeBlock({ code, lang }: { code: string; lang?: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="relative overflow-hidden rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-code-bg)]">
+      <div className="flex items-center justify-between border-b border-[var(--lg-hairline)] px-3.5 py-1.5">
+        <span className="lg-mono text-[10.5px] uppercase tracking-wider text-[var(--lg-text-3)]">
+          {lang || 'text'}
+        </span>
+        <button
+          type="button"
+          aria-label="复制代码"
+          className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--lg-text-3)] hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
+          onClick={() =>
+            copyText(code).then(
+              () => {
+                setCopied(true);
+                setTimeout(() => setCopied(false), 1500);
+              },
+              () => undefined,
+            )
+          }
+        >
+          {copied ? <Check className="h-3.5 w-3.5 text-[var(--lg-green-dot)]" /> : <Copy className="h-3.5 w-3.5" />}
+        </button>
+      </div>
+      <pre className="lg-mono overflow-x-auto p-3.5 text-[12px] leading-relaxed text-[var(--lg-text)]">{code}</pre>
+    </div>
+  );
+}
+
+/** Lightweight safe preview renderer (pure React elements, zero HTML injection). */
+function SafeMarkdownPreview({ source }: { source: string }) {
+  const { title, description, blocks } = useMemo(() => {
+    const { title: fmTitle, description: fmDesc, body } = parseFrontmatter(source);
+    const lines = body.split(/\r?\n/);
+    const out: PreviewBlock[] = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const startI = i;
+      const line = lines[i];
+      const trimmed = line.trim();
+
+      if (!trimmed) {
+        i++;
+        continue;
+      }
+
+      if (trimmed.startsWith('```')) {
+        const lang = trimmed.slice(3).trim();
+        const codeLines: string[] = [];
+        i++;
+        while (i < lines.length && !lines[i].trimStart().startsWith('```')) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        out.push({ type: 'code', text: codeLines.join('\n'), lang });
+        continue;
+      }
+
+      if (/^<Callout\b/.test(trimmed)) {
+        const titleAttr = readAttr(trimmed, 'title');
+        const bodyLines: string[] = [];
+        if (!trimmed.includes('</Callout>')) {
+          const rest = trimmed.replace(/^<Callout\b[^>]*>/, '').trim();
+          if (rest) bodyLines.push(rest);
+          i++;
+          while (i < lines.length && !lines[i].includes('</Callout>')) {
+            bodyLines.push(lines[i]);
+            i++;
+          }
+          if (i < lines.length) {
+            const beforeClose = lines[i].replace(/<\/Callout>.*$/, '').trim();
+            if (beforeClose) bodyLines.push(beforeClose);
+            i++;
+          }
+        } else {
+          const inner = trimmed.replace(/^<Callout\b[^>]*>/, '').replace(/<\/Callout>.*$/, '').trim();
+          if (inner) bodyLines.push(inner);
+          i++;
+        }
+        out.push({ type: 'callout', title: titleAttr, body: bodyLines.join(' ').trim() });
+        continue;
+      }
+
+      if (/^<Cards\b/.test(trimmed)) {
+        const cards: { title: string; description?: string }[] = [];
+        i++;
+        while (i < lines.length && !lines[i].includes('</Cards>')) {
+          const cardLine = lines[i].trim();
+          if (/^<Card\b/.test(cardLine)) {
+            const cTitle = readAttr(cardLine, 'title');
+            const cDesc = readAttr(cardLine, 'description');
+            if (cTitle) cards.push({ title: cTitle, description: cDesc });
+          }
+          i++;
+        }
+        if (i < lines.length) i++;
+        if (cards.length > 0) out.push({ type: 'cards', cards });
+        continue;
+      }
+
+      if (
+        trimmed.includes('|') &&
+        i + 1 < lines.length &&
+        /^\|?\s*[-:]+\s*(\|\s*[-:]+\s*)+\|?$/.test(lines[i + 1].trim())
+      ) {
+        const headers = splitTableRow(trimmed);
+        i += 2;
+        const rows: string[][] = [];
+        while (i < lines.length && lines[i].trim().includes('|')) {
+          rows.push(splitTableRow(lines[i]));
+          i++;
+        }
+        out.push({ type: 'table', headers, rows });
+        continue;
+      }
+
+      if (line.startsWith('### ')) {
+        out.push({ type: 'h3', text: line.slice(4) });
+        i++;
+        continue;
+      }
+      if (line.startsWith('## ')) {
+        out.push({ type: 'h2', text: line.slice(3) });
+        i++;
+        continue;
+      }
+      if (line.startsWith('# ')) {
+        out.push({ type: 'h1', text: line.slice(2) });
+        i++;
+        continue;
+      }
+
+      if (trimmed.startsWith('> ')) {
+        const qLines: string[] = [];
+        while (i < lines.length && lines[i].trim().startsWith('> ')) {
+          qLines.push(lines[i].trim().slice(2));
+          i++;
+        }
+        out.push({ type: 'quote', text: qLines.join(' ') });
+        continue;
+      }
+
+      if (/^\s*[-*]\s+/.test(line)) {
+        const items: string[] = [];
+        while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+          items.push(lines[i].replace(/^\s*[-*]\s+/, ''));
+          i++;
+        }
+        out.push({ type: 'list', ordered: false, items });
+        continue;
+      }
+
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const items: string[] = [];
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          items.push(lines[i].replace(/^\s*\d+\.\s+/, ''));
+          i++;
+        }
+        out.push({ type: 'list', ordered: true, items });
+        continue;
+      }
+
+      const para: string[] = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !lines[i].startsWith('#') &&
+        !lines[i].trimStart().startsWith('```') &&
+        !lines[i].trim().startsWith('> ') &&
+        !/^\s*(?:[-*]|\d+\.)\s+/.test(lines[i]) &&
+        !/^<(?:Callout|Cards)\b/.test(lines[i].trim())
+      ) {
+        para.push(lines[i]);
+        i++;
+      }
+      if (para.length > 0) {
+        out.push({ type: 'p', text: para.join(' ') });
+      }
+      if (i === startI) i++;
+    }
+
+    return { title: fmTitle, description: fmDesc, blocks: out };
+  }, [source]);
+
+  if (!title && blocks.length === 0) {
+    return <p className="text-[13px] text-[var(--lg-text-3)]">暂无正文内容可预览。</p>;
+  }
+
+  return (
+    <div className="flex flex-col gap-3.5 text-[13.5px] leading-[1.75] text-[var(--lg-text-2)]">
+      {title && (
+        <div className="border-b border-[var(--lg-hairline)] pb-3">
+          <h1 className="text-[1.45rem] font-bold tracking-[-0.025em] text-[var(--lg-text)]">{title}</h1>
+          {description && <p className="mt-1 text-[13px] text-[var(--lg-text-2)]">{description}</p>}
+        </div>
+      )}
+
+      {blocks.map((block, index) => {
+        if (block.type === 'h1') {
+          return (
+            <h1 key={index} className="text-[1.3rem] font-bold tracking-tight text-[var(--lg-text)]">
+              {renderInline(block.text)}
+            </h1>
+          );
+        }
+        if (block.type === 'h2') {
+          return (
+            <h2 key={index} className="mt-2 text-[1.1rem] font-semibold tracking-tight text-[var(--lg-text)]">
+              {renderInline(block.text)}
+            </h2>
+          );
+        }
+        if (block.type === 'h3') {
+          return (
+            <h3 key={index} className="mt-1 text-[0.95rem] font-semibold text-[var(--lg-text)]">
+              {renderInline(block.text)}
+            </h3>
+          );
+        }
+        if (block.type === 'code') {
+          return <PreviewCodeBlock key={index} code={block.text} lang={block.lang} />;
+        }
+        if (block.type === 'callout') {
+          return (
+            <div
+              key={index}
+              className="flex flex-col gap-1 rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-4 py-3"
+            >
+              <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--lg-text)]">
+                <Info className="h-3.5 w-3.5 shrink-0 text-[var(--lg-text-2)]" strokeWidth={2} />
+                <span>{block.title ?? '提示'}</span>
+              </div>
+              {block.body && <p className="text-[13px] text-[var(--lg-text-2)]">{renderInline(block.body)}</p>}
+            </div>
+          );
+        }
+        if (block.type === 'cards') {
+          return (
+            <div key={index} className="grid gap-2.5 sm:grid-cols-2">
+              {block.cards.map((card, cIdx) => (
+                <div
+                  key={cIdx}
+                  className="rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] p-3.5"
+                >
+                  <div className="text-[13px] font-semibold text-[var(--lg-text)]">{card.title}</div>
+                  {card.description && (
+                    <div className="mt-1 text-[12px] leading-snug text-[var(--lg-text-2)]">{card.description}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          );
+        }
+        if (block.type === 'table') {
+          return (
+            <div key={index} className="overflow-x-auto rounded-[12px] border border-[var(--lg-border)]">
+              <table className="w-full border-collapse text-[12.5px]">
+                <thead>
+                  <tr className="border-b border-[var(--lg-border)] bg-[var(--lg-surface-subtle)]">
+                    {block.headers.map((h, hIdx) => (
+                      <th key={hIdx} className="px-3 py-2 text-start font-semibold text-[var(--lg-text-2)]">
+                        {renderInline(h)}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--lg-hairline)]">
+                  {block.rows.map((row, rIdx) => (
+                    <tr key={rIdx}>
+                      {row.map((cell, cIdx) => (
+                        <td key={cIdx} className="px-3 py-2 text-[var(--lg-text-2)]">
+                          {renderInline(cell)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        }
+        if (block.type === 'quote') {
+          return (
+            <blockquote
+              key={index}
+              className="border-l-2 border-[var(--lg-border-strong)] ps-3.5 text-[13px] italic text-[var(--lg-text-2)]"
+            >
+              {renderInline(block.text)}
+            </blockquote>
+          );
+        }
+        if (block.type === 'list') {
+          const Tag = block.ordered ? 'ol' : 'ul';
+          return (
+            <Tag key={index} className={`${block.ordered ? 'list-decimal' : 'list-disc'} space-y-1 ps-5`}>
+              {block.items.map((item, idx) => (
+                <li key={idx}>{renderInline(item)}</li>
+              ))}
+            </Tag>
+          );
+        }
+        return (
+          <p key={index} className="break-words">
+            {renderInline(block.text)}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
+export function Editor({ initialUrl }: { initialUrl: string }) {
+  const router = useRouter();
+  const stats = useStats();
+  const [docs, setDocs] = useState<DocInfo[]>([]);
+  const [deleted, setDeleted] = useState<DeletedDoc[]>([]);
+  const [doc, setDoc] = useState<Doc | null>(null);
+  const [draft, setDraft] = useState('');
+  const [revisions, setRevisions] = useState<Revision[]>([]);
+  const [preview, setPreview] = useState<{ version: number; content: string } | null>(null);
+  const [mode, setMode] = useState<ViewMode>('split');
+  const [confirmVersion, setConfirmVersion] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const gutterRef = useRef<HTMLDivElement>(null);
+
+  const dirty = doc !== null && draft !== doc.content;
+  const remoteVersion = stats?.docs.find((item) => item.path === doc?.path)?.version;
+  const stale = doc !== null && remoteVersion !== undefined && remoteVersion > doc.version;
+  const lines = useMemo(() => (draft ? draft.split(/\r?\n/) : ['']), [draft]);
+
+  /* Auto-fallback from split to edit on viewports < 1024px where split tab is hidden */
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const sync = () => {
+      if (mq.matches) setMode((current) => (current === 'split' ? 'edit' : current));
+    };
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+
+  const fail = (error: unknown) => toast.error((error as Error).message);
+
+  const loadList = useCallback(async () => {
+    const data = await api<{ docs: DocInfo[]; deleted: DeletedDoc[] }>('/api/admin/doc');
+    setDocs(data.docs);
+    setDeleted(data.deleted);
+    return data.docs;
+  }, []);
+
+  const open = useCallback(async (path: string) => {
+    const [next, history] = await Promise.all([
+      api<Doc>(`/api/admin/doc?path=${encodeURIComponent(path)}`),
+      api<{ revisions: Revision[] }>(`/api/admin/revisions?path=${encodeURIComponent(path)}`),
+    ]);
+    setDoc(next);
+    setDraft(next.content);
+    setRevisions(history.revisions);
+    setPreview(null);
+    setConfirmVersion(null);
+  }, []);
+
+  useEffect(() => {
+    loadList()
+      .then((list) => {
+        const target =
+          list.find((item) => item.url === initialUrl) ?? list.find((item) => item.url === '/docs') ?? list[0];
+        return target ? open(target.path) : undefined;
+      })
+      .catch(fail);
+  }, [initialUrl, loadList, open]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [dirty]);
+
+  async function afterWrite(path: string) {
+    await Promise.all([loadList(), open(path), refreshStats()]);
+    router.refresh();
+  }
+
+  async function save() {
+    if (!doc || busy || !dirty) return;
+    setBusy(true);
+    try {
+      const result = await api<{ version: number }>('/api/admin/doc', 'PUT', {
+        path: doc.path,
+        content: draft,
+        expectedVersion: doc.version,
+      });
+      await afterWrite(doc.path);
+      toast.success('保存成功', { description: `${doc.path} 已写入 v${result.version}` });
+    } catch (error) {
+      if (error instanceof ApiError && error.body.error === 'version_conflict') {
+        toast.error(`版本冲突：当前已是 v${error.body.currentVersion}`, {
+          description: '你的草稿仍在编辑框中。复制需要保留的内容后再载入最新版本。',
+          duration: 10000,
+          action: { label: '丢弃草稿并载入', onClick: () => void open(doc.path).catch(fail) },
+        });
+      } else fail(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function restore(path: string, version: number, expectedVersion: number) {
+    setBusy(true);
+    try {
+      const result = await api<{ version: number }>('/api/admin/revisions', 'POST', {
+        path,
+        version,
+        expectedVersion,
+      });
+      await afterWrite(path);
+      toast.success('版本回滚成功', { description: `${path} 恢复自 v${version}，记录为 v${result.version}` });
+    } catch (error) {
+      fail(error);
+    } finally {
+      setBusy(false);
+      setConfirmVersion(null);
+    }
+  }
+
+  async function show(version: number) {
+    if (!doc) return;
+    if (preview?.version === version) return setPreview(null);
+    try {
+      setPreview(await api(`/api/admin/revisions?path=${encodeURIComponent(doc.path)}&version=${version}`));
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  if (!doc) {
+    return (
+      <div className="flex flex-1 items-center justify-center gap-2.5 p-10 text-[13px] text-[var(--lg-text-2)]">
+        <RefreshCw className="h-4 w-4 animate-spin text-[var(--lg-text-3)]" />
+        正在载入文档与修订历史…
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex min-w-0 flex-1 flex-col">
+      {/* Compact 1-row Editor Toolbar directly under integrated topbar (Design Master 03) */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--lg-hairline)] px-4 py-3 sm:px-5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <select
+            aria-label="选择文档"
+            className="lg-input !w-auto max-w-[260px] !rounded-[9px] !py-1.5 font-medium"
+            value={doc.path}
+            onChange={(event) => {
+              if (dirty && !window.confirm('放弃未保存的修改？')) return;
+              open(event.target.value).catch(fail);
+            }}
+          >
+            {docs.map((item) => (
+              <option key={item.path} value={item.path}>
+                {item.title} ({item.path})
+              </option>
+            ))}
+          </select>
+
+          <GlassTooltip label={`乐观锁校验：expectedVersion = ${doc.version}`}>
+            <span
+              className="inline-flex cursor-default items-center gap-1.5 rounded-full border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3 py-1 text-[12px] font-medium text-[var(--lg-text-2)]"
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  stale
+                    ? 'bg-[var(--lg-red-dot)]'
+                    : dirty
+                      ? 'bg-[var(--lg-amber-dot)]'
+                      : 'bg-[var(--lg-green-dot)]'
+                }`}
+              />
+              <span className="lg-mono">v{doc.version}</span>
+              <span>·</span>
+              <span>{stale ? '远端已更新' : dirty ? '未保存' : '已同步'}</span>
+            </span>
+          </GlassTooltip>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <SegmentedControl
+            value={mode}
+            onChange={setMode}
+            layoutId="editor-mode-pill"
+            ariaLabel="编辑视图模式"
+            options={[
+              { id: 'edit', label: '源码' },
+              { id: 'split', label: '分栏', hideOnMobile: true },
+              { id: 'preview', label: '预览' },
+            ]}
+          />
+
+          <PrimaryActionButton loading={busy} disabled={!dirty} onClick={save} className="!h-[32px]">
+            <span>保存快照</span>
+          </PrimaryActionButton>
+        </div>
+      </div>
+
+      {stale && (
+        <div className="flex flex-wrap items-center gap-3 border-b border-[var(--lg-hairline)] bg-[var(--lg-amber-soft)] px-5 py-2.5 text-[12.5px] text-[var(--lg-amber)]">
+          <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={2} />
+          <span className="min-w-0 flex-1">
+            远端文档已更新至 <strong className="lg-mono">v{remoteVersion}</strong>，当前草稿基于{' '}
+            <code className="lg-mono">v{doc.version}</code>，直接保存将被乐观锁拒绝。
+          </span>
+          <button
+            type="button"
+            className="lg-btn lg-btn-sm shrink-0"
+            onClick={() => {
+              if (dirty && !window.confirm('载入最新版本会丢弃草稿，继续？')) return;
+              open(doc.path).catch(fail);
+            }}
+          >
+            <RefreshCw className="h-3 w-3" />
+            载入最新
+          </button>
+        </div>
+      )}
+
+      {/* Architectural 3-column / 2-column split separated by 1px hairline dividers (Design Master 03) */}
+      <div
+        className={`grid min-h-[540px] flex-1 divide-y divide-[var(--lg-hairline)] lg:divide-x lg:divide-y-0 ${
+          mode === 'split'
+            ? 'lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_300px]'
+            : 'lg:grid-cols-[minmax(0,1fr)_300px]'
+        }`}
+      >
+        {/* Column 1: Markdown / MDX Source Editor with Line Number Gutter */}
+        {mode !== 'preview' && (
+          <div className="flex min-w-0 flex-col">
+            <div className="flex items-center justify-between border-b border-[var(--lg-hairline)] px-5 py-2.5 text-[12px]">
+              <label htmlFor="doc-source" className="font-medium text-[var(--lg-text)]">
+                Markdown / MDX 源码 · ⌘S 保存
+              </label>
+              <span className="lg-mono text-[11px] text-[var(--lg-text-3)]">
+                {lines.length} 行 · {draft.length} 字
+              </span>
+            </div>
+
+            <div className="relative flex min-h-[480px] flex-1">
+              <div
+                ref={gutterRef}
+                aria-hidden
+                className="lg-mono hidden w-11 shrink-0 select-none overflow-hidden py-4 pe-3 text-end text-[11.5px] leading-[1.72] text-[var(--lg-text-3)] sm:block"
+              >
+                {lines.map((_, idx) => (
+                  <div key={idx}>{idx + 1}</div>
+                ))}
+              </div>
+              <textarea
+                id="doc-source"
+                wrap="off"
+                className="lg-mono min-h-[480px] w-full flex-1 resize-none overflow-x-auto whitespace-pre bg-transparent py-4 pe-5 ps-4 text-[12.5px] leading-[1.72] text-[var(--lg-text)] outline-none sm:ps-1"
+                spellCheck={false}
+                value={draft}
+                onScroll={(event) => {
+                  if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
+                }}
+                onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+                    event.preventDefault();
+                    void save();
+                  }
+                }}
+              />
+            </div>
+
+            {preview && (
+              <motion.div
+                className="border-t border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] p-4"
+                initial={{ opacity: 0, y: 4 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={APPLE_SPRING}
+              >
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-[12px] font-semibold text-[var(--lg-text)]">
+                    历史快照 <span className="lg-mono">v{preview.version}</span>（只读）
+                  </span>
+                  <button type="button" className="lg-btn lg-btn-sm" onClick={() => setPreview(null)}>
+                    收起
+                  </button>
+                </div>
+                <pre className="lg-code max-h-60">{preview.content}</pre>
+              </motion.div>
+            )}
+          </div>
+        )}
+
+        {/* Column 2: Real-time Safe Preview */}
+        {mode !== 'edit' && (
+          <div className="flex min-w-0 flex-col">
+            <div className="border-b border-[var(--lg-hairline)] px-5 py-2.5 text-[12px] font-medium text-[var(--lg-text)]">
+              实时预览
+            </div>
+            <div className="min-h-[480px] flex-1 overflow-y-auto px-6 py-5">
+              <SafeMarkdownPreview source={draft} />
+            </div>
+          </div>
+        )}
+
+        {/* Column 3: Revision Timeline (Design Master 03) */}
+        <aside className="flex min-w-0 flex-col">
+          <div className="border-b border-[var(--lg-hairline)] px-5 py-2.5 text-[12px] font-medium text-[var(--lg-text)]">
+            修订时间轴 · {revisions.length} 个快照
+          </div>
+
+          <ol className="flex max-h-[620px] flex-1 flex-col gap-2.5 overflow-y-auto p-4">
+            {revisions.map((revision, index) => {
+              const isAgent = revision.actor.type === 'agent';
+              const isViewing = preview?.version === revision.version;
+              const isConfirming = confirmVersion === revision.version;
+
+              return (
+                <motion.li
+                  layout
+                  key={`${doc.path}-${revision.version}`}
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={APPLE_SPRING}
+                  className={`flex flex-col gap-2 rounded-[12px] border p-3.5 transition-colors ${
+                    index === 0
+                      ? 'border-[var(--lg-border-strong)] bg-[var(--lg-surface-subtle)]'
+                      : 'border-[var(--lg-border)] bg-[var(--lg-sheet)] hover:border-[var(--lg-border-strong)]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--lg-text)]">
+                      {index === 0 && <span className="lg-status-dot !h-1.5 !w-1.5" />}
+                      <span className="lg-mono font-semibold">v{revision.version}</span>
+                      {index === 0 && <span className="text-[var(--lg-text-2)]">· 当前生效</span>}
+                    </span>
+
+                    <span className="lg-chip !rounded-full !text-[10.5px]">
+                      {isAgent ? `AI Agent · ${revision.actor.name}` : `人类 · ${revision.actor.name}`}
+                    </span>
+                  </div>
+
+                  <div className="text-[13px] font-medium leading-snug text-[var(--lg-text)]">
+                    {revision.summary}
+                  </div>
+
+                  <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+                    <span className="lg-mono shrink-0 text-[11px] text-[var(--lg-text-3)]">
+                      {formatTime(revision.timestamp)}
+                    </span>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        className="lg-btn lg-btn-sm !h-[26px] !px-2.5 !text-[11.5px]"
+                        onClick={() => show(revision.version)}
+                      >
+                        {isViewing ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                        {isViewing ? '收起' : '查看'}
+                      </button>
+
+                      {index === 0 ? (
+                        <span className="whitespace-nowrap rounded-md bg-[var(--lg-tile)] px-2 py-1 text-[11px] font-medium text-[var(--lg-text-3)]">
+                          当前版本
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className={`lg-btn lg-btn-sm !h-[26px] !px-2.5 !text-[11.5px] ${
+                            isConfirming ? '!border-[var(--lg-red)] !text-[var(--lg-red)]' : ''
+                          }`}
+                          disabled={busy}
+                          onClick={() => {
+                            if (!isConfirming) return setConfirmVersion(revision.version);
+                            if (dirty && !window.confirm('回滚会丢弃未保存的草稿，继续？')) {
+                              setConfirmVersion(null);
+                              return;
+                            }
+                            void restore(doc.path, revision.version, doc.version);
+                          }}
+                          onBlur={() => setConfirmVersion(null)}
+                        >
+                          {isConfirming ? '确认回滚' : '回滚'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </motion.li>
+              );
+            })}
+
+            {deleted.length > 0 && (
+              <li className="mt-2 border-t border-[var(--lg-hairline)] pt-3">
+                <div className="mb-2 flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--lg-text-2)]">
+                  <Trash2 className="h-3.5 w-3.5 text-[var(--lg-red)]" />
+                  已软删除文档
+                </div>
+                <div className="flex flex-col gap-2">
+                  {deleted.map((item) => (
+                    <div
+                      key={item.path}
+                      className="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--lg-border)] px-3 py-2"
+                    >
+                      <span className="lg-mono truncate text-[11.5px] text-[var(--lg-text-2)]">{item.path}</span>
+                      <button
+                        type="button"
+                        className="lg-btn lg-btn-sm !h-[26px] shrink-0"
+                        disabled={busy}
+                        onClick={() => void restore(item.path, item.version, item.version)}
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        恢复
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </li>
+            )}
+          </ol>
+        </aside>
+      </div>
+    </div>
+  );
+}

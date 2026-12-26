@@ -1,0 +1,194 @@
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
+import remarkGfm from 'remark-gfm';
+import remarkMdx from 'remark-mdx';
+import { parse as parseYaml } from 'yaml';
+import { DocsError } from '../errors';
+
+export const MAX_DOC_BYTES = 256 * 1024;
+const MAX_DEPTH = 40;
+
+/** Fumadocs components authors may use, with the string attributes each accepts. */
+export const ALLOWED_COMPONENTS: Record<string, readonly string[]> = {
+  Callout: ['title', 'type'],
+  Cards: [],
+  Card: ['title', 'href', 'description'],
+  Steps: [],
+  Step: [],
+  Tabs: ['items', 'defaultValue', 'groupId'],
+  Tab: ['value'],
+  Accordions: ['type'],
+  Accordion: ['title', 'id', 'value'],
+};
+
+const urlAttributes = new Set(['href']);
+
+export function isSafeUrl(url: string): boolean {
+  const compact = url.replace(/[\u0000-\u0020]+/g, '');
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(compact)?.[1]?.toLowerCase();
+  if (compact.startsWith('//')) return false;
+  return scheme === undefined || scheme === 'http' || scheme === 'https' || scheme === 'mailto';
+}
+
+export interface MdNode {
+  type: string;
+  name?: string | null;
+  value?: string;
+  url?: string;
+  depth?: number;
+  lang?: string | null;
+  meta?: string | null;
+  attributes?: { type: string; name?: string; value?: unknown }[];
+  children?: MdNode[];
+  position?: { start: { line: number; offset?: number }; end: { line: number; offset?: number } };
+}
+
+export interface Frontmatter {
+  title: string;
+  description?: string;
+  [key: string]: unknown;
+}
+
+export interface SplitDocument {
+  /** raw YAML between the fences, without them */
+  yaml: string;
+  body: string;
+}
+
+const frontmatterPattern = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(\r?\n|$)/;
+
+export function splitFrontmatter(source: string): SplitDocument {
+  const match = frontmatterPattern.exec(source);
+  if (!match) return { yaml: '', body: source };
+  return { yaml: match[1], body: source.slice(match[0].length) };
+}
+
+export function readFrontmatter(yaml: string): Record<string, unknown> {
+  if (yaml.trim() === '') return {};
+  let data: unknown;
+  try {
+    data = parseYaml(yaml, { maxAliasCount: 0 });
+  } catch (error) {
+    throw new DocsError('invalid_content', `Frontmatter is not valid YAML: ${(error as Error).message}`);
+  }
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+    throw new DocsError('invalid_content', 'Frontmatter must be a YAML mapping');
+  }
+  return data as Record<string, unknown>;
+}
+
+export function checkFrontmatter(data: Record<string, unknown>): Frontmatter {
+  if (typeof data.title !== 'string' || data.title.trim() === '') {
+    throw new DocsError('invalid_content', 'Frontmatter needs a non-empty string "title"');
+  }
+  for (const key of ['description', 'icon']) {
+    if (data[key] !== undefined && typeof data[key] !== 'string') {
+      throw new DocsError('invalid_content', `Frontmatter "${key}" must be a string`);
+    }
+  }
+  if (data.full !== undefined && typeof data.full !== 'boolean') {
+    throw new DocsError('invalid_content', 'Frontmatter "full" must be true or false');
+  }
+  return data as Frontmatter;
+}
+
+function reject(node: MdNode, reason: string, lineOffset: number): never {
+  const line = node.position ? node.position.start.line + lineOffset : undefined;
+  throw new DocsError('invalid_content', line ? `Line ${line}: ${reason}` : reason, line ? { line } : undefined);
+}
+
+/* No frontmatter plugin: it is split off first, so a second `---` block is checked like any content. */
+const mdxParser = unified().use(remarkParse).use(remarkGfm).use(remarkMdx).freeze();
+const mdParser = unified().use(remarkParse).use(remarkGfm).freeze();
+
+const isOnlyComments = (html: string) => html.replace(/<!--(?!-?>)(?:(?!--!>)[\s\S])*?-->/g, '').trim() === '';
+
+export function parseBody(body: string, format: 'md' | 'mdx'): MdNode {
+  const parser = format === 'mdx' ? mdxParser : mdParser;
+  try {
+    return parser.parse(body) as unknown as MdNode;
+  } catch (error) {
+    const message = (error as { reason?: string; message: string }).reason ?? (error as Error).message;
+    throw new DocsError(
+      'invalid_content',
+      `MDX syntax error: ${message}. Note that "<" and "{" must be escaped outside code.`,
+    );
+  }
+}
+
+/** `parent` is the nearest enclosing component, as some components only render inside another. */
+function checkNode(node: MdNode, depth: number, lineOffset: number, parent?: MdNode) {
+  if (depth > MAX_DEPTH) reject(node, 'content is nested too deeply', lineOffset);
+  let enclosing = parent;
+  const has = (target: MdNode | undefined, key: string) => target?.attributes?.some((item) => item.name === key);
+
+  switch (node.type) {
+    case 'mdxjsEsm':
+      reject(node, 'import/export statements are not allowed', lineOffset);
+      break;
+    case 'mdxFlowExpression':
+    case 'mdxTextExpression':
+      reject(node, 'JavaScript expressions and {comments} are not allowed', lineOffset);
+      break;
+    case 'html':
+      if (!isOnlyComments(node.value ?? '')) {
+        reject(node, 'raw HTML is not allowed', lineOffset);
+      }
+      break;
+    case 'link':
+    case 'image':
+    case 'definition':
+      if (node.url !== undefined && !isSafeUrl(node.url)) {
+        reject(node, `unsafe URL "${node.url.slice(0, 80)}"`, lineOffset);
+      }
+      break;
+    case 'mdxJsxFlowElement':
+    case 'mdxJsxTextElement': {
+      const name = node.name ?? '';
+      if (!Object.hasOwn(ALLOWED_COMPONENTS, name)) {
+        reject(node, `component <${name || '>'}> is not on the allow list`, lineOffset);
+      }
+      for (const attribute of node.attributes ?? []) {
+        if (attribute.type !== 'mdxJsxAttribute') {
+          reject(node, 'spread attributes are not allowed', lineOffset);
+        }
+        const key = attribute.name ?? '';
+        if (!ALLOWED_COMPONENTS[name].includes(key)) {
+          reject(node, `<${name}> does not accept the attribute "${key}"`, lineOffset);
+        }
+        if (typeof attribute.value !== 'string') {
+          reject(node, `attribute "${key}" must be a quoted string, expressions are not allowed`, lineOffset);
+        }
+        if (urlAttributes.has(key) && !isSafeUrl(attribute.value as string)) {
+          reject(node, `unsafe URL in "${key}"`, lineOffset);
+        }
+      }
+      if (name === 'Tab') {
+        if (parent?.name !== 'Tabs') reject(node, '<Tab> must be inside <Tabs>', lineOffset);
+        if (!has(parent, 'items') && !has(node, 'value')) {
+          reject(node, '<Tab> needs a "value" unless <Tabs> has "items"', lineOffset);
+        }
+      }
+      if (name === 'Accordion') {
+        if (parent?.name !== 'Accordions') reject(node, '<Accordion> must be inside <Accordions>', lineOffset);
+        if (!has(node, 'title')) reject(node, '<Accordion> needs a "title"', lineOffset);
+      }
+      enclosing = node;
+      break;
+    }
+  }
+  for (const child of node.children ?? []) checkNode(child, depth + 1, lineOffset, enclosing);
+}
+
+/** Throws unless the whole file is safe to store and render. */
+export function validateDocument(source: string, format: 'md' | 'mdx'): { data: Frontmatter; body: string } {
+  if (Buffer.byteLength(source, 'utf8') > MAX_DOC_BYTES) {
+    throw new DocsError('invalid_content', `Document exceeds ${MAX_DOC_BYTES / 1024} KiB`);
+  }
+  if (source.includes('\0')) throw new DocsError('invalid_content', 'Document contains NUL bytes');
+  const { yaml, body } = splitFrontmatter(source);
+  const data = checkFrontmatter(readFrontmatter(yaml));
+  const lineOffset = source.slice(0, source.length - body.length).split('\n').length - 1;
+  checkNode(parseBody(body, format), 0, lineOffset);
+  return { data, body };
+}

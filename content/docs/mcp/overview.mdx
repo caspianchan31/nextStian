@@ -1,0 +1,43 @@
+---
+title: MCP 协议接入
+description: /api/mcp 使用 Streamable HTTP 和静态 Scoped API Key，开放读、写、章节 Patch 与回滚。
+---
+
+## 为什么不做只读 MCP
+
+只读的检索接口让 Agent 能引用文档，却无法沉淀知识。NextStian 在 Route Handler 里开放文件与目录级的读写工具。
+
+## 静态 Scoped API Key 鉴权
+
+每个请求带 `Authorization: Bearer sk_doc_...`。Key 按权限（`read`、`write`、`tree`、`delete`、`admin`）和路径前缀放行，不走浏览器 OAuth，吊销后立即失效。
+
+## 章节级乐观锁 Patch
+
+调用 `patch_section` 必须携带 `expectedVersion`。版本不一致时写入被拒绝，返回当前版本号和最新大纲，避免人和 Agent 互相覆盖。
+
+## 接入示例
+
+<Tabs items="Claude Code, Cursor">
+  <Tab value="Claude Code">
+
+```bash
+claude mcp add --transport http nextstian http://127.0.0.1:3000/api/mcp \
+  --header "Authorization: Bearer $NEXTSTIAN_API_KEY"
+```
+
+  </Tab>
+  <Tab value="Cursor">
+
+```json
+{
+  "mcpServers": {
+    "nextstian": {
+      "url": "http://127.0.0.1:3000/api/mcp",
+      "headers": { "Authorization": "Bearer ${env:NEXTSTIAN_API_KEY}" }
+    }
+  }
+}
+```
+
+  </Tab>
+</Tabs>
