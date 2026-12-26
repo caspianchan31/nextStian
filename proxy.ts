@@ -22,7 +22,11 @@ export default function proxy(request: NextRequest) {
 }
 
 export const config = {
-  // Exclude /api/admin/import so >10 MiB ZIP uploads stream directly to the route handler,
-  // which enforces assertTrustedRequest (Host/Origin allowlist) and requireAdmin directly.
-  matcher: ['/((?!api/admin/import(?:/|$)).*)'],
+  // Exclude large binary upload routes (/api/admin/import, /api/spaces/[slug]/assets,
+  // /api/assets/upload/[token]) so >10 MiB payloads stream directly to the route handlers
+  // without Next.js proxy body buffering truncation. Each excluded route enforces
+  // assertTrustedRequest (Host/Origin allowlist) and authorization directly.
+  matcher: [
+    '/((?!api/admin/import(?:/|$)|api/spaces/[^/]+/assets(?:/|$)|api/assets/upload(?:/|$)).*)',
+  ],
 };
