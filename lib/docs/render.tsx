@@ -4,7 +4,6 @@ import { unified } from 'unified';
 import { VFile } from 'vfile';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
 import remarkMdx from 'remark-mdx';
 import remarkRehype from 'remark-rehype';
 import { toJsxRuntime } from 'hast-util-to-jsx-runtime';
@@ -14,6 +13,7 @@ import { rehypeCode } from 'fumadocs-core/mdx-plugins/rehype-code';
 import type { TOCItemType } from 'fumadocs-core/toc';
 import katex from 'katex';
 import { getMDXComponents } from '@/components/mdx';
+import { MAX_MATH_EXPRESSIONS, remarkStrictMath } from './math-plugin';
 import { ALLOWED_COMPONENTS, isSafeUrl } from './validate';
 
 interface AnyNode {
@@ -108,21 +108,46 @@ function toComponent(state: { all: (node: any) => any[] }, node: AnyNode) {
   return { type: 'element', tagName: name, properties, children };
 }
 
-function toMathBlock(_state: unknown, node: AnyNode) {
-  return {
-    type: 'element',
-    tagName: 'NextstianMathBlock',
-    properties: { html: renderKatexHtml(node.value ?? '', true) },
-    children: [],
-  };
-}
+function createMathHandlers() {
+  let renderedCount = 0;
 
-function toMathInline(_state: unknown, node: AnyNode) {
   return {
-    type: 'element',
-    tagName: 'NextstianMathInline',
-    properties: { html: renderKatexHtml(node.value ?? '', false) },
-    children: [],
+    math(_state: unknown, node: AnyNode) {
+      const raw = node.value ?? '';
+      renderedCount += 1;
+      if (renderedCount > MAX_MATH_EXPRESSIONS) {
+        return {
+          type: 'element',
+          tagName: 'pre',
+          properties: { className: ['nextstian-math-fallback'] },
+          children: [{ type: 'text', value: `$$\n${raw}\n$$` }],
+        };
+      }
+      return {
+        type: 'element',
+        tagName: 'NextstianMathBlock',
+        properties: { html: renderKatexHtml(raw, true) },
+        children: [],
+      };
+    },
+    inlineMath(_state: unknown, node: AnyNode) {
+      const raw = node.value ?? '';
+      renderedCount += 1;
+      if (renderedCount > MAX_MATH_EXPRESSIONS) {
+        return {
+          type: 'element',
+          tagName: 'span',
+          properties: { className: ['nextstian-math-fallback'] },
+          children: [{ type: 'text', value: `$${raw}$` }],
+        };
+      }
+      return {
+        type: 'element',
+        tagName: 'NextstianMathInline',
+        properties: { html: renderKatexHtml(raw, false) },
+        children: [],
+      };
+    },
   };
 }
 
@@ -222,15 +247,16 @@ export interface Rendered {
  * (`trust: false`), and Mermaid fences render via `<MermaidBlock />` (`securityLevel: 'strict'`).
  */
 export async function renderMarkdown(source: string, format: 'md' | 'mdx'): Promise<Rendered> {
-  let parser: any = unified().use(remarkParse).use(remarkGfm).use(remarkMath);
+  const mathHandlers = createMathHandlers();
+  let parser: any = unified().use(remarkParse).use(remarkGfm).use(remarkStrictMath);
   if (format === 'mdx') parser = parser.use(remarkMdx);
   const processor: any = parser
     .use(remarkPromoteSingleLineDisplayMath(source))
     .use(remarkHeading)
     .use(remarkRehype, {
       handlers: {
-        math: toMathBlock,
-        inlineMath: toMathInline,
+        math: mathHandlers.math,
+        inlineMath: mathHandlers.inlineMath,
         mdxJsxFlowElement: toComponent,
         mdxJsxTextElement: toComponent,
         mdxjsEsm: () => undefined,
