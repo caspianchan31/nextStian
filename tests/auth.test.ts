@@ -37,7 +37,7 @@ import {
   requireUser,
   resolvePrincipal,
 } from '@/lib/auth/principal';
-import { resetRateLimitsForTests } from '@/lib/auth/rate-limit';
+import { resetRateLimitsForTests, resolveClientIp } from '@/lib/auth/rate-limit';
 import {
   ensureEnvSecrets,
   isSetupTokenConfigured,
@@ -54,6 +54,7 @@ const ENV_KEYS = [
   'NEXTSTIAN_SETUP_TOKEN',
   'NEXTSTIAN_ALLOWED_HOSTS',
   'NEXTSTIAN_TRUST_PROXY',
+  'NEXTSTIAN_TRUST_PROXY_HOPS',
   'GITHUB_CLIENT_ID',
   'GITHUB_CLIENT_SECRET',
   'GOOGLE_CLIENT_ID',
@@ -111,7 +112,7 @@ beforeEach(async () => {
   resetAuthCache();
   resetRateLimitsForTests();
   await resetDbForTests({ dataDir: 'memory://' });
-});
+}, 20_000);
 
 afterEach(() => {
   for (const key of ENV_KEYS) {
@@ -120,11 +121,11 @@ afterEach(() => {
   }
   resetAuthCache();
   resetRateLimitsForTests();
-});
+}, 20_000);
 
 afterAll(async () => {
   await closeDb();
-});
+}, 20_000);
 
 describe('anti-hijack initial setup & disabled public sign-up', () => {
   it('blocks web setup without NEXTSTIAN_SETUP_TOKEN or with wrong token, creates owner once, then locks setup forever', async () => {
@@ -226,7 +227,7 @@ describe('anti-hijack initial setup & disabled public sign-up', () => {
       expect(principal.role).toBe('owner');
       expect(principal.email).toBe('owner@example.com');
     }
-  });
+  }, 20_000);
 
   it('rejects direct public POST /api/auth/sign-up/email at both route and Better Auth core levels', async () => {
     const routeRes = await betterAuthPost(
@@ -257,7 +258,7 @@ describe('anti-hijack initial setup & disabled public sign-up', () => {
 
     const db = await resetDbForTests({ dataDir: 'memory://' });
     expect(await db.select().from(schema.user)).toHaveLength(0);
-  });
+  }, 20_000);
 
   it('enables OAuth providers strictly when both client id and secret env vars are configured', () => {
     expect(getEnabledOAuthProviders()).toEqual([]);
@@ -475,7 +476,7 @@ describe('one-time invitations end-to-end', () => {
       }),
     );
     expect(acceptExpired.status).toBe(403);
-  });
+  }, 20_000);
 });
 
 describe('DB-backed API keys, ownership, Key ∩ Creator intersection & resolvePrincipal', () => {
@@ -656,7 +657,7 @@ describe('DB-backed API keys, ownership, Key ∩ Creator intersection & resolveP
     expect(directIssued.token).toMatch(/^sk_doc_/);
     const usersList = await (await listUsersRoute(makeRequest('/api/admin/users', { cookie: ownerCookie }))).json();
     expect(usersList.users).toHaveLength(3);
-  });
+  }, 20_000);
 });
 
 describe('origin/host allowlist, reverse-proxy HTTPS cookies & setup CLI helper', () => {
@@ -786,62 +787,142 @@ describe('Wave R2A: rate limiting, X-Forwarded-For spoofing defense & setup toke
     return extractCookieHeader(res);
   }
 
-  it('rate limits /api/admin/session with 429 + Retry-After + private no-store, ignoring spoofed X-Forwarded-For by default', async () => {
+  it('counts only failed logins, clears failure count on success, and never locks out owner via random-email flood in default direct mode', async () => {
     await createOwner();
 
-    // Even rotating X-Forwarded-For AND rotating emails without NEXTSTIAN_TRUST_PROXY=1 hits the 'direct' IP bucket
-    for (let i = 1; i <= 10; i += 1) {
+    // 1. Repeated valid logins NEVER accumulate rate-limit debt (both /api/admin/session & /api/auth/sign-in/email)
+    for (let i = 1; i <= 8; i += 1) {
+      const okSession = await signInSessionRoute(
+        makeRequest('/api/admin/session', {
+          body: { email: 'owner@example.com', password: 'OwnerPassword123!' },
+        }),
+      );
+      expect(okSession.status).toBe(200);
+    }
+    for (let i = 1; i <= 8; i += 1) {
+      const okNative = await betterAuthPost(
+        makeRequest('/api/auth/sign-in/email', {
+          body: { email: 'owner@example.com', password: 'OwnerPassword123!' },
+        }),
+      );
+      expect(okNative.status).toBe(200);
+    }
+
+    // 2. Anonymous random-email flood (default without NEXTSTIAN_TRUST_PROXY) MUST NOT lock out legitimate Owner
+    for (let i = 1; i <= 20; i += 1) {
       const res = await signInSessionRoute(
         makeRequest('/api/admin/session', {
           headers: { 'x-forwarded-for': `203.0.113.${i}` },
-          body: { email: `probe${i}@example.com`, password: 'WrongPassword123!' },
+          body: { email: `random-probe-${i}@example.com`, password: 'WrongPassword123!' },
         }),
       );
       expect(res.status).toBe(401);
       expect(res.headers.get('cache-control')).toBe('private, no-store');
     }
 
+    const ownerStillWorks = await signInSessionRoute(
+      makeRequest('/api/admin/session', {
+        body: { email: 'owner@example.com', password: 'OwnerPassword123!' },
+      }),
+    );
+    expect(ownerStillWorks.status).toBe(200);
+
+    // 3. Successful login clears previous failure counter for (source, email)
+    for (let i = 1; i <= 3; i += 1) {
+      const wrong = await signInSessionRoute(
+        makeRequest('/api/admin/session', {
+          body: { email: 'owner@example.com', password: 'WrongPassword123!' },
+        }),
+      );
+      expect(wrong.status).toBe(401);
+    }
+    const recover = await signInSessionRoute(
+      makeRequest('/api/admin/session', {
+        body: { email: 'owner@example.com', password: 'OwnerPassword123!' },
+      }),
+    );
+    expect(recover.status).toBe(200);
+
+    // After recovery, full 5 failed attempts are required before 6th hits 429 (ignoring spoofed XFF)
+    for (let i = 1; i <= 5; i += 1) {
+      const res = await signInSessionRoute(
+        makeRequest('/api/admin/session', {
+          headers: { 'x-forwarded-for': `203.0.113.${i}` },
+          body: { email: 'owner@example.com', password: 'WrongPassword123!' },
+        }),
+      );
+      expect(res.status).toBe(401);
+    }
     const blocked = await signInSessionRoute(
       makeRequest('/api/admin/session', {
         headers: { 'x-forwarded-for': '203.0.113.99' },
-        body: { email: 'probe99@example.com', password: 'WrongPassword123!' },
+        body: { email: 'owner@example.com', password: 'WrongPassword123!' },
       }),
     );
     expect(blocked.status).toBe(429);
     expect(Number(blocked.headers.get('retry-after'))).toBeGreaterThanOrEqual(1);
     expect(blocked.headers.get('cache-control')).toBe('private, no-store');
-  });
+    const blockedBody = await blocked.json();
+    expect(blockedBody.retryAfterSeconds).toBeGreaterThanOrEqual(1);
+  }, 20_000);
 
-  it('enforces dual-dimension rate limiting when NEXTSTIAN_TRUST_PROXY=1: isolates distinct proxy IPs while still blocking same-email brute force across rotating IPs', async () => {
+  it('extracts rightmost trusted X-Forwarded-For hop when NEXTSTIAN_TRUST_PROXY=1, blocks spoofed attacker IP, and keeps owner on another IP unaffected', async () => {
     await createOwner();
     process.env.NEXTSTIAN_TRUST_PROXY = '1';
 
-    // 1. Same email attacked from rotating proxy IPs -> blocked on 6th attempt by email bucket!
+    // Unit check for rightmost XFF resolution & NEXTSTIAN_TRUST_PROXY_HOPS
+    expect(
+      resolveClientIp(new Headers({ 'x-forwarded-for': '1.1.1.1, 198.51.100.7' })),
+    ).toBe('198.51.100.7');
+    expect(
+      resolveClientIp(new Headers({ 'x-real-ip': '203.0.113.9' })),
+    ).toBe('203.0.113.9');
+    process.env.NEXTSTIAN_TRUST_PROXY_HOPS = '2';
+    expect(
+      resolveClientIp(new Headers({ 'x-forwarded-for': '1.1.1.1, 198.51.100.7, 10.0.0.2' })),
+    ).toBe('198.51.100.7');
+    expect(
+      resolveClientIp(new Headers({ 'x-forwarded-for': '198.51.100.7' })),
+    ).toBe('198.51.100.7');
+    delete process.env.NEXTSTIAN_TRUST_PROXY_HOPS;
+
+    // 1. Attacker behind proxy sends rotating spoofed left-side XFF against owner@example.com:
+    //    `1.1.1.1, 198.51.100.7`, `2.2.2.2, 198.51.100.7`, ... -> all map to 198.51.100.7 and trigger 429 on 6th!
     for (let i = 1; i <= 5; i += 1) {
       const res = await signInSessionRoute(
         makeRequest('/api/admin/session', {
-          headers: { 'x-forwarded-for': `198.51.100.${i}` },
+          headers: { 'x-forwarded-for': `${i}.${i}.${i}.${i}, 198.51.100.7` },
           body: { email: 'owner@example.com', password: 'WrongPassword123!' },
         }),
       );
       expect(res.status).toBe(401);
     }
 
-    const blockedByEmail = await signInSessionRoute(
+    const blockedAttacker = await signInSessionRoute(
       makeRequest('/api/admin/session', {
-        headers: { 'x-forwarded-for': '198.51.100.250' },
+        headers: { 'x-forwarded-for': '9.9.9.9, 198.51.100.7' },
         body: { email: 'owner@example.com', password: 'WrongPassword123!' },
       }),
     );
-    expect(blockedByEmail.status).toBe(429);
-    expect(blockedByEmail.headers.get('cache-control')).toBe('private, no-store');
+    expect(blockedAttacker.status).toBe(429);
+    expect(Number(blockedAttacker.headers.get('retry-after'))).toBeGreaterThanOrEqual(1);
+    expect(blockedAttacker.headers.get('cache-control')).toBe('private, no-store');
 
-    // 2. Proxy IP 192.0.2.10 exhausts its IP bucket (10 different emails) -> 11th returns 429
+    // Legitimate Owner from a DIFFERENT real client IP (203.0.113.9) is NOT locked out!
+    const ownerFromOtherIp = await signInSessionRoute(
+      makeRequest('/api/admin/session', {
+        headers: { 'x-forwarded-for': '8.8.8.8, 203.0.113.9' },
+        body: { email: 'owner@example.com', password: 'OwnerPassword123!' },
+      }),
+    );
+    expect(ownerFromOtherIp.status).toBe(200);
+
+    // 2. Attacker IP 198.51.100.7 trying 10 different random emails with spoofed left XFF hits IP bucket -> 429
     resetRateLimitsForTests();
     for (let i = 1; i <= 10; i += 1) {
       const res = await signInSessionRoute(
         makeRequest('/api/admin/session', {
-          headers: { 'x-forwarded-for': '192.0.2.10' },
+          headers: { 'x-forwarded-for': `${i}.0.0.1, 198.51.100.7` },
           body: { email: `user${i}@example.com`, password: 'WrongPassword123!' },
         }),
       );
@@ -849,27 +930,27 @@ describe('Wave R2A: rate limiting, X-Forwarded-For spoofing defense & setup toke
     }
     const blockedIpA = await signInSessionRoute(
       makeRequest('/api/admin/session', {
-        headers: { 'x-forwarded-for': '192.0.2.10' },
+        headers: { 'x-forwarded-for': '99.0.0.1, 198.51.100.7' },
         body: { email: 'user11@example.com', password: 'WrongPassword123!' },
       }),
     );
     expect(blockedIpA.status).toBe(429);
 
-    // Meanwhile a different proxy IP 192.0.2.20 trying a fresh email is NOT blocked by IP A
-    const otherIp = await signInSessionRoute(
+    // Meanwhile a different proxy IP 203.0.113.9 still signs in cleanly
+    const ownerUnblocked = await signInSessionRoute(
       makeRequest('/api/admin/session', {
-        headers: { 'x-forwarded-for': '192.0.2.20' },
-        body: { email: 'fresh-user@example.com', password: 'WrongPassword123!' },
+        headers: { 'x-forwarded-for': '203.0.113.9' },
+        body: { email: 'owner@example.com', password: 'OwnerPassword123!' },
       }),
     );
-    expect(otherIp.status).toBe(401);
-  });
+    expect(ownerUnblocked.status).toBe(200);
+  }, 20_000);
 
-  it('rate limits native Better Auth /api/auth/sign-in/email and ignores spoofed X-Forwarded-For by default', async () => {
+  it('enforces consistent failure-only rate limiting and rightmost XFF on native Better Auth /api/auth/sign-in/email', async () => {
     await createOwner();
     resetAuthCache();
 
-    let got429 = false;
+    // Random email flood in default direct mode does NOT lock out Owner on /api/auth/sign-in/email
     for (let i = 1; i <= 12; i += 1) {
       const res = await betterAuthPost(
         makeRequest('/api/auth/sign-in/email', {
@@ -877,36 +958,68 @@ describe('Wave R2A: rate limiting, X-Forwarded-For spoofing defense & setup toke
           body: { email: `native${i}@example.com`, password: 'WrongPassword123!' },
         }),
       );
-      if (res.status === 429) {
-        got429 = true;
-        expect(res.headers.get('cache-control')).toBe('private, no-store');
-        break;
-      }
+      expect(res.status).toBe(401);
     }
-    expect(got429).toBe(true);
+    const ownerNativeOk = await betterAuthPost(
+      makeRequest('/api/auth/sign-in/email', {
+        body: { email: 'owner@example.com', password: 'OwnerPassword123!' },
+      }),
+    );
+    expect(ownerNativeOk.status).toBe(200);
 
-    // Even with NEXTSTIAN_TRUST_PROXY=1, hammering the same email via rotating XFF triggers 429
+    // Same email hammered with wrong password triggers 429 on 6th attempt
+    for (let i = 1; i <= 5; i += 1) {
+      const res = await betterAuthPost(
+        makeRequest('/api/auth/sign-in/email', {
+          headers: { 'x-forwarded-for': `203.0.113.${i}` },
+          body: { email: 'owner@example.com', password: 'WrongPassword123!' },
+        }),
+      );
+      expect(res.status).toBe(401);
+    }
+    const native429 = await betterAuthPost(
+      makeRequest('/api/auth/sign-in/email', {
+        headers: { 'x-forwarded-for': '203.0.113.99' },
+        body: { email: 'owner@example.com', password: 'WrongPassword123!' },
+      }),
+    );
+    expect(native429.status).toBe(429);
+    expect(Number(native429.headers.get('retry-after'))).toBeGreaterThanOrEqual(1);
+    expect(native429.headers.get('cache-control')).toBe('private, no-store');
+
+    // With NEXTSTIAN_TRUST_PROXY=1, spoofed left XFF `<fake>, 198.51.100.7` trips 429 for attacker IP
+    // while legitimate Owner at 203.0.113.9 still logs in cleanly!
     resetRateLimitsForTests();
     process.env.NEXTSTIAN_TRUST_PROXY = '1';
     resetAuthCache();
 
-    let gotEmail429 = false;
-    for (let i = 1; i <= 7; i += 1) {
+    for (let i = 1; i <= 5; i += 1) {
       const res = await betterAuthPost(
         makeRequest('/api/auth/sign-in/email', {
-          headers: { 'x-forwarded-for': `198.51.100.${i}` },
+          headers: { 'x-forwarded-for': `${i}.2.3.4, 198.51.100.7` },
           body: { email: 'owner@example.com', password: 'WrongPassword123!' },
         }),
       );
-      if (res.status === 429) {
-        gotEmail429 = true;
-        break;
-      }
+      expect(res.status).toBe(401);
     }
-    expect(gotEmail429).toBe(true);
-  });
+    const spoofedBlocked = await betterAuthPost(
+      makeRequest('/api/auth/sign-in/email', {
+        headers: { 'x-forwarded-for': '9.9.9.9, 198.51.100.7' },
+        body: { email: 'owner@example.com', password: 'WrongPassword123!' },
+      }),
+    );
+    expect(spoofedBlocked.status).toBe(429);
 
-  it('rate limits /api/auth/setup and /api/auth/invite (verify & accept)', async () => {
+    const legitOwnerNative = await betterAuthPost(
+      makeRequest('/api/auth/sign-in/email', {
+        headers: { 'x-forwarded-for': '203.0.113.9' },
+        body: { email: 'owner@example.com', password: 'OwnerPassword123!' },
+      }),
+    );
+    expect(legitOwnerNative.status).toBe(200);
+  }, 20_000);
+
+  it('rate limits failed /api/auth/setup and failed /api/auth/invite (verify & accept), while valid invite verify never accumulates failures', async () => {
     process.env.NEXTSTIAN_SETUP_TOKEN = 'valid-setup-token-at-least-24-chars';
 
     for (let i = 1; i <= 5; i += 1) {
@@ -939,7 +1052,7 @@ describe('Wave R2A: rate limiting, X-Forwarded-For spoofing defense & setup toke
     expect(setupLimited.headers.get('retry-after')).toBeTruthy();
     expect(setupLimited.headers.get('cache-control')).toBe('private, no-store');
 
-    // Invite verify & accept rate limits
+    // Invite verify: VALID token verification does NOT count against rate limit!
     resetRateLimitsForTests();
     const ownerCookie = await createOwner();
     const inv = await (
@@ -951,7 +1064,7 @@ describe('Wave R2A: rate limiting, X-Forwarded-For spoofing defense & setup toke
       )
     ).json();
 
-    for (let i = 1; i <= 8; i += 1) {
+    for (let i = 1; i <= 12; i += 1) {
       const res = await postInviteRoute(
         makeRequest('/api/auth/invite', {
           headers: { 'x-forwarded-for': `10.2.0.${i}` },
@@ -959,11 +1072,24 @@ describe('Wave R2A: rate limiting, X-Forwarded-For spoofing defense & setup toke
         }),
       );
       expect(res.status).toBe(200);
+      expect((await res.json()).valid).toBe(true);
+    }
+
+    // Invalid invite verify DOES count and triggers 429 on 9th attempt
+    for (let i = 1; i <= 8; i += 1) {
+      const res = await postInviteRoute(
+        makeRequest('/api/auth/invite', {
+          headers: { 'x-forwarded-for': `10.2.0.${i}` },
+          body: { action: 'verify', token: 'inv_nonexistent_verify_token_123' },
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect((await res.json()).valid).toBe(false);
     }
     const verifyLimited = await postInviteRoute(
       makeRequest('/api/auth/invite', {
         headers: { 'x-forwarded-for': '10.2.0.99' },
-        body: { action: 'verify', token: inv.token },
+        body: { action: 'verify', token: 'inv_nonexistent_verify_token_123' },
       }),
     );
     expect(verifyLimited.status).toBe(429);
@@ -995,7 +1121,7 @@ describe('Wave R2A: rate limiting, X-Forwarded-For spoofing defense & setup toke
       }),
     );
     expect(acceptLimited.status).toBe(429);
-  });
+  }, 20_000);
 
   it('rejects setup tokens shorter than 24 characters and respects container env + .env.local loading rules', async () => {
     process.env.NEXTSTIAN_SETUP_TOKEN = 'short-23-char-token-123';
@@ -1384,7 +1510,7 @@ describe('Wave R2A: member lifecycle (disable, enable, remove, reset password) &
       }),
     );
     expect(loginAfterEnable.status).toBe(200);
-  });
+  }, 20_000);
 
   it('protects the last active owner from demotion, disable, and removal, and enforces admin-vs-owner scope', async () => {
     const { ownerCookie, ownerUser, adminCookie, adminUser, memberUser } = await setupTeam();
@@ -1457,11 +1583,32 @@ describe('Wave R2A: member lifecycle (disable, enable, remove, reset password) &
     expect(usersAfter.users.map((u: { id: string }) => u.id)).not.toContain(memberUser.id);
   });
 
-  it('resets a member password, invalidates existing sessions & old password, and allows sign-in with new password', async () => {
-    const { ownerCookie, memberCookie, memberUser } = await setupTeam();
+  it('resets a member/admin password transactionally: invalidates sessions, revokes API keys & unused invitations, rejects old password, and allows new password', async () => {
+    const { ownerCookie, adminCookie, adminUser } = await setupTeam();
+    const db = getDb();
 
-    // Member session initially valid
-    expect((await resolvePrincipal(makeRequest('/docs', { cookie: memberCookie }))).kind).toBe(
+    // Admin issues an API key and a pending invitation before password reset
+    const adminKeyRes = await issueKeyRoute(
+      makeRequest('/api/admin/keys', {
+        cookie: adminCookie,
+        body: { name: 'Compromised Admin Key', scopes: ['read', 'write'], pathPrefixes: ['content/docs/*'] },
+      }),
+    );
+    expect(adminKeyRes.status).toBe(200);
+    const adminKey = await adminKeyRes.json();
+    expect(await verifyToken(adminKey.token)).not.toBeNull();
+
+    const pendingInvRes = await createInvitationRoute(
+      makeRequest('/api/admin/invitations', {
+        cookie: adminCookie,
+        body: { role: 'member' },
+      }),
+    );
+    expect(pendingInvRes.status).toBe(200);
+    const pendingInv = await pendingInvRes.json();
+
+    // Admin session initially valid
+    expect((await resolvePrincipal(makeRequest('/docs', { cookie: adminCookie }))).kind).toBe(
       'user',
     );
 
@@ -1470,7 +1617,7 @@ describe('Wave R2A: member lifecycle (disable, enable, remove, reset password) &
         method: 'PATCH',
         cookie: ownerCookie,
         body: {
-          id: memberUser.id,
+          id: adminUser.id,
           action: 'reset-password',
           password: 'ResetTempPassword99!',
         },
@@ -1478,27 +1625,49 @@ describe('Wave R2A: member lifecycle (disable, enable, remove, reset password) &
     );
     expect(resetRes.status).toBe(200);
 
-    // Old session immediately invalidated
-    expect(await resolvePrincipal(makeRequest('/docs', { cookie: memberCookie }))).toEqual(
+    // 1. Old session immediately invalidated
+    expect(await resolvePrincipal(makeRequest('/docs', { cookie: adminCookie }))).toEqual(
       ANONYMOUS_PRINCIPAL,
     );
 
-    // Old password rejected
+    // 2. API keys immediately revoked in the same transaction
+    expect(await verifyToken(adminKey.token)).toBeNull();
+
+    // 3. Pending invitations created by this user immediately revoked
+    const [invRow] = await db
+      .select()
+      .from(schema.invitations)
+      .where(eq(schema.invitations.id, pendingInv.invitation.id))
+      .limit(1);
+    expect(invRow?.revokedAt).not.toBeNull();
+    const redeemRevoked = await postInviteRoute(
+      makeRequest('/api/auth/invite', {
+        body: {
+          token: pendingInv.token,
+          email: 'post-reset@example.com',
+          name: 'Post Reset',
+          password: 'ValidPassword123!',
+        },
+      }),
+    );
+    expect(redeemRevoked.status).toBe(403);
+
+    // 4. Old password rejected
     const oldPwdLogin = await signInSessionRoute(
       makeRequest('/api/admin/session', {
-        body: { email: 'member@example.com', password: 'MemberPassword123!' },
+        body: { email: 'admin@example.com', password: 'AdminPassword123!' },
       }),
     );
     expect(oldPwdLogin.status).toBe(401);
 
-    // New password succeeds
+    // 5. New password succeeds
     const newPwdLogin = await signInSessionRoute(
       makeRequest('/api/admin/session', {
-        body: { email: 'member@example.com', password: 'ResetTempPassword99!' },
+        body: { email: 'admin@example.com', password: 'ResetTempPassword99!' },
       }),
     );
     expect(newPwdLogin.status).toBe(200);
-  });
+  }, 20_000);
 });
 
 describe('Wave R2A: NUL byte rejection, Cache-Control on errors & zero-leak error logging', () => {
@@ -1557,7 +1726,45 @@ describe('Wave R2A: NUL byte rejection, Cache-Control on errors & zero-leak erro
       }),
     );
     expect(nulKey.status).toBe(400);
-  });
+
+    // Better Auth /api/auth/update-user with NUL byte, blank, or >80-char name -> 400 (never 500)
+    const nulUpdateUser = await betterAuthPost(
+      makeRequest('/api/auth/update-user', {
+        cookie: ownerCookie,
+        body: { name: 'Owner\0Injected' },
+      }),
+    );
+    expect(nulUpdateUser.status).toBe(400);
+
+    const longUpdateUser = await betterAuthPost(
+      makeRequest('/api/auth/update-user', {
+        cookie: ownerCookie,
+        body: { name: 'a'.repeat(81) },
+      }),
+    );
+    expect(longUpdateUser.status).toBe(400);
+
+    const blankUpdateUser = await betterAuthPost(
+      makeRequest('/api/auth/update-user', {
+        cookie: ownerCookie,
+        body: { name: '   ' },
+      }),
+    );
+    expect(blankUpdateUser.status).toBe(400);
+
+    // Valid name update trims whitespace and succeeds (200)
+    const validUpdateUser = await betterAuthPost(
+      makeRequest('/api/auth/update-user', {
+        cookie: ownerCookie,
+        body: { name: '  Updated Owner  ' },
+      }),
+    );
+    expect(validUpdateUser.status).toBe(200);
+    const updatedSession = await (
+      await getSessionRoute(makeRequest('/api/admin/session', { cookie: ownerCookie }))
+    ).json();
+    expect(updatedSession.user.name).toBe('Updated Owner');
+  }, 20_000);
 
   it('adds Cache-Control: private, no-store to all errorResponse outputs and strips Drizzle params/secrets from logs', async () => {
     const docsErrRes = errorResponse(new DocsError('unauthorized', 'Auth required'));

@@ -200,6 +200,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
   const [createdInvite, setCreatedInvite] = useState<{ url: string; email: string | null; role: UserRole } | null>(null);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [confirmDisableId, setConfirmDisableId] = useState<string | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [resetTarget, setResetTarget] = useState<TeamUser | null>(null);
   const [resetPassword, setResetPassword] = useState('');
@@ -265,6 +266,11 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
 
   async function handleToggleUserStatus(target: TeamUser) {
     const isDisabled = Boolean(target.disabledAt);
+    if (!isDisabled && confirmDisableId !== target.id) {
+      setConfirmDisableId(target.id);
+      setConfirmRemoveId(null);
+      return;
+    }
     setMemberBusyId(target.id);
     try {
       await api('/api/admin/users', 'PATCH', {
@@ -281,6 +287,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
       toast.error((error as Error).message);
     } finally {
       setMemberBusyId(null);
+      setConfirmDisableId(null);
     }
   }
 
@@ -316,13 +323,16 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
         action: 'reset-password',
         password: resetPassword,
       });
-      toast.success(`已重置 ${resetTarget.name} 的密码并强制下线其旧会话`);
+      await loadTeam();
+      toast.success(`已重置 ${resetTarget.name} 的密码，并吊销其旧会话、API Key 与未用邀请`);
     } catch (error) {
       toast.error((error as Error).message);
     } finally {
       setResetBusy(false);
     }
   }
+
+  const confirmDisableTarget = users.find((u) => u.id === confirmDisableId && !u.disabledAt) ?? null;
 
   const canChangeRoles = isOwnerRole(currentUserRole);
   const canManageMember = (member: TeamUser) =>
@@ -630,24 +640,33 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                                 {member.role === 'admin' ? '降为 Member' : '设为 Admin'}
                               </button>
                             )}
-                            <button
-                              type="button"
-                              className="lg-btn lg-btn-sm"
-                              disabled={isBusy}
-                              onClick={() => void handleToggleUserStatus(member)}
-                            >
-                              {isDisabled ? (
-                                <>
-                                  <ShieldCheck className="h-3 w-3" />
-                                  <span>启用</span>
-                                </>
-                              ) : (
-                                <>
-                                  <ShieldBan className="h-3 w-3" />
-                                  <span>停用</span>
-                                </>
-                              )}
-                            </button>
+                            {isDisabled ? (
+                              <button
+                                type="button"
+                                className="lg-btn lg-btn-sm"
+                                disabled={isBusy}
+                                onClick={() => void handleToggleUserStatus(member)}
+                              >
+                                <ShieldCheck className="h-3 w-3" />
+                                <span>启用</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className={
+                                  confirmDisableId === member.id
+                                    ? 'lg-btn-destructive'
+                                    : 'lg-btn lg-btn-sm'
+                                }
+                                disabled={isBusy}
+                                data-confirming={confirmDisableId === member.id ? 'true' : 'false'}
+                                title="停用后将立即吊销该成员的全部会话、API Key 与未用邀请"
+                                onClick={() => void handleToggleUserStatus(member)}
+                              >
+                                <ShieldBan className="h-3 w-3" />
+                                <span>{confirmDisableId === member.id ? '确认停用' : '停用'}</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="lg-btn lg-btn-sm"
@@ -684,6 +703,46 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
             </table>
           </div>
 
+          {/* Inline Disable Member Confirmation */}
+          {confirmDisableTarget && (
+            <motion.div
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={APPLE_SPRING}
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-[var(--lg-red)] bg-[var(--lg-red-soft)] p-4"
+            >
+              <div className="flex flex-col gap-0.5 text-[12.5px] text-[var(--lg-text)]">
+                <span className="font-semibold text-[var(--lg-red)]">
+                  确认停用成员 {confirmDisableTarget.name}（{confirmDisableTarget.email}）？
+                </span>
+                <span className="text-[12px] text-[var(--lg-text-2)]">
+                  停用后将立即吊销其全部登录会话、API Key 与未用邀请。
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  className="lg-btn lg-btn-sm"
+                  disabled={memberBusyId === confirmDisableTarget.id}
+                  onClick={() => setConfirmDisableId(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="lg-btn-destructive"
+                  data-confirming="true"
+                  disabled={memberBusyId === confirmDisableTarget.id}
+                  onClick={() => void handleToggleUserStatus(confirmDisableTarget)}
+                >
+                  <ShieldBan className="h-3 w-3" />
+                  <span>确认停用</span>
+                </button>
+              </div>
+            </motion.div>
+          )}
+
           {/* Inline Reset Password Panel */}
           {resetTarget && (
             <motion.form
@@ -713,7 +772,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
               </div>
 
               <p className="text-[12px] text-[var(--lg-text-2)]">
-                提交后将立即更新该成员密码并终止其全部历史登录会话。请通过安全渠道将临时密码发给成员。
+                提交后将立即更新该成员密码，并吊销其全部历史登录会话、API Key 与未用邀请。请通过安全渠道将临时密码发给成员。
               </p>
 
               <div className="flex flex-wrap items-center gap-2">

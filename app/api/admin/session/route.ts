@@ -2,7 +2,12 @@ import { copySetCookieHeaders, getAuth, getEnabledOAuthProviders } from '@/lib/a
 import { errorResponse, readBody, str } from '@/lib/auth/guard';
 import { assertTrustedRequest } from '@/lib/auth/network';
 import { cacheControlFor, resolvePrincipal } from '@/lib/auth/principal';
-import { checkRateLimit, rateLimitResponse } from '@/lib/auth/rate-limit';
+import {
+  checkRateLimit,
+  clearRateLimitFailure,
+  rateLimitResponse,
+  recordRateLimitFailure,
+} from '@/lib/auth/rate-limit';
 import { isSetupTokenConfigured, needsInitialSetup, normalizeEmail } from '@/lib/auth/setup';
 import { DocsError } from '@/lib/errors';
 
@@ -66,6 +71,7 @@ export async function POST(request: Request) {
     } catch (error) {
       const errObj = error as { statusCode?: number; status?: string | number };
       if (errObj?.statusCode === 403 || errObj?.status === 'FORBIDDEN' || errObj?.status === 403) {
+        recordRateLimitFailure({ scope: 'login', headers: request.headers, targetKey: email });
         throw new DocsError('forbidden', 'Account has been disabled');
       }
       if (
@@ -80,6 +86,7 @@ export async function POST(request: Request) {
         errObj?.status === 'UNAUTHORIZED' ||
         errObj?.status === 401
       ) {
+        recordRateLimitFailure({ scope: 'login', headers: request.headers, targetKey: email });
         throw new DocsError('unauthorized', 'Invalid email or password');
       }
       throw error;
@@ -87,6 +94,7 @@ export async function POST(request: Request) {
 
     if (!signInResponse.ok) {
       if (signInResponse.status === 403) {
+        recordRateLimitFailure({ scope: 'login', headers: request.headers, targetKey: email });
         throw new DocsError('forbidden', 'Account has been disabled');
       }
       if (signInResponse.status === 429) {
@@ -94,8 +102,11 @@ export async function POST(request: Request) {
           signInResponse.headers.get('retry-after') ?? signInResponse.headers.get('x-retry-after');
         return rateLimitResponse(Number(retryHeader) || 60);
       }
+      recordRateLimitFailure({ scope: 'login', headers: request.headers, targetKey: email });
       throw new DocsError('unauthorized', 'Invalid email or password');
     }
+
+    clearRateLimitFailure({ scope: 'login', headers: request.headers, targetKey: email });
 
     const payload = (await signInResponse.json().catch(() => null)) as {
       user?: { id: string; email: string; name: string; role?: string };

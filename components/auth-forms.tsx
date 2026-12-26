@@ -19,10 +19,59 @@ import {
 import { toast } from 'sonner';
 import { authClient } from '@/lib/auth/client';
 import type { UserRole } from '@/lib/auth/types';
-import { api, formatTime } from '@/lib/client/api';
+import { formatTime } from '@/lib/client/api';
 import { refreshSession } from '@/lib/client/session';
 import { ThemeSwitch } from './top-island';
 import { APPLE_SPRING, PrimaryActionButton } from './ui/liquid-primitives';
+
+class AuthRequestError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly retryAfterSeconds?: number,
+  ) {
+    super(message);
+  }
+}
+
+function parseRetryAfterSeconds(headerValue: string | null, body: Record<string, unknown>): number | undefined {
+  const candidates = [headerValue, body.retryAfterSeconds, body.retryAfter];
+  for (const candidate of candidates) {
+    const parsed = Number(candidate);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.max(1, Math.ceil(parsed));
+    }
+  }
+  return undefined;
+}
+
+function formatRateLimitMessage(retryAfterSeconds?: number): string {
+  return retryAfterSeconds
+    ? `尝试次数过多，请等待 ${retryAfterSeconds} 秒后重试`
+    : '尝试次数过多，请稍后重试';
+}
+
+async function postAuthJson<T>(url: string, payload: Record<string, unknown>): Promise<T> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    cache: 'no-store',
+  });
+  const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok) {
+    if (response.status === 429) {
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'), data);
+      throw new AuthRequestError(429, formatRateLimitMessage(retryAfterSeconds), retryAfterSeconds);
+    }
+    const message =
+      typeof data.message === 'string' && data.message.trim()
+        ? data.message
+        : `请求失败 (${response.status})`;
+    throw new AuthRequestError(response.status, message);
+  }
+  return data as T;
+}
 
 function roleLabel(role: UserRole): string {
   if (role === 'owner') return 'OWNER';
@@ -156,7 +205,7 @@ export function SetupOwnerForm({
         setErrorMsg(null);
         setBusy(true);
         try {
-          await api('/api/auth/setup', 'POST', {
+          await postAuthJson('/api/auth/setup', {
             setupToken: setupToken.trim(),
             name: name.trim(),
             email: email.trim(),
@@ -340,7 +389,10 @@ export function SignInForm({
         callbackURL,
       });
       if (result?.error) {
-        const message = result.error.message || 'OAuth 登录失败';
+        const message =
+          result.error.status === 429
+            ? formatRateLimitMessage()
+            : result.error.message || 'OAuth 登录失败';
         setErrorMsg(message);
         toast.error(message);
       }
@@ -364,7 +416,7 @@ export function SignInForm({
         setErrorMsg(null);
         setBusy(true);
         try {
-          await api('/api/admin/session', 'POST', {
+          await postAuthJson('/api/admin/session', {
             email: email.trim(),
             password,
           });
@@ -532,6 +584,7 @@ export function AcceptInviteForm({
   onSuccess?: () => void;
 }) {
   const [inspection, setInspection] = useState<InviteInspection | null>(null);
+  const [verifyErrorMsg, setVerifyErrorMsg] = useState<string | null>(null);
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
@@ -542,14 +595,21 @@ export function AcceptInviteForm({
 
   useEffect(() => {
     let active = true;
-    api<InviteInspection>('/api/auth/invite', 'POST', { action: 'verify', token })
+    setVerifyErrorMsg(null);
+    postAuthJson<InviteInspection>('/api/auth/invite', { action: 'verify', token })
       .then((info) => {
         if (!active) return;
         setInspection(info);
         if (info.email) setEmail(info.email);
       })
-      .catch(() => {
-        if (active) setInspection({ valid: false, reason: 'not_found' });
+      .catch((error) => {
+        if (!active) return;
+        if (error instanceof AuthRequestError && error.status === 429) {
+          setVerifyErrorMsg(error.message);
+          setInspection({ valid: false });
+          return;
+        }
+        setInspection({ valid: false, reason: 'not_found' });
       });
     return () => {
       active = false;
@@ -604,10 +664,10 @@ export function AcceptInviteForm({
         </span>
         <div>
           <h2 className="text-[17px] font-bold tracking-[-0.025em] text-[var(--lg-text)]">
-            邀请链接不可用
+            {verifyErrorMsg ? '请求过于频繁' : '邀请链接不可用'}
           </h2>
           <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--lg-text-2)]">
-            {INVITE_REASON_TEXT[inspection.reason ?? 'not_found']}
+            {verifyErrorMsg ?? INVITE_REASON_TEXT[inspection.reason ?? 'not_found']}
           </p>
         </div>
         <div className="flex w-full gap-2">
@@ -635,7 +695,7 @@ export function AcceptInviteForm({
         setErrorMsg(null);
         setBusy(true);
         try {
-          await api('/api/auth/invite', 'POST', {
+          await postAuthJson('/api/auth/invite', {
             token,
             email: email.trim(),
             name: name.trim(),

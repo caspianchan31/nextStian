@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   closeSync,
   mkdirSync,
@@ -26,6 +27,7 @@ interface DbSingletonState {
   defaultSpace: SpaceRow | null;
   executedHooks: Set<string>;
   pendingHooksPromise: Promise<void> | null;
+  instanceId: string;
   heldLockPaths: Set<string>;
   exitCleanupRegistered: boolean;
 }
@@ -41,13 +43,19 @@ const state: DbSingletonState = (globalDb.__nextstianDbState ??= {
   defaultSpace: null,
   executedHooks: new Set<string>(),
   pendingHooksPromise: null,
+  instanceId: randomUUID(),
   heldLockPaths: new Set<string>(),
   exitCleanupRegistered: false,
 });
 
 // Ensure fields exist even if globalThis state came from an older HMR snapshot.
+state.instanceId ??= randomUUID();
 state.heldLockPaths ??= new Set<string>();
 state.exitCleanupRegistered ??= false;
+
+export function getDbProcessInstanceId(): string {
+  return state.instanceId;
+}
 
 export interface CreateDbOptions {
   databaseUrl?: string;
@@ -112,11 +120,20 @@ export function isPidAlive(pid: number): boolean {
   }
 }
 
-function parseLockFilePid(raw: string): number | null {
+interface LockFilePayload {
+  pid: number;
+  instanceId: string | null;
+}
+
+function parseLockFile(raw: string): LockFilePayload | null {
   try {
-    const parsed = JSON.parse(raw) as { pid?: unknown };
+    const parsed = JSON.parse(raw) as { pid?: unknown; instanceId?: unknown };
     if (typeof parsed?.pid === 'number' && Number.isSafeInteger(parsed.pid) && parsed.pid > 0) {
-      return parsed.pid;
+      const instanceId =
+        typeof parsed.instanceId === 'string' && parsed.instanceId.trim().length > 0
+          ? parsed.instanceId.trim()
+          : null;
+      return { pid: parsed.pid, instanceId };
     }
     return null;
   } catch {
@@ -128,8 +145,12 @@ function releaseLockFileSync(lockPath: string): void {
   state.heldLockPaths.delete(lockPath);
   try {
     const raw = readFileSync(lockPath, 'utf8');
-    const pid = parseLockFilePid(raw);
-    if (pid === process.pid) {
+    const parsed = parseLockFile(raw);
+    if (
+      parsed &&
+      parsed.pid === process.pid &&
+      (parsed.instanceId === null || parsed.instanceId === state.instanceId)
+    ) {
       rmSync(lockPath, { force: true });
     }
   } catch {
@@ -163,7 +184,11 @@ function buildLockConflictError(dataDir: string, lockPath: string, pid: number |
 function acquirePgliteDirectoryLock(dataDir: string): string {
   mkdirSync(dataDir, { recursive: true });
   const lockPath = path.join(dataDir, PGLITE_LOCK_FILENAME);
-  const payload = `${JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() })}\n`;
+  const payload = `${JSON.stringify({
+    pid: process.pid,
+    instanceId: state.instanceId,
+    createdAt: new Date().toISOString(),
+  })}\n`;
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -190,9 +215,19 @@ function acquirePgliteDirectoryLock(dataDir: string): string {
         throw readError;
       }
 
-      const existingPid = parseLockFilePid(existingRaw);
-      if (existingPid !== null && isPidAlive(existingPid)) {
-        throw buildLockConflictError(dataDir, lockPath, existingPid);
+      const existing = parseLockFile(existingRaw);
+      if (existing !== null) {
+        if (existing.pid === process.pid) {
+          // Only treat same-PID lock as live if THIS process instance actively holds it.
+          // Otherwise it is a stale lock from a previous container run that reused PID (e.g. PID 1).
+          const isHeldByCurrentInstance =
+            existing.instanceId === state.instanceId && state.heldLockPaths.has(lockPath);
+          if (isHeldByCurrentInstance) {
+            throw buildLockConflictError(dataDir, lockPath, existing.pid);
+          }
+        } else if (isPidAlive(existing.pid)) {
+          throw buildLockConflictError(dataDir, lockPath, existing.pid);
+        }
       }
 
       // Guard against racing a peer that just created the file moments ago before writing JSON.
@@ -203,13 +238,13 @@ function acquirePgliteDirectoryLock(dataDir: string): string {
         }
       }
 
-      // Stale lock from a dead process or corrupted lock file: remove and retry once.
+      // Stale lock from a dead process, container PID reuse, or corrupted lock file: remove and retry once.
       if (attempt === 0) {
         rmSync(lockPath, { force: true });
         continue;
       }
 
-      throw buildLockConflictError(dataDir, lockPath, existingPid);
+      throw buildLockConflictError(dataDir, lockPath, existing?.pid ?? null);
     }
   }
 

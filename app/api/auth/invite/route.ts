@@ -6,7 +6,12 @@ import {
   invitationTokenDigest,
 } from '@/lib/auth/invitations';
 import { assertTrustedRequest } from '@/lib/auth/network';
-import { checkRateLimit, rateLimitResponse } from '@/lib/auth/rate-limit';
+import {
+  checkRateLimit,
+  clearRateLimitFailure,
+  rateLimitResponse,
+  recordRateLimitFailure,
+} from '@/lib/auth/rate-limit';
 import { DocsError } from '@/lib/errors';
 
 /**
@@ -49,9 +54,21 @@ export async function POST(request: Request) {
       }
 
       if (!token.trim()) {
+        recordRateLimitFailure({
+          scope: 'invite_verify',
+          headers: request.headers,
+          targetKey,
+        });
         throw new DocsError('bad_request', 'Missing invitation token');
       }
       const info = await inspectInvitation(token);
+      if (!info.valid) {
+        recordRateLimitFailure({
+          scope: 'invite_verify',
+          headers: request.headers,
+          targetKey,
+        });
+      }
       return Response.json(info, { headers: { 'Cache-Control': 'private, no-store' } });
     }
 
@@ -68,15 +85,32 @@ export async function POST(request: Request) {
       return rateLimitResponse(limit.retryAfter);
     }
 
-    const email = str(body, 'email');
-    const name = str(body, 'name');
-    const password = str(body, 'password');
+    let createdUser;
+    let password: string;
+    try {
+      const email = str(body, 'email');
+      const name = str(body, 'name');
+      password = str(body, 'password');
 
-    const createdUser = await acceptInvitation({
-      token,
-      email,
-      name,
-      password,
+      createdUser = await acceptInvitation({
+        token,
+        email,
+        name,
+        password,
+      });
+    } catch (acceptError) {
+      recordRateLimitFailure({
+        scope: 'invite_accept',
+        headers: request.headers,
+        targetKey,
+      });
+      throw acceptError;
+    }
+
+    clearRateLimitFailure({
+      scope: 'invite_accept',
+      headers: request.headers,
+      targetKey,
     });
 
     const auth = await getAuth(request);

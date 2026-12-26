@@ -1,7 +1,12 @@
 import { copySetCookieHeaders, getAuth, getEnabledOAuthProviders } from '@/lib/auth/better-auth';
 import { errorResponse, readBody, str } from '@/lib/auth/guard';
 import { assertTrustedRequest } from '@/lib/auth/network';
-import { checkRateLimit, rateLimitResponse } from '@/lib/auth/rate-limit';
+import {
+  checkRateLimit,
+  clearRateLimitFailure,
+  rateLimitResponse,
+  recordRateLimitFailure,
+} from '@/lib/auth/rate-limit';
 import { createInitialOwner, isSetupTokenConfigured, needsInitialSetup } from '@/lib/auth/setup';
 
 export async function GET(request: Request) {
@@ -38,12 +43,28 @@ export async function POST(request: Request) {
     const name = str(body, 'name');
     const password = str(body, 'password');
 
-    const owner = await createInitialOwner({
-      setupToken,
-      email,
-      name,
-      password,
-      skipTokenCheck: false,
+    let owner;
+    try {
+      owner = await createInitialOwner({
+        setupToken,
+        email,
+        name,
+        password,
+        skipTokenCheck: false,
+      });
+    } catch (setupError) {
+      recordRateLimitFailure({
+        scope: 'setup',
+        headers: request.headers,
+        targetKey: 'global',
+      });
+      throw setupError;
+    }
+
+    clearRateLimitFailure({
+      scope: 'setup',
+      headers: request.headers,
+      targetKey: 'global',
     });
 
     const auth = await getAuth(request);
