@@ -218,18 +218,145 @@ export function effectiveSpaceRole(
   return memberRole;
 }
 
+export type ParsedPathPrefix =
+  | { kind: 'bound'; spaceId: string; prefix: string }
+  | { kind: 'bare'; prefix: string }
+  | { kind: 'invalid' };
+
+const DEFAULT_SPACE_ID_LITERAL = 'space_main';
+
+function normalizeRelPrefixValue(raw: string): string | null {
+  if (typeof raw !== 'string' || raw.includes('\0') || raw.includes('\\') || raw.includes(':')) {
+    return null;
+  }
+  const trimmed = raw
+    .normalize('NFC')
+    .trim()
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\/?\*+$/, '')
+    .replace(/^\/+|\/+$/g, '');
+  if (trimmed === '') return '';
+  const segments = trimmed.split('/');
+  for (const segment of segments) {
+    if (segment === '' || segment === '.' || segment === '..') return null;
+  }
+  return segments.join('/');
+}
+
+/**
+ * Parses a persisted `api_keys.path_prefixes` entry:
+ * - Fixed space-bound format: `space:<spaceId>:<relPrefix>` (never re-interpreted against visible spaces).
+ * - Legacy bare format: `<relPrefix>` (without `:`).
+ */
+export function parseBoundPathPrefix(entry: string): ParsedPathPrefix {
+  if (typeof entry !== 'string' || entry.includes('\0')) {
+    return { kind: 'invalid' };
+  }
+  const trimmed = entry.normalize('NFC').trim();
+  if (trimmed.startsWith('space:')) {
+    const rest = trimmed.slice('space:'.length);
+    const colon = rest.indexOf(':');
+    if (colon === -1) return { kind: 'invalid' };
+    const spaceId = rest.slice(0, colon).trim();
+    if (!spaceId || spaceId.includes('/') || spaceId.includes('\\')) {
+      return { kind: 'invalid' };
+    }
+    const rel = normalizeRelPrefixValue(rest.slice(colon + 1));
+    if (rel === null) return { kind: 'invalid' };
+    return { kind: 'bound', spaceId, prefix: rel };
+  }
+  const bare = normalizeRelPrefixValue(trimmed);
+  if (bare === null) return { kind: 'invalid' };
+  return { kind: 'bare', prefix: bare };
+}
+
+function resolveEntryPrefixForSpace(
+  principal: ApiKeyPrincipal,
+  spaceId: string,
+  entry: string,
+): string | null {
+  const parsed = parseBoundPathPrefix(entry);
+  if (parsed.kind === 'invalid') return null;
+  if (parsed.kind === 'bound') {
+    return parsed.spaceId === spaceId ? parsed.prefix : null;
+  }
+  // Legacy bare wildcard `""` / `"*"` applies to any space already authorized in `principal.spaceIds`.
+  if (parsed.prefix === '') {
+    return '';
+  }
+  // Legacy bare prefix (no `space:`): NEVER re-interpret via live visible spaces.
+  if (principal.spaceIds.length === 1 && principal.spaceIds[0] === spaceId) {
+    return parsed.prefix;
+  }
+  if (principal.spaceIds.length > 1 && spaceId === DEFAULT_SPACE_ID_LITERAL) {
+    return parsed.prefix;
+  }
+  return null;
+}
+
+function matchesRelPrefix(normPath: string, prefix: string): boolean {
+  if (prefix === '') return true;
+  if (normPath === prefix || normPath.startsWith(`${prefix}/`)) return true;
+  return normPath === `${prefix}.md` || normPath === `${prefix}.mdx`;
+}
+
+/**
+ * Pure, immutable space-bound path prefix authorization check.
+ * Never queries or re-interprets against currently visible space slugs.
+ */
+export function isPathAllowedInSpace(
+  principal: Principal,
+  spaceId: string,
+  relPath: string,
+): boolean {
+  if (principal.kind !== 'api_key') return true;
+  if (!principal.spaceIds.includes(spaceId)) return false;
+  if (principal.pathPrefixes.length === 0) return true;
+
+  const normPath = relPath.normalize('NFC').replace(/^\/+|\/+$/g, '');
+  return principal.pathPrefixes.some((entry) => {
+    const prefix = resolveEntryPrefixForSpace(principal, spaceId, entry);
+    if (prefix === null) return false;
+    return matchesRelPrefix(normPath, prefix);
+  });
+}
+
+/**
+ * Whether `principal` may view or traverse `folderPath` in `spaceId` (either inside an
+ * allowed prefix or an ancestor folder leading to an allowed prefix in that same space).
+ */
+export function canAccessFolderInSpace(
+  principal: Principal,
+  spaceId: string,
+  folderPath: string,
+): boolean {
+  if (principal.kind !== 'api_key') return true;
+  if (!principal.spaceIds.includes(spaceId)) return false;
+  if (principal.pathPrefixes.length === 0) return true;
+
+  const normFolder = folderPath.normalize('NFC').replace(/^\/+|\/+$/g, '');
+  return principal.pathPrefixes.some((entry) => {
+    const prefix = resolveEntryPrefixForSpace(principal, spaceId, entry);
+    if (prefix === null) return false;
+    if (prefix === '' || normFolder === '') return true;
+    if (normFolder === prefix || normFolder.startsWith(`${prefix}/`)) return true;
+    return prefix.startsWith(`${normFolder}/`);
+  });
+}
+
 /**
  * Computes effective API key scopes within a specific space:
  * 1. Key must include `space.id` in `principal.spaceIds`.
  * 2. Intersect key scopes with the creator's effective capabilities in `space`
  *    (non-members get `['read']` on `public`/`internal` spaces and `[]` on `private` spaces).
- * 3. When `viaMcp` is true and `!space.allowMcpWrite`, strip all non-`'read'` scopes.
+ * 3. When `!space.allowMcpWrite`, strip all non-`'read'` scopes for API keys regardless of
+ *    whether the call originates from MCP or REST (`viaMcp` is kept for signature compatibility).
  */
 export function intersectSpaceKeyScopes(
   principal: ApiKeyPrincipal,
   space: { id: string; visibility: SpaceVisibility; allowMcpWrite: boolean },
   creatorMemberRole: SpaceRole | null,
-  viaMcp = false,
+  _viaMcp = false,
 ): Scope[] {
   if (!principal.spaceIds.includes(space.id)) return [];
 
@@ -247,7 +374,7 @@ export function intersectSpaceKeyScopes(
   const creatorSet = new Set<Scope>(creatorScopes);
   let effective = SCOPES.filter((scope) => keyExpanded.has(scope) && creatorSet.has(scope));
 
-  if (viaMcp && !space.allowMcpWrite) {
+  if (!space.allowMcpWrite) {
     effective = effective.filter((scope) => scope === 'read');
   }
 

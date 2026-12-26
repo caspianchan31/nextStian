@@ -795,19 +795,26 @@ describe('v0.3 Wave 1: migration 0002, space_members backfill, space RBAC contra
     expect(canReadSpaceWithRole(adminScopedKey, internalSpace, null)).toBe(true);
     expect(canWriteSpaceWithRole(adminScopedKey, internalSpace, 'write', null, false)).toBe(false);
 
-    // Editor creator on privateSpace (allowMcpWrite=false)
-    expect(intersectSpaceKeyScopes(adminScopedKey, privateSpace, 'editor', false)).toEqual([
+    // Editor/owner creator on privateSpace (allowMcpWrite=false):
+    // allow_mcp_write=false strips all non-read scopes for API keys regardless of viaMcp (MCP AND REST)!
+    expect(intersectSpaceKeyScopes(adminScopedKey, privateSpace, 'editor', false)).toEqual(['read']);
+    expect(intersectSpaceKeyScopes(adminScopedKey, privateSpace, 'owner', false)).toEqual(['read']);
+    expect(intersectSpaceKeyScopes(adminScopedKey, privateSpace, 'owner', true)).toEqual(['read']);
+    expect(canWriteSpaceWithRole(adminScopedKey, privateSpace, 'write', 'owner', true)).toBe(false);
+    expect(canWriteSpaceWithRole(adminScopedKey, privateSpace, 'admin', 'owner', true)).toBe(false);
+    expect(canWriteSpaceWithRole(adminScopedKey, privateSpace, 'write', 'editor', false)).toBe(false);
+    expect(canWriteSpaceWithRole(adminScopedKey, privateSpace, 'admin', 'editor', false)).toBe(false);
+
+    // When allowMcpWrite=true, editor creator on private space still grants write/tree/delete to API key
+    const privateWritableSpace = { id: 'space_priv', visibility: 'private' as const, allowMcpWrite: true };
+    expect(intersectSpaceKeyScopes(adminScopedKey, privateWritableSpace, 'editor', false)).toEqual([
       'read',
       'write',
       'tree',
       'delete',
     ]);
-    // viaMcp=true + allowMcpWrite=false strips all write/tree/delete/admin scopes!
-    expect(intersectSpaceKeyScopes(adminScopedKey, privateSpace, 'owner', true)).toEqual(['read']);
-    expect(canWriteSpaceWithRole(adminScopedKey, privateSpace, 'write', 'owner', true)).toBe(false);
-    expect(canWriteSpaceWithRole(adminScopedKey, privateSpace, 'admin', 'owner', true)).toBe(false);
-    expect(canWriteSpaceWithRole(adminScopedKey, privateSpace, 'write', 'editor', false)).toBe(true);
-    expect(canWriteSpaceWithRole(adminScopedKey, privateSpace, 'admin', 'editor', false)).toBe(false);
+    expect(canWriteSpaceWithRole(adminScopedKey, privateWritableSpace, 'write', 'editor', false)).toBe(true);
+    expect(canWriteSpaceWithRole(adminScopedKey, privateWritableSpace, 'admin', 'editor', false)).toBe(false);
 
     // User write checks
     expect(canWriteSpaceWithRole(ANONYMOUS_PRINCIPAL, publicSpace, 'write', null)).toBe(false);
