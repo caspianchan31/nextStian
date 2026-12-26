@@ -1,10 +1,11 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { desc, eq } from 'drizzle-orm';
-import { ensureDbReady, schema } from '@/lib/db';
+import { and, desc, eq, inArray } from 'drizzle-orm';
+import { DEFAULT_SPACE_ID, ensureDbReady, schema, type AppDbOrTx } from '@/lib/db';
 import type { ApiKeyRow } from '@/lib/db/schema';
 import { normalizePathPrefix } from '../docs/paths';
 import { DocsError } from '../errors';
 import {
+  canReadSpaceWithRole,
   createApiKeyPrincipal,
   hasScope,
   isAdminRole,
@@ -13,8 +14,12 @@ import {
   SCOPES,
   type ApiKeyPrincipal,
   type Scope,
+  type SpaceRole,
   type UserPrincipal,
 } from './types';
+
+const NOT_FOUND_MESSAGE = 'Document or space not found';
+const MAX_SPACES_PER_KEY = 50;
 
 export interface PublicKey {
   id: string;
@@ -24,6 +29,8 @@ export interface PublicKey {
   hint: string; // mapped from key_prefix
   scopes: Scope[];
   pathPrefixes: string[];
+  spaceIds: string[];
+  spaceSlugs: string[];
   createdAt: string;
   lastUsedAt?: string;
   revokedAt?: string;
@@ -33,11 +40,40 @@ export interface IssueInput {
   name: string;
   scopes: string[];
   pathPrefixes: string[];
+  spaceIds?: string[];
+  spaceSlugs?: string[];
 }
 
 const digestHex = (token: string) => createHash('sha256').update(token, 'utf8').digest('hex');
 
-function toPublicKey(row: ApiKeyRow, userName?: string): PublicKey {
+function extractSpaceIds(row: ApiKeyRow): string[] {
+  if (!Array.isArray(row.spaceIds)) return [DEFAULT_SPACE_ID];
+  return row.spaceIds.filter((id): id is string => typeof id === 'string');
+}
+
+async function resolveSpaceSlugMap(
+  db: AppDbOrTx,
+  spaceIds: readonly string[],
+): Promise<Map<string, string>> {
+  const uniqueIds = Array.from(new Set(spaceIds));
+  if (uniqueIds.length === 0) return new Map();
+  const rows = await db
+    .select({ id: schema.spaces.id, slug: schema.spaces.slug })
+    .from(schema.spaces)
+    .where(inArray(schema.spaces.id, uniqueIds));
+  return new Map(rows.map((row) => [row.id, row.slug]));
+}
+
+function toPublicKey(
+  row: ApiKeyRow,
+  userName?: string,
+  spaceSlugById: ReadonlyMap<string, string> = new Map(),
+): PublicKey {
+  const spaceIds = extractSpaceIds(row);
+  const spaceSlugs = spaceIds
+    .map((id) => spaceSlugById.get(id))
+    .filter((slug): slug is string => typeof slug === 'string');
+
   return {
     id: row.id,
     userId: row.userId,
@@ -46,10 +82,34 @@ function toPublicKey(row: ApiKeyRow, userName?: string): PublicKey {
     hint: row.keyPrefix,
     scopes: row.scopes.filter(isValidScope),
     pathPrefixes: [...row.pathPrefixes],
+    spaceIds,
+    spaceSlugs,
     createdAt: row.createdAt.toISOString(),
     lastUsedAt: row.lastUsedAt ? row.lastUsedAt.toISOString() : undefined,
     revokedAt: row.revokedAt ? row.revokedAt.toISOString() : undefined,
   };
+}
+
+function dedupeCleanStrings(values: readonly string[], fieldName: string): string[] {
+  if (!Array.isArray(values) || values.length === 0) {
+    throw new DocsError('bad_request', `"${fieldName}" must be a non-empty list of strings`);
+  }
+  if (values.length > MAX_SPACES_PER_KEY) {
+    throw new DocsError('bad_request', `"${fieldName}" cannot contain more than ${MAX_SPACES_PER_KEY} entries`);
+  }
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of values) {
+    if (typeof raw !== 'string' || raw.includes('\0') || raw.trim() === '') {
+      throw new DocsError('bad_request', `"${fieldName}" entries cannot be blank or contain NUL bytes`);
+    }
+    const cleaned = raw.trim();
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      result.push(cleaned);
+    }
+  }
+  return result;
 }
 
 export async function listKeys(user?: UserPrincipal): Promise<PublicKey[]> {
@@ -69,7 +129,10 @@ export async function listKeys(user?: UserPrincipal): Promise<PublicKey[]> {
           .orderBy(desc(schema.apiKeys.createdAt))
       : await baseQuery.orderBy(desc(schema.apiKeys.createdAt));
 
-  return rows.map((row) => toPublicKey(row.key, row.userName ?? undefined));
+  const allSpaceIds = rows.flatMap((row) => extractSpaceIds(row.key));
+  const spaceSlugById = await resolveSpaceSlugMap(db, allSpaceIds);
+
+  return rows.map((row) => toPublicKey(row.key, row.userName ?? undefined, spaceSlugById));
 }
 
 export async function issueKey(
@@ -105,13 +168,91 @@ export async function issueKey(
     return normalizePathPrefix(prefix);
   });
 
+  const db = await ensureDbReady();
+
+  // Resolve and authorize target spaces. Default strictly to ['space_main'].
+  const requestedIds: string[] = [];
+  if (input.spaceIds !== undefined) {
+    requestedIds.push(...dedupeCleanStrings(input.spaceIds, 'spaceIds'));
+  }
+
+  const slugMap = new Map<string, string>();
+  if (input.spaceSlugs !== undefined) {
+    const cleanedSlugs = dedupeCleanStrings(input.spaceSlugs, 'spaceSlugs').map((s) => s.toLowerCase());
+    const slugRows = await db
+      .select({
+        id: schema.spaces.id,
+        slug: schema.spaces.slug,
+        visibility: schema.spaces.visibility,
+      })
+      .from(schema.spaces)
+      .where(inArray(schema.spaces.slug, cleanedSlugs));
+
+    const bySlug = new Map(slugRows.map((row) => [row.slug, row]));
+    for (const slug of cleanedSlugs) {
+      const found = bySlug.get(slug);
+      if (!found) {
+        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      }
+      requestedIds.push(found.id);
+      slugMap.set(found.id, found.slug);
+    }
+  }
+
+  const dedupedSpaceIds =
+    input.spaceIds === undefined && input.spaceSlugs === undefined
+      ? [DEFAULT_SPACE_ID]
+      : Array.from(new Set(requestedIds));
+
+  if (dedupedSpaceIds.length === 0 || dedupedSpaceIds.length > MAX_SPACES_PER_KEY) {
+    throw new DocsError('bad_request', '"spaceIds" must contain 1 to 50 spaces');
+  }
+
+  const targetSpaces = await db
+    .select({
+      id: schema.spaces.id,
+      slug: schema.spaces.slug,
+      visibility: schema.spaces.visibility,
+    })
+    .from(schema.spaces)
+    .where(inArray(schema.spaces.id, dedupedSpaceIds));
+
+  const spaceById = new Map(targetSpaces.map((space) => [space.id, space]));
+
+  const membershipRows = await db
+    .select({
+      spaceId: schema.spaceMembers.spaceId,
+      role: schema.spaceMembers.role,
+    })
+    .from(schema.spaceMembers)
+    .where(
+      and(
+        eq(schema.spaceMembers.userId, creator.userId),
+        inArray(schema.spaceMembers.spaceId, dedupedSpaceIds),
+      ),
+    );
+  const memberRoleBySpaceId = new Map<string, SpaceRole>(
+    membershipRows.map((row) => [row.spaceId, row.role]),
+  );
+
+  for (const spaceId of dedupedSpaceIds) {
+    const space = spaceById.get(spaceId);
+    if (!space) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    const memberRole = memberRoleBySpaceId.get(space.id) ?? null;
+    if (!canReadSpaceWithRole(creator, space, memberRole)) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    slugMap.set(space.id, space.slug);
+  }
+
   const token = `sk_doc_${randomBytes(32).toString('base64url')}`;
   const id = `key_${randomBytes(6).toString('hex')}`;
   const keyPrefix = token.slice(0, 11);
   const keyHash = digestHex(token);
   const now = new Date();
 
-  const db = await ensureDbReady();
   const [inserted] = await db
     .insert(schema.apiKeys)
     .values({
@@ -122,13 +263,14 @@ export async function issueKey(
       keyHash,
       scopes,
       pathPrefixes,
+      spaceIds: dedupedSpaceIds,
       createdAt: now,
     })
     .returning();
 
   return {
     token,
-    key: toPublicKey(inserted, creator.name),
+    key: toPublicKey(inserted, creator.name, slugMap),
   };
 }
 
@@ -160,7 +302,8 @@ export async function revokeKey(actor: UserPrincipal, id: string): Promise<Publi
     .where(eq(schema.apiKeys.id, id))
     .returning();
 
-  return toPublicKey(updated, found.userName ?? undefined);
+  const spaceSlugById = await resolveSpaceSlugMap(db, extractSpaceIds(updated));
+  return toPublicKey(updated, found.userName ?? undefined, spaceSlugById);
 }
 
 /**
@@ -211,7 +354,7 @@ export async function verifyToken(token: string): Promise<ApiKeyPrincipal | null
     spaceIds,
   });
 
-  if (principal.scopes.length === 0) return null;
+  if (principal.scopes.length === 0 || principal.spaceIds.length === 0) return null;
 
   const now = Date.now();
   if (!found.key.lastUsedAt || now - found.key.lastUsedAt.getTime() > 60_000) {
