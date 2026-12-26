@@ -1,22 +1,54 @@
-import { asAdmin, int, readBody, str } from '@/lib/auth/guard';
-import { webAdmin } from '@/lib/docs/principal';
+import { errorResponse, int, readBody, str } from '@/lib/auth/guard';
+import { assertTrustedRequest } from '@/lib/auth/network';
+import { cacheControlFor, requireAuthenticated } from '@/lib/auth/principal';
+import { DEFAULT_SPACE_SLUG } from '@/lib/docs/paths';
 import { listDeleted, readDoc, replaceDoc, summaries } from '@/lib/docs/service';
 
+export const dynamic = 'force-dynamic';
+
 export async function GET(request: Request) {
-  const path = new URL(request.url).searchParams.get('path');
-  return asAdmin(request, async () =>
-    path ? readDoc(webAdmin, path) : { docs: await summaries(webAdmin), deleted: await listDeleted(webAdmin) },
-  );
+  try {
+    assertTrustedRequest(request.headers);
+    const principal = await requireAuthenticated(request);
+    const params = new URL(request.url).searchParams;
+    const path = params.get('path');
+    const spaceSlug = params.get('space')?.trim() || DEFAULT_SPACE_SLUG;
+    const data = path
+      ? await readDoc(principal, path)
+      : {
+          docs: await summaries(principal, '', spaceSlug),
+          deleted: await listDeleted(principal, spaceSlug),
+        };
+    return Response.json(data, {
+      headers: {
+        'Cache-Control': cacheControlFor(principal),
+        Vary: 'Authorization, Cookie',
+      },
+    });
+  } catch (error) {
+    return errorResponse(error);
+  }
 }
 
 export async function PUT(request: Request) {
-  return asAdmin(request, async () => {
+  try {
+    assertTrustedRequest(request.headers);
+    const principal = await requireAuthenticated(request);
     const body = await readBody(request);
-    return replaceDoc(webAdmin, {
+    const summary = typeof body.summary === 'string' && body.summary.trim() ? body.summary : 'Web 在线编辑保存';
+    const result = await replaceDoc(principal, {
       path: str(body, 'path'),
       content: str(body, 'content'),
       expectedVersion: int(body, 'expectedVersion'),
-      summary: 'Web 在线编辑保存',
+      summary,
     });
-  });
+    return Response.json(result, {
+      headers: {
+        'Cache-Control': cacheControlFor(principal),
+        Vary: 'Authorization, Cookie',
+      },
+    });
+  } catch (error) {
+    return errorResponse(error);
+  }
 }

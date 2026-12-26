@@ -1,15 +1,38 @@
-import { cookies } from 'next/headers';
-import { checkAdminKey, createSession, isAdminConfigured, SESSION_COOKIE } from '@/lib/auth/admin';
-import { errorResponse, isAdminSession, readBody, str } from '@/lib/auth/guard';
+import { copySetCookieHeaders, getAuth, getEnabledOAuthProviders } from '@/lib/auth/better-auth';
+import { errorResponse, readBody, str } from '@/lib/auth/guard';
 import { assertTrustedRequest } from '@/lib/auth/network';
+import { cacheControlFor, resolvePrincipal } from '@/lib/auth/principal';
+import { rateLimitResponse, reserveRateLimit } from '@/lib/auth/rate-limit';
+import { isSetupTokenConfigured, needsInitialSetup, normalizeEmail } from '@/lib/auth/setup';
 import { DocsError } from '@/lib/errors';
 
 export async function GET(request: Request) {
   try {
     assertTrustedRequest(request.headers);
+    const [needsSetup, principal] = await Promise.all([
+      needsInitialSetup(),
+      resolvePrincipal(request),
+    ]);
+
+    const user =
+      principal.kind === 'user'
+        ? {
+            id: principal.userId,
+            email: principal.email,
+            name: principal.name,
+            role: principal.role,
+          }
+        : null;
+
     return Response.json(
-      { configured: isAdminConfigured(), signedIn: await isAdminSession() },
-      { headers: { 'Cache-Control': 'no-store' } },
+      {
+        needsSetup,
+        setupTokenConfigured: isSetupTokenConfigured(),
+        oauthProviders: getEnabledOAuthProviders(),
+        signedIn: user !== null,
+        user,
+      },
+      { headers: { 'Cache-Control': cacheControlFor(principal) } },
     );
   } catch (error) {
     return errorResponse(error);
@@ -19,19 +42,89 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   try {
     assertTrustedRequest(request.headers);
-    if (!checkAdminKey(str(await readBody(request), 'key'))) {
-      await new Promise((resolve) => setTimeout(resolve, 800));
-      throw new DocsError('unauthorized', 'Wrong admin key');
-    }
-    const session = createSession();
-    (await cookies()).set(SESSION_COOKIE, session.value, {
-      httpOnly: true,
-      sameSite: 'strict',
-      secure: new URL(request.url).protocol === 'https:',
-      path: '/',
-      maxAge: session.maxAge,
+    const body = await readBody(request);
+    const email = normalizeEmail(str(body, 'email'));
+    const password = str(body, 'password');
+
+    // Synchronously reserve 1 quota slot before any async password verification so
+    // concurrent burst attacks cannot bypass the threshold.
+    const reservation = reserveRateLimit({
+      scope: 'login',
+      headers: request.headers,
+      targetKey: email,
     });
-    return Response.json({ ok: true });
+    if (!reservation.allowed) {
+      return rateLimitResponse(reservation.retryAfterSeconds);
+    }
+
+    const auth = await getAuth(request);
+    let signInResponse: Response;
+    try {
+      signInResponse = await auth.api.signInEmail({
+        body: { email, password },
+        headers: request.headers,
+        asResponse: true,
+      });
+    } catch (error) {
+      const errObj = error as { statusCode?: number; status?: string | number };
+      if (errObj?.statusCode === 403 || errObj?.status === 'FORBIDDEN' || errObj?.status === 403) {
+        throw new DocsError('forbidden', 'Account has been disabled');
+      }
+      if (
+        errObj?.statusCode === 429 ||
+        errObj?.status === 'TOO_MANY_REQUESTS' ||
+        errObj?.status === 429
+      ) {
+        reservation.release();
+        return rateLimitResponse(60);
+      }
+      if (
+        errObj?.statusCode === 401 ||
+        errObj?.status === 'UNAUTHORIZED' ||
+        errObj?.status === 401
+      ) {
+        throw new DocsError('unauthorized', 'Invalid email or password');
+      }
+      throw error;
+    }
+
+    if (!signInResponse.ok) {
+      if (signInResponse.status === 403) {
+        throw new DocsError('forbidden', 'Account has been disabled');
+      }
+      if (signInResponse.status === 429) {
+        reservation.release();
+        const retryHeader =
+          signInResponse.headers.get('retry-after') ?? signInResponse.headers.get('x-retry-after');
+        return rateLimitResponse(Number(retryHeader) || 60);
+      }
+      throw new DocsError('unauthorized', 'Invalid email or password');
+    }
+
+    // Refund this reservation and clear prior failure debt for this account.
+    reservation.resetSuccess();
+
+    const payload = (await signInResponse.json().catch(() => null)) as {
+      user?: { id: string; email: string; name: string; role?: string };
+    } | null;
+
+    const headers = new Headers({ 'Cache-Control': 'private, no-store' });
+    copySetCookieHeaders(signInResponse.headers, headers);
+
+    return Response.json(
+      {
+        ok: true,
+        user: payload?.user
+          ? {
+              id: payload.user.id,
+              email: payload.user.email,
+              name: payload.user.name,
+              role: payload.user.role ?? 'member',
+            }
+          : null,
+      },
+      { headers },
+    );
   } catch (error) {
     return errorResponse(error);
   }
@@ -40,8 +133,16 @@ export async function POST(request: Request) {
 export async function DELETE(request: Request) {
   try {
     assertTrustedRequest(request.headers);
-    (await cookies()).delete(SESSION_COOKIE);
-    return Response.json({ ok: true });
+    const auth = await getAuth(request);
+    const signOutResponse = await auth.api.signOut({
+      headers: request.headers,
+      asResponse: true,
+    });
+
+    const headers = new Headers({ 'Cache-Control': 'private, no-store' });
+    copySetCookieHeaders(signOutResponse.headers, headers);
+
+    return Response.json({ ok: true }, { headers });
   } catch (error) {
     return errorResponse(error);
   }

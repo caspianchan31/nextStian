@@ -1,14 +1,14 @@
 ---
 title: 快速开始
-description: 基于 Fumadocs 原生技术栈的 AI 文档平台，人和 Agent 读写同一套 MDX 文件。
+description: 基于 Fumadocs 与 PostgreSQL 的 AI 文档平台，人和 Agent 共同读写同一套事务型文档库。
 ---
 
 ## 这是什么
 
-NextStian 把 `content/docs/*.mdx` 与 `meta.json` 当作唯一事实来源。网页编辑和 MCP 工具都直接写这些文件，每次写入都会在 `.nextstian/revisions/` 留下带操作者标记的快照。
+NextStian 以 **PostgreSQL + Drizzle ORM** 作为单一事实来源（本地开发与试用自动启用零配置内置 **PGlite**，生产通过 Docker Compose 部署 PostgreSQL 19）。网页编辑器与 16 个 MCP 工具在同一数据库事务内原子更新文档正文、目录配置（`folder_meta`）与带操作者标记的修订快照。
 
 <Callout type="info" title="实时生效">
-写入后，页面、`/llms.txt`、`/llms-full.txt` 和站内检索在下一次请求时读到新内容。
+写入提交后，默认空间 `main` 下的阅读页（`/docs/main/...`）、`/llms.txt`、`/llms-full.txt` 和站内检索在下一次请求时即可读到最新内容。
 </Callout>
 
 ## 启动
@@ -19,12 +19,23 @@ npm run setup
 npm run dev
 ```
 
-`npm run setup` 在 `.env.local` 里生成管理员密钥。服务默认只监听 `127.0.0.1`。
+`npm run setup` 会在 `.env.local` 中生成 `BETTER_AUTH_SECRET` 与一次性初始化令牌 `NEXTSTIAN_SETUP_TOKEN`，并可引导创建首个 Owner 账号。系统采用 Better Auth 账号体系与邀请制（默认关闭公开注册），服务默认仅监听 `127.0.0.1`。
+
+## 导入与导出
+
+你可以随时把本地 Markdown/MDX 与 `meta.json` 目录或 ZIP 归档导入到默认空间 `main`，或将空间内容单向导出用于备份与迁移：
+
+```bash
+npm run docs:import -- ./path/to/docs
+npm run docs:export -- ./export-docs
+```
+
+管理员也可在网页端 `/keys` 页面直接通过 ZIP 上传导入或一键下载空间归档。
 
 ## 下一步
 
 <Cards>
-  <Card title="接入 MCP" href="/docs/mcp/overview" description="签发 Scoped API Key，让 Claude Code 或 Cursor 读写文档。" />
-  <Card title="llms.txt 与内容协商" href="/docs/ai/llms-txt" description="给 AI Agent 的纯 Markdown 入口。" />
-  <Card title="读写与安全" href="/docs/architecture/governance" description="MDX 白名单、路径权限和版本回滚。" />
+  <Card title="接入 MCP" href="/docs/main/mcp/overview" description="签发归属到人的 Scoped API Key，让 Claude Code 或 Cursor 读写文档。" />
+  <Card title="llms.txt 与内容协商" href="/docs/main/ai/llms-txt" description="给 AI Agent 的纯 Markdown 入口与实时索引。" />
+  <Card title="读写与安全" href="/docs/main/architecture/governance" description="MDX 白名单、路径权限和事务级版本回滚。" />
 </Cards>

@@ -5,9 +5,11 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { motion } from 'motion/react';
 import { useTheme } from 'fumadocs-ui/provider/base';
-import { Moon, PanelLeft, Search, Sparkles, Sun } from 'lucide-react';
+import { LogIn, LogOut, Moon, PanelLeft, Search, ShieldCheck, Sparkles, Sun } from 'lucide-react';
 import { toast } from 'sonner';
-import { APPLE_SPRING } from './ui/liquid-primitives';
+import { api } from '@/lib/client/api';
+import { refreshSession, useSessionState, type SessionUser } from '@/lib/client/session';
+import { APPLE_SPRING, GlassTooltip } from './ui/liquid-primitives';
 
 export function docSlug(pathname: string) {
   const match = /^\/(?:docs|edit)(\/.*)?$/.exec(pathname);
@@ -63,16 +65,20 @@ export function TopIsland({
   onAskAI,
   aiOpen = false,
   sidebarCollapsed = false,
+  initialUser,
 }: {
   onToggleSidebar: () => void;
   onSearch: () => void;
   onAskAI: () => void;
   aiOpen?: boolean;
   sidebarCollapsed?: boolean;
+  initialUser?: SessionUser | null;
 }) {
   const pathname = usePathname();
   const slug = docSlug(pathname);
   const [refract, setRefract] = useState(false);
+  const session = useSessionState(initialUser);
+  const activeUser = session ? session.user : (initialUser ?? null);
   /* SVG displacement in backdrop-filter only renders in Chromium. */
   useEffect(() => setRefract('userAgentData' in navigator), []);
 
@@ -83,6 +89,12 @@ export function TopIsland({
     { id: 'keys', label: 'API Key', shortLabel: 'Keys', href: '/keys' },
   ];
   const active = pathname.split('/')[1] || 'docs';
+
+  async function handleQuickSignOut() {
+    await api('/api/admin/session', 'DELETE').catch(() => undefined);
+    await refreshSession();
+    toast.info('已退出登录');
+  }
 
   return (
     <header className="sticky top-0 z-20 rounded-t-[20px] border-b border-[var(--lg-hairline)] bg-[var(--lg-glass)] px-4 py-2.5 backdrop-blur-xl sm:px-5">
@@ -150,7 +162,7 @@ export function TopIsland({
           })}
         </nav>
 
-        {/* Right: Ask AI frosted pill + Sun/Moon switcher (+ mobile search icon) */}
+        {/* Right: Ask AI frosted pill + Session Pill + Sun/Moon switcher */}
         <div className="flex items-center gap-2">
           <button
             type="button"
@@ -173,6 +185,42 @@ export function TopIsland({
             <Sparkles className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
             <span className="max-sm:hidden">Ask AI</span>
           </button>
+
+          {activeUser ? (
+            <div className="inline-flex items-center gap-1">
+              <GlassTooltip label={`${activeUser.name} (${activeUser.role.toUpperCase()}) · ${activeUser.email}`}>
+                <Link
+                  href="/keys"
+                  className="lg-btn lg-btn-pill !h-8 max-w-[148px] !gap-1.5 !px-2.5 max-md:!px-2"
+                >
+                  <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-[var(--lg-ink)] text-[10.5px] font-semibold text-[var(--lg-ink-fg)]">
+                    {activeUser.name.slice(0, 1).toUpperCase()}
+                  </span>
+                  <span className="truncate text-[12px] max-md:hidden">{activeUser.name}</span>
+                </Link>
+              </GlassTooltip>
+              <GlassTooltip label="退出登录">
+                <button
+                  type="button"
+                  aria-label="退出登录"
+                  onClick={() => void handleQuickSignOut()}
+                  className="lg-btn lg-btn-pill lg-btn-icon !h-8 !w-8 text-[var(--lg-text-2)] hover:text-[var(--lg-text)]"
+                >
+                  <LogOut className="h-3.5 w-3.5" strokeWidth={1.9} />
+                </button>
+              </GlassTooltip>
+            </div>
+          ) : session?.needsSetup ? (
+            <Link href="/setup" className="lg-btn lg-btn-pill !h-8 !px-3 max-sm:!w-8 max-sm:!px-0">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+              <span className="max-sm:hidden">初始化</span>
+            </Link>
+          ) : (
+            <Link href="/login" className="lg-btn lg-btn-pill !h-8 !px-3 max-sm:!w-8 max-sm:!px-0">
+              <LogIn className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+              <span className="max-sm:hidden">登录</span>
+            </Link>
+          )}
 
           <ThemeSwitch />
         </div>

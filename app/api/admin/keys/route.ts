@@ -1,4 +1,4 @@
-import { asAdmin, readBody, str } from '@/lib/auth/guard';
+import { asUser, readBody, str } from '@/lib/auth/guard';
 import { issueKey, listKeys, revokeKey } from '@/lib/auth/keys';
 import { DocsError } from '@/lib/errors';
 
@@ -10,13 +10,13 @@ const strings = (value: unknown, key: string): string[] => {
 };
 
 export async function GET(request: Request) {
-  return asAdmin(request, async () => ({ keys: await listKeys() }));
+  return asUser(request, async (user) => ({ keys: await listKeys(user) }));
 }
 
 export async function POST(request: Request) {
-  return asAdmin(request, async () => {
+  return asUser(request, async (user) => {
     const body = await readBody(request);
-    return issueKey({
+    return issueKey(user, {
       name: str(body, 'name'),
       scopes: strings(body.scopes, 'scopes'),
       pathPrefixes: strings(body.pathPrefixes, 'pathPrefixes'),
@@ -25,5 +25,7 @@ export async function POST(request: Request) {
 }
 
 export async function DELETE(request: Request) {
-  return asAdmin(request, async () => ({ key: await revokeKey(str(await readBody(request), 'id')) }));
+  return asUser(request, async (user) => ({
+    key: await revokeKey(user, str(await readBody(request), 'id')),
+  }));
 }

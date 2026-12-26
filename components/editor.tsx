@@ -25,8 +25,10 @@ import {
 } from './ui/liquid-primitives';
 
 interface Actor {
-  type: 'human' | 'agent';
+  type: 'user' | 'api_key' | 'system';
+  id?: string | null;
   name: string;
+  keyId?: string;
 }
 interface DocInfo {
   path: string;
@@ -510,7 +512,10 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
     loadList()
       .then((list) => {
         const target =
-          list.find((item) => item.url === initialUrl) ?? list.find((item) => item.url === '/docs') ?? list[0];
+          list.find((item) => item.url === initialUrl) ??
+          list.find((item) => item.url === '/docs/main') ??
+          list.find((item) => item.url === '/docs') ??
+          list[0];
         return target ? open(target.path) : undefined;
       })
       .catch(fail);
@@ -760,7 +765,8 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
 
           <ol className="flex max-h-[620px] flex-1 flex-col gap-2.5 overflow-y-auto p-4">
             {revisions.map((revision, index) => {
-              const isAgent = revision.actor.type === 'agent';
+              const isAgent = revision.actor.type === 'api_key';
+              const isSystem = revision.actor.type === 'system';
               const isViewing = preview?.version === revision.version;
               const isConfirming = confirmVersion === revision.version;
 
@@ -785,7 +791,11 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
                     </span>
 
                     <span className="lg-chip !rounded-full !text-[10.5px]">
-                      {isAgent ? `AI Agent · ${revision.actor.name}` : `人类 · ${revision.actor.name}`}
+                      {isAgent
+                        ? `AI Agent · ${revision.actor.name}`
+                        : isSystem
+                          ? `系统 · ${revision.actor.name}`
+                          : `成员 · ${revision.actor.name}`}
                     </span>
                   </div>
 

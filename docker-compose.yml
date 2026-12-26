@@ -1,0 +1,88 @@
+# NextStian v0.2 Production Docker Compose
+#
+# Quick start:
+#   1. cp .env.example .env
+#   2. Set POSTGRES_PASSWORD, BETTER_AUTH_SECRET (>=32 chars), and NEXTSTIAN_SETUP_TOKEN (>=24 chars) in .env
+#   3. docker compose up -d --build
+#   4. Complete initial Owner setup at http://127.0.0.1:3000/setup using NEXTSTIAN_SETUP_TOKEN
+#      (or run: docker compose exec nextstian npm run setup — uses container env directly without writing .env.local),
+#      then remove NEXTSTIAN_SETUP_TOKEN.
+#
+# Backup & restore (PostgreSQL 19):
+#   Backup:
+#     docker compose exec -T postgres pg_dump -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" --format=custom > nextstian-backup.dump
+#   Restore (into a clean database):
+#     docker compose exec -T postgres pg_restore -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" --clean --if-exists < nextstian-backup.dump
+#   Plain SQL alternative:
+#     docker compose exec -T postgres pg_dump -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" > nextstian-backup.sql
+#     docker compose exec -T postgres psql -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" < nextstian-backup.sql
+
+services:
+  postgres:
+    # Pinned to PostgreSQL 19 to match the major version of @electric-sql/pglite@0.6.4 (PG 19.0)
+    # used for local development and tests.
+    image: postgres:19-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nextstian}
+      POSTGRES_USER: ${POSTGRES_USER:-nextstian}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      # IMPORTANT (PostgreSQL 18+ / 19 official Docker image):
+      # The image sets VOLUME /var/lib/postgresql and PGDATA=/var/lib/postgresql/19/docker.
+      # Always mount the named volume at /var/lib/postgresql (NOT /var/lib/postgresql/data).
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nextstian} -d ${POSTGRES_DB:-nextstian}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  nextstian:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      # Safe default: bind strictly to loopback.
+      # For public/LAN deployment, place Nginx, Caddy, or Traefik in front with HTTPS,
+      # forward X-Forwarded-Proto and Host headers, and set BETTER_AUTH_URL + NEXTSTIAN_ALLOWED_HOSTS.
+      - "127.0.0.1:${PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-nextstian}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-nextstian}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?Set BETTER_AUTH_SECRET (>=32 chars) in .env}
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:-http://127.0.0.1:3000}
+      NEXTSTIAN_SETUP_TOKEN: ${NEXTSTIAN_SETUP_TOKEN:-}
+      NEXTSTIAN_ALLOWED_HOSTS: ${NEXTSTIAN_ALLOWED_HOSTS:-}
+      # Public deployments MUST sit behind a trusted reverse proxy and set NEXTSTIAN_TRUST_PROXY=1
+      # plus NEXTSTIAN_TRUST_PROXY_HEADER (x-forwarded-for or x-real-ip) matching your proxy config.
+      NEXTSTIAN_TRUST_PROXY: ${NEXTSTIAN_TRUST_PROXY:-}
+      NEXTSTIAN_TRUST_PROXY_HEADER: ${NEXTSTIAN_TRUST_PROXY_HEADER:-}
+      NEXTSTIAN_TRUST_PROXY_HOPS: ${NEXTSTIAN_TRUST_PROXY_HOPS:-}
+      NEXTSTIAN_SKIP_STARTER_SEED: ${NEXTSTIAN_SKIP_STARTER_SEED:-}
+      # Optional OAuth providers (enabled automatically when both ID and secret are set)
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/stats').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  postgres_data:

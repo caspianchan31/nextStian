@@ -4,7 +4,10 @@ const config = {
   poweredByHeader: false,
   agentRules: false,
   devIndicators: false,
-  experimental: { agentUpgrade: false },
+  serverExternalPackages: ['@electric-sql/pglite', 'pg', 'pg-native'],
+  experimental: {
+    agentUpgrade: false,
+  },
   async rewrites() {
     return [
       { source: '/docs.md', destination: '/llms.mdx/docs.md' },

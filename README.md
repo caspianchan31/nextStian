@@ -5,7 +5,7 @@
 <p><strong>AI-Native Open-Source Documentation Platform &amp; Knowledge Base with Full Read/Write MCP</strong></p>
 
 <p>
-  Built on <strong>Fumadocs</strong> &amp; <strong>Next.js</strong> · 16 Scoped Read/Write <strong>MCP</strong> Tools · Real-Time <code>/llms.txt</code> &amp; Content Negotiation · Section-Level Optimistic Locking · Apple Liquid Glass UI
+  Built on <strong>Fumadocs</strong> &amp; <strong>Next.js</strong> · <strong>PostgreSQL + Drizzle ORM</strong> (Zero-Config <strong>PGlite</strong> for Local Dev) · <strong>Better Auth</strong> · 16 Scoped Read/Write <strong>MCP</strong> Tools · Real-Time <code>/llms.txt</code> · Apple Liquid Glass UI
 </p>
 
 <p>
@@ -15,6 +15,7 @@
 <p>
   <a href="https://github.com/caspianchan31/nextStian/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-18181b?style=flat-square" alt="License: AGPL-3.0" /></a>
   <img src="https://img.shields.io/badge/MCP-Streamable%20HTTP%20%C2%B7%2016%20Tools-16a34a?style=flat-square" alt="Streamable HTTP MCP Server with 16 Tools" />
+  <img src="https://img.shields.io/badge/PostgreSQL%2019-Drizzle%20ORM%20%2B%20PGlite-336791?style=flat-square" alt="PostgreSQL 19 with Drizzle ORM and embedded PGlite" />
   <img src="https://img.shields.io/badge/Fumadocs-17-2563eb?style=flat-square" alt="Fumadocs 17" />
   <img src="https://img.shields.io/badge/Next.js-16%20App%20Router-000000?style=flat-square" alt="Next.js 16 App Router" />
   <img src="https://img.shields.io/badge/AI%20Ready-llms.txt%20%2B%20text%2Fmarkdown-6d28d9?style=flat-square" alt="llms.txt and Markdown Content Negotiation" />
@@ -26,8 +27,9 @@
   <a href="#visual-tour">Screenshots</a> ·
   <a href="#mcp-tool-catalog-16-tools">16 MCP Tools</a> ·
   <a href="#quick-start">Quick Start</a> ·
+  <a href="#self-hosting-with-docker-compose">Docker Compose</a> ·
   <a href="#connect-claude-code--cursor">Connect Claude Code &amp; Cursor</a> ·
-  <a href="#security-model">Security</a> ·
+  <a href="#architecture--security-model">Security</a> ·
   <a href="#faq">FAQ</a> ·
   <a href="./ROADMAP.md">Roadmap</a> ·
   <a href="./CONTRIBUTING.md">Contributing</a>
@@ -36,7 +38,7 @@
 </div>
 
 > **What is NextStian?**
-> **NextStian** is a self-hosted, open-source (**AGPL-3.0**) AI documentation platform and Markdown/MDX knowledge base built on the native **Fumadocs** and **Next.js App Router** stack. Unlike read-only RAG doc sites or browser-OAuth wikis, NextStian lets **humans** (via a Fumadocs × Apple Liquid Glass web workbench) and **AI coding agents** (**Claude Code**, **Cursor**, **Windsurf**, **Codex**) read, search, create, section-patch, reorganize, and roll back the **exact same on-disk `content/docs/*.mdx` files** over a **Streamable HTTP MCP server** (`/api/mcp`) secured by static scoped API keys, path-prefix access control, and optimistic version locking.
+> **NextStian** is a self-hosted, open-source (**AGPL-3.0**) AI documentation platform and Markdown/MDX knowledge base built on **Fumadocs**, **Next.js App Router**, **PostgreSQL + Drizzle ORM**, and **Better Auth**. Unlike read-only RAG doc sites or browser-OAuth wikis, NextStian lets **humans** (via a Fumadocs × Apple Liquid Glass web workbench) and **AI coding agents** (**Claude Code**, **Cursor**, **Windsurf**, **Codex**) read, search, create, section-patch, reorganize, and roll back the **exact same transactional PostgreSQL documentation corpus** over a **Streamable HTTP MCP server** (`/api/mcp`) — with zero-config embedded **PGlite** for local trials, user-bound scoped API keys, optimistic version locking, and Markdown/MDX + `meta.json` import/export.
 
 <div align="center">
   <picture>
@@ -53,18 +55,18 @@
 
 Most open-source documentation tools that advertise "MCP support" either **only expose read-only search**, **lock MCP behind paid enterprise tiers**, or **rely on short-lived browser OAuth tokens** that break headless AI agent workflows.
 
-NextStian treats **AI agents as first-class co-authors** without giving up plain-file Git portability or human reading craft:
+NextStian treats **AI agents as first-class co-authors** backed by real relational integrity, clean Markdown/MDX portability, and human reading craft:
 
 | Capability | NextStian | Typical Read-Only Docs / RAG Sites | Traditional Browser-OAuth Wikis |
 | :--- | :--- | :--- | :--- |
-| **Single Source of Truth** | Plain on-disk `content/docs/*.mdx` + `meta.json` (Git-friendly) | Static build files (requires rebuild to update) | Proprietary database / rich-text JSON |
+| **Storage & Portability** | **PostgreSQL + Drizzle ORM** (embedded **PGlite** for zero-config local dev) + CLI & Web ZIP Markdown/MDX + `meta.json` import & one-way export | Static build files (requires rebuild to update) | Proprietary rich-text JSON lock-in |
 | **MCP Openness** | **16 full read/write/tree/delete/rollback tools** via Streamable HTTP | Read-only search or paid add-on | Coarse endpoints or limited read tools |
-| **Agent Authentication** | **Static Scoped Bearer API Keys** (`sk_doc_...`) + path prefix allowlists | Often unauthenticated public read only | Browser OAuth sessions with frequent expiry |
-| **Concurrent Write Safety** | **Section-level optimistic locking** (`expectedVersion`) + auto snapshots | Not applicable | Last-write-wins overwrites |
-| **AI Consumption Endpoints** | Live `/llms.txt`, `/llms-full.txt`, `*.md`, and `Accept: text/markdown` | Static build-time `llms.txt` (if supported) | Usually requires custom API scraping |
+| **Auth & Agent Keys** | **Better Auth** (email/password + invite-only) + **user-bound SHA-256 Scoped API Keys** (`sk_doc_...`) with path prefixes | Often unauthenticated public read only | Browser OAuth sessions with frequent expiry |
+| **Concurrent Write Safety** | **Transactional PostgreSQL writes** + section-level optimistic locking (`expectedVersion`) + atomic revisions | Not applicable | Last-write-wins overwrites |
+| **AI Consumption & Search** | Live `/llms.txt`, `/llms-full.txt`, `*.md`, `Accept: text/markdown`, plus zero-LLM local multilingual search (zbsearch) | Static build-time `llms.txt` (if supported) | Usually requires custom API scraping |
 | **Live Reflection** | **Instant** on next request (web pages, search, `/llms.txt`, MCP) | Needs full CI/CD static rebuild | Instant |
 | **MDX Execution Safety** | **Whitelist-only AST renderer** — never executes arbitrary JS/JSX from writes | Arbitrary code in MDX during build | Rich-text sanitizer |
-| **License & Self-Hosting** | **AGPL-3.0**, local-first (`127.0.0.1` by default) | Varies | Often BSL / Enterprise-gated |
+| **License & Self-Hosting** | **AGPL-3.0**, zero LLM lock-in, single `docker compose up -d` for production | Varies | Often BSL / Enterprise-gated |
 
 ---
 
@@ -75,7 +77,7 @@ NextStian treats **AI agents as first-class co-authors** without giving up plain
     <td width="50%" valign="top">
       <img src="./docs/assets/editor-revisions.png" alt="NextStian three-pane online Markdown and MDX editor with live preview, expectedVersion sync badge, and human vs AI agent revision timeline with one-click rollback" />
       <br />
-      <strong>Online MDX Editor &amp; Revision Rollback</strong> — Source / Split / Preview modes, <code>expectedVersion</code> conflict protection, and a unified Human + AI Agent revision timeline.
+      <strong>Online MDX Editor &amp; Revision Rollback</strong> — Source / Split / Preview modes, <code>expectedVersion</code> conflict protection, and a unified Human + AI Agent revision timeline stored atomically in PostgreSQL.
     </td>
     <td width="50%" valign="top">
       <img src="./docs/assets/mcp-playground.png" alt="NextStian built-in MCP live playground testing 16 Streamable HTTP JSON-RPC documentation tools with HTTP status, latency, and scoped permissions" />
@@ -87,12 +89,12 @@ NextStian treats **AI agents as first-class co-authors** without giving up plain
     <td width="50%" valign="top">
       <img src="./docs/assets/api-keys.png" alt="NextStian Scoped API Key governance dashboard with iOS-style permission toggles for read, write, tree, delete, admin scopes and path prefixes" />
       <br />
-      <strong>Scoped API Keys &amp; Path Governance</strong> — Issue least-privilege Bearer tokens (<code>read</code>, <code>write</code>, <code>tree</code>, <code>delete</code>, <code>admin</code>) restricted to path prefixes, with one-click Claude Code &amp; Cursor snippets.
+      <strong>User-Bound Scoped API Keys</strong> — Issue least-privilege Bearer tokens (<code>read</code>, <code>write</code>, <code>tree</code>, <code>delete</code>, <code>admin</code>) bound to their creator and restricted to path prefixes, with one-click Claude Code &amp; Cursor snippets.
     </td>
     <td width="50%" valign="top">
       <img src="./docs/assets/ask-ai.png" alt="NextStian Liquid Glass Ask AI floating drawer showing local full-text search hits with deep-link section citations and copyable prompt" />
       <br />
-      <strong>Liquid Glass Ask AI &amp; ⌘K Spotlight</strong> — Zero-telemetry local search over live <code>content/docs</code> with direct section citation chips and one-click prompt copy.
+      <strong>Liquid Glass Ask AI &amp; ⌘K Spotlight</strong> — Zero-LLM, zero-telemetry local multilingual search (Fumadocs zbsearch) with direct section citation chips and one-click prompt copy.
     </td>
   </tr>
 </table>
@@ -101,12 +103,14 @@ NextStian treats **AI agents as first-class co-authors** without giving up plain
 
 ## Core Features
 
-- **Native Fumadocs Stack with Instant Disk Reload**: Uses `fumadocs-core` and `fumadocs-ui` over live on-disk `content/docs/*.mdx` and `meta.json` so every web edit or MCP tool call immediately updates pages, search indexes, `/llms.txt`, and `/llms-full.txt` with zero rebuild step.
+- **Single-Backend PostgreSQL + Drizzle ORM (Zero-Config PGlite Locally)**: Documents, `folder_meta` navigation trees, revision history, spaces, users, invitations, and API keys live in one PostgreSQL schema. Leave `DATABASE_URL` unset for local development or trials and NextStian automatically boots embedded **PGlite** (`@electric-sql/pglite@0.6.4`, PostgreSQL 19.0) using the exact same Drizzle migrations; deploy to production with **PostgreSQL 19** via Docker Compose.
+- **Markdown/MDX + `meta.json` Import & One-Way Export**: Seed starter docs automatically from `content/docs/` on an empty database, bulk-import existing Markdown/MDX + `meta.json` folders or ZIP archives, and export clean Markdown/MDX + `meta.json` bundles at any time via CLI (`npm run docs:import`, `npm run docs:export`) or Web ZIP.
+- **Default Space `main` & Future-Ready Space URLs**: Canonical document URLs live under `/docs/main/...` (with `/docs` and `/docs/<slug>` redirecting cleanly for compatibility). All core tables carry `space_id` and every read/write surface requires an explicit `principal`, laying the foundation for v0.3 multi-space permissions (`public`, `internal`, `private`).
+- **Better Auth + Hijack-Proof Onboarding**: Built-in Email + Password authentication with **invite-only** team onboarding (public self-signup disabled by default; optional GitHub and Google OAuth when env vars are configured). Initial Owner creation is protected by `npm run setup` or a one-time `NEXTSTIAN_SETUP_TOKEN` so public deployments can never be hijacked on first boot.
 - **High-Openness Streamable HTTP MCP Server (`/api/mcp`)**: Built on `@modelcontextprotocol/server`, exposing 16 granular tools for tree discovery, outline inspection, section reading, full-text search, document creation, section-level patching, frontmatter updates, navigation tree reordering, soft deletion, and revision restoration.
-- **Section-Level Optimistic Locking (`expectedVersion`)**: Both `patch_section` and `replace_doc` require the version previously read. Concurrent writes from humans or multiple AI agents return `version_conflict` with the latest outline instead of silently clobbering edits.
-- **Human + Agent Revision History**: Every write (from the web editor or an MCP API key) writes an attributed snapshot under `.nextstian/revisions/` distinguishing human admins from specific AI agent keys, with one-click snapshot preview and rollback.
-- **Static Scoped API Keys (No Browser OAuth Friction)**: Keys (`sk_doc_...`) are hashed with SHA-256 on disk, scoped by capability (`read`, `write`, `tree`, `delete`, `admin`) and folder prefix (e.g. `content/docs/mcp/*`), and take effect or revoke immediately.
-- **AI-First Content Negotiation**: Serves `/llms.txt`, `/llms-full.txt`, `/docs/<slug>.md`, and HTTP `Accept: text/markdown` negotiation on any doc URL.
+- **Transactional Optimistic Locking (`expectedVersion`) & Atomic Revisions**: Document edits and revision snapshots commit in the same PostgreSQL transaction. `patch_section`, `replace_doc`, and `reorder_tree` support `expectedVersion` checks so concurrent human or AI writes fail cleanly with `version_conflict` instead of overwriting each other.
+- **User-Bound SHA-256 Scoped API Keys**: Keys (`sk_doc_...`) are tied to their creating user, stored only as SHA-256 hashes, scoped by capability (`read`, `write`, `tree`, `delete`, `admin`) and path prefix, and evaluated as `Key scopes ∩ Creator permissions`.
+- **Zero-LLM AI Consumption & Local Multilingual Search**: Serves live `/llms.txt`, `/llms-full.txt`, `/docs/main/<slug>.md`, and HTTP `Accept: text/markdown` negotiation, while web Ask AI and `/api/search` run pure local multilingual search (`fumadocs-core` / zbsearch) backed by DB reads with per-space versioned cache invalidation — no external LLM keys and no `pgvector` required.
 - **Fumadocs Minimalism × Apple Liquid Glass UI**: Clean two-zone reading sheet in Ceramic Light and Obsidian Dark modes, topped with a floating Liquid Glass navigation island (`motion` spring indicator), `@number-flow/react` live MCP telemetry, `cmdk` Spotlight palette, and `sonner` notifications.
 
 ---
@@ -115,51 +119,146 @@ NextStian treats **AI agents as first-class co-authors** without giving up plain
 
 Endpoint: **`POST /api/mcp`** (Streamable HTTP JSON-RPC) · Auth: **`Authorization: Bearer sk_doc_...`**
 
+All path arguments accept either space-prefixed paths (e.g. `main/mcp/overview.mdx`) or bare relative paths (resolved against the default space `main`).
+
 | Scope | Tool | Description |
 | :--- | :--- | :--- |
-| `read` | `get_tree` | Returns the `content/docs` hierarchy with titles and current versions, filtered to the key's allowed path prefixes. |
+| `read` | `get_tree` | Returns the space document hierarchy with titles and current versions, filtered to the key's allowed path prefixes. |
 | `read` | `get_doc_outline` | Lists all headings, anchor IDs, and the current version of a document. |
 | `read` | `read_doc` | Reads full raw MDX/Markdown source (including YAML frontmatter) and version number. |
 | `read` | `read_section` | Reads a single heading section (including nested subsections) by heading ID or exact title. |
-| `read` | `search_docs` | Full-text search across documents readable by the key, optionally filtered by `pathPrefix`. |
+| `read` | `search_docs` | Full-text multilingual search across documents readable by the key, optionally filtered by `pathPrefix`. |
 | `read` | `list_pages` | Built-in `fumadocs-core/mcp` page listing scoped to the caller's permissions. |
 | `read` | `get_page` | Built-in `fumadocs-core/mcp` rendered page retrieval for LLM consumption. |
 | `read` | `list_revisions` | Returns newest-first revision history (version, timestamp, operator, summary) for a document. |
-| `write` | `create_doc` | Creates a new `.mdx` or `.md` document (fails safely if it already exists). |
+| `write` | `create_doc` | Creates a new `.mdx` or `.md` document (enforces case-insensitive live uniqueness in PostgreSQL). |
 | `write` | `patch_section` | Replaces, appends to, or prepends under a specific heading. **Enforces `expectedVersion`.** |
 | `write` | `replace_doc` | Replaces an entire document including frontmatter. **Enforces `expectedVersion`.** |
 | `write` | `update_frontmatter` | Sets or removes (`null`) YAML frontmatter fields with optional optimistic version check. |
-| `tree` | `move_doc` | Moves or renames a document while preserving its revision history. |
-| `tree` | `reorder_tree` | Updates folder ordering in `meta.json`. |
+| `tree` | `move_doc` | Moves or renames a document transactionally while preserving its revision history. |
+| `tree` | `reorder_tree` | Updates folder ordering in `folder_meta` (`meta.json` structure) with optional `expectedVersion` check. |
 | `delete` | `delete_doc` | Soft-deletes a document so it can be recovered later via `restore_revision`. |
-| `admin` | `restore_revision` | Restores any prior revision (or soft-deleted document) as a new version. |
+| `admin` | `restore_revision` | Restores any prior revision (or soft-deleted document) atomically as a new version. |
 
 ---
 
 ## Quick Start
 
-**Requirements:** Node.js **22+**
+### Option A: Zero-Config Local Dev & Trial (Embedded PGlite)
+
+**Requirements:** Node.js **22+** (no external PostgreSQL needed!)
 
 ```bash
 git clone https://github.com/caspianchan31/nextStian.git
 cd nextStian
 npm install
-npm run setup   # Generates NEXTSTIAN_ADMIN_KEY in .env.local
-npm run dev     # Starts on http://127.0.0.1:3000
+npm run setup   # Bootstraps BETTER_AUTH_SECRET in .env.local & initial Owner account
+npm run dev     # Auto-initializes embedded PGlite (PG 19) and starts on http://127.0.0.1:3000
 ```
 
-> **Windows PowerShell note:** If execution policy blocks `npm.ps1`, run `npm.cmd install`, `npm.cmd run setup`, and `npm.cmd run dev`.
+> **Windows PowerShell note:** If execution policy blocks `npm.ps1`, use `npm.cmd install`, `npm.cmd run setup`, and `npm.cmd run dev`.
 
-**Production build:**
+**Local production build:**
 
 ```bash
+npm run db:migrate
 npm run build
 npm run start   # Serves on http://127.0.0.1:3000
 ```
 
-1. Open `http://127.0.0.1:3000/docs` to browse the documentation.
-2. Open `http://127.0.0.1:3000/keys` and unlock with `NEXTSTIAN_ADMIN_KEY` from `.env.local`.
-3. Issue a scoped API key (e.g. `read` + `write` on `content/docs/*`) and test it immediately in `/playground` or connect your AI agent below.
+1. Open `http://127.0.0.1:3000/docs` (redirects to `/docs/main`) to browse the starter documentation.
+2. Sign in at `http://127.0.0.1:3000/login` with your Owner account (or complete `/setup` if using `NEXTSTIAN_SETUP_TOKEN`).
+3. Open `http://127.0.0.1:3000/keys` to issue a user-bound scoped API key (e.g. `read` + `write`) and test it immediately in `/playground` or connect Claude Code / Cursor below.
+
+> **PGlite concurrency note:** Embedded PGlite acquires an exclusive process lockfile (`.nextstian/pglite/.nextstian-pglite.lock` with PID tracking, stale-lock recovery, and automatic takeover when a container restarts with the same PID). If a second live process (`docs:import`, `docs:export`, `db:migrate`, or another server) tries to open the same PGlite data directory while NextStian is running, it exits immediately with a lock-conflict error naming the active PID rather than corrupting data. Stop the running server before running CLI commands against the same PGlite directory (in the extremely rare case of OS PID reuse leaving a false conflict after a crash, confirm no NextStian process is active and manually delete `.nextstian/pglite/.nextstian-pglite.lock`), or configure `DATABASE_URL` with PostgreSQL via Docker Compose below for multi-process access.
+
+---
+
+## Self-Hosting with Docker Compose
+
+Production deployments run NextStian alongside official **`postgres:19-alpine`** (aligned with `@electric-sql/pglite@0.6.4`'s PostgreSQL 19.0 major version, mounting the named volume at `/var/lib/postgresql` per PostgreSQL 18+/19's official container layout).
+
+### 1. Configure `.env` and Start
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env` and set strong random values for:
+- `POSTGRES_PASSWORD` — PostgreSQL password
+- `BETTER_AUTH_SECRET` — at least 32 random characters (`openssl rand -base64 32`)
+- `NEXTSTIAN_SETUP_TOKEN` — one-time first-run token (`openssl rand -hex 24`)
+- `BETTER_AUTH_URL` and `NEXTSTIAN_ALLOWED_HOSTS` — required when serving behind a reverse proxy (e.g. `https://docs.example.com` and `docs.example.com`)
+
+Start the stack (the container automatically runs idempotent Drizzle SQL migrations before starting Next.js):
+
+```bash
+docker compose up -d --build
+```
+
+Visit `http://127.0.0.1:3000/setup`, enter your `NEXTSTIAN_SETUP_TOKEN` to create the initial Owner account, and then remove `NEXTSTIAN_SETUP_TOKEN` from `.env` and restart `nextstian`.
+
+> **Reverse proxy (HTTPS) & rate limiting:** `docker-compose.yml` binds `127.0.0.1:3000` by default. Public deployments **must** sit behind a reverse proxy (Nginx, Caddy, or Traefik) that terminates TLS, forwards `Host` and `X-Forwarded-Proto: https`, and sets `BETTER_AUTH_URL=https://docs.example.com`, `NEXTSTIAN_ALLOWED_HOSTS=docs.example.com`, and `NEXTSTIAN_TRUST_PROXY=1`. Choose `NEXTSTIAN_TRUST_PROXY_HEADER` to match your proxy: use `x-forwarded-for` (default, with `NEXTSTIAN_TRUST_PROXY_HOPS=1` or your exact trusted hop count) when your proxy appends the client IP to the rightmost entry of `X-Forwarded-For`, or set `NEXTSTIAN_TRUST_PROXY_HEADER=x-real-ip` when your proxy overwrites `X-Real-IP` (this reads **only** `X-Real-IP` and completely ignores any client-supplied `X-Forwarded-For`). Leave `NEXTSTIAN_TRUST_PROXY` unset for direct local/loopback usage so spoofed headers are ignored.
+
+### 2. CLI Operations (Migrations, Setup, Import & Export)
+
+Run locally (or prefix with `docker compose exec nextstian` in Docker; the container already injects `DATABASE_URL` and runtime env vars from `.env` / `docker-compose.yml`, and you can pass `-it` for interactive `npm run setup` so passwords are not exposed in process arguments):
+
+```bash
+# Run Drizzle SQL migrations and ensure default space `main` exists
+npm run db:migrate
+
+# Interactive Owner bootstrap / local secret setup
+# Inside Docker: docker compose exec -it nextstian npm run setup
+npm run setup
+
+# Import a folder of Markdown/MDX + meta.json into space `main`
+# (Use `--mode replace --confirm-replace` to replace all existing docs in the space)
+npm run docs:import -- ./path/to/docs
+
+# One-way export of space `main` to a clean Markdown/MDX + meta.json directory
+npm run docs:export -- ./export-docs
+```
+
+You can also upload or download ZIP bundles directly from the web UI via the admin import/export endpoints (`/api/admin/import` and `/api/admin/export`).
+
+### 3. Upgrading from v0.1 to v0.2
+
+> **Important:** Run `npm run migrate:v01` **before** starting the v0.2 server for the first time (do not boot v0.2 first and edit docs before migrating). If v0.2 has already seeded untouched starter docs, `migrate:v01` will cleanly backfill v0.1 history; however, if any target path was already edited in v0.2 by a user or API key with diverging content, `migrate:v01` aborts with a non-zero exit code so no edits or history are silently lost.
+
+To migrate an existing v0.1 file-based instance (`content/docs/`, `.nextstian/revisions/`, `.nextstian/api-keys.json`, `.nextstian/stats.json`) into PostgreSQL / PGlite without losing revision history or invalidating issued API keys:
+
+```bash
+# 1. Run migrations and create your initial Owner account
+npm run db:migrate
+npm run setup
+
+# 2. Preview migration safely without writing to the database
+npm run migrate:v01 -- --from /path/to/v01-nextstian --dry-run
+
+# 3. Execute idempotent migration (binds migrated v0.1 API keys to the Owner)
+npm run migrate:v01 -- --from /path/to/v01-nextstian --owner-email owner@example.com --space main
+```
+
+`migrate:v01` validates all documents and `meta.json` files, preserves historical revision snapshots (including soft-deleted docs), keeps existing SHA-256 API key hashes and revocation states intact so issued `sk_doc_...` keys keep working immediately, syncs `space_stats`, and marks the space as seeded (`spaces.seeded_at`).
+
+### 4. PostgreSQL Backup & Restore
+
+```bash
+# Compressed custom-format backup
+docker compose exec -T postgres \
+  pg_dump -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" --format=custom \
+  > nextstian-backup.dump
+
+# Restore into a PostgreSQL 19 database
+docker compose exec -T postgres \
+  pg_restore -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" --clean --if-exists \
+  < nextstian-backup.dump
+
+# Plain SQL backup / restore alternative
+docker compose exec -T postgres pg_dump -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" > nextstian-backup.sql
+docker compose exec -T postgres psql -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" < nextstian-backup.sql
+```
 
 ---
 
@@ -206,15 +305,15 @@ claude mcp add --transport http nextstian http://127.0.0.1:3000/api/mcp \
 ### Direct AI / LLM Markdown Endpoints (`llms.txt` & Content Negotiation)
 
 ```bash
-# Site-wide LLM index
+# Site-wide LLM index (accepts optional Bearer API key for authenticated visibility)
 curl http://127.0.0.1:3000/llms.txt
 
 # Complete concatenated corpus
 curl http://127.0.0.1:3000/llms-full.txt
 
-# Single-page Markdown via .md suffix or HTTP Accept header
-curl http://127.0.0.1:3000/docs/mcp/overview.md
-curl -H "Accept: text/markdown" http://127.0.0.1:3000/docs/mcp/overview
+# Single-page Markdown via .md suffix or HTTP Accept header (default space: main)
+curl http://127.0.0.1:3000/docs/main/mcp/overview.md
+curl -H "Accept: text/markdown" http://127.0.0.1:3000/docs/main/mcp/overview
 ```
 
 ---
@@ -224,39 +323,41 @@ curl -H "Accept: text/markdown" http://127.0.0.1:3000/docs/mcp/overview
 ```text
   Human (Browser)                       AI Agent (Claude Code / Cursor / Codex)
         │                                          │
-        │ HttpOnly Admin Cookie                    │ Bearer sk_doc_... (Scoped + Path Prefix)
+        │ Better Auth Session Cookie               │ Bearer sk_doc_... (User-Bound + Scoped)
         ▼                                          ▼
   ┌────────────────────────────────────────────────────────────────────────────┐
-  │  NextStian (Next.js 16 App Router + Fumadocs 17 · 127.0.0.1)               │
-  │  ├── /docs, /edit, /playground, /keys  (Fumadocs × Liquid Glass Web UI)   │
-  │  ├── /api/mcp                          (Streamable HTTP · 16 MCP Tools)    │
-  │  ├── /llms.txt, /llms-full.txt, *.md   (Live AI Index & Content Negotiate) │
-  │  └── MDX Whitelist AST Renderer        (No arbitrary JS execution)         │
+  │  NextStian (Next.js 16 App Router + Fumadocs 17 · Mandatory Principal)     │
+  │  ├── /docs/main/..., /edit, /keys, /playground  (Liquid Glass Web UI)      │
+  │  ├── /api/auth/*, /setup, /login, /invite/*     (Better Auth + Invites)    │
+  │  ├── /api/mcp                                   (Streamable HTTP · 16 Tools)│
+  │  ├── /llms.txt, /llms-full.txt, *.md            (Live AI Index & Negotiate)│
+  │  ├── /api/search                                (Local zbsearch · No LLM)  │
+  │  └── MDX Whitelist AST Renderer                 (No arbitrary JS execution)│
   └───────────────────┬────────────────────────────────────┬───────────────────┘
                       ▼                                    ▼
-           content/docs/**/*.mdx                  .nextstian/ (gitignored)
-           + meta.json (Git source)               ├── revisions/ (snapshots)
-                                                  └── api-keys.json (SHA-256)
+       PostgreSQL 19 + Drizzle ORM               Markdown/MDX + meta.json
+       (Docker Compose in Prod /                 Import & One-Way Export
+        Embedded PGlite in Local Dev)            (CLI & Web ZIP · fflate)
 ```
 
 Security defaults built in from day one:
 
-- **Loopback by Default**: `dev` and `start` bind strictly to `127.0.0.1`. Requests with unrecognized `Host` headers receive `403` (configure `NEXTSTIAN_ALLOWED_HOSTS` when reverse-proxying); cross-origin state-changing requests are rejected.
-- **No Arbitrary Code Execution in MDX**: User and AI-written MDX is parsed into AST and rendered strictly against a safe component whitelist (`Callout`, `Cards`, `Card`, `Steps`, `Step`, `Tabs`, `Tab`, `Accordions`, `Accordion`) with quoted string props only — untrusted writes cannot execute JavaScript on the server or client.
-- **Path Traversal & Symlink Defense**: All paths are normalized and checked against the key's allowed prefixes, rejecting `..`, backslashes, encoded traversal sequences, symlinks, and case mismatches.
-- **Admin Session & Key Hygiene**: Web editing, rollback, and key issuance require signing in with `NEXTSTIAN_ADMIN_KEY` to obtain a signed `HttpOnly`, `SameSite=Strict` cookie (12h TTL, invalidated on restart). API keys are stored only as SHA-256 hashes and shown in plaintext only once upon creation.
-
-> **Exposing beyond localhost:** Reading pages, `/llms.txt`, and `/api/search` are unauthenticated by design for public/internal docs. If deploying on a shared network or public domain, place NextStian behind HTTPS with your preferred reverse-proxy authentication and run a single server process per content directory (write locks are in-process).
+- **Better Auth + Invite-Only Access**: Self-registration is closed by default. New team members join only through admin-issued expiring invite links (`/invite/[token]`). Initial Owner setup requires either local CLI (`npm run setup`) or a one-time `NEXTSTIAN_SETUP_TOKEN`. Optional GitHub and Google OAuth activate only when configured.
+- **User-Bound SHA-256 Scoped API Keys**: API keys (`sk_doc_...`) are stored exclusively as SHA-256 hashes, shown in plaintext only once upon creation, and bound to their creator (`user_id`). Effective permissions are always computed as `Key scopes ∩ Creator permissions`, alongside strict path-prefix allowlists.
+- **No Arbitrary Code Execution in MDX**: User- and AI-written MDX is parsed into AST and rendered strictly against a safe component whitelist (`Callout`, `Cards`, `Card`, `Steps`, `Step`, `Tabs`, `Tab`, `Accordions`, `Accordion`) with quoted string props only — untrusted writes cannot execute JavaScript on the server or client.
+- **Host Allowlist & Origin Defense**: `dev`, `start`, and `docker-compose.yml` bind to `127.0.0.1` by default. Unrecognized `Host` headers receive `403` unless listed in `NEXTSTIAN_ALLOWED_HOSTS`, and cross-origin state-changing requests are rejected. Authenticated responses carry `Cache-Control: private, no-store`.
+- **Path Normalization & Space Isolation Readiness**: All paths are canonicalized (rejecting `..`, backslashes, and encoded traversal), deduplicated case-insensitively per space in PostgreSQL, and read through a mandatory `principal` parameter across pages, search, stats, `/llms.txt`, MCP, and exports.
 
 ---
 
 ## Verification & Tech Stack
 
-**Core Stack:** Next.js 16 · React 19 · TypeScript · Fumadocs (`fumadocs-core` / `fumadocs-ui`) · Tailwind CSS v4 · `@modelcontextprotocol/server` · `motion` · `cmdk` · `sonner` · `@number-flow/react` · `@tanstack/react-table` · `@floating-ui/react` · Shiki · Vitest.
+**Core Stack:** Next.js 16 · React 19 · TypeScript · Fumadocs (`fumadocs-core` / `fumadocs-ui`) · PostgreSQL 19 · Drizzle ORM · `@electric-sql/pglite@0.6.4` · Better Auth · `fflate` · Tailwind CSS v4 · `@modelcontextprotocol/server` · `motion` · `cmdk` · `sonner` · `@number-flow/react` · `@tanstack/react-table` · `@floating-ui/react` · Shiki · Vitest.
 
-Run the full local verification suite (type checking, 32 unit tests, production build, and 21 end-to-end HTTP/MCP integration checks on a temporary content copy):
+Run the local verification suite (Drizzle migrations, TypeScript checks, unit/integration tests, production build, and end-to-end HTTP/MCP verification):
 
 ```bash
+npm run db:migrate
 npm run types:check
 npm test
 npm run build && npm run verify
@@ -267,16 +368,19 @@ npm run build && npm run verify
 ## FAQ
 
 ### How is NextStian different from standard Fumadocs?
-Standard Fumadocs excels at static/read-only developer documentation sites. **NextStian keeps the native Fumadocs engine and `content/docs/*.mdx` format**, then turns it into a **live human + AI collaborative documentation platform**: dynamic request-time disk loading, a full 16-tool read/write Streamable HTTP MCP server, an online MDX editor with revision rollback, scoped API key management, and a Liquid Glass interface.
+Standard Fumadocs excels at static/read-only developer documentation sites. **NextStian keeps the native Fumadocs engine and MDX + `meta.json` content model**, then turns it into a **live human + AI collaborative documentation platform**: transactional PostgreSQL storage (with embedded PGlite for zero-config local dev), Better Auth accounts and invitations, a full 16-tool read/write Streamable HTTP MCP server, an online MDX editor with revision rollback, user-bound scoped API keys, and Markdown/MDX import/export.
 
-### Does NextStian support full MCP write operations or only RAG search?
-Full read **and** write. Agents can traverse the tree, inspect outlines, read individual sections, create docs, patch specific sections with optimistic locking (`expectedVersion`), update frontmatter, move/reorder pages, soft-delete docs, and restore revisions — all governed by per-key scopes and folder prefixes.
+### Does NextStian require an external database or LLM API keys to get started?
+**No.** When `DATABASE_URL` is unset, NextStian automatically runs on embedded **PGlite** (PostgreSQL 19.0 inside Node.js) with zero external setup. When you are ready for team or production hosting, switch to PostgreSQL 19 via `docker compose up -d`. NextStian also has **zero built-in LLM dependencies** and does not require `pgvector` — Ask AI and search run locally via Fumadocs' multilingual zbsearch engine.
+
+### Can I still import from or export to Markdown/MDX and Git?
+Yes. NextStian treats Markdown/MDX + `meta.json` as a first-class **import and one-way export** format via both CLI (`npm run docs:import`, `npm run docs:export`) and Web ZIP (`/api/admin/import`, `/api/admin/export`). PostgreSQL remains the single transactional source of truth so concurrent edits, revisions, and permissions stay consistent.
 
 ### How does NextStian stop AI agents from overwriting human edits or injecting malicious code?
-Two guardrails work together: (1) `patch_section` and `replace_doc` require `expectedVersion` and atomically reject stale writes with `version_conflict`, while every accepted write saves a full rollback snapshot; (2) the custom MDX renderer only allows whitelisted Fumadocs UI components with string attributes and never evaluates arbitrary JSX expressions or JavaScript.
+Two guardrails work together: (1) PostgreSQL transactions + `expectedVersion` optimistic locking on `patch_section`, `replace_doc`, and `reorder_tree` atomically reject stale writes with `version_conflict`, while every accepted write records an attributed rollback revision; (2) the custom MDX renderer only allows whitelisted Fumadocs UI components with string attributes and never evaluates arbitrary JSX expressions or JavaScript.
 
 ### Can I self-host NextStian for my team or open-source project?
-Yes. NextStian runs locally or on any Node.js 22+ server using plain Markdown/MDX files in Git with zero external database required. It is licensed under **GNU AGPL-3.0**.
+Yes. Deploy with `docker compose up -d` behind an HTTPS reverse proxy (Nginx, Caddy, or Traefik). NextStian is 100% open-source under the **GNU AGPL-3.0** license with zero enterprise feature gating.
 
 ---
 

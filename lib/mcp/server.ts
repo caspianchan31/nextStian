@@ -1,11 +1,12 @@
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
-import { registerSourceTools } from 'fumadocs-core/mcp';
 import { z } from 'zod';
+import { sanitizeErrorForLog } from '../auth/guard';
+import { hasScope, type Principal } from '../auth/types';
 import { DocsError } from '../errors';
-import { isWithinPrefixes, normalizeFolderPath } from '../docs/paths';
-import { hasScope, type Principal } from '../docs/principal';
+import { DEFAULT_SPACE_SLUG, isWithinPrefixes, parseSpaceFolderPath } from '../docs/paths';
 import * as docs from '../docs/service';
 import { buildSource, createLlms, searchServer } from '../docs/source';
+import { assertNoNul } from '../docs/validate';
 
 const ok = (value: unknown): CallToolResult => ({
   content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
@@ -16,33 +17,103 @@ async function run(task: () => Promise<unknown>): Promise<CallToolResult> {
     return ok(await task());
   } catch (error) {
     if (error instanceof DocsError) return { ...ok(error.toJSON()), isError: true };
-    console.error('MCP tool failed:', error);
+    console.error('MCP tool failed:', sanitizeErrorForLog(error));
     return { ...ok({ error: 'internal_error', message: 'The tool failed, see the server log' }), isError: true };
   }
 }
 
-const path = z.string().describe('Document path under content/docs, e.g. "mcp/overview" or "mcp/overview.mdx"');
+const path = z
+  .string()
+  .describe('Document path, e.g. "mcp/overview", "main/mcp/overview.mdx", or "<space>/<path>"');
 const version = z.number().int().positive();
 const optionalVersion = version.optional().describe('Reject the write if the document is no longer at this version');
+const optionalFolderVersion = z
+  .number()
+  .int()
+  .min(0)
+  .optional()
+  .describe('Reject the reorder if folder metadata is no longer at this version');
 
 async function search(principal: Principal, query: string, pathPrefix: string | undefined, limit: number) {
   if (!hasScope(principal, 'read')) throw new DocsError('forbidden', 'This key lacks the "read" scope');
-  const source = await buildSource(principal);
-  const scope = pathPrefix ? normalizeFolderPath(pathPrefix.replace(/\/?\*+$/, '')) : '';
+  assertNoNul(query, 'Search query');
+  assertNoNul(pathPrefix, 'Path prefix');
+  const visibleSpaces = await docs.listVisibleSpaceSlugs(principal);
+  const parsed = pathPrefix
+    ? parseSpaceFolderPath(pathPrefix.replace(/\/?\*+$/, ''), visibleSpaces)
+    : { spaceSlug: DEFAULT_SPACE_SLUG, folder: '' };
+  const source = await buildSource(principal, parsed.spaceSlug);
   const pages = new Map(source.getPages().map((page) => [page.url, page.data.summary]));
   const results = await searchServer(source).search(query, { limit: 30 });
   const hits = results.flatMap((result) => {
     const page = pages.get(result.url.split('#')[0]);
-    if (!page || !isWithinPrefixes(page.path, [scope])) return [];
-    return [{ path: page.path, version: page.version, anchor: result.url.split('#')[1], type: result.type, text: result.content }];
+    if (!page || !isWithinPrefixes(page.path, [parsed.folder])) return [];
+    return [
+      {
+        path: page.path,
+        version: page.version,
+        anchor: result.url.split('#')[1],
+        type: result.type,
+        text: result.content,
+      },
+    ];
   });
   return { query, hits: hits.slice(0, limit) };
 }
 
-/** A server instance bound to one authenticated key; built fresh for every request. */
+/**
+ * Resolves a `get_page` URL (canonical `/docs/<space>/...` or legacy v0.1 `/docs` / `/docs/<slug>`)
+ * using only spaces visible to `principal` so hidden spaces never leak via side channels.
+ */
+async function resolveGetPageTarget(
+  principal: Principal,
+  rawUrl: string,
+): Promise<{ spaceSlug: string; canonicalPath: string; isMd: boolean } | null> {
+  const pathname = rawUrl.trim().replace(/[?#].*$/, '').replace(/\/+$/, '') || '/';
+  if (pathname === '/docs') {
+    return { spaceSlug: DEFAULT_SPACE_SLUG, canonicalPath: `/docs/${DEFAULT_SPACE_SLUG}`, isMd: false };
+  }
+  if (pathname === '/docs.md') {
+    return { spaceSlug: DEFAULT_SPACE_SLUG, canonicalPath: `/docs/${DEFAULT_SPACE_SLUG}.md`, isMd: true };
+  }
+  if (!pathname.startsWith('/docs/')) {
+    return null;
+  }
+
+  const rest = pathname.slice('/docs/'.length);
+  if (!rest) {
+    return { spaceSlug: DEFAULT_SPACE_SLUG, canonicalPath: `/docs/${DEFAULT_SPACE_SLUG}`, isMd: false };
+  }
+
+  const isMd = rest.toLowerCase().endsWith('.md');
+  const bare = isMd ? rest.slice(0, -3) : rest;
+  const segments = bare.split('/').filter(Boolean);
+  if (segments.length === 0) {
+    return {
+      spaceSlug: DEFAULT_SPACE_SLUG,
+      canonicalPath: `/docs/${DEFAULT_SPACE_SLUG}${isMd ? '.md' : ''}`,
+      isMd,
+    };
+  }
+
+  const visibleSpaces = await docs.listVisibleSpaceSlugs(principal);
+  const visibleSet = new Set(visibleSpaces.map((slug) => slug.toLowerCase()));
+  const firstLower = segments[0].toLowerCase();
+
+  if (visibleSet.has(firstLower)) {
+    const docSegments = segments.slice(1);
+    const canonicalPath = `${['/docs', firstLower, ...docSegments].join('/')}${isMd ? '.md' : ''}`;
+    return { spaceSlug: firstLower, canonicalPath, isMd };
+  }
+
+  const canonicalPath = `${['/docs', DEFAULT_SPACE_SLUG, ...segments].join('/')}${isMd ? '.md' : ''}`;
+  return { spaceSlug: DEFAULT_SPACE_SLUG, canonicalPath, isMd };
+}
+
+/** A server instance bound to one authenticated principal; built fresh for every request. */
 export function createDocsMcpServer(principal: Principal) {
   const mcp = new McpServer(
-    { name: 'nextstian', version: '0.1.0' },
+    { name: 'nextstian', version: '0.2.0' },
     {
       instructions:
         'Read with get_tree, get_doc_outline and read_section. Before patch_section, read the current version and pass it as expectedVersion; on version_conflict read again and retry. Content is GFM Markdown plus the Fumadocs components Callout, Cards, Card, Steps, Step, Tabs, Tab, Accordions, Accordion with quoted string attributes only.',
@@ -50,15 +121,74 @@ export function createDocsMcpServer(principal: Principal) {
   );
 
   if (hasScope(principal, 'read')) {
-    let scoped: ReturnType<typeof buildSource> | undefined;
-    const source = () => (scoped ??= buildSource(principal));
-    registerSourceTools(mcp, source, createLlms(source));
+    const defaultSource = () => buildSource(principal);
+    const defaultLlms = createLlms(defaultSource);
+
+    mcp.registerTool(
+      'list_pages',
+      {
+        title: 'List Pages',
+        description: 'List all docs pages with their pathnames (URLs)',
+        inputSchema: z.object({}),
+      },
+      async () => {
+        try {
+          return {
+            content: [{ type: 'text', text: await defaultLlms.index() }],
+          };
+        } catch (error) {
+          if (error instanceof DocsError) return { ...ok(error.toJSON()), isError: true };
+          console.error('MCP tool failed:', sanitizeErrorForLog(error));
+          return {
+            ...ok({ error: 'internal_error', message: 'The tool failed, see the server log' }),
+            isError: true,
+          };
+        }
+      },
+    );
+
+    mcp.registerTool(
+      'get_page',
+      {
+        title: 'Get Page',
+        description: 'Get the Markdown content of a docs page by its pathname (URL)',
+        inputSchema: z.object({ url: z.string() }),
+      },
+      async ({ url }) => {
+        try {
+          assertNoNul(url, 'URL');
+          const resolved = await resolveGetPageTarget(principal, url);
+          if (!resolved) {
+            throw new DocsError('not_found', docs.NOT_FOUND_MESSAGE);
+          }
+          const loader = await buildSource(principal, resolved.spaceSlug);
+          const llms = createLlms(() => Promise.resolve(loader));
+          const page = loader.getPageByUrl(resolved.canonicalPath);
+          const text = page
+            ? await llms.page(page)
+            : resolved.isMd
+              ? await (await llms.serve(resolved.canonicalPath))?.text()
+              : undefined;
+          if (text === undefined) {
+            throw new DocsError('not_found', docs.NOT_FOUND_MESSAGE);
+          }
+          return { content: [{ type: 'text', text }] };
+        } catch (error) {
+          if (error instanceof DocsError) return { ...ok(error.toJSON()), isError: true };
+          console.error('MCP tool failed:', sanitizeErrorForLog(error));
+          return {
+            ...ok({ error: 'internal_error', message: 'The tool failed, see the server log' }),
+            isError: true,
+          };
+        }
+      },
+    );
   }
 
   mcp.registerTool(
     'get_tree',
     {
-      description: 'The content/docs tree with titles and versions, limited to the paths this key may access',
+      description: 'The document tree with titles and versions, limited to the spaces and paths this key may access',
       inputSchema: z.object({ folder: z.string().optional() }),
     },
     async ({ folder }) => run(async () => ({ tree: await docs.getTree(principal, folder) })),
@@ -143,7 +273,7 @@ export function createDocsMcpServer(principal: Principal) {
   mcp.registerTool(
     'move_doc',
     {
-      description: 'Move or rename a document; its history follows it',
+      description: 'Move or rename a document; its history stays isolated by space',
       inputSchema: z.object({ from: path, to: path, expectedVersion: optionalVersion }),
     },
     async (args) => run(() => docs.moveDoc(principal, args)),
@@ -151,10 +281,11 @@ export function createDocsMcpServer(principal: Principal) {
   mcp.registerTool(
     'reorder_tree',
     {
-      description: 'Set the order of a folder in its meta.json',
+      description: 'Set the order of a folder in its folder metadata',
       inputSchema: z.object({
-        folder: z.string().describe('Folder under content/docs, "" for the root'),
+        folder: z.string().describe('Folder path, "" or "main" for the root of the default space'),
         pages: z.array(z.string()).describe('Child names in order; "..." stands for the rest'),
+        expectedVersion: optionalFolderVersion,
       }),
     },
     async (args) => run(() => docs.reorderTree(principal, args)),

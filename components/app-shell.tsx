@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { AnimatePresence, motion } from 'motion/react';
 import { ChevronDown, FileText, PanelLeft, Search, X } from 'lucide-react';
+import type { SessionUser } from '@/lib/client/session';
 import { LiveSync } from './live-sync';
 import { useShell } from './providers';
 import { SidebarMetrics } from './sidebar-metrics';
@@ -103,7 +104,7 @@ function SidebarBody({
           <span className="text-[15px] font-semibold tracking-[-0.024em] text-[var(--lg-text)]">
             NextStian
           </span>
-          <GlassTooltip label="MCP 服务在线 · 127.0.0.1">
+          <GlassTooltip label="MCP 服务在线">
             <span className="lg-status-dot" aria-label="服务在线" />
           </GlassTooltip>
         </Link>
@@ -137,7 +138,7 @@ function SidebarBody({
       {/* Quiet Directory Tree */}
       <div className="min-h-0 flex-1 overflow-y-auto pe-0.5">
         <div className="lg-mono mb-2 px-2.5 text-[11.5px] font-medium text-[var(--lg-text-3)]">
-          content/docs
+          space · main
         </div>
         <SidebarTree
           nodes={tree}
@@ -158,10 +159,12 @@ function SidebarBody({
 export function AppShell({
   tree,
   rendered,
+  initialUser,
   children,
 }: {
   tree: NavNode[];
   rendered: string;
+  initialUser?: SessionUser | null;
   children: ReactNode;
 }) {
   const pathname = usePathname();
@@ -244,6 +247,7 @@ export function AppShell({
             onAskAI={toggleAI}
             aiOpen={aiOpen}
             sidebarCollapsed={collapsed}
+            initialUser={initialUser}
           />
           <main className="flex min-w-0 flex-1 flex-col">{children}</main>
         </div>

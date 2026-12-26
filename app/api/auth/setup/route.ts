@@ -1,0 +1,77 @@
+import { copySetCookieHeaders, getAuth, getEnabledOAuthProviders } from '@/lib/auth/better-auth';
+import { errorResponse, readBody, str } from '@/lib/auth/guard';
+import { assertTrustedRequest } from '@/lib/auth/network';
+import { rateLimitResponse, reserveRateLimit } from '@/lib/auth/rate-limit';
+import { createInitialOwner, isSetupTokenConfigured, needsInitialSetup } from '@/lib/auth/setup';
+
+export async function GET(request: Request) {
+  try {
+    assertTrustedRequest(request.headers);
+    return Response.json(
+      {
+        needsSetup: await needsInitialSetup(),
+        setupTokenConfigured: isSetupTokenConfigured(),
+        oauthProviders: getEnabledOAuthProviders(),
+      },
+      { headers: { 'Cache-Control': 'no-store' } },
+    );
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
+
+export async function POST(request: Request) {
+  try {
+    assertTrustedRequest(request.headers);
+    // Synchronously reserve 1 quota slot before any async body/token/DB work.
+    const reservation = reserveRateLimit({
+      scope: 'setup',
+      headers: request.headers,
+      targetKey: 'global',
+    });
+    if (!reservation.allowed) {
+      return rateLimitResponse(reservation.retryAfterSeconds);
+    }
+
+    const body = await readBody(request);
+    const setupToken = str(body, 'setupToken');
+    const email = str(body, 'email');
+    const name = str(body, 'name');
+    const password = str(body, 'password');
+
+    const owner = await createInitialOwner({
+      setupToken,
+      email,
+      name,
+      password,
+      skipTokenCheck: false,
+    });
+
+    reservation.resetSuccess();
+
+    const auth = await getAuth(request);
+    const signInResponse = await auth.api.signInEmail({
+      body: { email: owner.email, password },
+      headers: request.headers,
+      asResponse: true,
+    });
+
+    const headers = new Headers({ 'Cache-Control': 'private, no-store' });
+    copySetCookieHeaders(signInResponse.headers, headers);
+
+    return Response.json(
+      {
+        ok: true,
+        user: {
+          id: owner.userId,
+          email: owner.email,
+          name: owner.name,
+          role: owner.role,
+        },
+      },
+      { status: 201, headers },
+    );
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
