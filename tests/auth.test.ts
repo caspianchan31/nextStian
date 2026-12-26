@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DELETE as deleteInvitationRoute,
@@ -42,7 +42,11 @@ import {
   requireUser,
   resolvePrincipal,
 } from '@/lib/auth/principal';
-import { resetRateLimitsForTests, resolveClientIp } from '@/lib/auth/rate-limit';
+import {
+  getTrustedProxyHeader,
+  resetRateLimitsForTests,
+  resolveClientIp,
+} from '@/lib/auth/rate-limit';
 import {
   ensureEnvSecrets,
   isSetupTokenConfigured,
@@ -1960,6 +1964,110 @@ describe('Wave R2A: NUL byte rejection, Cache-Control on errors & zero-leak erro
       expect(output).not.toContain('params:');
     } finally {
       spy.mockRestore();
+    }
+  });
+
+  it('routes real Better Auth DB write failures through errorResponse without printing Drizzle params or sensitive values', async () => {
+    process.env.NEXTSTIAN_SETUP_TOKEN = 'setup-token-ba-db-err-test-12345';
+    const setupRes = await postSetupRoute(
+      makeRequest('/api/auth/setup', {
+        body: {
+          setupToken: 'setup-token-ba-db-err-test-12345',
+          email: 'owner@example.com',
+          name: 'Owner',
+          password: 'OwnerPassword123!',
+        },
+      }),
+    );
+    expect(setupRes.status).toBe(201);
+    const createdOwner = (await setupRes.json()).user as { id: string };
+
+    // Install a real PostgreSQL trigger that fails every INSERT into "session"
+    const db = getDb();
+    await db.execute(sql`
+      CREATE OR REPLACE FUNCTION fail_session_insert_for_test() RETURNS trigger AS $$
+      BEGIN
+        RAISE EXCEPTION 'simulated session write failure';
+      END;
+      $$ LANGUAGE plpgsql;
+    `);
+    await db.execute(sql`
+      CREATE TRIGGER trg_fail_session_insert_for_test
+      BEFORE INSERT ON "session"
+      FOR EACH ROW EXECUTE FUNCTION fail_session_insert_for_test();
+    `);
+
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const res = await betterAuthPost(
+        makeRequest('/api/auth/sign-in/email', {
+          body: { email: 'owner@example.com', password: 'OwnerPassword123!' },
+        }),
+      );
+      expect(res.status).toBe(500);
+      expect(res.headers.get('cache-control')).toBe('private, no-store');
+
+      const allLogged = [
+        ...errorSpy.mock.calls.flatMap((call) => call.map(String)),
+        ...warnSpy.mock.calls.flatMap((call) => call.map(String)),
+      ].join('\n');
+
+      expect(allLogged).toContain('[P0001]');
+      expect(allLogged).not.toContain('params:');
+      expect(allLogged).not.toContain('# SERVER_ERROR');
+      expect(allLogged).not.toContain('Failed query:');
+      expect(allLogged).not.toContain('OwnerPassword123!');
+      expect(allLogged).not.toContain('owner@example.com');
+      expect(allLogged).not.toContain(createdOwner.id);
+    } finally {
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  }, 20_000);
+
+  it('rejects invalid NEXTSTIAN_TRUST_PROXY_HEADER with a deduplicated warning and warns once when expected proxy headers are absent', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      // 1. Invalid proxy header (e.g. typo x_real_ip) -> warn once, return null, ignore all proxy headers
+      process.env.NEXTSTIAN_TRUST_PROXY = '1';
+      process.env.NEXTSTIAN_TRUST_PROXY_HEADER = 'x_real_ip';
+      resetRateLimitsForTests();
+
+      expect(getTrustedProxyHeader()).toBeNull();
+      expect(getTrustedProxyHeader()).toBeNull();
+      expect(
+        resolveClientIp(
+          new Headers({
+            'x-forwarded-for': '203.0.113.55',
+            'x-real-ip': '198.51.100.42',
+          }),
+        ),
+      ).toBe('direct');
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0]?.[0])).toContain('NEXTSTIAN_TRUST_PROXY_HEADER');
+
+      // 2. Valid x-real-ip mode with missing x-real-ip -> deduplicated warning once, falls back to direct
+      warnSpy.mockClear();
+      process.env.NEXTSTIAN_TRUST_PROXY_HEADER = 'x-real-ip';
+      resetRateLimitsForTests();
+
+      expect(resolveClientIp(new Headers({ 'x-forwarded-for': '203.0.113.77' }))).toBe('direct');
+      expect(resolveClientIp(new Headers())).toBe('direct');
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0]?.[0])).toContain('x-real-ip');
+
+      // 3. Default x-forwarded-for mode with missing headers -> deduplicated warning once
+      warnSpy.mockClear();
+      delete process.env.NEXTSTIAN_TRUST_PROXY_HEADER;
+      resetRateLimitsForTests();
+
+      expect(resolveClientIp(new Headers())).toBe('direct');
+      expect(resolveClientIp(new Headers())).toBe('direct');
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0]?.[0])).toContain('x-forwarded-for');
+    } finally {
+      warnSpy.mockRestore();
     }
   });
 });

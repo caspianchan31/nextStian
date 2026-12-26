@@ -65,10 +65,22 @@ const DEFAULT_RULES: Record<RateLimitScope, RateLimitRule> = {
 
 const globalRateLimit = globalThis as typeof globalThis & {
   __nextstianRateLimitStore?: Map<string, BucketEntry>;
+  __nextstianRateLimitWarnings?: Set<string>;
 };
 
 function getStore(): Map<string, BucketEntry> {
   return (globalRateLimit.__nextstianRateLimitStore ??= new Map());
+}
+
+function getWarnedKeys(): Set<string> {
+  return (globalRateLimit.__nextstianRateLimitWarnings ??= new Set());
+}
+
+function warnOnce(key: string, message: string): void {
+  const warned = getWarnedKeys();
+  if (warned.has(key)) return;
+  warned.add(key);
+  console.warn(message);
 }
 
 function pruneStore(store: Map<string, BucketEntry>, now: number): void {
@@ -99,14 +111,22 @@ export function isTrustProxyEnabled(): boolean {
 
 /**
  * Which reverse-proxy header carries the trusted client IP when `NEXTSTIAN_TRUST_PROXY=1`.
- * - `'x-forwarded-for'` (default): extracts the rightmost `NEXTSTIAN_TRUST_PROXY_HOPS`-th entry
- *   from `X-Forwarded-For`, falling back to `X-Real-IP` only when `X-Forwarded-For` is absent.
+ * - `'x-forwarded-for'` (default when unset/empty): extracts the rightmost `NEXTSTIAN_TRUST_PROXY_HOPS`-th
+ *   entry from `X-Forwarded-For`, falling back to `X-Real-IP` only when `X-Forwarded-For` is absent.
  * - `'x-real-ip'`: reads ONLY `X-Real-IP` and completely ignores `X-Forwarded-For` so
  *   client-supplied `X-Forwarded-For` headers can never override an Nginx/Caddy `X-Real-IP`.
+ * - Any other non-empty value is rejected (logs a deduplicated warning and returns `null`) so
+ *   typos like `x_real_ip` never silently fall back to trusting `X-Forwarded-For`.
  */
-export function getTrustedProxyHeader(): TrustProxyHeader {
+export function getTrustedProxyHeader(): TrustProxyHeader | null {
   const raw = process.env.NEXTSTIAN_TRUST_PROXY_HEADER?.trim().toLowerCase();
-  return raw === 'x-real-ip' ? 'x-real-ip' : 'x-forwarded-for';
+  if (!raw) return 'x-forwarded-for';
+  if (raw === 'x-forwarded-for' || raw === 'x-real-ip') return raw;
+  warnOnce(
+    `invalid-proxy-header:${raw}`,
+    `[Rate Limit] Invalid NEXTSTIAN_TRUST_PROXY_HEADER="${raw}". Expected "x-forwarded-for" or "x-real-ip"; ignoring proxy IP headers.`,
+  );
+  return null;
 }
 
 /**
@@ -143,8 +163,19 @@ export function resolveClientIp(headers: Headers): string {
     return 'direct';
   }
 
-  if (getTrustedProxyHeader() === 'x-real-ip') {
-    return sanitizeIpToken(headers.get('x-real-ip')) ?? 'direct';
+  const proxyHeader = getTrustedProxyHeader();
+  if (proxyHeader === null) {
+    return 'direct';
+  }
+
+  if (proxyHeader === 'x-real-ip') {
+    const realIp = sanitizeIpToken(headers.get('x-real-ip'));
+    if (realIp) return realIp;
+    warnOnce(
+      'missing-proxy-header:x-real-ip',
+      '[Rate Limit] NEXTSTIAN_TRUST_PROXY=1 is enabled with NEXTSTIAN_TRUST_PROXY_HEADER=x-real-ip, but the request is missing a valid "x-real-ip" header; falling back to direct bucket.',
+    );
+    return 'direct';
   }
 
   const forwardedHeader = headers.get('x-forwarded-for');
@@ -163,6 +194,10 @@ export function resolveClientIp(headers: Headers): string {
 
   const realIp = sanitizeIpToken(headers.get('x-real-ip'));
   if (realIp) return realIp;
+  warnOnce(
+    'missing-proxy-header:x-forwarded-for',
+    '[Rate Limit] NEXTSTIAN_TRUST_PROXY=1 is enabled, but the request is missing a valid "x-forwarded-for" (or fallback "x-real-ip") header; falling back to direct bucket.',
+  );
   return 'direct';
 }
 
@@ -468,7 +503,8 @@ export function createBetterAuthRateLimitStorage() {
   };
 }
 
-/** Clears all rate limit buckets (for unit/integration tests). */
+/** Clears all rate limit buckets and deduplicated warning state (for unit/integration tests). */
 export function resetRateLimitsForTests(): void {
   getStore().clear();
+  getWarnedKeys().clear();
 }

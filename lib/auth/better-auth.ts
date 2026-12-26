@@ -136,7 +136,7 @@ function computeEnvFingerprint(): string {
     process.env.GOOGLE_CLIENT_ID?.trim() ? 'gg:1' : 'gg:0',
     process.env.GOOGLE_CLIENT_SECRET?.trim() ? 'ggs:1' : 'ggs:0',
     isTrustProxyEnabled() ? 'tp:1' : 'tp:0',
-    `hdr:${getTrustedProxyHeader()}`,
+    `hdr:${process.env.NEXTSTIAN_TRUST_PROXY_HEADER?.trim().toLowerCase() ?? ''}`,
     `hops:${getTrustedProxyHops()}`,
     process.env.NODE_ENV ?? '',
   ].join('|');
@@ -215,7 +215,7 @@ function isErrorResult(returned: unknown): { isError: boolean; statusCode?: numb
 function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean) {
   const socialProviders = buildSocialProviders();
   const trustProxy = isTrustProxyEnabled();
-  const proxyHeader = getTrustedProxyHeader();
+  const proxyHeader = trustProxy ? getTrustedProxyHeader() : null;
 
   return betterAuth({
     database: drizzleAdapter(db, {
@@ -223,6 +223,9 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
       schema,
     }),
     logger: createSanitizedAuthLogger(),
+    onAPIError: {
+      throw: true,
+    },
     secret: resolveAuthSecret(),
     baseURL,
     trustedOrigins: (request) => getTrustedOrigins(request?.headers, request?.url),
@@ -268,11 +271,12 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
       ipAddress: {
         // Ignore X-Forwarded-For / X-Real-IP unless NEXTSTIAN_TRUST_PROXY=1 is explicitly set.
         // When NEXTSTIAN_TRUST_PROXY_HEADER=x-real-ip, never read X-Forwarded-For.
-        ipAddressHeaders: trustProxy
-          ? proxyHeader === 'x-real-ip'
-            ? ['x-real-ip']
-            : ['x-forwarded-for', 'x-real-ip']
-          : [],
+        ipAddressHeaders:
+          trustProxy && proxyHeader !== null
+            ? proxyHeader === 'x-real-ip'
+              ? ['x-real-ip']
+              : ['x-forwarded-for', 'x-real-ip']
+            : [],
       },
     },
     hooks: {

@@ -198,6 +198,9 @@ export async function verifyToken(token: string): Promise<ApiKeyPrincipal | null
   if (found.key.revokedAt || found.ownerDisabledAt !== null) return null;
 
   const ownerRole = isValidUserRole(found.ownerRole) ? found.ownerRole : 'member';
+  const spaceIds = Array.isArray(found.key.spaceIds)
+    ? found.key.spaceIds.filter((id): id is string => typeof id === 'string')
+    : ['space_main'];
   const principal = createApiKeyPrincipal({
     keyId: found.key.id,
     keyName: found.key.name,
@@ -205,6 +208,7 @@ export async function verifyToken(token: string): Promise<ApiKeyPrincipal | null
     userRole: ownerRole,
     scopes: found.key.scopes,
     pathPrefixes: found.key.pathPrefixes,
+    spaceIds,
   });
 
   if (principal.scopes.length === 0) return null;

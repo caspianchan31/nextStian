@@ -22,12 +22,47 @@ export function dataDir(): string {
 
 const segmentPattern = /^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/u;
 const reservedWindowsName = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;
-const spaceSlugPattern = /^[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?$/;
+
+export const RESERVED_SPACE_SLUGS: ReadonlySet<string> = new Set([
+  'api',
+  'edit',
+  'keys',
+  'playground',
+  'spaces',
+  'login',
+  'setup',
+  'invite',
+  'llms.txt',
+  'llms-full.txt',
+  'docs',
+  'admin',
+]);
+
+export const SPACE_SLUG_REGEX = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 function checkSegment(segment: string, input: string) {
   if (!segmentPattern.test(segment) || segment.endsWith('.') || reservedWindowsName.test(segment)) {
     throw new DocsError('bad_request', `Illegal path segment "${segment}" in "${input}"`);
   }
+}
+
+export function validateSpaceSlug(input: string): string {
+  if (typeof input !== 'string') {
+    throw new DocsError('bad_request', 'Space slug must be a string');
+  }
+  if (input.includes('\0')) {
+    throw new DocsError('bad_request', 'Space slug must not contain NUL bytes');
+  }
+  if (!SPACE_SLUG_REGEX.test(input)) {
+    throw new DocsError(
+      'bad_request',
+      `Invalid space slug "${input}": use 1-63 lowercase letters, digits, or hyphens starting with a letter or digit`,
+    );
+  }
+  if (RESERVED_SPACE_SLUGS.has(input)) {
+    throw new DocsError('bad_request', `Space slug "${input}" is reserved`);
+  }
+  return input;
 }
 
 export function normalizeSpaceSlug(input: string): string {
@@ -38,10 +73,10 @@ export function normalizeSpaceSlug(input: string): string {
     throw new DocsError('bad_request', 'Space slug must not contain NUL bytes');
   }
   const slug = input.trim().toLowerCase();
-  if (!spaceSlugPattern.test(slug)) {
+  if (!SPACE_SLUG_REGEX.test(slug)) {
     throw new DocsError(
       'bad_request',
-      `Invalid space slug "${input}": use 1-50 lowercase letters, digits, or hyphens`,
+      `Invalid space slug "${input}": use 1-63 lowercase letters, digits, or hyphens`,
     );
   }
   return slug;
