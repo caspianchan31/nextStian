@@ -1,0 +1,104 @@
+'use client';
+
+import { useEffect } from 'react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { CheckCircle2, Lock } from 'lucide-react';
+import { useSessionState } from '@/lib/client/session';
+import { AcceptInviteForm, AuthPageShell, SetupOwnerForm, SignInForm } from './auth-forms';
+
+export function LoginPageView() {
+  const router = useRouter();
+  const session = useSessionState();
+
+  useEffect(() => {
+    if (session?.needsSetup) {
+      router.replace('/setup');
+    } else if (session?.signedIn) {
+      router.replace('/keys');
+    }
+  }, [router, session?.needsSetup, session?.signedIn]);
+
+  return (
+    <AuthPageShell>
+      {!session ? (
+        <div className="lg-float flex w-full max-w-[400px] items-center justify-center gap-2.5 p-8 text-[13px] text-[var(--lg-text-2)]">
+          <Lock className="h-4 w-4 animate-pulse text-[var(--lg-text-3)]" />
+          <span>正在加载认证状态…</span>
+        </div>
+      ) : session.needsSetup ? (
+        <SetupOwnerForm
+          setupTokenConfigured={session.setupTokenConfigured}
+          onSuccess={() => router.replace('/keys')}
+        />
+      ) : (
+        <SignInForm
+          oauthProviders={session.oauthProviders}
+          callbackURL="/keys"
+          onSuccess={() => router.replace('/keys')}
+        />
+      )}
+    </AuthPageShell>
+  );
+}
+
+export function SetupPageView() {
+  const router = useRouter();
+  const session = useSessionState();
+
+  return (
+    <AuthPageShell>
+      {!session ? (
+        <div className="lg-float flex w-full max-w-[420px] items-center justify-center gap-2.5 p-8 text-[13px] text-[var(--lg-text-2)]">
+          <Lock className="h-4 w-4 animate-pulse text-[var(--lg-text-3)]" />
+          <span>正在检查初始化状态…</span>
+        </div>
+      ) : !session.needsSetup ? (
+        <div className="lg-float flex w-full max-w-[420px] flex-col items-center gap-4 p-7 text-center">
+          <span className="grid h-11 w-11 place-items-center rounded-2xl bg-[var(--lg-green-soft)] text-[var(--lg-green)]">
+            <CheckCircle2 className="h-5 w-5" />
+          </span>
+          <div>
+            <h2 className="text-[17px] font-bold tracking-[-0.025em] text-[var(--lg-text)]">
+              站点已完成初始化
+            </h2>
+            <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--lg-text-2)]">
+              首个 Owner 管理员已存在，首次初始化入口已永久锁定。
+            </p>
+          </div>
+          <div className="flex w-full gap-2">
+            <Link href="/docs" className="lg-btn lg-btn-sm flex-1">
+              浏览文档
+            </Link>
+            <Link
+              href={session.signedIn ? '/keys' : '/login'}
+              className="lg-btn lg-btn-sm lg-btn-ink flex-1"
+            >
+              {session.signedIn ? '进入控制台' : '前往登录'}
+            </Link>
+          </div>
+        </div>
+      ) : (
+        <SetupOwnerForm
+          setupTokenConfigured={session.setupTokenConfigured}
+          onSuccess={() => router.replace('/keys')}
+        />
+      )}
+    </AuthPageShell>
+  );
+}
+
+export function InvitePageView({ token }: { token: string }) {
+  const router = useRouter();
+
+  return (
+    <AuthPageShell>
+      <AcceptInviteForm
+        token={token}
+        onSuccess={() => {
+          setTimeout(() => router.replace('/keys'), 600);
+        }}
+      />
+    </AuthPageShell>
+  );
+}

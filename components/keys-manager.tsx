@@ -18,14 +18,19 @@ import {
   Copy,
   EyeOff,
   KeyRound,
+  Link2,
   Plus,
   Sparkles,
   Terminal,
   TerminalSquare,
+  UserPlus,
+  Users,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { isAdminRole, isOwnerRole, type UserRole } from '@/lib/auth/types';
 import { api, copyText, formatTime } from '@/lib/client/api';
 import { setPlaygroundKey } from '@/lib/client/key-store';
+import { useSessionState } from '@/lib/client/session';
 import { refreshStats } from '@/lib/client/stats';
 import {
   APPLE_SPRING,
@@ -36,6 +41,8 @@ import {
 
 interface Key {
   id: string;
+  userId: string;
+  userName?: string;
   name: string;
   hint: string;
   scopes: string[];
@@ -43,6 +50,28 @@ interface Key {
   createdAt: string;
   lastUsedAt?: string;
   revokedAt?: string;
+}
+
+interface Invitation {
+  id: string;
+  email: string | null;
+  role: UserRole;
+  createdBy: string;
+  createdByName?: string;
+  expiresAt: string;
+  acceptedAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+  status: 'pending' | 'accepted' | 'revoked' | 'expired';
+}
+
+interface TeamUser {
+  id: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  activeKeyCount: number;
+  createdAt: string;
 }
 
 const scopeHelp = [
@@ -133,9 +162,380 @@ function Connect({ name, token }: { name: string; token?: string }) {
   );
 }
 
+const INVITE_STATUS_META: Record<
+  Invitation['status'],
+  { label: string; tone?: 'green' | 'amber' | 'red' }
+> = {
+  pending: { label: '待接受', tone: 'green' },
+  accepted: { label: '已接受' },
+  revoked: { label: '已吊销', tone: 'red' },
+  expired: { label: '已过期', tone: 'amber' },
+};
+
+function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUserRole: UserRole; currentUserId: string }) {
+  const [invitations, setInvitations] = useState<Invitation[]>([]);
+  const [users, setUsers] = useState<TeamUser[]>([]);
+  const [email, setEmail] = useState('');
+  const [role, setRole] = useState<'member' | 'admin'>('member');
+  const [expiresInDays, setExpiresInDays] = useState<'1' | '7' | '30'>('7');
+  const [createdInvite, setCreatedInvite] = useState<{ url: string; email: string | null; role: UserRole } | null>(null);
+  const [copiedInvite, setCopiedInvite] = useState(false);
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [roleBusyId, setRoleBusyId] = useState<string | null>(null);
+  const [origin, setOrigin] = useState('http://127.0.0.1:3000');
+
+  useEffect(() => setOrigin(window.location.origin), []);
+
+  const loadTeam = useCallback(async () => {
+    const [invRes, userRes] = await Promise.all([
+      api<{ invitations: Invitation[] }>('/api/admin/invitations'),
+      api<{ users: TeamUser[] }>('/api/admin/users'),
+    ]);
+    setInvitations(invRes.invitations);
+    setUsers(userRes.users);
+  }, []);
+
+  useEffect(() => {
+    loadTeam().catch((error) => toast.error((error as Error).message));
+  }, [loadTeam]);
+
+  async function handleRevokeInvitation(inv: Invitation) {
+    if (confirmRevokeId !== inv.id) {
+      setConfirmRevokeId(inv.id);
+      return;
+    }
+    try {
+      await api('/api/admin/invitations', 'DELETE', { id: inv.id });
+      await loadTeam();
+      toast.success('邀请已吊销');
+    } catch (error) {
+      toast.error((error as Error).message);
+    } finally {
+      setConfirmRevokeId(null);
+    }
+  }
+
+  async function handleToggleUserRole(target: TeamUser) {
+    const nextRole = target.role === 'admin' ? 'member' : 'admin';
+    setRoleBusyId(target.id);
+    try {
+      await api('/api/admin/users', 'PATCH', { id: target.id, role: nextRole });
+      await loadTeam();
+      toast.success(`已将 ${target.name} 设为 ${nextRole.toUpperCase()}`);
+    } catch (error) {
+      toast.error((error as Error).message);
+    } finally {
+      setRoleBusyId(null);
+    }
+  }
+
+  const canChangeRoles = isOwnerRole(currentUserRole);
+
+  return (
+    <section className="flex flex-col gap-5 border-t border-[var(--lg-hairline)] pt-6">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="flex items-center gap-2 text-[15px] font-bold tracking-[-0.02em] text-[var(--lg-text)]">
+            <Users className="h-4 w-4 text-[var(--lg-text-2)]" strokeWidth={1.9} />
+            <span>成员与一次性邀请管理</span>
+          </h2>
+          <p className="mt-0.5 text-[12.5px] text-[var(--lg-text-2)]">
+            生成高熵一次性邀请链接（数据库仅存 SHA-256 哈希），管理团队成员与角色权限。
+          </p>
+        </div>
+        <span className="lg-chip">{users.length} 名成员</span>
+      </div>
+
+      {/* Create Invitation Form */}
+      <form
+        className="flex flex-col gap-4 rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] p-5"
+        onSubmit={async (event) => {
+          event.preventDefault();
+          setBusy(true);
+          try {
+            const res = await api<{ token: string; invitePath: string; invitation: Invitation }>(
+              '/api/admin/invitations',
+              'POST',
+              {
+                email: email.trim() || null,
+                role,
+                expiresInDays: Number(expiresInDays),
+              },
+            );
+            setCreatedInvite({
+              url: `${origin}${res.invitePath}`,
+              email: res.invitation.email,
+              role: res.invitation.role,
+            });
+            setEmail('');
+            await loadTeam();
+            toast.success('一次性邀请链接已生成');
+          } catch (error) {
+            toast.error((error as Error).message);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        <div className="grid gap-3.5 md:grid-cols-[minmax(0,1fr)_auto_auto] md:items-end">
+          <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
+            绑定邮箱（可选，留空允许受邀者自填邮箱）
+            <input
+              type="email"
+              className="lg-input"
+              placeholder="teammate@example.com"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+            />
+          </label>
+
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[12px] font-medium text-[var(--lg-text)]">授予角色</span>
+            <SegmentedControl
+              value={role}
+              onChange={setRole}
+              layoutId="invite-role-pill"
+              ariaLabel="选择邀请角色"
+              options={[
+                { id: 'member', label: 'MEMBER' },
+                { id: 'admin', label: 'ADMIN' },
+              ]}
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[12px] font-medium text-[var(--lg-text)]">有效期</span>
+            <SegmentedControl
+              value={expiresInDays}
+              onChange={setExpiresInDays}
+              layoutId="invite-expiry-pill"
+              ariaLabel="选择邀请有效期"
+              options={[
+                { id: '1', label: '1 天' },
+                { id: '7', label: '7 天' },
+                { id: '30', label: '30 天' },
+              ]}
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span className="text-[12px] text-[var(--lg-text-3)]">
+            仅限一次消费 · 不可签发 Owner 邀请
+          </span>
+          <PrimaryActionButton type="submit" loading={busy}>
+            <UserPlus className="h-3.5 w-3.5" strokeWidth={2} />
+            <span>生成邀请链接</span>
+          </PrimaryActionButton>
+        </div>
+      </form>
+
+      {/* One-time Invite Link Display */}
+      {createdInvite && (
+        <motion.div
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={APPLE_SPRING}
+          className="flex flex-col gap-3 rounded-[14px] border border-[var(--lg-border-strong)] bg-[var(--lg-surface-subtle)] p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-2 text-[13px] font-semibold text-[var(--lg-text)]">
+              <Link2 className="h-4 w-4 text-[var(--lg-text-2)]" />
+              <span>
+                邀请链接已生成（{createdInvite.role.toUpperCase()}
+                {createdInvite.email ? ` · ${createdInvite.email}` : ''}）
+              </span>
+            </span>
+            <span className="lg-chip" data-tone="amber">
+              仅显示一次
+            </span>
+          </div>
+
+          <div className="rounded-[10px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] px-3.5 py-2.5">
+            <code className="lg-mono select-all break-all text-[12px] text-[var(--lg-text)]">
+              {createdInvite.url}
+            </code>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              className="lg-btn lg-btn-sm lg-btn-primary"
+              onClick={() =>
+                copyText(createdInvite.url).then(
+                  () => {
+                    setCopiedInvite(true);
+                    setTimeout(() => setCopiedInvite(false), 1800);
+                    toast.success('邀请链接已复制到剪贴板');
+                  },
+                  () => toast.error('复制失败，请手动选中复制'),
+                )
+              }
+            >
+              {copiedInvite ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              {copiedInvite ? '已复制' : '复制链接'}
+            </button>
+            <button type="button" className="lg-btn lg-btn-sm" onClick={() => setCreatedInvite(null)}>
+              <EyeOff className="h-3.5 w-3.5" />
+              我已发送
+            </button>
+          </div>
+        </motion.div>
+      )}
+
+      {/* Invitations & Members Grid */}
+      <div className="grid gap-5 xl:grid-cols-2">
+        {/* Invitations Table */}
+        <div className="flex flex-col gap-2.5">
+          <div className="text-[13px] font-semibold text-[var(--lg-text)]">
+            邀请记录 · {invitations.length}
+          </div>
+          {invitations.length === 0 ? (
+            <div className="rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] p-6 text-center text-[12.5px] text-[var(--lg-text-3)]">
+              暂无邀请记录
+            </div>
+          ) : (
+            <div className="overflow-x-auto rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-sheet)]">
+              <table className="w-full min-w-[420px] border-separate border-spacing-0">
+                <thead>
+                  <tr className="bg-[var(--lg-surface-subtle)]">
+                    <th className="border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
+                      受邀邮箱 / 角色
+                    </th>
+                    <th className="border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
+                      状态
+                    </th>
+                    <th className="border-b border-[var(--lg-border)] px-3.5 py-2.5 text-end text-[11.5px] font-semibold text-[var(--lg-text-3)]">
+                      操作
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {invitations.map((inv, idx) => {
+                    const meta = INVITE_STATUS_META[inv.status];
+                    const isLast = idx === invitations.length - 1;
+                    return (
+                      <tr key={inv.id} className={inv.status !== 'pending' ? 'opacity-65' : ''}>
+                        <td className={`px-3.5 py-3 text-[12.5px] ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
+                          <div className="flex items-center gap-2">
+                            <span className="font-medium text-[var(--lg-text)]">
+                              {inv.email ?? '任意受邀邮箱'}
+                            </span>
+                            <span className="lg-chip !text-[10px] uppercase">{inv.role}</span>
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-[var(--lg-text-3)]">
+                            有效期至 {formatTime(inv.expiresAt)}
+                          </div>
+                        </td>
+                        <td className={`px-3.5 py-3 ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
+                          <span className="lg-chip" data-tone={meta.tone}>
+                            {meta.label}
+                          </span>
+                        </td>
+                        <td className={`px-3.5 py-3 text-end ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
+                          {inv.status === 'pending' ? (
+                            <button
+                              type="button"
+                              className="lg-btn-destructive"
+                              data-confirming={confirmRevokeId === inv.id ? 'true' : 'false'}
+                              onClick={() => void handleRevokeInvitation(inv)}
+                              onBlur={() => setConfirmRevokeId(null)}
+                            >
+                              {confirmRevokeId === inv.id ? '确认吊销' : '吊销'}
+                            </button>
+                          ) : (
+                            <span className="text-[11.5px] text-[var(--lg-text-3)]">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        {/* Members Table */}
+        <div className="flex flex-col gap-2.5">
+          <div className="text-[13px] font-semibold text-[var(--lg-text)]">
+            团队成员 · {users.length}
+          </div>
+          <div className="overflow-x-auto rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-sheet)]">
+            <table className="w-full min-w-[420px] border-separate border-spacing-0">
+              <thead>
+                <tr className="bg-[var(--lg-surface-subtle)]">
+                  <th className="border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
+                    成员
+                  </th>
+                  <th className="border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
+                    角色 / Keys
+                  </th>
+                  <th className="border-b border-[var(--lg-border)] px-3.5 py-2.5 text-end text-[11.5px] font-semibold text-[var(--lg-text-3)]">
+                    管理
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {users.map((member, idx) => {
+                  const isLast = idx === users.length - 1;
+                  const isSelf = member.id === currentUserId;
+                  return (
+                    <tr key={member.id}>
+                      <td className={`px-3.5 py-3 text-[12.5px] ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-[var(--lg-text)]">{member.name}</span>
+                          {isSelf && <span className="text-[11px] text-[var(--lg-text-3)]">(当前)</span>}
+                        </div>
+                        <div className="lg-mono text-[11px] text-[var(--lg-text-3)]">{member.email}</div>
+                      </td>
+                      <td className={`px-3.5 py-3 ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className="lg-chip !text-[10.5px] uppercase"
+                            data-tone={member.role === 'owner' ? 'green' : member.role === 'admin' ? 'amber' : undefined}
+                          >
+                            {member.role}
+                          </span>
+                          <span className="lg-mono text-[11.5px] text-[var(--lg-text-3)]">
+                            {member.activeKeyCount} keys
+                          </span>
+                        </div>
+                      </td>
+                      <td className={`px-3.5 py-3 text-end ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
+                        {canChangeRoles && member.role !== 'owner' && !isSelf ? (
+                          <button
+                            type="button"
+                            className="lg-btn lg-btn-sm"
+                            disabled={roleBusyId === member.id}
+                            onClick={() => void handleToggleUserRole(member)}
+                          >
+                            {member.role === 'admin' ? '降为 Member' : '设为 Admin'}
+                          </button>
+                        ) : (
+                          <span className="text-[11.5px] text-[var(--lg-text-3)]">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 const columnHelper = createColumnHelper<Key>();
 
 export function KeysManager() {
+  const session = useSessionState();
+  const currentUser = session?.user ?? null;
+  const isAdmin = currentUser ? isAdminRole(currentUser.role) : false;
+
   const [keys, setKeys] = useState<Key[]>([]);
   const [name, setName] = useState('Claude Code');
   const [prefixes, setPrefixes] = useState('content/docs/*');
@@ -155,6 +555,7 @@ export function KeysManager() {
   const current = keys.find((key) => key.id === selected && !key.revokedAt);
 
   function toggleScope(id: string, next: boolean) {
+    if (id === 'admin' && !isAdmin) return;
     setScopes((prev) => (next ? (prev.includes(id) ? prev : [...prev, id]) : prev.filter((item) => item !== id)));
   }
 
@@ -165,7 +566,7 @@ export function KeysManager() {
         await api('/api/admin/keys', 'DELETE', { id: key.id });
         if (issued?.key.id === key.id) setIssued(null);
         await Promise.all([load(), refreshStats()]);
-        toast.success('Key 已吊销', { description: key.name });
+        toast.success('Key 已吊销（即时生效）', { description: key.name });
       } catch (error) {
         toast.error((error as Error).message);
       } finally {
@@ -210,6 +611,14 @@ export function KeysManager() {
             </div>
           );
         },
+      }),
+      columnHelper.accessor('userName', {
+        header: '归属成员',
+        cell: (info) => (
+          <span className="text-[12.5px] font-medium text-[var(--lg-text-2)]">
+            {info.getValue() || info.row.original.userId}
+          </span>
+        ),
       }),
       columnHelper.accessor('pathPrefixes', {
         header: '路径范围',
@@ -307,7 +716,7 @@ export function KeysManager() {
   });
 
   return (
-    <div className="flex flex-col gap-6 px-5 pb-6 sm:px-7">
+    <div className="flex flex-col gap-6 px-5 pb-8 sm:px-7">
       {/* Issue Key Container (Design Master 05) */}
       <form
         className="flex flex-col gap-4 rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] p-5"
@@ -357,14 +766,17 @@ export function KeysManager() {
           </label>
         </div>
 
-        {/* 5 crisp bordered switch cards with Apple green IOSSwitch (Design Master 05) */}
+        {/* 5 crisp bordered switch cards with Apple green IOSSwitch */}
         <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
           {scopeHelp.map((scope) => {
-            const active = scopes.includes(scope.id);
+            const disabled = scope.id === 'admin' && !isAdmin;
+            const active = !disabled && scopes.includes(scope.id);
             return (
               <div
                 key={scope.id}
-                className="flex items-center justify-between gap-2 rounded-[11px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] px-3 py-2.5 shadow-[var(--lg-shadow-xs)]"
+                className={`flex items-center justify-between gap-2 rounded-[11px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] px-3 py-2.5 shadow-[var(--lg-shadow-xs)] ${
+                  disabled ? 'opacity-55' : ''
+                }`}
               >
                 <div className="min-w-0 text-[12px]">
                   <span className="lg-mono font-semibold text-[var(--lg-text)]">{scope.title}</span>
@@ -373,6 +785,7 @@ export function KeysManager() {
                 </div>
                 <IOSSwitch
                   checked={active}
+                  disabled={disabled}
                   onChange={(next) => toggleScope(scope.id, next)}
                   label={`授予 ${scope.title} 权限`}
                 />
@@ -383,7 +796,7 @@ export function KeysManager() {
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
           <span className="text-[12px] text-[var(--lg-text-3)]">
-            服务端仅持久化 SHA-256 哈希 · 已选 {scopes.length} 项权限
+            有效权限 = Key 授权 ∩ 归属成员当前角色 · 服务端仅持久化 SHA-256 哈希
           </span>
           <PrimaryActionButton type="submit" loading={busy} disabled={!name.trim() || scopes.length === 0}>
             <Plus className="h-3.5 w-3.5" strokeWidth={2.3} />
@@ -449,11 +862,11 @@ export function KeysManager() {
         </motion.div>
       )}
 
-      {/* Issued Keys Hairline Table (@tanstack/react-table, Design Master 05) */}
+      {/* Issued Keys Hairline Table */}
       <div className="flex flex-col gap-2.5">
         <div className="flex items-center justify-between">
           <span className="text-[13.5px] font-semibold tracking-tight text-[var(--lg-text)]">
-            已签发密钥 · 共 {keys.length} 条记录
+            {isAdmin ? '全部已签发密钥' : '我的 API 密钥'} · 共 {keys.length} 条记录
           </span>
         </div>
 
@@ -465,7 +878,7 @@ export function KeysManager() {
           </div>
         ) : (
           <div className="overflow-x-auto rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-sheet)]">
-            <table className="w-full min-w-[680px] border-separate border-spacing-0">
+            <table className="w-full min-w-[740px] border-separate border-spacing-0">
               <thead>
                 {table.getHeaderGroups().map((headerGroup) => (
                   <tr key={headerGroup.id} className="bg-[var(--lg-surface-subtle)]">
@@ -531,6 +944,14 @@ export function KeysManager() {
       </div>
 
       {current && <Connect name={current.name} token={issued?.key.id === current.id ? issued.token : undefined} />}
+
+      {/* Team & Invitations Management (Owner / Admin only) */}
+      {isAdmin && currentUser && (
+        <TeamInvitationsSection
+          currentUserRole={currentUser.role}
+          currentUserId={currentUser.id}
+        />
+      )}
     </div>
   );
 }

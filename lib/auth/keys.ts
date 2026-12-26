@@ -1,35 +1,32 @@
-import path from 'node:path';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { desc, eq } from 'drizzle-orm';
+import { ensureDbReady, schema } from '@/lib/db';
+import type { ApiKeyRow } from '@/lib/db/schema';
+import { normalizePathPrefix } from '../docs/paths';
 import { DocsError } from '../errors';
-import { readJson, withLock, writeJsonAtomic } from '../fs-utils';
-import { dataDir, normalizePathPrefix } from '../docs/paths';
-import { SCOPES, type Principal, type Scope } from '../docs/principal';
+import {
+  createApiKeyPrincipal,
+  hasScope,
+  isAdminRole,
+  isValidScope,
+  isValidUserRole,
+  SCOPES,
+  type ApiKeyPrincipal,
+  type Scope,
+  type UserPrincipal,
+} from './types';
 
-export interface StoredKey {
+export interface PublicKey {
   id: string;
+  userId: string;
+  userName?: string;
   name: string;
-  /** SHA-256 of the full token; the token itself is never stored */
-  hash: string;
-  /** first characters, for telling keys apart in lists */
-  hint: string;
+  hint: string; // mapped from key_prefix
   scopes: Scope[];
   pathPrefixes: string[];
   createdAt: string;
   lastUsedAt?: string;
   revokedAt?: string;
-}
-
-export type PublicKey = Omit<StoredKey, 'hash'>;
-
-const keysFile = () => path.join(/* turbopackIgnore: true */ dataDir(), 'api-keys.json');
-const load = async () => (await readJson<{ keys: StoredKey[] }>(keysFile(), { keys: [] })).keys;
-const save = (keys: StoredKey[]) => writeJsonAtomic(keysFile(), { keys });
-const exclusive = <T>(task: () => Promise<T>) => withLock('api-keys', task);
-const digest = (token: string) => createHash('sha256').update(token, 'utf8').digest();
-const publicKey = ({ hash: _hash, ...rest }: StoredKey): PublicKey => rest;
-
-export async function listKeys(): Promise<PublicKey[]> {
-  return (await load()).map(publicKey).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
 export interface IssueInput {
@@ -38,68 +35,182 @@ export interface IssueInput {
   pathPrefixes: string[];
 }
 
-export async function issueKey(input: IssueInput): Promise<{ token: string; key: PublicKey }> {
+const digestHex = (token: string) => createHash('sha256').update(token, 'utf8').digest('hex');
+
+function toPublicKey(row: ApiKeyRow, userName?: string): PublicKey {
+  return {
+    id: row.id,
+    userId: row.userId,
+    userName,
+    name: row.name,
+    hint: row.keyPrefix,
+    scopes: row.scopes.filter(isValidScope),
+    pathPrefixes: [...row.pathPrefixes],
+    createdAt: row.createdAt.toISOString(),
+    lastUsedAt: row.lastUsedAt ? row.lastUsedAt.toISOString() : undefined,
+    revokedAt: row.revokedAt ? row.revokedAt.toISOString() : undefined,
+  };
+}
+
+export async function listKeys(user?: UserPrincipal): Promise<PublicKey[]> {
+  const db = await ensureDbReady();
+  const baseQuery = db
+    .select({
+      key: schema.apiKeys,
+      userName: schema.user.name,
+    })
+    .from(schema.apiKeys)
+    .leftJoin(schema.user, eq(schema.apiKeys.userId, schema.user.id));
+
+  const rows =
+    user && !isAdminRole(user.role)
+      ? await baseQuery
+          .where(eq(schema.apiKeys.userId, user.userId))
+          .orderBy(desc(schema.apiKeys.createdAt))
+      : await baseQuery.orderBy(desc(schema.apiKeys.createdAt));
+
+  return rows.map((row) => toPublicKey(row.key, row.userName ?? undefined));
+}
+
+export async function issueKey(
+  creator: UserPrincipal,
+  input: IssueInput,
+): Promise<{ token: string; key: PublicKey }> {
   const name = input.name.trim();
   if (name.length < 1 || name.length > 60 || /[\u0000-\u001f]/.test(name)) {
     throw new DocsError('bad_request', 'Key name must be 1 to 60 printable characters');
   }
   const scopes = SCOPES.filter((scope) => input.scopes.includes(scope));
-  if (scopes.length === 0 || input.scopes.some((scope) => !SCOPES.includes(scope as Scope))) {
+  if (scopes.length === 0 || input.scopes.some((scope) => !isValidScope(scope))) {
     throw new DocsError('bad_request', `Pick scopes from: ${SCOPES.join(', ')}`);
   }
+
+  // Enforce role ceiling at issuance time (effective intersection is also enforced on verifyToken).
+  for (const scope of scopes) {
+    if (!hasScope(creator, scope)) {
+      throw new DocsError('forbidden', `Your role (${creator.role}) cannot issue keys with "${scope}" scope`);
+    }
+  }
+
   if (input.pathPrefixes.length === 0 || input.pathPrefixes.length > 20) {
-    throw new DocsError('bad_request', 'Give 1 to 20 path prefixes, e.g. content/docs/* or content/docs/mcp/*');
+    throw new DocsError('bad_request', 'Give 1 to 20 path prefixes, e.g. content/docs/* or main/mcp/*');
   }
   const pathPrefixes = input.pathPrefixes.map((prefix) => {
     if (prefix.trim() === '') throw new DocsError('bad_request', 'A path prefix cannot be blank');
     return normalizePathPrefix(prefix);
   });
+
   const token = `sk_doc_${randomBytes(32).toString('base64url')}`;
-  const stored: StoredKey = {
-    id: `key_${randomBytes(6).toString('hex')}`,
-    name,
-    hash: digest(token).toString('hex'),
-    hint: token.slice(0, 11),
-    scopes,
-    pathPrefixes,
-    createdAt: new Date().toISOString(),
-  };
-  await exclusive(async () => save([...(await load()), stored]));
-  return { token, key: publicKey(stored) };
-}
+  const id = `key_${randomBytes(6).toString('hex')}`;
+  const keyPrefix = token.slice(0, 11);
+  const keyHash = digestHex(token);
+  const now = new Date();
 
-export function revokeKey(id: string): Promise<PublicKey> {
-  return exclusive(async () => {
-    const keys = await load();
-    const key = keys.find((entry) => entry.id === id);
-    if (!key) throw new DocsError('not_found', 'Unknown key');
-    key.revokedAt ??= new Date().toISOString();
-    await save(keys);
-    return publicKey(key);
-  });
-}
+  const db = await ensureDbReady();
+  const [inserted] = await db
+    .insert(schema.apiKeys)
+    .values({
+      id,
+      userId: creator.userId,
+      name,
+      keyPrefix,
+      keyHash,
+      scopes,
+      pathPrefixes,
+      createdAt: now,
+    })
+    .returning();
 
-/** Returns the principal for a live token, or null. */
-export async function verifyToken(token: string): Promise<Principal | null> {
-  if (!token.startsWith('sk_doc_') || token.length > 200) return null;
-  const candidate = digest(token);
-  const key = (await load()).find((entry) => {
-    const stored = Buffer.from(entry.hash, 'hex');
-    return stored.length === candidate.length && timingSafeEqual(stored, candidate);
-  });
-  if (!key || key.revokedAt) return null;
-
-  if (!key.lastUsedAt || Date.now() - Date.parse(key.lastUsedAt) > 60_000) {
-    await exclusive(async () => {
-      const keys = await load();
-      const current = keys.find((entry) => entry.id === key.id);
-      if (current) current.lastUsedAt = new Date().toISOString();
-      await save(keys);
-    });
-  }
   return {
-    actor: { type: 'agent', name: key.name, keyId: key.id },
-    scopes: key.scopes,
-    pathPrefixes: key.pathPrefixes,
+    token,
+    key: toPublicKey(inserted, creator.name),
   };
+}
+
+export async function revokeKey(actor: UserPrincipal, id: string): Promise<PublicKey> {
+  const db = await ensureDbReady();
+  const rows = await db
+    .select({
+      key: schema.apiKeys,
+      userName: schema.user.name,
+    })
+    .from(schema.apiKeys)
+    .leftJoin(schema.user, eq(schema.apiKeys.userId, schema.user.id))
+    .where(eq(schema.apiKeys.id, id))
+    .limit(1);
+
+  const found = rows[0];
+  if (!found) {
+    throw new DocsError('not_found', 'Unknown key');
+  }
+
+  if (!isAdminRole(actor.role) && found.key.userId !== actor.userId) {
+    throw new DocsError('forbidden', 'You can only revoke your own API keys');
+  }
+
+  const revokedAt = found.key.revokedAt ?? new Date();
+  const [updated] = await db
+    .update(schema.apiKeys)
+    .set({ revokedAt })
+    .where(eq(schema.apiKeys.id, id))
+    .returning();
+
+  return toPublicKey(updated, found.userName ?? undefined);
+}
+
+/**
+ * Verifies a Bearer `sk_doc_...` token against DB `api_keys` joined with its owning `user`.
+ * Returns `null` immediately if the key is missing, revoked, or its owner no longer exists.
+ * Effective scopes are always `Key grants ∩ Creator's current role permissions`.
+ */
+export async function verifyToken(token: string): Promise<ApiKeyPrincipal | null> {
+  if (!token.startsWith('sk_doc_') || token.length > 200) return null;
+
+  const candidateHex = digestHex(token);
+  const candidateBuf = Buffer.from(candidateHex, 'hex');
+
+  const db = await ensureDbReady();
+  const rows = await db
+    .select({
+      key: schema.apiKeys,
+      ownerId: schema.user.id,
+      ownerRole: schema.user.role,
+    })
+    .from(schema.apiKeys)
+    .innerJoin(schema.user, eq(schema.apiKeys.userId, schema.user.id))
+    .where(eq(schema.apiKeys.keyHash, candidateHex))
+    .limit(1);
+
+  const found = rows[0];
+  if (!found) return null;
+
+  const storedBuf = Buffer.from(found.key.keyHash, 'hex');
+  if (storedBuf.length !== candidateBuf.length || !timingSafeEqual(storedBuf, candidateBuf)) {
+    return null;
+  }
+
+  if (found.key.revokedAt) return null;
+
+  const ownerRole = isValidUserRole(found.ownerRole) ? found.ownerRole : 'member';
+  const principal = createApiKeyPrincipal({
+    keyId: found.key.id,
+    keyName: found.key.name,
+    userId: found.ownerId,
+    userRole: ownerRole,
+    scopes: found.key.scopes,
+    pathPrefixes: found.key.pathPrefixes,
+  });
+
+  if (principal.scopes.length === 0) return null;
+
+  const now = Date.now();
+  if (!found.key.lastUsedAt || now - found.key.lastUsedAt.getTime() > 60_000) {
+    await db
+      .update(schema.apiKeys)
+      .set({ lastUsedAt: new Date(now) })
+      .where(eq(schema.apiKeys.id, found.key.id))
+      .catch(() => undefined);
+  }
+
+  return principal;
 }
