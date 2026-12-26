@@ -780,7 +780,7 @@ export async function migrateV01(options: MigrateV01Options): Promise<MigrateV01
   let skippedKeys = 0;
   let finalMcpCalls = v01McpCalls;
 
-  const executePlan = async (tx: Pick<AppDb, 'select' | 'insert' | 'update'>) => {
+  const executePlan = async (tx: Pick<AppDb, 'select' | 'insert' | 'update' | 'delete'>) => {
     const allExistingDocs = await tx
       .select()
       .from(schema.documents)
@@ -807,10 +807,73 @@ export async function migrateV01(options: MigrateV01Options): Promise<MigrateV01
     }
 
     const existingRevisionRows = await tx
-      .select({ id: schema.revisions.id })
+      .select({
+        id: schema.revisions.id,
+        documentId: schema.revisions.documentId,
+        version: schema.revisions.version,
+        action: schema.revisions.action,
+        actorType: schema.revisions.actorType,
+        contentHash: schema.revisions.contentHash,
+        createdAt: schema.revisions.createdAt,
+      })
       .from(schema.revisions)
       .where(eq(schema.revisions.spaceId, space.id));
     const existingRevIds = new Set(existingRevisionRows.map((row) => row.id));
+    const existingRevsByDocId = new Map<string, typeof existingRevisionRows>();
+    for (const rev of existingRevisionRows) {
+      const list = existingRevsByDocId.get(rev.documentId);
+      if (list) list.push(rev);
+      else existingRevsByDocId.set(rev.documentId, [rev]);
+    }
+
+    const isUntouchedStarterDoc = (existingLive: (typeof allExistingDocs)[number]): boolean => {
+      if (existingLive.version !== 1 || existingLive.updatedByType !== 'system') return false;
+      const revs = existingRevsByDocId.get(existingLive.id) ?? [];
+      return (
+        revs.length === 1 &&
+        revs[0].version === 1 &&
+        revs[0].actorType === 'system' &&
+        revs[0].action === 'import'
+      );
+    };
+
+    // Pre-flight conflict check: if a live document in v0.2 was modified by a human/API key
+    // (not merely an untouched starter seed) and diverges from the v0.1 source file, abort
+    // cleanly with a non-zero exit rather than silently skipping history or overwriting edits.
+    const conflicts: Array<{
+      path: string;
+      existingPath: string;
+      existingVersion: number;
+      updatedByType: ActorType;
+      updatedByName: string;
+    }> = [];
+    for (const doc of docs) {
+      const existingLive = existingLiveByLowerPath.get(doc.path.toLowerCase());
+      if (!existingLive) continue;
+      if (isUntouchedStarterDoc(existingLive)) continue;
+      if (existingLive.contentHash === doc.contentHash) continue;
+      conflicts.push({
+        path: doc.path,
+        existingPath: existingLive.path,
+        existingVersion: existingLive.version,
+        updatedByType: existingLive.updatedByType,
+        updatedByName: existingLive.updatedByName,
+      });
+    }
+    if (conflicts.length > 0) {
+      const detailLines = conflicts
+        .map(
+          (c) =>
+            `  - ${c.path} (v0.2 v${c.existingVersion}, last edited by ${c.updatedByType}:${c.updatedByName})`,
+        )
+        .join('\n');
+      throw new DocsError(
+        'version_conflict',
+        `Migration aborted: ${conflicts.length} document(s) already modified in v0.2 conflict with v0.1 source:\n${detailLines}\n` +
+          'Back up or resolve these conflicting documents before re-running migrate:v01 (for a clean upgrade, run migrate:v01 before starting v0.2).',
+        { conflicts },
+      );
+    }
 
     const existingMetaRows = await tx
       .select()
@@ -870,73 +933,14 @@ export async function migrateV01(options: MigrateV01Options): Promise<MigrateV01
       }
     };
 
-    // 1. Live documents from content/docs/ + matching v0.1 revision histories.
-    for (const doc of docs) {
-      const lowerPath = doc.path.toLowerCase();
-      const manifestGroup = liveManifestByLowerPath.get(lowerPath);
-      const history = manifestGroup?.revisions ?? [];
+    const insertV01LiveDocument = async (
+      doc: ParsedDoc,
+      manifestGroup: ParsedManifestGroup | undefined,
+      history: ParsedRevision[],
+      isReplacement: boolean,
+    ) => {
       const latestHistory = history.length > 0 ? history[history.length - 1] : undefined;
       const firstHistory = history.length > 0 ? history[0] : undefined;
-
-      const existingLive = existingLiveByLowerPath.get(lowerPath);
-      if (existingLive) {
-        if (history.length > 0 && manifestGroup?.docId === existingLive.id) {
-          await insertMissingRevisions(existingLive.id, history);
-        }
-        if (existingLive.contentHash === doc.contentHash) {
-          skippedDocs += 1;
-          continue;
-        }
-
-        const nextVersion = Math.max(existingLive.version, latestHistory?.version ?? 0) + 1;
-        if (!dryRun) {
-          await tx
-            .update(schema.documents)
-            .set({
-              path: doc.path,
-              title: doc.title,
-              description: doc.description,
-              content: doc.content,
-              frontmatter: doc.frontmatter,
-              contentHash: doc.contentHash,
-              version: nextVersion,
-              updatedByType: 'system',
-              updatedById: null,
-              updatedByName: 'v0.1 Migration',
-              updatedAt: now,
-            })
-            .where(eq(schema.documents.id, existingLive.id));
-
-          const revId = `${existingLive.id}@${nextVersion}`;
-          await tx
-            .insert(schema.revisions)
-            .values({
-              id: revId,
-              spaceId: space.id,
-              documentId: existingLive.id,
-              path: doc.path,
-              title: doc.title,
-              description: doc.description,
-              content: doc.content,
-              frontmatter: doc.frontmatter,
-              contentHash: doc.contentHash,
-              version: nextVersion,
-              action: 'import',
-              summary: 'Migrated from v0.1 content/docs',
-              actorType: 'system',
-              actorId: null,
-              actorName: 'v0.1 Migration',
-              createdAt: now,
-            })
-            .onConflictDoNothing();
-          existingRevIds.add(revId);
-        }
-        updatedDocs += 1;
-        importedRevisions += 1;
-        mutated = true;
-        continue;
-      }
-
       const candidateId =
         manifestGroup && !existingDocById.has(manifestGroup.docId)
           ? manifestGroup.docId
@@ -973,7 +977,8 @@ export async function migrateV01(options: MigrateV01Options): Promise<MigrateV01
           deletedAt: null,
         });
       }
-      importedDocs += 1;
+      if (isReplacement) updatedDocs += 1;
+      else importedDocs += 1;
       mutated = true;
 
       if (history.length > 0) {
@@ -1010,6 +1015,116 @@ export async function migrateV01(options: MigrateV01Options): Promise<MigrateV01
           importedRevisions += 1;
         }
       }
+    };
+
+    // 1. Live documents from content/docs/ + matching v0.1 revision histories.
+    for (const doc of docs) {
+      const lowerPath = doc.path.toLowerCase();
+      const manifestGroup = liveManifestByLowerPath.get(lowerPath);
+      const history = manifestGroup?.revisions ?? [];
+
+      const existingLive = existingLiveByLowerPath.get(lowerPath);
+      if (existingLive) {
+        const untouchedStarter = isUntouchedStarterDoc(existingLive);
+        const existingRevs = existingRevsByDocId.get(existingLive.id) ?? [];
+
+        if (untouchedStarter) {
+          // Untouched v0.2 starter doc: if content matches and there is no v0.1 history to backfill, skip.
+          if (history.length === 0 && existingLive.contentHash === doc.contentHash) {
+            skippedDocs += 1;
+            continue;
+          }
+          // Replace untouched starter doc + dummy starter revision cleanly with the v0.1 doc & full history.
+          if (!dryRun) {
+            await tx.delete(schema.documents).where(eq(schema.documents.id, existingLive.id));
+          }
+          for (const rev of existingRevs) {
+            existingRevIds.delete(rev.id);
+          }
+          existingRevsByDocId.delete(existingLive.id);
+          existingDocById.delete(existingLive.id);
+          existingLiveByLowerPath.delete(lowerPath);
+
+          await insertV01LiveDocument(doc, manifestGroup, history, true);
+          continue;
+        }
+
+        // Non-starter existing doc with identical contentHash (conflicts were already rejected pre-flight).
+        if (history.length === 0) {
+          skippedDocs += 1;
+          continue;
+        }
+
+        if (manifestGroup && existingLive.id === manifestGroup.docId) {
+          await insertMissingRevisions(existingLive.id, history);
+          skippedDocs += 1;
+          continue;
+        }
+
+        // Same contentHash under a different docId (e.g. manually imported identical file before migrate:v01):
+        // backfill full v0.1 history without dropping any existing revisions.
+        const alreadyBackfilled = history.every((h) =>
+          existingRevs.some(
+            (r) =>
+              r.action === h.action &&
+              r.contentHash === h.contentHash &&
+              r.createdAt.getTime() === h.createdAt.getTime(),
+          ),
+        );
+        if (alreadyBackfilled) {
+          skippedRevisions += history.length;
+          skippedDocs += 1;
+          continue;
+        }
+
+        const isSingleRedundantSnapshot =
+          existingLive.version === 1 &&
+          existingRevs.length === 1 &&
+          existingRevs[0].contentHash === doc.contentHash;
+        if (isSingleRedundantSnapshot && manifestGroup && !existingDocById.has(manifestGroup.docId)) {
+          if (!dryRun) {
+            await tx.delete(schema.documents).where(eq(schema.documents.id, existingLive.id));
+          }
+          for (const rev of existingRevs) {
+            existingRevIds.delete(rev.id);
+          }
+          existingRevsByDocId.delete(existingLive.id);
+          existingDocById.delete(existingLive.id);
+          existingLiveByLowerPath.delete(lowerPath);
+
+          await insertV01LiveDocument(doc, manifestGroup, history, true);
+          continue;
+        }
+
+        const maxV01Version = history.reduce((max, rev) => Math.max(max, rev.version), 0);
+        if (!dryRun) {
+          const sortedDesc = [...existingRevs].sort((a, b) => b.version - a.version);
+          for (const rev of sortedDesc) {
+            const shiftedVersion = rev.version + maxV01Version;
+            const shiftedId = `${existingLive.id}@${shiftedVersion}`;
+            await tx
+              .update(schema.revisions)
+              .set({ id: shiftedId, version: shiftedVersion })
+              .where(eq(schema.revisions.id, rev.id));
+            existingRevIds.delete(rev.id);
+            existingRevIds.add(shiftedId);
+          }
+          await tx
+            .update(schema.documents)
+            .set({ version: existingLive.version + maxV01Version, updatedAt: now })
+            .where(eq(schema.documents.id, existingLive.id));
+        } else {
+          for (const rev of existingRevs) {
+            existingRevIds.delete(rev.id);
+            existingRevIds.add(`${existingLive.id}@${rev.version + maxV01Version}`);
+          }
+        }
+        await insertMissingRevisions(existingLive.id, history);
+        skippedDocs += 1;
+        continue;
+      }
+
+      await insertV01LiveDocument(doc, manifestGroup, history, false);
     }
 
     // 2. Soft-deleted documents from v0.1 manifest + their historical revisions.

@@ -1,3 +1,4 @@
+import { sanitizeErrorForLog } from '@/lib/auth/guard';
 import { cacheControlFor, resolvePrincipal } from '@/lib/auth/principal';
 import { serveLlmsText } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
@@ -24,7 +25,7 @@ export async function GET(request: Request) {
         headers: { 'Cache-Control': 'private, no-store' },
       });
     }
-    console.error('Failed to serve /llms.txt:', error);
+    console.error('Failed to serve /llms.txt:', sanitizeErrorForLog(error));
     return new Response('Internal server error', { status: 500 });
   }
 }

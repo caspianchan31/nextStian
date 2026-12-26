@@ -170,7 +170,7 @@ npm run start   # Serves on http://127.0.0.1:3000
 2. Sign in at `http://127.0.0.1:3000/login` with your Owner account (or complete `/setup` if using `NEXTSTIAN_SETUP_TOKEN`).
 3. Open `http://127.0.0.1:3000/keys` to issue a user-bound scoped API key (e.g. `read` + `write`) and test it immediately in `/playground` or connect Claude Code / Cursor below.
 
-> **PGlite concurrency note:** Embedded PGlite acquires an exclusive process lockfile (`.nextstian/pglite/.nextstian-pglite.lock` with PID tracking and stale-lock recovery). If a second process (`docs:import`, `docs:export`, `db:migrate`, or another server) tries to open the same PGlite data directory while NextStian is running, it exits immediately with a lock-conflict error naming the active PID rather than corrupting data. Stop the running server before running CLI commands against the same PGlite directory, or configure `DATABASE_URL` with PostgreSQL via Docker Compose below for multi-process access.
+> **PGlite concurrency note:** Embedded PGlite acquires an exclusive process lockfile (`.nextstian/pglite/.nextstian-pglite.lock` with PID tracking, stale-lock recovery, and automatic takeover when a container restarts with the same PID). If a second live process (`docs:import`, `docs:export`, `db:migrate`, or another server) tries to open the same PGlite data directory while NextStian is running, it exits immediately with a lock-conflict error naming the active PID rather than corrupting data. Stop the running server before running CLI commands against the same PGlite directory (in the extremely rare case of OS PID reuse leaving a false conflict after a crash, confirm no NextStian process is active and manually delete `.nextstian/pglite/.nextstian-pglite.lock`), or configure `DATABASE_URL` with PostgreSQL via Docker Compose below for multi-process access.
 
 ---
 
@@ -198,7 +198,7 @@ docker compose up -d --build
 
 Visit `http://127.0.0.1:3000/setup`, enter your `NEXTSTIAN_SETUP_TOKEN` to create the initial Owner account, and then remove `NEXTSTIAN_SETUP_TOKEN` from `.env` and restart `nextstian`.
 
-> **Reverse proxy (HTTPS) & rate limiting:** `docker-compose.yml` binds `127.0.0.1:3000` by default. Put Nginx, Caddy, or Traefik in front to terminate TLS, forward `Host`, `X-Forwarded-Proto: https`, and client IP headers (`X-Forwarded-For` / `X-Real-IP`), and set `BETTER_AUTH_URL=https://docs.example.com`, `NEXTSTIAN_ALLOWED_HOSTS=docs.example.com`, and `NEXTSTIAN_TRUST_PROXY=1` (enables proxy-aware IP rate limiting for login and setup endpoints; keep unset when exposed directly so spoofed headers are ignored).
+> **Reverse proxy (HTTPS) & rate limiting:** `docker-compose.yml` binds `127.0.0.1:3000` by default. Put Nginx, Caddy, or Traefik in front to terminate TLS, forward `Host`, `X-Forwarded-Proto: https`, and configure the proxy to overwrite or append the real client IP to the **rightmost** entry of `X-Forwarded-For` (or set `X-Real-IP`). Set `BETTER_AUTH_URL=https://docs.example.com`, `NEXTSTIAN_ALLOWED_HOSTS=docs.example.com`, `NEXTSTIAN_TRUST_PROXY=1`, and optionally `NEXTSTIAN_TRUST_PROXY_HOPS` (default `1` for a single proxy; set to the exact count of trusted proxy hops when chained behind a CDN + ingress) so login and setup rate limiting extracts the rightmost trusted client IP without trusting spoofed left-hand entries. Leave `NEXTSTIAN_TRUST_PROXY` unset when exposed directly so client-supplied proxy headers are ignored.
 
 ### 2. CLI Operations (Migrations, Setup, Import & Export)
 
@@ -213,6 +213,7 @@ npm run db:migrate
 npm run setup
 
 # Import a folder of Markdown/MDX + meta.json into space `main`
+# (Use `--mode replace --confirm-replace` to replace all existing docs in the space)
 npm run docs:import -- ./path/to/docs
 
 # One-way export of space `main` to a clean Markdown/MDX + meta.json directory
@@ -222,6 +223,8 @@ npm run docs:export -- ./export-docs
 You can also upload or download ZIP bundles directly from the web UI via the admin import/export endpoints (`/api/admin/import` and `/api/admin/export`).
 
 ### 3. Upgrading from v0.1 to v0.2
+
+> **Important:** Run `npm run migrate:v01` **before** starting the v0.2 server for the first time (do not boot v0.2 first and edit docs before migrating). If v0.2 has already seeded untouched starter docs, `migrate:v01` will cleanly backfill v0.1 history; however, if any target path was already edited in v0.2 by a user or API key with diverging content, `migrate:v01` aborts with a non-zero exit code so no edits or history are silently lost.
 
 To migrate an existing v0.1 file-based instance (`content/docs/`, `.nextstian/revisions/`, `.nextstian/api-keys.json`, `.nextstian/stats.json`) into PostgreSQL / PGlite without losing revision history or invalidating issued API keys:
 

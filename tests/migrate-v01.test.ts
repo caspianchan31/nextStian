@@ -2,10 +2,13 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { asc, eq } from 'drizzle-orm';
+import { and, asc, eq, isNull } from 'drizzle-orm';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { verifyToken } from '@/lib/auth/keys';
+import { createUserPrincipal } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema } from '@/lib/db';
+import { seedStarterDocsIfEmpty } from '@/lib/docs/bootstrap';
+import * as docsService from '@/lib/docs/service';
 import { migrateV01, parseMigrateArgs } from '@/scripts/migrate-v01';
 
 const originalSkipSeed = process.env.NEXTSTIAN_SKIP_STARTER_SEED;
@@ -432,5 +435,156 @@ describe('migrate-v01 CLI', () => {
     });
     expect(await db.select().from(schema.documents)).toHaveLength(0);
     expect(await db.select().from(schema.folderMeta)).toHaveLength(0);
+  });
+
+  it('backfills full v0.1 revision history when v0.2 starter docs were seeded first (both diverging and identical contentHash), without losing history', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    const fixture = createSampleV01Fixture();
+
+    await db.insert(schema.user).values({
+      id: 'u_owner_starter',
+      name: 'Site Owner',
+      email: 'owner@example.com',
+      emailVerified: true,
+      role: 'owner',
+    });
+
+    // Simulate booting v0.2 first: starter docs are auto-seeded (including index.mdx and mcp/overview.mdx)
+    delete process.env.NEXTSTIAN_SKIP_STARTER_SEED;
+    const seeded = await seedStarterDocsIfEmpty(db);
+    expect(seeded).not.toBeNull();
+    expect(seeded!.importedDocs).toBeGreaterThanOrEqual(2);
+
+    const [starterMcp] = await db
+      .select()
+      .from(schema.documents)
+      .where(and(eq(schema.documents.path, 'mcp/overview.mdx'), isNull(schema.documents.deletedAt)));
+    expect(starterMcp).toBeDefined();
+    expect(starterMcp.id).not.toBe(fixture.liveDocId);
+    expect(starterMcp.updatedByType).toBe('system');
+
+    // Now run migrate:v01 on top of the starter-seeded database
+    const report = await migrateV01({ fromDir: fixture.root, db });
+    expect(report.updatedDocs).toBe(2); // index.mdx and mcp/overview.mdx cleanly synced from starter docs
+    expect(report.importedRevisions).toBe(5); // 1 for index.mdx + 2 for mcp/overview.mdx + 2 for deleted legacy/old.mdx
+
+    // Verify mcp/overview.mdx has v0.1's content, docId, version=2, and BOTH historical v0.1 revisions
+    const [migratedMcp] = await db
+      .select()
+      .from(schema.documents)
+      .where(and(eq(schema.documents.path, 'mcp/overview.mdx'), isNull(schema.documents.deletedAt)));
+    expect(migratedMcp.id).toBe(fixture.liveDocId);
+    expect(migratedMcp.version).toBe(2);
+    expect(migratedMcp.content).toContain('Version 2 body.');
+
+    const mcpRevs = await db
+      .select()
+      .from(schema.revisions)
+      .where(eq(schema.revisions.documentId, fixture.liveDocId))
+      .orderBy(asc(schema.revisions.version));
+    expect(mcpRevs).toHaveLength(2);
+    expect(mcpRevs[0].version).toBe(1);
+    expect(mcpRevs[0].actorType).toBe('user');
+    expect(mcpRevs[0].actorName).toBe('Founder');
+    expect(mcpRevs[0].content).toContain('Version 1 body.');
+    expect(mcpRevs[1].version).toBe(2);
+    expect(mcpRevs[1].actorType).toBe('api_key');
+    expect(mcpRevs[1].actorName).toBe('Claude Agent');
+
+    // Re-running migrate:v01 must be completely idempotent
+    const secondReport = await migrateV01({ fromDir: fixture.root, db });
+    expect(secondReport.importedDocs).toBe(0);
+    expect(secondReport.updatedDocs).toBe(0);
+    expect(secondReport.skippedDocs).toBe(2);
+    expect(secondReport.importedRevisions).toBe(0);
+
+    // Also verify identical contentHash under a non-starter doc (e.g. manually created identical file) backfills history
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const dbSameHash = await resetDbForTests({ dataDir: 'memory://' });
+    await dbSameHash.insert(schema.user).values({
+      id: 'u_owner_samehash',
+      name: 'Site Owner',
+      email: 'owner@example.com',
+      emailVerified: true,
+      role: 'owner',
+    });
+    const ownerPrincipal = createUserPrincipal({
+      id: 'u_owner_samehash',
+      email: 'owner@example.com',
+      name: 'Site Owner',
+      role: 'owner',
+    });
+    await docsService.createDoc(ownerPrincipal, {
+      path: 'mcp/overview.mdx',
+      content: '---\ntitle: MCP Overview\ndescription: Updated\n---\n\nVersion 2 body.',
+    });
+
+    const sameHashReport = await migrateV01({ fromDir: fixture.root, db: dbSameHash });
+    expect(sameHashReport.importedRevisions).toBe(5);
+    const sameHashRevs = await dbSameHash
+      .select()
+      .from(schema.revisions)
+      .where(eq(schema.revisions.documentId, fixture.liveDocId))
+      .orderBy(asc(schema.revisions.version));
+    expect(sameHashRevs).toHaveLength(2);
+    expect(sameHashRevs[0].content).toContain('Version 1 body.');
+    expect(sameHashRevs[1].content).toContain('Version 2 body.');
+  });
+
+  it('aborts with version_conflict (non-zero) when a target path was genuinely edited in v0.2 with diverging content', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    const fixture = createSampleV01Fixture();
+
+    await db.insert(schema.user).values({
+      id: 'u_owner_conflict',
+      name: 'Alice Owner',
+      email: 'owner@example.com',
+      emailVerified: true,
+      role: 'owner',
+    });
+
+    delete process.env.NEXTSTIAN_SKIP_STARTER_SEED;
+    await seedStarterDocsIfEmpty(db);
+
+    // Human edits mcp/overview.mdx in v0.2 before running migrate:v01
+    const ownerPrincipal = createUserPrincipal({
+      id: 'u_owner_conflict',
+      email: 'owner@example.com',
+      name: 'Alice Owner',
+      role: 'owner',
+    });
+    await docsService.replaceDoc(ownerPrincipal, {
+      path: 'mcp/overview.mdx',
+      content: '---\ntitle: MCP Overview Edited in v0.2\n---\n\nImportant human edit in v0.2.',
+      expectedVersion: 1,
+      summary: 'Human edit in v0.2',
+    });
+
+    // Both --dry-run and real run must abort with version_conflict naming the conflicting path
+    await expect(migrateV01({ fromDir: fixture.root, dryRun: true, db })).rejects.toMatchObject({
+      code: 'version_conflict',
+      status: 409,
+    });
+
+    let caught: unknown;
+    try {
+      await migrateV01({ fromDir: fixture.root, db });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toContain('mcp/overview.mdx');
+    expect((caught as Error).message).toContain('Alice Owner');
+
+    // Atomic abort: human edit must remain intact and no v0.1 deleted docs or API keys were partially written
+    const [intactMcp] = await db
+      .select()
+      .from(schema.documents)
+      .where(and(eq(schema.documents.path, 'mcp/overview.mdx'), isNull(schema.documents.deletedAt)));
+    expect(intactMcp.content).toContain('Important human edit in v0.2.');
+    expect(intactMcp.version).toBe(2);
+    expect(await db.select().from(schema.apiKeys)).toHaveLength(0);
   });
 });

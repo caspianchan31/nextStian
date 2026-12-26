@@ -170,7 +170,7 @@ npm run start   # 默认仅监听 http://127.0.0.1:3000
 2. 访问 `http://127.0.0.1:3000/login` 使用 Owner 账号登录（或使用 `NEXTSTIAN_SETUP_TOKEN` 访问 `/setup` 完成初始化）。
 3. 访问 `http://127.0.0.1:3000/keys` 签发一枚最小权限 Key（例如 `read` + `write`），即可在 `/playground` 实测或接入下方 AI 客户端。
 
-> **PGlite 并发锁提示：** 本地内置 PGlite 会在数据目录创建排他进程锁文件 `.nextstian/pglite/.nextstian-pglite.lock`（记录持有进程 PID，并在进程异常退出后自动清理陈旧锁）。若服务运行期间另一个进程（`docs:import`、`docs:export`、`db:migrate` 或第二个服务实例）尝试访问同一 PGlite 目录，会立即以明确的锁冲突错误退出并提示当前持有 PID，防止静默丢数据。执行 CLI 操作前请先停止运行中的服务，或配置 `DATABASE_URL` 切换到下方 Docker Compose + PostgreSQL 19 以支持多进程并发。
+> **PGlite 并发锁提示：** 本地内置 PGlite 会在数据目录创建排他进程锁文件 `.nextstian/pglite/.nextstian-pglite.lock`（记录持有进程 PID，支持进程异常退出后自动清理陈旧锁，以及容器重启复用相同 PID 时的残留锁自动接管）。若服务运行期间另一个活跃进程（`docs:import`、`docs:export`、`db:migrate` 或第二个服务实例）尝试访问同一 PGlite 目录，会立即以明确的锁冲突错误退出并提示当前持有 PID，防止静默丢数据。执行 CLI 操作前请先停止运行中的服务；在极罕见的宿主机 PID 复用导致误判锁冲突时，请先手动确认当前无活跃 NextStian 进程后再删除 `.nextstian/pglite/.nextstian-pglite.lock`。如需多进程并发访问，请配置 `DATABASE_URL` 切换到下方 Docker Compose + PostgreSQL 19。
 
 ---
 
@@ -198,7 +198,7 @@ docker compose up -d --build
 
 浏览器打开 `http://127.0.0.1:3000/setup`，凭 `NEXTSTIAN_SETUP_TOKEN` 创建首个 Owner 管理员账号；完成后请从 `.env` 中清空 `NEXTSTIAN_SETUP_TOKEN` 并重启 `nextstian`。
 
-> **HTTPS 反向代理与限流说明：** `docker-compose.yml` 默认仅绑定 `127.0.0.1:3000`。对外提供服务时，请在 Nginx、Caddy 或 Traefik 层终止 HTTPS，透传 `Host`、`X-Forwarded-Proto: https` 与客户端真实 IP 头（`X-Forwarded-For` / `X-Real-IP`），并配置 `BETTER_AUTH_URL=https://docs.example.com`、`NEXTSTIAN_ALLOWED_HOSTS=docs.example.com` 与 `NEXTSTIAN_TRUST_PROXY=1`（开启基于可信反代头的登录/初始化限流；直连部署时保持未设置以防伪造请求头绕过限流）。
+> **HTTPS 反向代理与限流说明：** `docker-compose.yml` 默认仅绑定 `127.0.0.1:3000`。对外提供服务时，请在 Nginx、Caddy 或 Traefik 层终止 HTTPS，透传 `Host`、`X-Forwarded-Proto: https`，并确保反代将真实客户端 IP **覆写或追加到 `X-Forwarded-For` 最右侧**（或配置可信的 `X-Real-IP`）。同时设置 `BETTER_AUTH_URL=https://docs.example.com`、`NEXTSTIAN_ALLOWED_HOSTS=docs.example.com`、`NEXTSTIAN_TRUST_PROXY=1`，按需设置 `NEXTSTIAN_TRUST_PROXY_HOPS`（单层反代默认 `1`；若前置 CDN + 网关多层串联，设为可信反代跳数），使登录与初始化限流从 `X-Forwarded-For` 最右侧提取真实客户端 IP、防止客户端伪造左侧头部绕过限流；直连部署时保持 `NEXTSTIAN_TRUST_PROXY` 未设置。
 
 ### 2. 常用 CLI 命令（迁移、初始化、导入与导出）
 
@@ -213,6 +213,7 @@ npm run db:migrate
 npm run setup
 
 # 将本地 Markdown/MDX + meta.json 目录导入默认空间 main
+# （整库替换模式需显式追加 --mode replace --confirm-replace）
 npm run docs:import -- ./path/to/docs
 
 # 将默认空间 main 单向导出为干净的 Markdown/MDX + meta.json 目录
@@ -222,6 +223,8 @@ npm run docs:export -- ./export-docs
 网页端也支持通过管理员接口直接上传或导出 ZIP 归档包（`/api/admin/import` 与 `/api/admin/export`）。
 
 ### 3. 从 v0.1 升级到 v0.2
+
+> **重要提示：** 升级前请**先运行 `npm run migrate:v01`，不要先启动 v0.2 服务**（推荐顺序：`db:migrate` -> `setup` -> `migrate:v01` -> 启动 v0.2）。若此前不慎启动过 v0.2 且库中仅有系统自动导入的未修改起步文档，`migrate:v01` 会安全补全 v0.1 历史；但若目标路径已在 v0.2 中被人工或 API Key 修改且与 v0.1 内容不一致，`migrate:v01` 会明确报错并以非零退出码中止，防止静默跳过或覆盖数据。
 
 若你正在从 v0.1（文件系统 `content/docs/` + `.nextstian/revisions/` + `.nextstian/api-keys.json` + `.nextstian/stats.json`）升级到 v0.2，可使用一次性幂等迁移命令平滑导入全部资产：
 

@@ -1,5 +1,6 @@
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import { z } from 'zod';
+import { sanitizeErrorForLog } from '../auth/guard';
 import { hasScope, type Principal } from '../auth/types';
 import { DocsError } from '../errors';
 import { DEFAULT_SPACE_SLUG, isWithinPrefixes, parseSpaceFolderPath } from '../docs/paths';
@@ -16,7 +17,7 @@ async function run(task: () => Promise<unknown>): Promise<CallToolResult> {
     return ok(await task());
   } catch (error) {
     if (error instanceof DocsError) return { ...ok(error.toJSON()), isError: true };
-    console.error('MCP tool failed:', error);
+    console.error('MCP tool failed:', sanitizeErrorForLog(error));
     return { ...ok({ error: 'internal_error', message: 'The tool failed, see the server log' }), isError: true };
   }
 }
@@ -130,9 +131,20 @@ export function createDocsMcpServer(principal: Principal) {
         description: 'List all docs pages with their pathnames (URLs)',
         inputSchema: z.object({}),
       },
-      async () => ({
-        content: [{ type: 'text', text: await defaultLlms.index() }],
-      }),
+      async () => {
+        try {
+          return {
+            content: [{ type: 'text', text: await defaultLlms.index() }],
+          };
+        } catch (error) {
+          if (error instanceof DocsError) return { ...ok(error.toJSON()), isError: true };
+          console.error('MCP tool failed:', sanitizeErrorForLog(error));
+          return {
+            ...ok({ error: 'internal_error', message: 'The tool failed, see the server log' }),
+            isError: true,
+          };
+        }
+      },
     );
 
     mcp.registerTool(
@@ -163,7 +175,7 @@ export function createDocsMcpServer(principal: Principal) {
           return { content: [{ type: 'text', text }] };
         } catch (error) {
           if (error instanceof DocsError) return { ...ok(error.toJSON()), isError: true };
-          console.error('MCP tool failed:', error);
+          console.error('MCP tool failed:', sanitizeErrorForLog(error));
           return {
             ...ok({ error: 'internal_error', message: 'The tool failed, see the server log' }),
             isError: true,
