@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { and, eq } from 'drizzle-orm';
@@ -7,6 +8,8 @@ import { DELETE as adminDocDelete, GET as adminDocGet, POST as adminDocPost, PUT
 import { GET as adminExportGet } from '@/app/api/admin/export/route';
 import { POST as adminImportPost } from '@/app/api/admin/import/route';
 import { GET as adminRevisionsGet, POST as adminRevisionsPost } from '@/app/api/admin/revisions/route';
+import { PUT as assetUploadTokenPut } from '@/app/api/assets/upload/[token]/route';
+import { GET as spaceAssetGet } from '@/app/api/spaces/[slug]/assets/[id]/route';
 import { GET as llmsFullGet } from '@/app/llms-full.txt/route';
 import { GET as llmsMdxGet } from '@/app/llms.mdx/[...path]/route';
 import { GET as llmsGet } from '@/app/llms.txt/route';
@@ -461,7 +464,7 @@ describe('16 MCP tools end-to-end via InMemoryTransport', () => {
       const toolNames = tools.map((t) => t.name).sort();
       const expectedNames = TOOL_CATALOG.map((t) => t.name).sort();
       expect(toolNames).toEqual(expectedNames);
-      expect(toolNames).toHaveLength(17);
+      expect(toolNames).toHaveLength(19);
 
       // 1. create_doc
       const c1 = await callMcpTool<{ path: string; version: number }>(client, 'create_doc', {
@@ -3072,6 +3075,224 @@ describe('Wave R1B hardening: bound key prefixes, no-guess write fallback, REST 
       expect(err.message).toBe('Concurrent modification conflict; please retry');
     } finally {
       txCauseSpy.mockRestore();
+    }
+  });
+});
+
+describe('v0.4 Wave 3: MCP media tools (create_asset_upload & list_assets) and per-space counting', () => {
+  const TINY_PNG = Uint8Array.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41,
+    0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
+    0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+    0x44, 0xae, 0x42, 0x60, 0x82,
+  ]);
+
+  it('supports create_asset_upload -> PUT /api/assets/upload/[token] -> list_assets -> GET asset, enforces allow_mcp_write & 404 isolation, and counts calls per space', async () => {
+    const tempAssetsDir = mkdtempSync(path.join(os.tmpdir(), 'nextstian-mcp-assets-'));
+    const prevAssetsDir = process.env.NEXTSTIAN_ASSETS_DIR;
+    process.env.NEXTSTIAN_ASSETS_DIR = tempAssetsDir;
+
+    try {
+      const db = await resetDbForTests({ dataDir: 'memory://' });
+      await seedDefaultMembers(db);
+
+      await db.insert(schema.spaces).values({
+        id: 'space_priv_media',
+        slug: 'priv-media',
+        name: 'Private Media',
+        visibility: 'private',
+        allowMcpWrite: true,
+      });
+      await db.insert(schema.spaceStats).values({
+        spaceId: 'space_priv_media',
+        version: 1,
+        docCount: 0,
+        revisionCount: 0,
+        mcpCallCount: 0,
+        contentSignature: '',
+      });
+      await db.insert(schema.spaceMembers).values({
+        spaceId: 'space_priv_media',
+        userId: ownerUser.userId,
+        role: 'owner',
+      });
+
+      const privIssued = await issueKey(ownerUser, {
+        name: 'Private Media Bot',
+        scopes: ['read', 'write'],
+        pathPrefixes: ['priv-media/*'],
+        spaceIds: ['space_priv_media'],
+      });
+      const mainOnlyIssued = await issueKey(ownerUser, {
+        name: 'Main Only Bot',
+        scopes: ['read', 'write'],
+        pathPrefixes: ['main/*'],
+        spaceIds: [DEFAULT_SPACE_ID],
+      });
+
+      const privPrincipal = createApiKeyPrincipal({
+        keyId: privIssued.key.id,
+        keyName: privIssued.key.name,
+        userId: ownerUser.userId,
+        userRole: ownerUser.role,
+        scopes: ['read', 'write'],
+        pathPrefixes: ['space:space_priv_media:'],
+        spaceIds: ['space_priv_media'],
+      });
+      const mainOnlyPrincipal = createApiKeyPrincipal({
+        keyId: mainOnlyIssued.key.id,
+        keyName: mainOnlyIssued.key.name,
+        userId: ownerUser.userId,
+        userRole: ownerUser.role,
+        scopes: ['read', 'write'],
+        pathPrefixes: ['space:space_main:'],
+        spaceIds: [DEFAULT_SPACE_ID],
+      });
+
+      const privServer = createDocsMcpServer(privPrincipal);
+      const privClient = new Client({ name: 'priv-media-client', version: '0.4.0' });
+      const [privCT, privST] = InMemoryTransport.createLinkedPair();
+      await Promise.all([privServer.connect(privST), privClient.connect(privCT)]);
+
+      const mainServer = createDocsMcpServer(mainOnlyPrincipal);
+      const mainClient = new Client({ name: 'main-only-client', version: '0.4.0' });
+      const [mainCT, mainST] = InMemoryTransport.createLinkedPair();
+      await Promise.all([mainServer.connect(mainST), mainClient.connect(mainCT)]);
+
+      try {
+        // 1. main-only key trying to list_assets or create_asset_upload on private space gets unified 404
+        const unauthList = await callMcpTool<{ error: string }>(mainClient, 'list_assets', {
+          space: 'priv-media',
+        });
+        expect(unauthList.isError).toBe(true);
+        expect(unauthList.data.error).toBe('not_found');
+
+        const unauthUpload = await callMcpTool<{ error: string }>(mainClient, 'create_asset_upload', {
+          space: 'priv-media',
+          filename: 'leak.png',
+        });
+        expect(unauthUpload.isError).toBe(true);
+        expect(unauthUpload.data.error).toBe('not_found');
+
+        // 2. Authorized private key issues short-lived upload URL with sanitized alt
+        const uploadTicket = await callMcpTool<{
+          uploadUrl: string;
+          uploadToken: string;
+          assetId: string;
+          space: string;
+          filename: string;
+          maxBytes: number;
+          expiresAt: string;
+          markdownRef: string;
+        }>(privClient, 'create_asset_upload', {
+          space: 'priv-media',
+          filename: 'arch-diagram.png',
+          alt: 'System [Arch]',
+        });
+        expect(uploadTicket.isError).toBe(false);
+        expect(uploadTicket.data.space).toBe('priv-media');
+        expect(uploadTicket.data.uploadUrl).toBe(`/api/assets/upload/${uploadTicket.data.uploadToken}`);
+        expect(uploadTicket.data.markdownRef).toBe(
+          `![System \\[Arch\\]](/api/spaces/priv-media/assets/${uploadTicket.data.assetId})`,
+        );
+
+        // 3. PUT /api/assets/upload/[token] consumes single-use token and stores PNG
+        const putRes = await assetUploadTokenPut(
+          new Request(`http://127.0.0.1:3000${uploadTicket.data.uploadUrl}`, {
+            method: 'PUT',
+            headers: {
+              host: '127.0.0.1:3000',
+              'content-type': 'image/png',
+            },
+            body: TINY_PNG,
+          }),
+          { params: Promise.resolve({ token: uploadTicket.data.uploadToken }) },
+        );
+        expect(putRes.status).toBe(201);
+        const putBody = (await putRes.json()) as { asset: { id: string; sizeBytes: number } };
+        expect(putBody.asset.id).toBe(uploadTicket.data.assetId);
+        expect(putBody.asset.sizeBytes).toBe(TINY_PNG.byteLength);
+
+        // 4. list_assets returns the uploaded asset
+        const listed = await callMcpTool<{
+          space: string;
+          assets: Array<{ id: string; filename: string; mimeType: string; sizeBytes: number }>;
+        }>(privClient, 'list_assets', { space: 'priv-media' });
+        expect(listed.isError).toBe(false);
+        expect(listed.data.space).toBe('priv-media');
+        expect(listed.data.assets).toHaveLength(1);
+        expect(listed.data.assets[0]).toMatchObject({
+          id: uploadTicket.data.assetId,
+          filename: 'arch-diagram.png',
+          mimeType: 'image/png',
+          sizeBytes: TINY_PNG.byteLength,
+        });
+
+        // 5. GET /api/spaces/priv-media/assets/[id] serves exact PNG bytes with strict security headers
+        const getRes = await spaceAssetGet(
+          new Request(
+            `http://127.0.0.1:3000/api/spaces/priv-media/assets/${uploadTicket.data.assetId}`,
+            {
+              headers: {
+                host: '127.0.0.1:3000',
+                authorization: `Bearer ${privIssued.token}`,
+              },
+            },
+          ),
+          { params: Promise.resolve({ slug: 'priv-media', id: uploadTicket.data.assetId }) },
+        );
+        expect(getRes.status).toBe(200);
+        expect(getRes.headers.get('x-content-type-options')).toBe('nosniff');
+        expect(getRes.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+        expect(getRes.headers.get('cache-control')).toBe('private, no-store');
+        const downloaded = new Uint8Array(await getRes.arrayBuffer());
+        expect(downloaded).toEqual(TINY_PNG);
+
+        // 6. Private space MCP calls incremented ONLY space_priv_media, NEVER space_main!
+        expect(await readCallCount('space_priv_media')).toBe(2);
+        expect(await readCallCount(DEFAULT_SPACE_ID)).toBe(0);
+
+        // 7. allow_mcp_write = false blocks create_asset_upload (forbidden) while list_assets still succeeds
+        await db
+          .update(schema.spaces)
+          .set({ allowMcpWrite: false })
+          .where(eq(schema.spaces.id, 'space_priv_media'));
+
+        const blockedUpload = await callMcpTool<{ error: string }>(
+          privClient,
+          'create_asset_upload',
+          {
+            space: 'priv-media',
+            filename: 'blocked.png',
+          },
+        );
+        expect(blockedUpload.isError).toBe(true);
+        expect(blockedUpload.data.error).toBe('forbidden');
+
+        const stillReadableList = await callMcpTool<{ assets: unknown[] }>(
+          privClient,
+          'list_assets',
+          { space: 'priv-media' },
+        );
+        expect(stillReadableList.isError).toBe(false);
+        expect(stillReadableList.data.assets).toHaveLength(1);
+        expect(await readCallCount('space_priv_media')).toBe(3);
+        expect(await readCallCount(DEFAULT_SPACE_ID)).toBe(0);
+      } finally {
+        await privClient.close();
+        await privServer.close();
+        await mainClient.close();
+        await mainServer.close();
+      }
+    } finally {
+      if (prevAssetsDir === undefined) delete process.env.NEXTSTIAN_ASSETS_DIR;
+      else process.env.NEXTSTIAN_ASSETS_DIR = prevAssetsDir;
+      rmSync(tempAssetsDir, { recursive: true, force: true });
     }
   });
 });

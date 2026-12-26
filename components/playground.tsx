@@ -19,23 +19,8 @@ import { refreshStats, useStats } from '@/lib/client/stats';
 import { TOOL_CATALOG } from '@/lib/mcp/tool-names';
 import { GlassTooltip, PrimaryActionButton, SegmentedControl } from './ui/liquid-primitives';
 
-type BaseToolName = (typeof TOOL_CATALOG)[number]['name'];
-type V04ExtraToolName = 'list_proposals' | 'create_asset_upload' | 'list_assets';
-type ToolName = BaseToolName | V04ExtraToolName;
-type ToolScope = keyof typeof SCOPE_DOTS;
-
-const V04_EXTRA_TOOLS: readonly { name: V04ExtraToolName; scope: ToolScope }[] = [
-  { name: 'list_proposals', scope: 'read' },
-  { name: 'create_asset_upload', scope: 'write' },
-  { name: 'list_assets', scope: 'read' },
-];
-
-const PLAYGROUND_TOOLS: readonly { name: ToolName; scope: ToolScope }[] = [
-  ...TOOL_CATALOG,
-  ...V04_EXTRA_TOOLS.filter(
-    (extra) => !TOOL_CATALOG.some((existing) => (existing.name as string) === extra.name),
-  ),
-];
+type ToolName = (typeof TOOL_CATALOG)[number]['name'];
+const PLAYGROUND_TOOLS = TOOL_CATALOG;
 
 const SCOPE_DOTS = {
   read: 'bg-[#34C759] dark:bg-[#30D158]',
@@ -105,7 +90,6 @@ export function buildPlaygroundTemplate(
       pages: space === DEFAULT_SPACE_SLUG ? ['tools', 'overview'] : ['index'],
     },
     delete_doc: { space, path: sandboxPath },
-    list_proposals: { space, status: 'pending' },
     create_asset_upload: { space, filename: 'diagram.png' },
     list_assets: { space },
   };

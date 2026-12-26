@@ -168,9 +168,11 @@ export async function assertCanUploadAsset(
 export async function listAssetsWithMeta(
   principal: Principal,
   spaceSlug: string,
+  options?: { onAuthorizedSpace?: (spaceId: string) => void },
 ): Promise<{ assets: AssetItem[]; visibility: SpaceVisibility }> {
   const db = await ensureDbReady();
   const { space } = await loadReadableSpace(db, principal, spaceSlug);
+  options?.onAuthorizedSpace?.(space.id);
 
   const rows = await db
     .select()
@@ -184,8 +186,12 @@ export async function listAssetsWithMeta(
   };
 }
 
-export async function listAssets(principal: Principal, spaceSlug: string): Promise<AssetItem[]> {
-  const { assets } = await listAssetsWithMeta(principal, spaceSlug);
+export async function listAssets(
+  principal: Principal,
+  spaceSlug: string,
+  options?: { onAuthorizedSpace?: (spaceId: string) => void },
+): Promise<AssetItem[]> {
+  const { assets } = await listAssetsWithMeta(principal, spaceSlug, options);
   return assets;
 }
 
@@ -354,8 +360,16 @@ export async function deleteAsset(
 export async function issueAssetUploadToken(
   principal: Principal,
   spaceSlug: string,
-  input: { filename: string; ttlSeconds?: number },
+  input: {
+    filename: string;
+    alt?: string;
+    ttlSeconds?: number;
+    onAuthorizedSpace?: (spaceId: string) => void;
+  },
 ): Promise<IssuedUploadToken> {
+  if (typeof input.alt === 'string' && input.alt.includes('\0')) {
+    throw new DocsError('bad_request', '"alt" must not contain NUL bytes');
+  }
   const db = await ensureDbReady();
   const { space, memberRole } = await loadReadableSpace(db, principal, spaceSlug);
 
@@ -422,6 +436,11 @@ export async function issueAssetUploadToken(
     });
   });
 
+  input.onAuthorizedSpace?.(space.id);
+
+  const altSource =
+    typeof input.alt === 'string' && input.alt.trim().length > 0 ? input.alt : filename;
+
   return {
     uploadToken: rawToken,
     uploadUrl: `/api/assets/upload/${rawToken}`,
@@ -430,7 +449,7 @@ export async function issueAssetUploadToken(
     filename,
     maxBytes: MAX_ASSET_BYTES,
     expiresAt: expiresAt.toISOString(),
-    markdownRef: buildAssetMarkdownRef(space.slug, assetId, filename),
+    markdownRef: buildAssetMarkdownRef(space.slug, assetId, altSource),
   };
 }
 

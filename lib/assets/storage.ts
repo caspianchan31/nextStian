@@ -102,7 +102,7 @@ export class LocalAssetStorageDriver implements AssetStorageDriver {
   readonly rootDir: string;
 
   constructor(rootDir?: string) {
-    this.rootDir = path.resolve(rootDir ?? resolveAssetsDir());
+    this.rootDir = path.resolve(/*turbopackIgnore: true*/ rootDir ?? resolveAssetsDir());
   }
 
   async put(key: string, bytes: Uint8Array, _mimeType: string): Promise<void> {
