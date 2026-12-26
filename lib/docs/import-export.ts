@@ -3,7 +3,6 @@ import { lstat, mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/pr
 import path from 'node:path';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { strToU8, unzipSync, zipSync, type UnzipFileInfo, type Zippable } from 'fflate';
-import { z } from 'zod';
 import {
   canReadSpace,
   hasScope,
@@ -15,6 +14,11 @@ import {
 import { ensureDbReady, schema, type AppDb, type AppTx } from '../db';
 import type { FolderMetaRow } from '../db/schema';
 import { DocsError } from '../errors';
+import {
+  FolderMetaSchema,
+  isValidMetaPageEntry,
+  validateFolderMeta as validateCanonicalFolderMeta,
+} from './meta-schema';
 import {
   DEFAULT_SPACE_SLUG,
   isWithinSpacePrefixes,
@@ -81,13 +85,6 @@ const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 const utf8LenientDecoder = new TextDecoder('utf-8', { fatal: false });
 const latin1Decoder = new TextDecoder('latin1');
 
-const META_PAGE_ENTRY_RE =
-  /^(\.\.\.|z\.\.\.a|---[^\n\0]{0,60}---|[\p{L}\p{N}_][\p{L}\p{N}_.-]*)$/u;
-
-function hasNoNulBytes(value: string): boolean {
-  return !value.includes('\0');
-}
-
 /** Recursively checks any string value or object key for embedded NUL (`\0`) bytes. */
 export function containsNulByte(value: unknown): boolean {
   if (typeof value === 'string') return value.includes('\0');
@@ -100,40 +97,12 @@ export function containsNulByte(value: unknown): boolean {
   return false;
 }
 
-export function isValidMetaPageEntry(page: string): boolean {
-  if (page.length === 0 || page.length > 240 || !hasNoNulBytes(page)) return false;
-  if (!META_PAGE_ENTRY_RE.test(page)) return false;
-  if (page.includes('..') && page !== '...' && page !== 'z...a') return false;
-  if (page.startsWith('---') && /(?:javascript|vbscript|data):/i.test(page)) return false;
-  return true;
-}
+export { FolderMetaSchema as folderMetaSchema, isValidMetaPageEntry };
 
 /**
- * Strict schema for `meta.json` aligned with `lib/docs/service.ts` `reorderTree`.
- * Rejects malformed types (e.g. `{"pages":[123]}`), unsafe links (`[x](javascript:...)`),
- * unknown properties, and embedded NUL bytes.
+ * Validates `meta.json` using the single shared schema in `lib/docs/meta-schema.ts`
+ * (aligned across `service.ts`, `source.ts`, `import-export.ts`, and `scripts/migrate-v01.ts`).
  */
-export const folderMetaSchema = z
-  .object({
-    title: z.string().max(200).refine(hasNoNulBytes, 'Must not contain NUL bytes').optional(),
-    description: z.string().max(1000).refine(hasNoNulBytes, 'Must not contain NUL bytes').optional(),
-    icon: z.string().max(100).refine(hasNoNulBytes, 'Must not contain NUL bytes').optional(),
-    root: z.boolean().optional(),
-    defaultOpen: z.boolean().optional(),
-    pages: z
-      .array(
-        z
-          .string()
-          .refine(
-            isValidMetaPageEntry,
-            'pages may only hold valid child names, "...", "z...a", or "---Separator---" entries',
-          ),
-      )
-      .max(200)
-      .optional(),
-  })
-  .strict();
-
 export function validateFolderMeta(raw: unknown): Record<string, unknown> {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new DocsError('bad_request', 'meta.json must be a JSON object');
@@ -141,16 +110,7 @@ export function validateFolderMeta(raw: unknown): Record<string, unknown> {
   if (containsNulByte(raw)) {
     throw new DocsError('bad_request', 'meta.json contains NUL bytes');
   }
-  const parsed = folderMetaSchema.safeParse(raw);
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    const loc = issue?.path?.length ? `${issue.path.join('.')}: ` : '';
-    throw new DocsError(
-      'bad_request',
-      `Invalid meta.json (${loc}${issue?.message ?? 'schema validation failed'})`,
-    );
-  }
-  return parsed.data as Record<string, unknown>;
+  return validateCanonicalFolderMeta(raw) as Record<string, unknown>;
 }
 
 function docStemLower(docPath: string): string {

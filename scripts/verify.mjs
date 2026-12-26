@@ -4,14 +4,16 @@
  *
  * Launches `next start` against an isolated temporary `NEXTSTIAN_DATA_DIR` (PGlite)
  * or `DATABASE_URL` (PostgreSQL in CI) on a free loopback port, then validates:
- *   1. Anti-hijack initial setup & blocked public registration
- *   2. Invite-only user onboarding (single-use tokens & role enforcement)
- *   3. /docs/main routing, auto-seeded starter docs, .md / llms.txt / search / stats, Cache-Control & 404 isolation
- *   4. Web editor save, optimistic locking, real user actor attribution & rollback
- *   5. Admin ZIP export / import roundtrip & Zip-Slip rejection
- *   6. DB-backed API keys, all 16 MCP tools (including reorder_tree expectedVersion), & concurrent write races
- *   7. Instant API key revocation (401)
- *   8. Zero secret / credential leakage in server stdout/stderr
+ *   1. Anti-hijack initial setup (>=24 char token) & blocked public registration
+ *   2. Invite-only user onboarding (GET 405, POST JSON verify/accept, single-use & role boundaries)
+ *   3. Member disable lifecycle (immediate invalidation of old session, API keys, and re-login)
+ *   4. /docs/main routing, auto-seeded starter docs, .md / llms.txt / search / stats, Cache-Control & uniform 404 isolation
+ *   5. Web editor save, optimistic locking, real user actor attribution & rollback
+ *   6. Admin ZIP export / import roundtrip + Zip-Slip, empty replace, bad meta.json, and forged-header Zip Bomb rejection
+ *   7. DB-backed API keys, /api/mcp Cache-Control: private, no-store, all 16 MCP tools, same-stem .md/.mdx conflict, & concurrent write races
+ *   8. Instant API key revocation (401)
+ *   9. Login rate limiting (429) immune to X-Forwarded-For spoofing
+ *  10. Zero secret / SQL params leakage in server stdout/stderr
  */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -38,12 +40,35 @@ const freePort = () =>
     });
   });
 
+/**
+ * Builds a forged-header ZIP bomb: >2 MiB highly-compressible payload whose
+ * local file header and central directory uncompressed size fields are forged down to 16 bytes.
+ */
+function buildForgedHeaderZipBomb() {
+  const payload = `---\ntitle: Bomb\n---\n\n${'A'.repeat(2 * 1024 * 1024 + 4096)}`;
+  const rawZip = zipSync({ 'bomb.mdx': strToU8(payload) }, { level: 9 });
+  const patched = new Uint8Array(rawZip);
+  const view = new DataView(patched.buffer, patched.byteOffset, patched.byteLength);
+
+  // Patch Local File Header (PK\x03\x04): uncompressed size at offset +22
+  if (view.getUint32(0, true) === 0x04034b50) {
+    view.setUint32(22, 16, true);
+  }
+  // Patch Central Directory Header (PK\x01\x02): uncompressed size at offset +24
+  for (let i = 0; i <= patched.length - 46; i += 1) {
+    if (view.getUint32(i, true) === 0x02014b50) {
+      view.setUint32(i + 24, 16, true);
+    }
+  }
+  return patched;
+}
+
 const tempDataDir = await mkdtemp(path.join(os.tmpdir(), 'nextstian-verify-v02-'));
 const port = await freePort();
 const base = `http://127.0.0.1:${port}`;
 
 const authSecret = `verify-secret-${randomBytes(24).toString('hex')}`;
-const setupToken = `verify-setup-${randomBytes(18).toString('hex')}`;
+const setupToken = `verify-setup-${randomBytes(18).toString('hex')}`; // >24 chars
 const ownerPassword = `OwnerPass!${randomBytes(8).toString('hex')}`;
 const memberPassword = `MemberPass!${randomBytes(8).toString('hex')}`;
 
@@ -57,9 +82,9 @@ const serverEnv = {
   BETTER_AUTH_URL: base,
   NEXTSTIAN_SETUP_TOKEN: setupToken,
 };
-// Ensure starter docs auto-seed runs cleanly
 delete serverEnv.NEXTSTIAN_SKIP_STARTER_SEED;
 delete serverEnv.NEXTSTIAN_PGLITE_DATA_DIR;
+delete serverEnv.NEXTSTIAN_TRUST_PROXY;
 
 const server = spawn(
   process.execPath,
@@ -126,10 +151,10 @@ const issuedTokens = [];
 const secretStringsToScan = [authSecret, setupToken, ownerPassword, memberPassword];
 const mcpClients = [];
 
-async function issueMcpClient(ownerCookie, name, scopes, pathPrefixes) {
+async function issueMcpClient(sessionCookie, name, scopes, pathPrefixes) {
   const res = await jsonReq('/api/admin/keys', {
     method: 'POST',
-    cookie: ownerCookie,
+    cookie: sessionCookie,
     body: { name, scopes, pathPrefixes },
   });
   assert.equal(res.status, 200, `issueKey ${name} failed: ${res.text}`);
@@ -184,6 +209,7 @@ try {
   let ownerCookie = '';
   let ownerUser = null;
   let memberCookie = '';
+  let memberUser = null;
   let inviteToken = '';
 
   // -------------------------------------------------------------------------
@@ -209,7 +235,7 @@ try {
     const badToken = await jsonReq('/api/auth/setup', {
       method: 'POST',
       body: {
-        setupToken: 'wrong-token-000000000000',
+        setupToken: 'wrong-token-0000000000000000',
         email: 'owner@example.com',
         name: 'Alice Owner',
         password: ownerPassword,
@@ -264,9 +290,9 @@ try {
   });
 
   // -------------------------------------------------------------------------
-  // 2. Invite-only onboarding end-to-end
+  // 2. Invite-only onboarding (POST JSON body only; GET 405)
   // -------------------------------------------------------------------------
-  await check('invite-only onboarding works once and enforces role boundaries', async () => {
+  await check('invite-only onboarding rejects GET query tokens, verifies via POST JSON, works once, and enforces roles', async () => {
     const created = await jsonReq('/api/admin/invitations', {
       method: 'POST',
       cookie: ownerCookie,
@@ -277,13 +303,23 @@ try {
     assert.ok(typeof inviteToken === 'string' && inviteToken.length >= 16);
     secretStringsToScan.push(inviteToken);
 
-    const inspected = await jsonReq(`/api/auth/invite?token=${encodeURIComponent(inviteToken)}`);
+    // GET with token in query string is rejected with 405
+    const legacyGet = await jsonReq(`/api/auth/invite?token=${encodeURIComponent(inviteToken)}`);
+    assert.equal(legacyGet.status, 405, `expected 405 on GET /api/auth/invite, got ${legacyGet.status}`);
+
+    // POST verify via JSON body succeeds
+    const inspected = await jsonReq('/api/auth/invite', {
+      method: 'POST',
+      body: { action: 'verify', token: inviteToken },
+    });
     assert.equal(inspected.status, 200, inspected.text);
     assert.equal(inspected.body.email, 'bob@example.com');
 
+    // POST accept creates member and returns session cookie
     const accepted = await jsonReq('/api/auth/invite', {
       method: 'POST',
       body: {
+        action: 'accept',
         token: inviteToken,
         email: 'bob@example.com',
         name: 'Bob Member',
@@ -292,6 +328,7 @@ try {
     });
     assert.equal(accepted.status, 201, accepted.text);
     assert.equal(accepted.body.user.role, 'member');
+    memberUser = accepted.body.user;
     memberCookie = extractCookies(accepted.headers);
     assert.ok(memberCookie.length > 0, 'member session cookie should be set');
 
@@ -299,6 +336,7 @@ try {
     const reused = await jsonReq('/api/auth/invite', {
       method: 'POST',
       body: {
+        action: 'accept',
         token: inviteToken,
         email: 'bob2@example.com',
         name: 'Bob Replay',
@@ -313,30 +351,98 @@ try {
   });
 
   // -------------------------------------------------------------------------
-  // 3. Routes, starter auto-seed, Cache-Control & unauthorized space 404
+  // 3. Disabling a member immediately invalidates old session & API keys
   // -------------------------------------------------------------------------
-  await check('docs/main routes, .md, llms.txt, search, stats, Cache-Control, and 404 isolation work', async () => {
-    // /docs redirects to /docs/main
+  await check('disabling a member immediately revokes existing session cookies, API keys, and re-login', async () => {
+    // Member issues a personal API key while active
+    const memberKeyRes = await jsonReq('/api/admin/keys', {
+      method: 'POST',
+      cookie: memberCookie,
+      body: { name: 'bob-personal-key', scopes: ['read'], pathPrefixes: ['content/docs/*'] },
+    });
+    assert.equal(memberKeyRes.status, 200, memberKeyRes.text);
+    const memberToken = memberKeyRes.body.token;
+    issuedTokens.push(memberToken);
+    secretStringsToScan.push(memberToken);
+
+    // Key works before disabling
+    const rpcList = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    const mcpBefore = await fetch(`${base}/api/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${memberToken}`,
+      },
+      body: rpcList,
+    });
+    assert.equal(mcpBefore.status, 200);
+    assert.match(mcpBefore.headers.get('cache-control') ?? '', /private/i);
+    assert.match(mcpBefore.headers.get('cache-control') ?? '', /no-store/i);
+
+    // Non-admin member cannot export ZIP
+    const memberExport = await fetch(`${base}/api/admin/export?space=main`, {
+      headers: { Cookie: memberCookie },
+    });
+    assert.equal(memberExport.status, 403);
+
+    // Owner disables Bob Member
+    const disabled = await jsonReq('/api/admin/users', {
+      method: 'PATCH',
+      cookie: ownerCookie,
+      body: { id: memberUser.id, action: 'disable' },
+    });
+    assert.equal(disabled.status, 200, disabled.text);
+    assert.ok(disabled.body.user.disabledAt, 'disabledAt should be set');
+
+    // Bob's old session cookie is immediately invalidated
+    const sessionAfter = await jsonReq('/api/admin/session', { cookie: memberCookie });
+    assert.equal(sessionAfter.status, 200);
+    assert.equal(sessionAfter.body.signedIn, false);
+
+    const docAfter = await jsonReq('/api/admin/doc?path=index', { cookie: memberCookie });
+    assert.equal(docAfter.status, 401);
+
+    // Bob's API key is immediately invalidated (401)
+    const mcpAfter = await fetch(`${base}/api/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${memberToken}`,
+      },
+      body: rpcList,
+    });
+    assert.equal(mcpAfter.status, 401);
+
+    // Bob cannot sign back in while disabled
+    const relogin = await jsonReq('/api/admin/session', {
+      method: 'POST',
+      body: { email: 'bob@example.com', password: memberPassword },
+    });
+    assert.equal(relogin.status, 403);
+  });
+
+  // -------------------------------------------------------------------------
+  // 4. Routes, starter auto-seed, Cache-Control & uniform 404 isolation
+  // -------------------------------------------------------------------------
+  await check('docs/main routes, .md, llms.txt, search, stats, Cache-Control, and uniform 404 isolation work', async () => {
     const rootDocs = await fetch(`${base}/docs`, { redirect: 'manual' });
     assert.ok(rootDocs.status === 307 || rootDocs.status === 308, `expected redirect on /docs, got ${rootDocs.status}`);
     assert.match(rootDocs.headers.get('location') ?? '', /\/docs\/main$/);
 
-    // /docs/mcp/overview redirects to /docs/main/mcp/overview
     const legacyDoc = await fetch(`${base}/docs/mcp/overview`, { redirect: 'manual' });
     assert.ok(legacyDoc.status === 307 || legacyDoc.status === 308);
     assert.match(legacyDoc.headers.get('location') ?? '', /\/docs\/main\/mcp\/overview$/);
 
-    // Canonical /docs/main & /docs/main/mcp/overview render starter docs seeded automatically
     const mainPage = await fetch(`${base}/docs/main`);
     assert.equal(mainPage.status, 200);
-    const mainHtml = await mainPage.text();
-    assert.ok(mainHtml.includes('NextStian'), 'starter index page should render');
+    assert.ok((await mainPage.text()).includes('NextStian'), 'starter index page should render');
 
     const overviewPage = await fetch(`${base}/docs/main/mcp/overview`);
     assert.equal(overviewPage.status, 200);
     assert.ok((await overviewPage.text()).includes('MCP'));
 
-    // .md & Accept: text/markdown negotiation
     const mdRoute = await fetch(`${base}/docs/main/mcp/overview.md`);
     assert.equal(mdRoute.status, 200);
     assert.ok((await mdRoute.text()).includes('MCP'));
@@ -347,7 +453,6 @@ try {
     assert.equal(negotiated.status, 200);
     assert.match(negotiated.headers.get('content-type') ?? '', /text\/markdown/i);
 
-    // llms.txt, llms-full.txt, search, stats (public & authenticated Cache-Control)
     for (const urlPath of ['/llms.txt', '/llms-full.txt', '/api/search?query=MCP', '/api/stats']) {
       const pubRes = await fetch(`${base}${urlPath}`);
       assert.equal(pubRes.status, 200, `${urlPath} public failed`);
@@ -358,13 +463,17 @@ try {
       assert.match(cc, /no-store/i, `${urlPath} missing no-store Cache-Control: ${cc}`);
     }
 
-    // Unknown / unauthorized private space returns 404 (never leaks existence)
-    const missingSpacePage = await fetch(`${base}/docs/private-vault/index`);
-    assert.equal(missingSpacePage.status, 404);
-    const missingSpaceStats = await fetch(`${base}/api/stats?space=private-vault`);
-    assert.equal(missingSpaceStats.status, 404);
+    // Private space "vault" and non-existent space "no-such-space" return identical 404 status
+    const vaultPage = await fetch(`${base}/docs/vault/index`, { redirect: 'manual' });
+    const missingPage = await fetch(`${base}/docs/no-such-space/index`, { redirect: 'manual' });
+    assert.equal(vaultPage.status, 404);
+    assert.equal(missingPage.status, 404);
 
-    // Core UI views render cleanly
+    const vaultStats = await fetch(`${base}/api/stats?space=vault`);
+    const missingStats = await fetch(`${base}/api/stats?space=no-such-space`);
+    assert.equal(vaultStats.status, 404);
+    assert.equal(missingStats.status, 404);
+
     for (const viewUrl of ['/docs/main', '/edit', '/playground', '/keys', '/login', '/setup']) {
       const res = await fetch(`${base}${viewUrl}`);
       assert.equal(res.status, 200, `view ${viewUrl} returned ${res.status}`);
@@ -372,7 +481,7 @@ try {
   });
 
   // -------------------------------------------------------------------------
-  // 4. Web editor save, optimistic lock, real user actor attribution & rollback
+  // 5. Web editor save, optimistic lock, real user actor attribution & rollback
   // -------------------------------------------------------------------------
   await check('web save & rollback attribute revisions to real logged-in user (never Web 管理员)', async () => {
     const unauthDoc = await jsonReq('/api/admin/doc?path=index');
@@ -392,7 +501,6 @@ try {
     assert.equal(saved.status, 200, saved.text);
     assert.equal(saved.body.version, originalVersion + 1);
 
-    // Stale expectedVersion rejected with 409
     const conflict = await jsonReq('/api/admin/doc', {
       method: 'PUT',
       cookie: ownerCookie,
@@ -401,7 +509,6 @@ try {
     assert.equal(conflict.status, 409);
     assert.equal(conflict.body.error, 'version_conflict');
 
-    // Revision history records real Owner identity
     const history = await jsonReq('/api/admin/revisions?path=index', { cookie: ownerCookie });
     assert.equal(history.status, 200, history.text);
     const latestRev = history.body.revisions[0];
@@ -410,7 +517,6 @@ try {
     assert.equal(latestRev.actor.name, 'Alice Owner');
     assert.notEqual(latestRev.actor.name, 'Web 管理员');
 
-    // Roll back to original version
     const rolled = await jsonReq('/api/admin/revisions', {
       method: 'POST',
       cookie: ownerCookie,
@@ -423,16 +529,9 @@ try {
   });
 
   // -------------------------------------------------------------------------
-  // 5. Admin ZIP export & import roundtrip + Zip-Slip rejection
+  // 6. Admin ZIP export & import roundtrip + Zip-Slip, empty replace, bad meta, forged Zip Bomb
   // -------------------------------------------------------------------------
-  await check('admin ZIP export/import roundtrip succeeds and Zip-Slip payload is rejected with 400', async () => {
-    // Non-admin member denied
-    const memberExport = await fetch(`${base}/api/admin/export?space=main`, {
-      headers: { Cookie: memberCookie },
-    });
-    assert.equal(memberExport.status, 403);
-
-    // Owner exports ZIP
+  await check('admin ZIP export/import roundtrip succeeds and rejects Zip-Slip, empty replace, bad meta.json, and forged Zip Bomb', async () => {
     const exportRes = await fetch(`${base}/api/admin/export?space=main`, {
       headers: { Cookie: ownerCookie },
     });
@@ -444,37 +543,51 @@ try {
     assert.ok('index.mdx' in entries, 'exported ZIP should contain index.mdx');
     assert.ok('meta.json' in entries, 'exported ZIP should contain meta.json');
 
-    // Zip-Slip malicious archive rejected with 400
-    const maliciousZip = zipSync({
-      '../escape.mdx': strToU8('---\ntitle: Escape\n---\n\nevil'),
-    });
-    const badForm = new FormData();
-    badForm.set('file', new Blob([maliciousZip], { type: 'application/zip' }), 'evil.zip');
-    badForm.set('space', 'main');
-    badForm.set('mode', 'merge');
-    const badImport = await fetch(`${base}/api/admin/import`, {
-      method: 'POST',
-      headers: { Cookie: ownerCookie },
-      body: badForm,
-    });
-    assert.equal(badImport.status, 400, `expected 400 on Zip-Slip, got ${badImport.status}`);
+    const uploadZip = async (bytes, filename, { mode = 'merge', confirmReplace = false } = {}) => {
+      const form = new FormData();
+      form.set('file', new Blob([bytes], { type: 'application/zip' }), filename);
+      form.set('space', 'main');
+      form.set('mode', mode);
+      if (confirmReplace) form.set('confirmReplace', 'true');
+      return fetch(`${base}/api/admin/import`, {
+        method: 'POST',
+        headers: { Cookie: ownerCookie },
+        body: form,
+      });
+    };
 
-    // Roundtrip re-import of exported ZIP via multipart/form-data
-    const roundtripForm = new FormData();
-    roundtripForm.set('file', new Blob([exportedBytes], { type: 'application/zip' }), 'backup.zip');
-    roundtripForm.set('space', 'main');
-    roundtripForm.set('mode', 'merge');
-    const goodImport = await fetch(`${base}/api/admin/import`, {
-      method: 'POST',
-      headers: { Cookie: ownerCookie },
-      body: roundtripForm,
+    // (a) Zip-Slip rejected with 400
+    const zipSlip = zipSync({ '../escape.mdx': strToU8('---\ntitle: Escape\n---\n\nevil') });
+    const zipSlipRes = await uploadZip(zipSlip, 'evil.zip');
+    assert.equal(zipSlipRes.status, 400);
+    assert.match(zipSlipRes.headers.get('cache-control') ?? '', /private, no-store/i);
+
+    // (b) Empty ZIP replace rejected with 400 even with confirmReplace=true
+    const emptyZip = zipSync({ 'README.txt': strToU8('not a markdown doc') });
+    const emptyReplaceRes = await uploadZip(emptyZip, 'empty.zip', { mode: 'replace', confirmReplace: true });
+    assert.equal(emptyReplaceRes.status, 400);
+
+    // (c) Malformed meta.json rejected with 400
+    const badMetaZip = zipSync({
+      'meta.json': strToU8(JSON.stringify({ pages: ['[x](javascript:alert(1))'] })),
+      'index.mdx': strToU8('---\ntitle: Index\n---\n\nSafe body'),
     });
+    const badMetaRes = await uploadZip(badMetaZip, 'bad-meta.zip');
+    assert.equal(badMetaRes.status, 400);
+
+    // (d) Forged-header ZIP bomb rejected with 400
+    const bombZip = buildForgedHeaderZipBomb();
+    const bombRes = await uploadZip(bombZip, 'bomb.zip');
+    assert.equal(bombRes.status, 400);
+
+    // (e) Valid roundtrip re-import succeeds with 0 errors
+    const goodImport = await uploadZip(exportedBytes, 'backup.zip', { mode: 'merge' });
     assert.equal(goodImport.status, 200, await goodImport.clone().text());
+    assert.match(goodImport.headers.get('cache-control') ?? '', /private, no-store/i);
     const importBody = await goodImport.json();
     assert.equal(importBody.errors.length, 0);
     assert.ok(importBody.importedDocs >= 1);
 
-    // Export again and verify exact content match on index.mdx
     const exportAgain = await fetch(`${base}/api/admin/export?space=main`, {
       headers: { Cookie: ownerCookie },
     });
@@ -484,22 +597,22 @@ try {
   });
 
   // -------------------------------------------------------------------------
-  // 6. DB-backed API keys, all 16 MCP tools, reorder_tree lock & concurrent races
+  // 7. DB-backed API keys, /api/mcp headers, all 16 MCP tools, stem conflicts & concurrent races
   // -------------------------------------------------------------------------
-  await check('MCP rejects unauthenticated and unknown Bearer tokens with 401', async () => {
+  await check('MCP rejects unauthenticated and unknown Bearer tokens with 401 and sets Cache-Control: private, no-store', async () => {
     const rpcBody = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
     const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
-    assert.equal((await fetch(`${base}/api/mcp`, { method: 'POST', headers, body: rpcBody })).status, 401);
-    assert.equal(
-      (
-        await fetch(`${base}/api/mcp`, {
-          method: 'POST',
-          headers: { ...headers, Authorization: `Bearer sk_doc_${'x'.repeat(43)}` },
-          body: rpcBody,
-        })
-      ).status,
-      401,
-    );
+    const missingRes = await fetch(`${base}/api/mcp`, { method: 'POST', headers, body: rpcBody });
+    assert.equal(missingRes.status, 401);
+    assert.match(missingRes.headers.get('cache-control') ?? '', /private, no-store/i);
+
+    const badRes = await fetch(`${base}/api/mcp`, {
+      method: 'POST',
+      headers: { ...headers, Authorization: `Bearer sk_doc_${'x'.repeat(43)}` },
+      body: rpcBody,
+    });
+    assert.equal(badRes.status, 401);
+    assert.match(badRes.headers.get('cache-control') ?? '', /private, no-store/i);
   });
 
   const reader = await issueMcpClient(ownerCookie, 'verify-reader', ['read'], ['content/docs/*']);
@@ -518,7 +631,7 @@ try {
     }
   });
 
-  await check('MCP exposes and executes all 16 tools including reorder_tree optimistic locking', async () => {
+  await check('MCP exposes and executes all 16 tools, rejects same-stem .md/.mdx conflicts, and locks reorder_tree', async () => {
     const { tools } = await boss.client.listTools();
     assert.equal(tools.length, 16, `expected 16 tools, got ${tools.length}: ${tools.map((t) => t.name).join(',')}`);
 
@@ -553,6 +666,23 @@ try {
       'create_doc',
       { path: 'sandbox/unsafe', title: 'Bad', content: '<script>alert(1)</script>' },
       'invalid_content',
+    );
+
+    // Same-stem .md / .mdx conflict rejected
+    await boss.ok('create_doc', {
+      path: 'sandbox/stem-clash.md',
+      title: 'Stem Clash MD',
+      content: '## Stem\n\nmarkdown doc',
+    });
+    await boss.denied(
+      'create_doc',
+      { path: 'sandbox/stem-clash.mdx', title: 'Stem Clash MDX', content: 'mdx doc' },
+      'already_exists',
+    );
+    await boss.denied(
+      'create_doc',
+      { path: 'sandbox/Stem-Clash.MDX', title: 'Stem Clash Upper', content: 'mdx doc' },
+      'already_exists',
     );
 
     // 8. create_doc
@@ -644,7 +774,6 @@ try {
       content: '## Race Section\n\nbase content',
     });
 
-    // 3 concurrent patch_section calls with identical expectedVersion
     const patchResults = await Promise.all(
       ['patch-a', 'patch-b', 'patch-c'].map((marker) =>
         boss.call('patch_section', {
@@ -665,7 +794,6 @@ try {
       assert.equal(loss.data.currentVersion, patchWins[0].data.version);
     }
 
-    // 3 concurrent replace_doc calls with identical expectedVersion
     const nextVersion = patchWins[0].data.version;
     const replaceResults = await Promise.all(
       ['replace-a', 'replace-b', 'replace-c'].map((marker) =>
@@ -687,7 +815,7 @@ try {
   });
 
   // -------------------------------------------------------------------------
-  // 7. Instant API key revocation -> 401
+  // 8. Instant API key revocation -> 401
   // -------------------------------------------------------------------------
   await check('revoking an API key immediately returns 401 on /api/mcp', async () => {
     const rev = await jsonReq('/api/admin/keys', {
@@ -710,12 +838,39 @@ try {
   });
 
   // -------------------------------------------------------------------------
-  // 8. Zero secret leakage in captured server stdout/stderr
+  // 9. Login rate limiting (429) immune to X-Forwarded-For spoofing
   // -------------------------------------------------------------------------
-  await check('server stdout/stderr contains zero passwords, secrets, setup tokens, invite tokens, or API keys', async () => {
+  await check('repeated wrong logins trigger 429 even when rotating X-Forwarded-For', async () => {
+    const targetEmail = 'ratelimit-target@example.com';
+    let got429 = false;
+    let retryAfterHeader = null;
+
+    for (let attempt = 1; attempt <= 8; attempt += 1) {
+      const res = await jsonReq('/api/admin/session', {
+        method: 'POST',
+        headers: { 'X-Forwarded-For': `203.0.113.${attempt}` },
+        body: { email: targetEmail, password: 'WrongPassword123!' },
+      });
+      if (res.status === 429) {
+        got429 = true;
+        retryAfterHeader = res.headers.get('retry-after');
+        break;
+      }
+      assert.equal(res.status, 401, `expected 401 before 429 on attempt ${attempt}, got ${res.status}`);
+    }
+
+    assert.equal(got429, true, 'expected 429 Too Many Requests after repeated failed logins');
+    assert.ok(retryAfterHeader && Number(retryAfterHeader) > 0, 'Retry-After header should be present');
+  });
+
+  // -------------------------------------------------------------------------
+  // 10. Zero secret or SQL params leakage in captured server stdout/stderr
+  // -------------------------------------------------------------------------
+  await check('server stdout/stderr contains zero secrets, passwords, tokens, or raw SQL params dumps', async () => {
     for (const secret of secretStringsToScan) {
       assert.ok(!serverLog.includes(secret), 'Detected leaked secret in server logs!');
     }
+    assert.ok(!/\bparams:\s*\[/i.test(serverLog), 'Detected raw Drizzle SQL params dump in server logs!');
   });
 
   console.log(`\nAll ${passed} v0.2 end-to-end checks passed!`);
