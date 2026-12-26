@@ -1,16 +1,20 @@
-import { cookies } from 'next/headers';
 import { DocsError } from '../errors';
-import { isValidSession, SESSION_COOKIE } from './admin';
 import { assertTrustedRequest } from './network';
+import { cacheControlFor, requireAdmin, requireUser, resolvePrincipal } from './principal';
+import { isAdminPrincipal, type UserPrincipal } from './types';
 
-export async function isAdminSession() {
-  return isValidSession((await cookies()).get(SESSION_COOKIE)?.value);
+export async function isAdminSession(request?: Request | Headers): Promise<boolean> {
+  const principal = await resolvePrincipal(request);
+  return isAdminPrincipal(principal);
 }
 
 export function errorResponse(error: unknown): Response {
   if (error instanceof DocsError) return Response.json(error.toJSON(), { status: error.status });
   console.error('Request failed:', error);
-  return Response.json({ error: 'internal_error', message: 'Request failed, see the server log' }, { status: 500 });
+  return Response.json(
+    { error: 'internal_error', message: 'Request failed, see the server log' },
+    { status: 500 },
+  );
 }
 
 export async function readBody(request: Request): Promise<Record<string, unknown>> {
@@ -38,12 +42,33 @@ export function int(body: Record<string, unknown>, key: string): number {
   return body[key] as number;
 }
 
-/** Wraps a management route: trusted origin first, then a live admin session. */
-export async function asAdmin(request: Request, task: () => Promise<unknown>): Promise<Response> {
+/** Wraps a route requiring any signed-in user session (`owner`, `admin`, or `member`). */
+export async function asUser(
+  request: Request,
+  task: (user: UserPrincipal) => Promise<unknown>,
+): Promise<Response> {
   try {
     assertTrustedRequest(request.headers);
-    if (!(await isAdminSession())) throw new DocsError('unauthorized', 'Sign in with the admin key first');
-    return Response.json(await task(), { headers: { 'Cache-Control': 'no-store' } });
+    const user = await requireUser(request);
+    return Response.json(await task(user), {
+      headers: { 'Cache-Control': cacheControlFor(user) },
+    });
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
+
+/** Wraps a management route: trusted origin first, then a live owner/admin session. */
+export async function asAdmin(
+  request: Request,
+  task: (user: UserPrincipal) => Promise<unknown>,
+): Promise<Response> {
+  try {
+    assertTrustedRequest(request.headers);
+    const user = await requireAdmin(request);
+    return Response.json(await task(user), {
+      headers: { 'Cache-Control': cacheControlFor(user) },
+    });
   } catch (error) {
     return errorResponse(error);
   }

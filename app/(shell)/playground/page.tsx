@@ -9,7 +9,7 @@ export default function Page() {
     <ViewPage
       eyebrow="POST /api/mcp · Streamable HTTP · Bearer"
       title="MCP 实时演练台"
-      description="直接向本地 Streamable HTTP MCP 端点发起 JSON-RPC 工具调用，实时验证权限与文档变更。"
+      description="使用已签发的 Bearer API Key 向 Streamable HTTP MCP 端点发起 JSON-RPC 工具调用，实时验证权限交集与文档变更。"
     >
       <Playground />
     </ViewPage>
