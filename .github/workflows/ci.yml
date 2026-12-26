@@ -42,7 +42,7 @@ jobs:
         run: npm run verify
 
   verify-postgres19:
-    name: PostgreSQL 19 Migration & E2E Verify
+    name: PostgreSQL 19 Migration, Tests & E2E Verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -65,28 +65,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Detect Drizzle / PostgreSQL backend
-        id: pg
-        run: |
-          if [ -f drizzle.config.ts ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Setup Node.js 22
-        if: steps.pg.outputs.enabled == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
 
       - name: Install dependencies
-        if: steps.pg.outputs.enabled == 'true'
         run: npm ci
 
       - name: Run concurrent Drizzle migrations against PostgreSQL 19
-        if: steps.pg.outputs.enabled == 'true'
         env:
           DATABASE_URL: postgresql://nextstian:nextstian_ci_password@127.0.0.1:5432/nextstian_ci
         run: |
@@ -98,18 +86,21 @@ jobs:
           p3=$!
           wait $p1 && wait $p2 && wait $p3
 
+      - name: Run unit test suite
+        env:
+          DATABASE_URL: postgresql://nextstian:nextstian_ci_password@127.0.0.1:5432/nextstian_ci
+        run: npm test
+
       - name: Production build (no DB connection during build)
-        if: steps.pg.outputs.enabled == 'true'
         run: npm run build
 
       - name: End-to-end HTTP & MCP verification against PostgreSQL 19
-        if: steps.pg.outputs.enabled == 'true'
         env:
           DATABASE_URL: postgresql://nextstian:nextstian_ci_password@127.0.0.1:5432/nextstian_ci
         run: npm run verify
 
   docker-smoke:
-    name: Docker Build Smoke Test
+    name: Docker Build & Boot Smoke Test (PG 19)
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -120,11 +111,51 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build Docker image (no push)
+      - name: Build Docker image
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64
-          push: false
+          load: true
+          tags: nextstian:ci-smoke
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Boot container against PostgreSQL 19 and verify health
+        run: |
+          set -euo pipefail
+          docker network create nextstian-ci-net
+          trap 'docker logs nextstian-app || true; docker rm -f nextstian-app nextstian-pg || true; docker network rm nextstian-ci-net || true' EXIT
+
+          docker run -d --name nextstian-pg --network nextstian-ci-net \
+            -e POSTGRES_DB=nextstian \
+            -e POSTGRES_USER=nextstian \
+            -e POSTGRES_PASSWORD=nextstian_ci_password \
+            postgres:19-alpine
+
+          for i in $(seq 1 30); do
+            if docker exec nextstian-pg pg_isready -U nextstian -d nextstian >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          docker run -d --name nextstian-app --network nextstian-ci-net -p 3000:3000 \
+            -e DATABASE_URL=postgresql://nextstian:nextstian_ci_password@nextstian-pg:5432/nextstian \
+            -e BETTER_AUTH_SECRET=ci-docker-smoke-secret-0123456789abcdef0123456789 \
+            -e BETTER_AUTH_URL=http://127.0.0.1:3000 \
+            -e NEXTSTIAN_SETUP_TOKEN=ci-docker-setup-token-0123456789abcdef \
+            nextstian:ci-smoke
+
+          ready=0
+          for i in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:3000/api/stats >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" -eq 1
+          curl -fsS http://127.0.0.1:3000/docs/main >/dev/null
+          curl -fsS http://127.0.0.1:3000/llms.txt >/dev/null
+          echo "Docker container boot, migration, and HTTP smoke check passed!"
