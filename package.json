@@ -35,12 +35,14 @@
     "node": ">=22"
   },
   "scripts": {
-    "setup": "node scripts/setup.mjs",
+    "setup": "tsx scripts/setup.ts",
     "dev": "next dev --hostname 127.0.0.1",
     "build": "next build",
     "start": "next start --hostname 127.0.0.1",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx scripts/db-migrate.ts",
+    "docs:import": "tsx scripts/docs-import.ts",
+    "docs:export": "tsx scripts/docs-export.ts",
     "types:check": "next typegen && tsc --noEmit",
     "test": "vitest run",
     "verify": "node scripts/verify.mjs"

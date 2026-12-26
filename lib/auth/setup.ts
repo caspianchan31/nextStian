@@ -168,9 +168,9 @@ export async function ensureEnvSecrets(options: {
   envFile?: string;
   force?: boolean;
 }): Promise<{ envPath: string; writtenKeys: string[]; keptKeys: string[] }> {
-  const envPath = path.resolve(options.envFile ?? '.env.local');
+  const envPath = path.resolve(/* turbopackIgnore: true */ options.envFile ?? '.env.local');
   const force = Boolean(options.force);
-  let content = await readFile(envPath, 'utf8').catch(() => '');
+  let content = await readFile(/* turbopackIgnore: true */ envPath, 'utf8').catch(() => '');
 
   const entries: Array<[string, string]> = [
     ['BETTER_AUTH_SECRET', randomBytes(32).toString('hex')],

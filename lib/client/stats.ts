@@ -4,6 +4,7 @@ import { useEffect, useSyncExternalStore } from 'react';
 
 export interface Stats {
   signature: string;
+  spaceVersion?: number;
   tools: number;
   calls: number;
   keys: number;

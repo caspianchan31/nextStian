@@ -58,6 +58,14 @@ function parseArgs(argv: string[]): CliArgs {
         args.space = nextValue();
         break;
       default:
+        if (!raw.startsWith('-') && !args.dir && !args.zip) {
+          if (raw.toLowerCase().endsWith('.zip')) {
+            args.zip = raw;
+          } else {
+            args.dir = raw;
+          }
+          break;
+        }
         throw new Error(`Unknown option: ${flag}`);
     }
   }

@@ -7,7 +7,10 @@ import { structure } from 'fumadocs-core/mdx-plugins/remark-structure';
 import { hasScope, type Principal } from '../auth/types';
 import { DEFAULT_SPACE_SLUG, ensureDbReady, schema } from '../db';
 import { DocsError } from '../errors';
+import { registerStarterDocsBootstrap } from './bootstrap';
 import { isWithinSpacePrefixes, parseDocsRouteSlug, spaceDocUrl } from './paths';
+
+registerStarterDocsBootstrap();
 import { rowToActor } from './revisions';
 import {
   listKnownSpaceSlugs,

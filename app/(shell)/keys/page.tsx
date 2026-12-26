@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import { AdminGate } from '@/components/admin-gate';
+import { ImportExportPanel } from '@/components/import-export-panel';
 import { KeysManager } from '@/components/keys-manager';
 import { ViewPage } from '@/components/view-page';
 
@@ -14,7 +15,9 @@ export default function Page() {
     >
       <AdminGate>
         <KeysManager />
-        {/* Wave 3 integration slot: mount <ImportExportPanel /> inside a px-5 pb-8 sm:px-7 section here */}
+        <div className="px-5 pb-8 sm:px-7">
+          <ImportExportPanel />
+        </div>
       </AdminGate>
     </ViewPage>
   );

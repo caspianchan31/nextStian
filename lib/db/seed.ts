@@ -28,6 +28,10 @@ export function getPostSeedHooks(): readonly PostSeedHook[] {
   return [...postSeedHooks.values()];
 }
 
+export function getPostSeedHookEntries(): ReadonlyArray<[string, PostSeedHook]> {
+  return [...postSeedHooks.entries()];
+}
+
 export async function getDefaultSpace(db?: AppDb): Promise<SpaceRow | null> {
   const activeDb = db ?? (await import('./index')).getDb();
   const rows = await activeDb

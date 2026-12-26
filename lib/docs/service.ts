@@ -13,6 +13,7 @@ import {
 import { DEFAULT_SPACE_SLUG, ensureDbReady, schema, type AppDbOrTx, type AppTx } from '../db';
 import type { DocumentRow, FolderMetaRow, SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
+import { registerStarterDocsBootstrap } from './bootstrap';
 import {
   isWithinSpacePrefixes,
   normalizeFolderPath,
@@ -21,6 +22,8 @@ import {
   parseSpaceFolderPath,
   spaceDocUrl,
 } from './paths';
+
+registerStarterDocsBootstrap();
 import {
   hashContent,
   insertRevisionTx,

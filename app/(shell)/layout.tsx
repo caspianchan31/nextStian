@@ -42,8 +42,18 @@ export default async function Layout({ children }: { children: ReactNode }) {
     }
   }
 
+  const initialUser =
+    principal.kind === 'user'
+      ? {
+          id: principal.userId,
+          email: principal.email,
+          name: principal.name,
+          role: principal.role,
+        }
+      : null;
+
   return (
-    <AppShell tree={tree} rendered={signature}>
+    <AppShell tree={tree} rendered={signature} initialUser={initialUser}>
       {children}
     </AppShell>
   );

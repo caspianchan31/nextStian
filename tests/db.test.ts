@@ -4,7 +4,7 @@ import path from 'node:path';
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { eq, sql } from 'drizzle-orm';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   ANONYMOUS_PRINCIPAL,
   canReadSpace,
@@ -32,8 +32,16 @@ import {
   spaceDocUrl,
 } from '@/lib/docs/paths';
 
+const prevSkipStarterSeed = process.env.NEXTSTIAN_SKIP_STARTER_SEED;
+
+beforeAll(() => {
+  process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+});
+
 afterAll(async () => {
   await closeDb();
+  if (prevSkipStarterSeed === undefined) delete process.env.NEXTSTIAN_SKIP_STARTER_SEED;
+  else process.env.NEXTSTIAN_SKIP_STARTER_SEED = prevSkipStarterSeed;
 });
 
 describe('database layer (PGlite + Drizzle migrations)', () => {

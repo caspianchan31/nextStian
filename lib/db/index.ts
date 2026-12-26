@@ -6,13 +6,17 @@ import { drizzle as drizzlePglite } from 'drizzle-orm/pglite';
 import { Pool } from 'pg';
 import { runMigrations } from './migrate';
 import { schema } from './schema';
-import { ensureDefaultSpace, getPostSeedHooks } from './seed';
+import { ensureDefaultSpace, getPostSeedHookEntries } from './seed';
 import type { AppDb, DbDriver, DbTarget } from './types';
+import type { SpaceRow } from './schema';
 
 interface DbSingletonState {
   target: DbTarget | null;
   readyPromise: Promise<AppDb> | null;
   ready: boolean;
+  defaultSpace: SpaceRow | null;
+  executedHooks: Set<string>;
+  pendingHooksPromise: Promise<void> | null;
 }
 
 const globalDb = globalThis as typeof globalThis & {
@@ -23,6 +27,9 @@ const state: DbSingletonState = (globalDb.__nextstianDbState ??= {
   target: null,
   readyPromise: null,
   ready: false,
+  defaultSpace: null,
+  executedHooks: new Set<string>(),
+  pendingHooksPromise: null,
 });
 
 export interface CreateDbOptions {
@@ -86,31 +93,59 @@ export function getDbDriver(): DbDriver {
   return getDbTarget().driver;
 }
 
+async function runPendingPostSeedHooks(db: AppDb, defaultSpace: SpaceRow): Promise<void> {
+  const unexecuted = getPostSeedHookEntries().filter(([name]) => !state.executedHooks.has(name));
+  if (unexecuted.length === 0) return;
+
+  if (!state.pendingHooksPromise) {
+    state.pendingHooksPromise = (async () => {
+      while (true) {
+        const nextBatch = getPostSeedHookEntries().filter(([name]) => !state.executedHooks.has(name));
+        if (nextBatch.length === 0) break;
+        for (const [name, hook] of nextBatch) {
+          await hook(db, defaultSpace);
+          state.executedHooks.add(name);
+        }
+      }
+    })().finally(() => {
+      state.pendingHooksPromise = null;
+    });
+  }
+
+  await state.pendingHooksPromise;
+}
+
 /**
- * Ensures migrations and default space seeding have completed exactly once
+ * Ensures migrations, default space seeding, and any registered post-seed hooks
+ * (even hooks registered lazily by route chunks loaded later) have completed once
  * for the active database instance. Safe under concurrent requests.
  */
 export async function ensureDbReady(migrationsFolder?: string): Promise<AppDb> {
   const target = getDbTarget();
-  if (state.ready) return target.db;
 
-  if (!state.readyPromise) {
-    state.readyPromise = (async () => {
-      await runMigrations(target, migrationsFolder);
-      const defaultSpace = await ensureDefaultSpace(target.db);
-      for (const hook of getPostSeedHooks()) {
-        await hook(target.db, defaultSpace);
-      }
-      state.ready = true;
-      return target.db;
-    })().catch((error) => {
-      state.readyPromise = null;
-      state.ready = false;
-      throw error;
-    });
+  if (!state.ready) {
+    if (!state.readyPromise) {
+      state.readyPromise = (async () => {
+        await runMigrations(target, migrationsFolder);
+        const defaultSpace = await ensureDefaultSpace(target.db);
+        state.defaultSpace = defaultSpace;
+        state.ready = true;
+        return target.db;
+      })().catch((error) => {
+        state.readyPromise = null;
+        state.ready = false;
+        state.defaultSpace = null;
+        throw error;
+      });
+    }
+    await state.readyPromise;
   }
 
-  return state.readyPromise;
+  if (state.defaultSpace) {
+    await runPendingPostSeedHooks(target.db, state.defaultSpace);
+  }
+
+  return target.db;
 }
 
 /** Closes the active connection pool or PGlite instance and resets singleton state. */
@@ -119,6 +154,9 @@ export async function closeDb(): Promise<void> {
   state.target = null;
   state.readyPromise = null;
   state.ready = false;
+  state.defaultSpace = null;
+  state.executedHooks.clear();
+  state.pendingHooksPromise = null;
 
   if (!current) return;
   if (current.pool) {

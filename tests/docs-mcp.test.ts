@@ -1,6 +1,6 @@
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { and, eq } from 'drizzle-orm';
-import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   ANONYMOUS_PRINCIPAL,
   createApiKeyPrincipal,
@@ -21,6 +21,12 @@ import {
 import { DocsError } from '@/lib/errors';
 import { createDocsMcpServer } from '@/lib/mcp/server';
 import { TOOL_CATALOG } from '@/lib/mcp/tool-names';
+
+const prevSkipStarterSeed = process.env.NEXTSTIAN_SKIP_STARTER_SEED;
+
+beforeAll(() => {
+  process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+});
 
 const adminUser = createUserPrincipal({
   id: 'u_admin_1',
