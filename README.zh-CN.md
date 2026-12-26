@@ -106,7 +106,7 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
 - **PostgreSQL + Drizzle ORM 单一后端，开发零配置内置 PGlite**：文档正文、目录树（`folder_meta`）、版本历史、空间、用户、邀请与 API Key 统一由同一套 Drizzle Schema 与 SQL 迁移驱动。不配 `DATABASE_URL` 时，本地开发和试用自动启用内置 **PGlite**（`@electric-sql/pglite@0.6.4`，PostgreSQL 19.0），无需安装外部数据库；生产环境通过 **Docker Compose** 一键部署 PostgreSQL 19。
 - **Markdown/MDX + `meta.json` 导入与单向导出**：空库首次启动自动从 `content/docs/` 导入初始文档（可通过 `NEXTSTIAN_SKIP_STARTER_SEED=1` 关闭），并支持通过 CLI（`npm run docs:import`、`npm run docs:export`）与 Web ZIP（`/api/admin/import`、`/api/admin/export`）批量导入或单向导出标准 Markdown/MDX + `meta.json` 目录结构。
 - **多空间可见性与统一 404 隔离**：支持 `public` / `internal` / `private` 多空间管理（新建默认 `private`）、空间成员角色（`owner` / `admin` / `editor` / `viewer`）与单空间 `allow_mcp_write` 开关，未授权私有空间在页面、搜索、`/llms.txt`、统计、附件与 MCP 全链路统一返回 `404`。
-- **AI 提案分级写入审批流（`write_mode`）**：签发 API Key 时可选择 `direct`（直写）或 `propose`（提案模式）。`propose` 模式下的 `create_doc`、`patch_section`、`replace_doc`、`update_frontmatter` 会落入 `/proposals` 审批队列并保留线上正文不变，同时禁止 `move_doc` / `reorder_tree` / `delete_doc` / `restore_revision`；人类编辑可在 `/proposals` 进行并排/统一 Diff 审批或驳回，若基准版本已过期则先将提案状态持久化为 `stale` 再返回 `409 version_conflict`。
+- **AI 提案分级写入审批流（`write_mode`）**：签发 API Key 时可选择 `direct`（直写）或 `propose`（提案模式）。`write_mode = 'propose'` 的 Key 仅允许经 `/api/mcp` 提交内容提案（`create_doc`、`patch_section`、`replace_doc`、`update_frontmatter` 会落入 `/proposals` 审批队列并保留线上正文不变），破坏性操作（`move_doc` / `reorder_tree` / `delete_doc` / `restore_revision`）以及 REST 写接口（`/api/admin/doc`）与附件上传/删除均返回 `403`；人类编辑可在 `/proposals` 进行并排/统一 Diff 审批或驳回，若基准版本已过期则先将提案状态持久化为 `stale` 再返回 `409 version_conflict`。
 - **本地卷 / S3-R2 附件媒体库与 MCP 短链上传**：严格按文件魔数校验 `PNG / JPEG / WebP / GIF / AVIF ≤ 10MB`（禁止 SVG），支持编辑器抽屉直传与 MCP `create_asset_upload` 签发一次性短链（`PUT /api/assets/upload/[token]`）。默认复用本地持久化卷（`NEXTSTIAN_ASSETS_DIR`，不捆绑 MinIO），配置 `NEXTSTIAN_S3_*` 后自动切换 Node 原生 SigV4 + `fetch` 直连 S3 / Cloudflare R2；下载响应强制带 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`，非公开或鉴权响应恒带 `Cache-Control: private, no-store`。
 - **安全技术排版（Mermaid & KaTeX）**：服务端通过 `remark-math` + KaTeX（`trust: false`）渲染行内与块级数学公式，客户端以 `securityLevel: 'strict'`、`htmlLabels: false` 安全渲染 Mermaid 架构图，支持浅色/黑曜石深色主题联动与缩放灯箱。
 - **高开放度 Streamable HTTP MCP 服务（`/api/mcp`）**：基于 `@modelcontextprotocol/server`，一次性开放目录树、大纲、单章读写、全文检索、建文、章节 Patch、Frontmatter 修改、移动排序、软删除、历史回滚、提案查询与图片附件上传/列表共 19 个工具。
@@ -124,8 +124,8 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
 **多空间 Key 写入与路径规则：**
 - 每枚 API Key 均显式绑定 `spaceIds`（默认 `['space_main']`）与绑定空间的 `pathPrefixes`，实际权限实时按 `Key 授权 ∩ 创建人空间角色` 计算。
 - 空间开启 `allow_mcp_write = false` 后，API Key 无论通过 MCP 还是 REST 均禁止写入，MCP 只读与人类网页编辑不受影响。
-- Key 设为 `writeMode: 'propose'` 时，`create_doc`、`patch_section`、`replace_doc`、`update_frontmatter` 自动转为待审提案进入 `/proposals` 队列，且禁止 `move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`。
-- 当**显式传了 `space` 参数**时，`path`（以及 `folder` / `pathPrefix`）一律为该空间内的纯相对路径，**不要**重复加 `<space>/` 前缀（例如传 `{ "space": "guide", "path": "intro.mdx" }` 或 `{ "space": "guide", "path": "guide/intro.mdx" }`）。
+- Key 设为 `write_mode = 'propose'`（`writeMode: 'propose'`）时，仅允许经 `/api/mcp` 提交内容提案（`create_doc`、`patch_section`、`replace_doc`、`update_frontmatter` 自动转为待审提案进入 `/proposals` 队列而不改动线上正文）；破坏性 MCP 操作（`move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`）、REST 写接口（`/api/admin/doc`）与附件上传/删除均返回 `403`。
+- 当**显式传了 `space` 参数**时，`path`（以及 `folder` / `pathPrefix`）一律按该空间内的纯相对路径原样解析，**不要**重复加 `<space>/` 前缀：例如访问空间 `guide` 根目录的 `intro.mdx` 应传 `{ "space": "guide", "path": "intro.mdx" }`；若传 `{ "space": "guide", "path": "guide/intro.mdx" }`，则指向空间 `guide` 内部的 `guide/intro.mdx` 子目录文档（既不会自动剥离也不会重复拼接空间前缀）。
 - 当**不带 `space` 参数**调用写操作时，裸嵌套路径不再猜测新建 `main` 的顶层目录（防止误向不可见或不存在空间写入时落入 `main`），请显式传 `space` 或使用 `main/...`。
 
 | 权限域 | 工具名称 | 用途说明 |

@@ -1007,6 +1007,7 @@ body {
 
   .nextstian-mermaid-block {
     margin: 1.35rem 0;
+    max-width: 100%;
     border-radius: 16px;
     border: 1px solid var(--lg-border);
     background: var(--lg-code-bg);
@@ -1104,13 +1105,30 @@ body {
   .nextstian-mermaid-svg {
     display: flex;
     justify-content: center;
-    width: 100%;
+    width: max-content;
+    min-width: 100%;
   }
 
   .nextstian-mermaid-svg svg {
-    max-width: 100%;
+    max-width: none;
     height: auto;
     display: block;
+    margin-inline: auto;
+  }
+
+  @media (max-width: 640px) {
+    .nextstian-mermaid-canvas {
+      padding: 18px 14px;
+    }
+
+    .nextstian-mermaid-svg {
+      justify-content: flex-start;
+      min-width: 560px;
+    }
+
+    .nextstian-mermaid-svg svg {
+      margin-inline: 0;
+    }
   }
 
   .nextstian-mermaid-loading {
@@ -1189,6 +1207,10 @@ body {
     align-items: flex-start;
     justify-content: center;
     background: var(--lg-code-bg);
+  }
+
+  .nextstian-mermaid-lightbox-stage .nextstian-mermaid-svg {
+    justify-content: center;
   }
 }
 

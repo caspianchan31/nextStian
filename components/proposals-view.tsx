@@ -88,15 +88,38 @@ function shortProposalId(id: string): string {
   return clean.slice(0, 8);
 }
 
-function isProposalVersionMismatch(detail: ProposalDetail): boolean {
+export function isProposalTargetDeleted(detail: ProposalDetail): boolean {
+  return (
+    detail.status === 'pending' &&
+    detail.action !== 'create' &&
+    detail.currentVersion === null
+  );
+}
+
+export function isProposalVersionMismatch(detail: ProposalDetail): boolean {
+  if (detail.status !== 'pending') {
+    return false;
+  }
   if (detail.action === 'create') {
     return detail.currentVersion !== null;
   }
+  if (detail.currentVersion === null) {
+    return true;
+  }
   return (
     detail.baseVersion !== null &&
-    detail.currentVersion !== null &&
     detail.baseVersion !== detail.currentVersion
   );
+}
+
+export function getProposalDiffOriginal(detail: ProposalDetail): string {
+  if (detail.status === 'approved' || detail.status === 'rejected') {
+    return detail.baseContent ?? '';
+  }
+  if (detail.action === 'create') {
+    return '';
+  }
+  return detail.currentContent ?? detail.baseContent ?? '';
 }
 
 export function ProposalsView({
@@ -305,12 +328,21 @@ export function ProposalsView({
     }
   }
 
+  const targetDeleted = detail ? isProposalTargetDeleted(detail) : false;
+  const staleTargetDeleted =
+    detail !== null &&
+    (detail.status === 'pending' || detail.status === 'stale') &&
+    detail.action !== 'create' &&
+    detail.currentVersion === null;
   const versionMismatch = detail ? isProposalVersionMismatch(detail) : false;
-  const isStaleState = detail ? detail.status === 'stale' || versionMismatch : false;
+  const isStaleState = detail
+    ? detail.status === 'stale' || (detail.status === 'pending' && (versionMismatch || targetDeleted))
+    : false;
   const canApprove =
     Boolean(detail) &&
     detail?.status === 'pending' &&
     !versionMismatch &&
+    !targetDeleted &&
     canReviewActiveSpace &&
     actionBusy === null;
   const canReject =
@@ -319,13 +351,25 @@ export function ProposalsView({
     canReviewActiveSpace &&
     actionBusy === null;
 
-  const diffOriginal = detail ? (detail.currentContent ?? detail.baseContent ?? '') : '';
+  const diffOriginal = detail ? getProposalDiffOriginal(detail) : '';
   const diffOriginalLabel = detail
-    ? detail.currentVersion !== null
-      ? `当前线上版本 · v${detail.currentVersion}`
-      : detail.baseVersion !== null
-        ? `基线版本 · v${detail.baseVersion}`
-        : '新文档（线上尚不存在）'
+    ? detail.status === 'approved' || detail.status === 'rejected'
+      ? detail.action === 'create'
+        ? detail.status === 'approved'
+          ? '合并前基线（新建文档）'
+          : '基线版本（新建文档）'
+        : detail.baseVersion !== null
+          ? `${detail.status === 'approved' ? '合并前基线' : '基线版本'} · v${detail.baseVersion}`
+          : '基线版本'
+      : detail.action === 'create'
+        ? detail.currentVersion !== null
+          ? `新文档（线上已存在 v${detail.currentVersion}）`
+          : '新文档（线上尚不存在）'
+        : detail.currentVersion !== null
+          ? `当前线上版本 · v${detail.currentVersion}`
+          : detail.baseVersion !== null
+            ? `基线版本 · v${detail.baseVersion}（目标文档已删除）`
+            : '基线版本（目标文档已删除）'
     : '当前线上版本';
   const diffProposedLabel = detail
     ? `Agent 提议改稿 · #${shortProposalId(detail.id)}`
@@ -566,26 +610,61 @@ export function ProposalsView({
                       </span>
                     )}
                     {detail.action === 'create' ? (
-                      <span
-                        className="lg-chip lg-mono !rounded-full !px-2.5 !py-0.5 !text-[11px]"
-                        data-tone={detail.currentVersion !== null ? 'amber' : 'green'}
-                      >
-                        {detail.currentVersion !== null
-                          ? `新建冲突 · 线上已存在 v${detail.currentVersion}`
-                          : '新建文档'}
+                      detail.status === 'approved' ? (
+                        <span
+                          className="lg-chip lg-mono !rounded-full !px-2.5 !py-0.5 !text-[11px]"
+                          data-tone="green"
+                        >
+                          {detail.mergedVersion !== null
+                            ? `新建文档 · 已合并 v${detail.mergedVersion}`
+                            : '新建文档'}
+                        </span>
+                      ) : detail.status === 'rejected' ? (
+                        <span className="lg-chip lg-mono !rounded-full !px-2.5 !py-0.5 !text-[11px]">
+                          新建文档
+                        </span>
+                      ) : (
+                        <span
+                          className="lg-chip lg-mono !rounded-full !px-2.5 !py-0.5 !text-[11px]"
+                          data-tone={detail.currentVersion !== null ? 'amber' : 'green'}
+                        >
+                          {detail.currentVersion !== null
+                            ? `新建冲突 · 线上已存在 v${detail.currentVersion}`
+                            : '新建文档'}
+                        </span>
+                      )
+                    ) : detail.status === 'approved' ? (
+                      <span className="lg-chip lg-mono !rounded-full !px-2.5 !py-0.5 !text-[11px]">
+                        {detail.baseVersion !== null && detail.mergedVersion !== null
+                          ? `v${detail.baseVersion} → 合并 v${detail.mergedVersion}`
+                          : detail.baseVersion !== null
+                            ? `base v${detail.baseVersion}`
+                            : '无基线版本'}
+                      </span>
+                    ) : detail.status === 'rejected' ? (
+                      <span className="lg-chip lg-mono !rounded-full !px-2.5 !py-0.5 !text-[11px]">
+                        {detail.baseVersion !== null ? `base v${detail.baseVersion}` : '无基线版本'}
                       </span>
                     ) : (
                       <span
                         className="lg-chip lg-mono !rounded-full !px-2.5 !py-0.5 !text-[11px]"
-                        data-tone={versionMismatch ? 'amber' : undefined}
+                        data-tone={
+                          staleTargetDeleted || versionMismatch || detail.status === 'stale'
+                            ? 'amber'
+                            : undefined
+                        }
                       >
-                        {detail.baseVersion !== null
-                          ? detail.currentVersion !== null
-                            ? versionMismatch
-                              ? `v${detail.baseVersion} → 当前 v${detail.currentVersion} (已过期)`
-                              : `v${detail.baseVersion} → 当前 v${detail.currentVersion}`
-                            : `base v${detail.baseVersion}`
-                          : '无基线版本'}
+                        {staleTargetDeleted
+                          ? detail.baseVersion !== null
+                            ? `base v${detail.baseVersion} · 目标文档已删除`
+                            : '目标文档已删除'
+                          : detail.baseVersion !== null
+                            ? detail.currentVersion !== null
+                              ? versionMismatch || detail.status === 'stale'
+                                ? `v${detail.baseVersion} → 当前 v${detail.currentVersion} (已过期)`
+                                : `v${detail.baseVersion} → 当前 v${detail.currentVersion}`
+                              : `base v${detail.baseVersion}`
+                            : '无基线版本'}
                       </span>
                     )}
                   </div>
@@ -630,7 +709,9 @@ export function ProposalsView({
               >
                 <AlertTriangle className="h-4 w-4 shrink-0 text-[#D97706] dark:text-amber-400" strokeWidth={2} />
                 <span className="min-w-0 flex-1 leading-relaxed">
-                  {detail.action === 'create' && detail.currentVersion !== null ? (
+                  {staleTargetDeleted ? (
+                    <>目标文档已被删除，提案基准已过期，请驳回或要求 Agent 重提。</>
+                  ) : detail.action === 'create' && detail.currentVersion !== null ? (
                     <>
                       目标路径 <code className="lg-mono">{detail.path}</code> 已在线上存在（当前{' '}
                       <strong className="lg-mono">v{detail.currentVersion}</strong>），无法直接合并新建提案，请要求 Agent 拉取最新内容后重新提交。
@@ -725,13 +806,15 @@ export function ProposalsView({
                 <span>
                   {!canReviewActiveSpace
                     ? '当前空间角色为只读，需要 Editor / Admin / Owner 权限方可审批。'
-                    : detail.status === 'pending' && !versionMismatch
+                    : detail.status === 'pending' && !versionMismatch && !targetDeleted
                       ? `合并后将自动生成 v${nextVersionPreview} 快照并刷新 /llms.txt`
-                      : detail.status === 'stale' || versionMismatch
-                        ? '基准版本已变更，批准合并已锁定；可驳回并要求 Agent 重提。'
-                        : detail.status === 'approved'
-                          ? '该提案已合并生效，仅保留只读审计记录。'
-                          : '该提案已驳回归档。'}
+                      : staleTargetDeleted
+                        ? '目标文档已被删除，批准合并已锁定；可驳回并要求 Agent 重提。'
+                        : detail.status === 'stale' || versionMismatch
+                          ? '基准版本已变更，批准合并已锁定；可驳回并要求 Agent 重提。'
+                          : detail.status === 'approved'
+                            ? '该提案已合并生效，仅保留只读审计记录。'
+                            : '该提案已驳回归档。'}
                 </span>
                 <span className="lg-mono tabular-nums">
                   提议者 {detail.authorName} · {formatTime(detail.createdAt)}
