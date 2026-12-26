@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { readdir } from 'node:fs/promises';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { normalizeEmail } from '@/lib/auth/setup';
 import {
@@ -26,7 +27,7 @@ import {
   type AppTx,
 } from '@/lib/db';
 import type { SpaceRow } from '@/lib/db/schema';
-import { SPACE_SLUG_REGEX, validateSpaceSlug } from '@/lib/docs/paths';
+import { docsDir, SPACE_SLUG_REGEX, validateSpaceSlug } from '@/lib/docs/paths';
 import { DocsError } from '@/lib/errors';
 
 export const SPACE_NOT_FOUND_MESSAGE = 'Document or space not found';
@@ -123,21 +124,8 @@ function mapSpaceDbError(error: unknown): never {
   throw error;
 }
 
-function isDeletedSpacePathPrefix(
-  rawPrefix: string,
-  deletedSpaceId: string,
-  deletedSpaceSlug: string,
-): boolean {
-  if (rawPrefix.startsWith(`space:${deletedSpaceId}:`)) return true;
-  if (rawPrefix.startsWith('space:')) return false;
-  const norm = rawPrefix
-    .normalize('NFC')
-    .trim()
-    .replace(/^\/+|\/+$/g, '')
-    .replace(/\/?\*+$/, '')
-    .toLowerCase();
-  const slugLower = deletedSpaceSlug.toLowerCase();
-  return norm === slugLower || norm.startsWith(`${slugLower}/`);
+function isDeletedSpacePathPrefix(rawPrefix: string, deletedSpaceId: string): boolean {
+  return rawPrefix.startsWith(`space:${deletedSpaceId}:`);
 }
 
 function normalizeLookupSlug(slug: string): string | null {
@@ -466,6 +454,25 @@ export async function getSpaceForPrincipal(
   return buildSpaceSummary(space, principal, memberRole, counts);
 }
 
+async function listStarterTopLevelNames(): Promise<Set<string>> {
+  const names = new Set<string>();
+  let entries;
+  try {
+    entries = await readdir(docsDir(), { withFileTypes: true });
+  } catch {
+    return names;
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    if (entry.isDirectory()) {
+      names.add(entry.name.toLowerCase());
+    } else if (entry.isFile() && /\.(md|mdx)$/i.test(entry.name)) {
+      names.add(entry.name.replace(/\.(md|mdx)$/i, '').toLowerCase());
+    }
+  }
+  return names;
+}
+
 export async function createSpace(
   actor: UserPrincipal,
   input: CreateSpaceInput,
@@ -526,6 +533,24 @@ export async function createSpace(
           'already_exists',
           `Space slug "${slug}" conflicts with an existing directory in the "main" space`,
         );
+      }
+
+      // If `main` has not been seeded yet on a fresh instance, also guard against top-level
+      // starter files/folders in `content/docs` so creating e.g. `mcp` or `index` cannot clash later.
+      const [mainSpace] = await tx
+        .select({ seededAt: schema.spaces.seededAt })
+        .from(schema.spaces)
+        .where(eq(schema.spaces.id, DEFAULT_SPACE_ID))
+        .limit(1);
+
+      if (mainSpace && mainSpace.seededAt === null) {
+        const starterNames = await listStarterTopLevelNames();
+        if (starterNames.has(slugLower)) {
+          throw new DocsError(
+            'already_exists',
+            `Space slug "${slug}" conflicts with a starter page or directory in the "main" space`,
+          );
+        }
       }
 
       const [created] = await tx
@@ -709,7 +734,7 @@ export async function deleteSpace(
           ? key.pathPrefixes.filter((p): p is string => typeof p === 'string')
           : [];
         const newPrefixes = oldPrefixes.filter(
-          (p) => !isDeletedSpacePathPrefix(p, space.id, space.slug),
+          (p) => !isDeletedSpacePathPrefix(p, space.id),
         );
         const prefixesChanged = newPrefixes.length !== oldPrefixes.length;
 

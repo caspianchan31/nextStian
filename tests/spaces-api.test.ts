@@ -2019,4 +2019,151 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
     expect(revokedRow?.pathPrefixes).toEqual([]);
     expect(revokedRow?.revokedAt).not.toBeNull();
   }, 20_000);
+
+  it('blocks creating spaces colliding with starter content/docs names on a fresh unseeded DB (409)', async () => {
+    const prevSkip = process.env.NEXTSTIAN_SKIP_STARTER_SEED;
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    try {
+      await resetDbForTests({ dataDir: 'memory://' });
+      const owner = await setupOwner();
+
+      const db = getDb();
+      const [mainSpace] = await db
+        .select({ seededAt: schema.spaces.seededAt })
+        .from(schema.spaces)
+        .where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+      expect(mainSpace?.seededAt).toBeNull();
+
+      // Top-level starter directory (`mcp`) and starter page (`index`) must return 409 before seeding
+      for (const collidingSlug of ['mcp', 'index', 'ai', 'architecture']) {
+        const res = await createSpaceRoute(
+          makeRequest('/api/admin/spaces', {
+            cookie: owner.cookie,
+            body: { slug: collidingSlug, name: `Collide ${collidingSlug}` },
+          }),
+        );
+        expect(res.status, `expected 409 for unseeded starter slug "${collidingSlug}"`).toBe(409);
+      }
+
+      // Non-colliding slug succeeds cleanly
+      const okRes = await createSpaceRoute(
+        makeRequest('/api/admin/spaces', {
+          cookie: owner.cookie,
+          body: { slug: 'product-docs', name: 'Product Docs' },
+        }),
+      );
+      expect(okRes.status).toBe(201);
+    } finally {
+      if (prevSkip === undefined) {
+        delete process.env.NEXTSTIAN_SKIP_STARTER_SEED;
+      } else {
+        process.env.NEXTSTIAN_SKIP_STARTER_SEED = prevSkip;
+      }
+    }
+  }, 20_000);
+
+  it('does not promote a viewer in space_main to editor on PATCH /api/admin/users role: member, while still demoting site admin -> member', async () => {
+    const owner = await setupOwner();
+    const db = getDb();
+
+    const viewerMember = await inviteUser(owner.cookie, {
+      email: 'viewer-only@example.com',
+      name: 'Viewer Member',
+      role: 'member',
+    });
+    const siteAdmin = await inviteUser(owner.cookie, {
+      email: 'demote-admin@example.com',
+      name: 'Site Admin',
+      role: 'admin',
+    });
+
+    // Explicitly set viewerMember's main space role to `viewer`
+    const setViewerRes = await patchSpaceMemberRoute(
+      makeRequest('/api/admin/spaces/main/members', {
+        method: 'PATCH',
+        cookie: owner.cookie,
+        body: { userId: viewerMember.user.id, role: 'viewer' },
+      }),
+      slugContext('main'),
+    );
+    expect(setViewerRes.status).toBe(200);
+
+    // Case 1: Idempotent PATCH role: 'member' on a member who is 'viewer' in space_main must keep 'viewer'
+    const noopMemberPatch = await patchUserRoute(
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: owner.cookie,
+        body: { id: viewerMember.user.id, action: 'role', role: 'member' },
+      }),
+    );
+    expect(noopMemberPatch.status).toBe(200);
+
+    const [viewerRoleAfter] = await db
+      .select({ role: schema.spaceMembers.role })
+      .from(schema.spaceMembers)
+      .where(
+        and(
+          eq(schema.spaceMembers.spaceId, DEFAULT_SPACE_ID),
+          eq(schema.spaceMembers.userId, viewerMember.user.id),
+        ),
+      );
+    expect(viewerRoleAfter?.role).toBe('viewer');
+
+    // Case 2: Demoting a site admin whose space_main role is 'admin' downgrades them to 'editor'
+    const demoteAdminRes = await patchUserRoute(
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: owner.cookie,
+        body: { id: siteAdmin.user.id, action: 'role', role: 'member' },
+      }),
+    );
+    expect(demoteAdminRes.status).toBe(200);
+
+    const [demotedRoleAfter] = await db
+      .select({ role: schema.spaceMembers.role })
+      .from(schema.spaceMembers)
+      .where(
+        and(
+          eq(schema.spaceMembers.spaceId, DEFAULT_SPACE_ID),
+          eq(schema.spaceMembers.userId, siteAdmin.user.id),
+        ),
+      );
+    expect(demotedRoleAfter?.role).toBe('editor');
+
+    // Case 3: Site admin explicitly downgraded to 'viewer' in space_main, then demoted to site 'member' -> stays 'viewer'
+    const adminAsViewer = await inviteUser(owner.cookie, {
+      email: 'admin-viewer@example.com',
+      name: 'Admin Viewer',
+      role: 'admin',
+    });
+    const lowerAdminToViewer = await patchSpaceMemberRoute(
+      makeRequest('/api/admin/spaces/main/members', {
+        method: 'PATCH',
+        cookie: owner.cookie,
+        body: { userId: adminAsViewer.user.id, role: 'viewer' },
+      }),
+      slugContext('main'),
+    );
+    expect(lowerAdminToViewer.status).toBe(200);
+
+    const demoteAdminViewer = await patchUserRoute(
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: owner.cookie,
+        body: { id: adminAsViewer.user.id, action: 'role', role: 'member' },
+      }),
+    );
+    expect(demoteAdminViewer.status).toBe(200);
+
+    const [adminViewerRoleAfter] = await db
+      .select({ role: schema.spaceMembers.role })
+      .from(schema.spaceMembers)
+      .where(
+        and(
+          eq(schema.spaceMembers.spaceId, DEFAULT_SPACE_ID),
+          eq(schema.spaceMembers.userId, adminAsViewer.user.id),
+        ),
+      );
+    expect(adminViewerRoleAfter?.role).toBe('viewer');
+  }, 20_000);
 });

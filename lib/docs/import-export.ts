@@ -560,13 +560,14 @@ async function applyImport(
           return;
         }
       } else {
-        // Lock `spaces` row FOR SHARE before locking child tables (`documents`, `folder_meta`, `space_stats`)
-        // to uphold global lock order and fail fast with 404 if the space was concurrently deleted.
+        // Lock `spaces` row FOR NO KEY UPDATE before locking child tables (`documents`, `folder_meta`, `space_stats`)
+        // to avoid lock-upgrade deadlocks when updating `spaces.version`, uphold global lock order,
+        // and fail fast with 404 if the space was concurrently deleted.
         const [lockedSpace] = await tx
           .select({ id: schema.spaces.id })
           .from(schema.spaces)
           .where(eq(schema.spaces.id, space.id))
-          .for('share')
+          .for('no key update')
           .limit(1);
         if (!lockedSpace) {
           throw new DocsError('not_found', NOT_FOUND_MESSAGE);

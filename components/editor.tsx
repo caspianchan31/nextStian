@@ -459,17 +459,33 @@ function SafeMarkdownPreview({ source }: { source: string }) {
 }
 
 /**
- * Unconditionally qualifies a space-relative document path with its owning space slug.
- * The server always strips at most one leading space prefix, so a directory sharing
- * the space slug (e.g. `guide` + `guide/intro.mdx`) must still be prefixed once
- * (`guide/guide/intro.mdx`) to avoid mis-resolving to `intro.mdx`.
+ * Normalizes a space-relative document path for `/api/admin/doc` and `/api/admin/revisions`
+ * requests that always carry an explicit `space` parameter.
+ * Never prepends `${spaceSlug}/` and never strips a leading directory matching `spaceSlug`,
+ * so both `intro.mdx` and `guide/intro.mdx` inside space `guide` stay unambiguous.
  */
-export function qualifySpaceDocPath(spaceSlug: string, relPath: string): string {
-  const cleanSpace = spaceSlug.trim().replace(/^\/+|\/+$/g, '');
-  const cleanRel = relPath.trim().replace(/^\/+|\/+$/g, '');
-  if (!cleanSpace) return cleanRel;
-  if (!cleanRel) return cleanSpace;
-  return `${cleanSpace}/${cleanRel}`;
+export function normalizeEditorDocPath(relPath: string): string {
+  return relPath.trim().replace(/^\/+|\/+$/g, '');
+}
+
+/**
+ * Builds query parameters (`space` + pure space-relative `path`) for editor API calls.
+ */
+export function buildEditorDocQuery(
+  spaceSlug: string,
+  relPath: string,
+  extra?: Record<string, string | number>,
+): string {
+  const params = new URLSearchParams({
+    space: spaceSlug.trim().replace(/^\/+|\/+$/g, ''),
+    path: normalizeEditorDocPath(relPath),
+  });
+  if (extra) {
+    for (const [key, value] of Object.entries(extra)) {
+      params.set(key, String(value));
+    }
+  }
+  return params.toString();
 }
 
 export function Editor({ initialUrl }: { initialUrl: string }) {
@@ -477,10 +493,6 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
   const spaceSlug = useMemo(
     () => extractSpaceFromPathname(initialUrl) ?? DEFAULT_SPACE_SLUG,
     [initialUrl],
-  );
-  const qualifyPath = useCallback(
-    (docPath: string) => qualifySpaceDocPath(spaceSlug, docPath),
-    [spaceSlug],
   );
 
   const stats = useStats(spaceSlug);
@@ -525,8 +537,7 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
 
   const open = useCallback(
     async (path: string) => {
-      const qualified = qualifyPath(path);
-      const query = `space=${encodeURIComponent(spaceSlug)}&path=${encodeURIComponent(qualified)}`;
+      const query = buildEditorDocQuery(spaceSlug, path);
       const [next, history] = await Promise.all([
         api<Doc>(`/api/admin/doc?${query}`),
         api<{ revisions: Revision[] }>(`/api/admin/revisions?${query}`),
@@ -537,7 +548,7 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
       setPreview(null);
       setConfirmVersion(null);
     },
-    [qualifyPath, spaceSlug],
+    [spaceSlug],
   );
 
   useEffect(() => {
@@ -571,14 +582,15 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
     if (!doc || busy || !dirty) return;
     setBusy(true);
     try {
+      const relPath = normalizeEditorDocPath(doc.path);
       const result = await api<{ version: number }>('/api/admin/doc', 'PUT', {
         space: spaceSlug,
-        path: qualifyPath(doc.path),
+        path: relPath,
         content: draft,
         expectedVersion: doc.version,
       });
-      await afterWrite(doc.path);
-      toast.success('保存成功', { description: `${spaceSlug}/${doc.path} 已写入 v${result.version}` });
+      await afterWrite(relPath);
+      toast.success('保存成功', { description: `${spaceSlug}/${relPath} 已写入 v${result.version}` });
     } catch (error) {
       if (error instanceof ApiError && error.body.error === 'version_conflict') {
         toast.error(`版本冲突：当前已是 v${error.body.currentVersion}`, {
@@ -595,15 +607,16 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
   async function restore(path: string, version: number, expectedVersion: number) {
     setBusy(true);
     try {
+      const relPath = normalizeEditorDocPath(path);
       const result = await api<{ version: number }>('/api/admin/revisions', 'POST', {
         space: spaceSlug,
-        path: qualifyPath(path),
+        path: relPath,
         version,
         expectedVersion,
       });
-      await afterWrite(path);
+      await afterWrite(relPath);
       toast.success('版本回滚成功', {
-        description: `${spaceSlug}/${path} 恢复自 v${version}，记录为 v${result.version}`,
+        description: `${spaceSlug}/${relPath} 恢复自 v${version}，记录为 v${result.version}`,
       });
     } catch (error) {
       fail(error);
@@ -617,13 +630,7 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
     if (!doc) return;
     if (preview?.version === version) return setPreview(null);
     try {
-      setPreview(
-        await api(
-          `/api/admin/revisions?space=${encodeURIComponent(spaceSlug)}&path=${encodeURIComponent(
-            qualifyPath(doc.path),
-          )}&version=${version}`,
-        ),
-      );
+      setPreview(await api(`/api/admin/revisions?${buildEditorDocQuery(spaceSlug, doc.path, { version })}`));
     } catch (error) {
       fail(error);
     }

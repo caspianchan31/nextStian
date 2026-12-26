@@ -585,7 +585,7 @@ try {
     const unauthDoc = await jsonReq('/api/admin/doc?path=index');
     assert.equal(unauthDoc.status, 401);
 
-    const read = await jsonReq('/api/admin/doc?path=index', { cookie: ownerCookie });
+    const read = await jsonReq('/api/admin/doc?space=main&path=index.mdx', { cookie: ownerCookie });
     assert.equal(read.status, 200, read.text);
     const originalVersion = read.body.version;
     const webMarker = `web-edit-${randomBytes(4).toString('hex')}`;
@@ -594,7 +594,7 @@ try {
     const saved = await jsonReq('/api/admin/doc', {
       method: 'PUT',
       cookie: ownerCookie,
-      body: { path: 'index', content: updatedContent, expectedVersion: originalVersion },
+      body: { space: 'main', path: 'index.mdx', content: updatedContent, expectedVersion: originalVersion },
     });
     assert.equal(saved.status, 200, saved.text);
     assert.equal(saved.body.version, originalVersion + 1);
@@ -602,12 +602,12 @@ try {
     const conflict = await jsonReq('/api/admin/doc', {
       method: 'PUT',
       cookie: ownerCookie,
-      body: { path: 'index', content: updatedContent, expectedVersion: originalVersion },
+      body: { space: 'main', path: 'index.mdx', content: updatedContent, expectedVersion: originalVersion },
     });
     assert.equal(conflict.status, 409);
     assert.equal(conflict.body.error, 'version_conflict');
 
-    const history = await jsonReq('/api/admin/revisions?path=index', { cookie: ownerCookie });
+    const history = await jsonReq('/api/admin/revisions?space=main&path=index.mdx', { cookie: ownerCookie });
     assert.equal(history.status, 200, history.text);
     const latestRev = history.body.revisions[0];
     assert.equal(latestRev.actor.type, 'user');
@@ -618,12 +618,135 @@ try {
     const rolled = await jsonReq('/api/admin/revisions', {
       method: 'POST',
       cookie: ownerCookie,
-      body: { path: 'index', version: originalVersion, expectedVersion: saved.body.version },
+      body: { space: 'main', path: 'index.mdx', version: originalVersion, expectedVersion: saved.body.version },
     });
     assert.equal(rolled.status, 200, rolled.text);
     assert.equal(rolled.body.version, originalVersion + 2);
     const llmsAfter = await (await fetch(`${base}/llms-full.txt`)).text();
     assert.ok(!llmsAfter.includes(webMarker), 'rollback should remove web marker');
+
+    // Explicit space + pure relative path for nested main doc (`?space=main&path=mcp/overview.mdx`)
+    const readOverview = await jsonReq('/api/admin/doc?space=main&path=mcp%2Foverview.mdx', {
+      cookie: ownerCookie,
+    });
+    assert.equal(readOverview.status, 200, readOverview.text);
+    assert.equal(readOverview.body.path, 'mcp/overview.mdx');
+    const overviewSave = await jsonReq('/api/admin/doc', {
+      method: 'PUT',
+      cookie: ownerCookie,
+      body: {
+        space: 'main',
+        path: 'mcp/overview.mdx',
+        content: `${readOverview.body.content.trimEnd()}\n\nverify-overview-edit\n`,
+        expectedVersion: readOverview.body.version,
+      },
+    });
+    assert.equal(overviewSave.status, 200, overviewSave.text);
+    const overviewRevs = await jsonReq('/api/admin/revisions?space=main&path=mcp%2Foverview.mdx', {
+      cookie: ownerCookie,
+    });
+    assert.equal(overviewRevs.status, 200, overviewRevs.text);
+    assert.ok(overviewRevs.body.revisions.length >= 2);
+    const overviewRollback = await jsonReq('/api/admin/revisions', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: {
+        space: 'main',
+        path: 'mcp/overview.mdx',
+        version: readOverview.body.version,
+        expectedVersion: overviewSave.body.version,
+      },
+    });
+    assert.equal(overviewRollback.status, 200, overviewRollback.text);
+
+    // Same-name directory inside custom space `guide`: `intro.mdx` + `guide/intro.mdx` coexist cleanly
+    const guideSpaceRes = await jsonReq('/api/admin/spaces', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { slug: 'guide', name: 'Guide Space', visibility: 'private' },
+    });
+    assert.equal(guideSpaceRes.status, 201, guideSpaceRes.text);
+
+    const createGuideRoot = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { space: 'guide', path: 'intro.mdx', title: 'Guide Root Intro', content: 'ROOT_V1' },
+    });
+    assert.equal(createGuideRoot.status, 201, createGuideRoot.text);
+    const createGuideNested = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { space: 'guide', path: 'guide/intro.mdx', title: 'Guide Nested Intro', content: 'NESTED_V1' },
+    });
+    assert.equal(createGuideNested.status, 201, createGuideNested.text);
+
+    const saveGuideRoot = await jsonReq('/api/admin/doc', {
+      method: 'PUT',
+      cookie: ownerCookie,
+      body: {
+        space: 'guide',
+        path: 'intro.mdx',
+        content: '---\ntitle: Guide Root Intro\n---\n\nROOT_V2\n',
+        expectedVersion: 1,
+      },
+    });
+    assert.equal(saveGuideRoot.status, 200, saveGuideRoot.text);
+    const saveGuideNested = await jsonReq('/api/admin/doc', {
+      method: 'PUT',
+      cookie: ownerCookie,
+      body: {
+        space: 'guide',
+        path: 'guide/intro.mdx',
+        content: '---\ntitle: Guide Nested Intro\n---\n\nNESTED_V2\n',
+        expectedVersion: 1,
+      },
+    });
+    assert.equal(saveGuideNested.status, 200, saveGuideNested.text);
+
+    const openGuideRoot = await jsonReq('/api/admin/doc?space=guide&path=intro.mdx', {
+      cookie: ownerCookie,
+    });
+    const openGuideNested = await jsonReq('/api/admin/doc?space=guide&path=guide%2Fintro.mdx', {
+      cookie: ownerCookie,
+    });
+    assert.equal(openGuideRoot.status, 200, openGuideRoot.text);
+    assert.equal(openGuideNested.status, 200, openGuideNested.text);
+    assert.ok(openGuideRoot.body.content.includes('ROOT_V2'));
+    assert.ok(!openGuideRoot.body.content.includes('NESTED'));
+    assert.ok(openGuideNested.body.content.includes('NESTED_V2'));
+    assert.ok(!openGuideNested.body.content.includes('ROOT_V2'));
+
+    const rollbackGuideNested = await jsonReq('/api/admin/revisions', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { space: 'guide', path: 'guide/intro.mdx', version: 1, expectedVersion: 2 },
+    });
+    assert.equal(rollbackGuideNested.status, 200, rollbackGuideNested.text);
+
+    // 6 concurrent same-space document creates must all succeed with zero deadlock (PG19 FOR NO KEY UPDATE)
+    const concurrentCreates = await Promise.all(
+      Array.from({ length: 6 }, (_, idx) =>
+        jsonReq('/api/admin/doc', {
+          method: 'POST',
+          cookie: ownerCookie,
+          body: {
+            space: 'guide',
+            path: `batch/item-${idx + 1}.mdx`,
+            title: `Batch Item ${idx + 1}`,
+            content: `Concurrent item ${idx + 1}`,
+          },
+        }),
+      ),
+    );
+    for (const res of concurrentCreates) {
+      assert.equal(res.status, 201, `concurrent same-space create failed: ${res.text}`);
+    }
+
+    const delGuide = await jsonReq('/api/admin/spaces/guide', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+    });
+    assert.equal(delGuide.status, 200, delGuide.text);
   });
 
   // -------------------------------------------------------------------------
@@ -878,6 +1001,27 @@ try {
       expectedVersion: revs.currentVersion,
     });
     assert.equal(restored.version, revs.currentVersion + 1);
+  });
+
+  await check('concurrent 6-way same-space MCP create_doc succeeds 6/6 with zero 409, deadlock, or 500', async () => {
+    const batchResults = await Promise.all(
+      Array.from({ length: 6 }, (_, idx) =>
+        boss.call('create_doc', {
+          space: 'main',
+          path: `sandbox/concurrent-mcp-${idx + 1}.mdx`,
+          title: `Concurrent MCP ${idx + 1}`,
+          content: `## Concurrent ${idx + 1}\n\nCreated in 6-way parallel batch.`,
+        }),
+      ),
+    );
+    for (let i = 0; i < batchResults.length; i += 1) {
+      assert.equal(
+        batchResults[i].isError,
+        false,
+        `concurrent create_doc #${i + 1} failed: ${JSON.stringify(batchResults[i].data)}`,
+      );
+      assert.equal(batchResults[i].data.version, 1);
+    }
   });
 
   await check('concurrent patch_section & replace_doc writes allow exactly 1 winner and return version_conflict with currentVersion', async () => {

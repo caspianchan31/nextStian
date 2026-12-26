@@ -67,6 +67,7 @@ function mapUserTxError(error: unknown): never {
 async function syncMainSpaceRoleForSiteRoleTx(
   tx: AppTx,
   targetUserId: string,
+  previousSiteRole: UserRole,
   nextSiteRole: UserRole,
   now: Date,
 ): Promise<void> {
@@ -97,7 +98,12 @@ async function syncMainSpaceRoleForSiteRoleTx(
   } else if (nextSiteRole === 'admin') {
     targetMainRole = existing?.role === 'owner' ? 'owner' : 'admin';
   } else {
-    // Demoting to site `member` always downgrades main space role (including admin/owner) to `editor`.
+    // Only when demoting a site admin/owner -> member, downgrade their main space
+    // admin/owner role to `editor`. Never promote an existing `viewer` or untouched `member`.
+    const wasSiteAdmin = previousSiteRole === 'admin' || previousSiteRole === 'owner';
+    if (!wasSiteAdmin || (existing?.role !== 'admin' && existing?.role !== 'owner')) {
+      return;
+    }
     targetMainRole = 'editor';
   }
 
@@ -381,7 +387,7 @@ export async function PATCH(request: Request) {
             });
 
           // Synchronize space_main membership and bump main versions in the same transaction.
-          await syncMainSpaceRoleForSiteRoleTx(tx, id, role, now);
+          await syncMainSpaceRoleForSiteRoleTx(tx, id, target.role, role, now);
 
           // Atomically revoke all unused invitations issued by a demoted user.
           if (target.role !== 'member' && role === 'member') {

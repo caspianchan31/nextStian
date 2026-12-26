@@ -119,7 +119,9 @@ NextStian treats **AI agents as first-class co-authors** backed by real relation
 
 Endpoint: **`POST /api/mcp`** (Streamable HTTP JSON-RPC) · Auth: **`Authorization: Bearer sk_doc_...`**
 
-All path arguments accept either space-prefixed paths (e.g. `main/mcp/overview.mdx`) or bare relative paths (resolved against the default space `main`).
+**Path rules for multi-space safety:**
+- When `space` is **explicitly provided**, `path` (as well as `folder` and `pathPrefix`) is always a pure space-relative path inside that space — **do not** repeat the `<space>/` prefix (for example, pass `{ "space": "guide", "path": "intro.mdx" }` or `{ "space": "guide", "path": "guide/intro.mdx" }`).
+- When `space` is **omitted** on write tools, bare nested paths no longer guess-create new top-level directories in `main` (to avoid accidentally writing into `main` when targeting an invisible or missing space) — pass `space` explicitly or prefix with `main/...`.
 
 | Scope | Tool | Description |
 | :--- | :--- | :--- |

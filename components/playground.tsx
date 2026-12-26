@@ -36,46 +36,58 @@ interface Target {
   heading?: string;
 }
 
-function qualifyForSpace(rawPath: string, spaceSlug: string): string {
-  const clean = rawPath.replace(/\.mdx?$/, '');
-  if (spaceSlug === DEFAULT_SPACE_SLUG) return clean;
-  return clean.startsWith(`${spaceSlug}/`) ? clean : `${spaceSlug}/${clean}`;
+function normalizeRelativePath(rawPath: string): string {
+  return rawPath.trim().replace(/^\/+|\/+$/g, '') || 'index.mdx';
 }
 
-function template(name: ToolName, doc: Target | undefined, spaceSlug: string): Record<string, unknown> {
-  const path = qualifyForSpace(doc?.path ?? 'index', spaceSlug);
+function renamedRelativePath(relPath: string): string {
+  if (/\.mdx?$/i.test(relPath)) {
+    return relPath.replace(/(\.mdx?)$/i, '-renamed$1');
+  }
+  return `${relPath}-renamed.mdx`;
+}
+
+export function buildPlaygroundTemplate(
+  name: ToolName,
+  doc: Target | undefined,
+  spaceSlug: string,
+): Record<string, unknown> {
+  const space = spaceSlug.trim() || DEFAULT_SPACE_SLUG;
+  const path = normalizeRelativePath(doc?.path ?? 'index.mdx');
   const heading = doc?.heading ?? '';
   const version = doc?.version ?? 1;
-  const docUrl = doc?.url ?? `/docs/${spaceSlug}`;
-  const sandboxPath = spaceSlug === DEFAULT_SPACE_SLUG ? 'sandbox/hello' : `${spaceSlug}/sandbox/hello`;
-  const folder = spaceSlug === DEFAULT_SPACE_SLUG ? 'mcp' : spaceSlug;
+  const docUrl = doc?.url ?? `/docs/${space}`;
+  const sandboxPath = 'sandbox/hello';
+  const folder = space === DEFAULT_SPACE_SLUG ? 'mcp' : '';
 
   const templates: Record<ToolName, Record<string, unknown>> = {
-    get_tree: spaceSlug === DEFAULT_SPACE_SLUG ? {} : { folder: spaceSlug },
-    get_doc_outline: { path },
-    read_doc: { path },
-    read_section: { path, heading },
-    search_docs:
-      spaceSlug === DEFAULT_SPACE_SLUG
-        ? { query: '乐观锁', limit: 5 }
-        : { query: '乐观锁', pathPrefix: spaceSlug, limit: 5 },
-    list_pages: {},
-    get_page: { url: docUrl },
-    list_revisions: { path },
-    create_doc: { path: sandboxPath, title: 'Hello', content: '## 问候\n\n来自 MCP 演练台。' },
+    get_tree: { space },
+    get_doc_outline: { space, path },
+    read_doc: { space, path },
+    read_section: { space, path, heading },
+    search_docs: { space, query: '乐观锁', limit: 5 },
+    list_pages: { space },
+    get_page: { space, url: docUrl },
+    list_revisions: { space, path },
+    create_doc: { space, path: sandboxPath, title: 'Hello', content: '## 问候\n\n来自 MCP 演练台。' },
     patch_section: {
+      space,
       path,
       heading,
       content: '通过 MCP 演练台追加的一行。',
       mode: 'append',
       expectedVersion: version,
     },
-    replace_doc: { path, content: '---\ntitle: 新标题\n---\n\n正文', expectedVersion: version },
-    update_frontmatter: { path, set: { description: '由 MCP 更新的描述' }, expectedVersion: version },
-    restore_revision: { path, version: Math.max(1, version - 1), expectedVersion: version },
-    move_doc: { from: path, to: `${path}-renamed` },
-    reorder_tree: { folder, pages: ['tools', 'overview'] },
-    delete_doc: { path: sandboxPath },
+    replace_doc: { space, path, content: '---\ntitle: 新标题\n---\n\n正文', expectedVersion: version },
+    update_frontmatter: { space, path, set: { description: '由 MCP 更新的描述' }, expectedVersion: version },
+    restore_revision: { space, path, version: Math.max(1, version - 1), expectedVersion: version },
+    move_doc: { space, from: path, to: renamedRelativePath(path) },
+    reorder_tree: {
+      space,
+      folder,
+      pages: space === DEFAULT_SPACE_SLUG ? ['tools', 'overview'] : ['index', '...'],
+    },
+    delete_doc: { space, path: sandboxPath },
   };
   return templates[name];
 }
@@ -194,7 +206,7 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
   const currentTool = TOOL_CATALOG.find((item) => item.name === tool) ?? TOOL_CATALOG[0];
 
   useEffect(() => {
-    setArgs(JSON.stringify(template(tool, doc, spaceSlug), null, 2));
+    setArgs(JSON.stringify(buildPlaygroundTemplate(tool, doc, spaceSlug), null, 2));
   }, [tool, doc?.path, spaceSlug]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {

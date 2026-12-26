@@ -77,15 +77,16 @@ function isDeadlockError(error: unknown): boolean {
 }
 
 /**
- * Enforces cross-table lock ordering (`spaces` FOR SHARE -> child tables) so document
- * mutations never deadlock with `deleteSpace` (FOR UPDATE) or `updateSpace` (FOR NO KEY UPDATE).
+ * Enforces cross-table lock ordering (`spaces` FOR NO KEY UPDATE -> child tables) so document
+ * mutations never deadlock on lock upgrades when `bumpSpaceStatsTx` updates `spaces.version`,
+ * and remain strictly ordered against `deleteSpace` (FOR UPDATE) and `updateSpace` (FOR NO KEY UPDATE).
  */
-async function lockSpaceForShareTx(tx: AppTx, spaceId: string): Promise<void> {
+async function lockSpaceForWriteTx(tx: AppTx, spaceId: string): Promise<void> {
   const [row] = await tx
     .select({ id: schema.spaces.id })
     .from(schema.spaces)
     .where(eq(schema.spaces.id, spaceId))
-    .for('share')
+    .for('no key update')
     .limit(1);
   if (!row) {
     throw new DocsError('not_found', NOT_FOUND_MESSAGE);
@@ -99,7 +100,7 @@ async function runWriteTx<T>(
 ): Promise<T> {
   try {
     return await db.transaction(async (tx) => {
-      await lockSpaceForShareTx(tx, spaceId);
+      await lockSpaceForWriteTx(tx, spaceId);
       return fn(tx);
     });
   } catch (error) {

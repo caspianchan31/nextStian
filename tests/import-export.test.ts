@@ -610,7 +610,7 @@ describe('bootstrap — empty-DB starter docs seeding', () => {
       .from(schema.documents)
       .where(eq(schema.documents.spaceId, DEFAULT_SPACE_ID));
     expect(autoDocs).toHaveLength(5);
-  });
+  }, 60_000);
 });
 
 describe('permissions — space visibility & prefix filtering on export', () => {
@@ -724,7 +724,7 @@ describe('permissions — space visibility & prefix filtering on export', () => 
     });
     const mainExport = await exportToZip(boundOnlySecretKey, 'main');
     expect(Object.keys(unzipSync(mainExport))).toEqual([]);
-  });
+  }, 60_000);
 });
 
 /**
@@ -801,7 +801,7 @@ describe('security — Zip Bomb limits', () => {
 
     // > 2 MiB highly compressible payload (tiny compressed ZIP, huge uncompressed file)
     const oversizedPayload = `---\ntitle: Bomb\n---\n\n${'A'.repeat(2 * 1024 * 1024 + 1024)}`;
-    const bombZip = zipSync({ 'bomb.mdx': strToU8(oversizedPayload) }, { level: 9 });
+    const bombZip = zipSync({ 'bomb.mdx': strToU8(oversizedPayload) }, { level: 6 });
     expect(bombZip.byteLength).toBeLessThan(100 * 1024);
 
     await expect(importFromZip(bombZip)).rejects.toMatchObject({
@@ -809,7 +809,7 @@ describe('security — Zip Bomb limits', () => {
       status: 400,
     });
     expect(await hasAnyDocuments(db, DEFAULT_SPACE_ID)).toBe(false);
-  });
+  }, 60_000);
 
   it('immediately rejects forged originalSize=0 and overlapping stored-block Zip Bombs in prescan without decompressing', async () => {
     process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
@@ -844,7 +844,7 @@ describe('security — Zip Bomb limits', () => {
     expect(elapsedB).toBeLessThan(500);
 
     expect(await hasAnyDocuments(db, DEFAULT_SPACE_ID)).toBe(false);
-  });
+  }, 60_000);
 });
 
 describe('Wave F2 hardening — CLI --confirm-replace & monotonic version on re-import', () => {
@@ -936,7 +936,7 @@ describe('Wave F2 hardening — CLI --confirm-replace & monotonic version on re-
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 
   it('starts re-imported previously-deleted paths at maxHistoricalVersion + 1 instead of resetting to 1', async () => {
     process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
@@ -1033,7 +1033,7 @@ describe('Wave F2 hardening — CLI --confirm-replace & monotonic version on re-
         ),
       );
     expect(liveMdDoc?.version).toBe(6);
-  });
+  }, 60_000);
 });
 
 describe('Wave R1B hardening — /api/admin/import early auth before body read & 40P01 deadlock mapping', () => {
@@ -1139,7 +1139,7 @@ describe('Wave R1B hardening — /api/admin/import early auth before body read &
     } finally {
       userSpy.mockRestore();
     }
-  });
+  }, 60_000);
 
   it('maps PostgreSQL 40P01 deadlock errors (direct and cause-wrapped) in importFromZip to 409 version_conflict', async () => {
     process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';

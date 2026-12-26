@@ -47,11 +47,15 @@ async function run(
 
 const path = z
   .string()
-  .describe('Document path, e.g. "mcp/overview", "main/mcp/overview.mdx", or "<space>/<path>"');
+  .describe(
+    'Document path. When "space" is provided, pass a pure space-relative path (e.g. "index.mdx", "mcp/overview.mdx", "guide/intro.mdx") and do NOT repeat the "<space>/" prefix. Without "space", you may pass "<space>/<path>" or a main-space path.',
+  );
 const optionalSpace = z
   .string()
   .optional()
-  .describe('Optional target space slug (defaults to "main" for single-document tools)');
+  .describe(
+    'Optional target space slug (defaults to "main" for single-document tools). When provided, "path", "folder", and "pathPrefix" are treated strictly as paths relative to this space (do NOT repeat the "<space>/" prefix).',
+  );
 const version = z.number().int().positive();
 const optionalVersion = version.optional().describe('Reject the write if the document is no longer at this version');
 const optionalFolderVersion = z
@@ -80,9 +84,7 @@ async function search(
   let targetSpaces: Array<{ slug: string; folder: string }>;
   if (trimmedSpace) {
     const normalizedSpace = normalizeSpaceSlug(trimmedSpace);
-    const folder = cleanedPrefix
-      ? parseSpaceFolderPath(cleanedPrefix, [normalizedSpace]).folder
-      : '';
+    const folder = cleanedPrefix ? normalizeFolderPath(cleanedPrefix) : '';
     targetSpaces = [{ slug: normalizedSpace, folder }];
   } else if (cleanedPrefix) {
     const visibleSpaces = await docs.listVisibleSpaceSlugs(principal);
@@ -210,7 +212,7 @@ export function createDocsMcpServer(principal: Principal) {
     { name: 'nextstian', version: '0.3.0' },
     {
       instructions:
-        'Read with get_tree, get_doc_outline and read_section. Before patch_section, read the current version and pass it as expectedVersion; on version_conflict read again and retry. Content is GFM Markdown plus the Fumadocs components Callout, Cards, Card, Steps, Step, Tabs, Tab, Accordions, Accordion with quoted string attributes only.',
+        'Read with get_tree, get_doc_outline and read_section. Path rules: (1) When "space" is provided, pass a pure space-relative path (e.g. "index.mdx", "mcp/overview.mdx", "guide/intro.mdx") and do NOT repeat the "<space>/" prefix. (2) When "space" is omitted on write operations, bare nested paths do not guess-create new top-level folders in "main"; pass "space" explicitly or prefix with "main/...". Before patch_section, read the current version and pass it as expectedVersion; on version_conflict read again and retry. Content is GFM Markdown plus the Fumadocs components Callout, Cards, Card, Steps, Step, Tabs, Tab, Accordions, Accordion with quoted string attributes only.',
     },
   );
 
@@ -299,7 +301,13 @@ export function createDocsMcpServer(principal: Principal) {
     'get_tree',
     {
       description: 'The document tree with titles and versions, limited to the spaces and paths this key may access',
-      inputSchema: z.object({ folder: z.string().optional(), space: optionalSpace }),
+      inputSchema: z.object({
+        folder: z
+          .string()
+          .optional()
+          .describe('Optional folder path; when "space" is provided, pass a space-relative folder without repeating "<space>/"'),
+        space: optionalSpace,
+      }),
     },
     async ({ folder, space }) =>
       run(async (onSpace) => ({
@@ -345,7 +353,10 @@ export function createDocsMcpServer(principal: Principal) {
       description: 'Full text search over the documents this key may read across authorized spaces',
       inputSchema: z.object({
         query: z.string().min(1).max(200),
-        pathPrefix: z.string().optional(),
+        pathPrefix: z
+          .string()
+          .optional()
+          .describe('Optional folder prefix; when "space" is provided, pass a space-relative folder without repeating "<space>/"'),
         space: optionalSpace,
         limit: z.number().int().min(1).max(30).default(10),
       }),
@@ -434,7 +445,11 @@ export function createDocsMcpServer(principal: Principal) {
     {
       description: 'Set the order of a folder in its folder metadata',
       inputSchema: z.object({
-        folder: z.string().describe('Folder path, "" or "main" for the root of the default space'),
+        folder: z
+          .string()
+          .describe(
+            'Folder path; when "space" is provided, pass a space-relative folder ("" for space root) without repeating "<space>/"',
+          ),
         space: optionalSpace,
         pages: z.array(z.string()).describe('Child names in order; "..." stands for the rest'),
         expectedVersion: optionalFolderVersion,

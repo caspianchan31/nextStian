@@ -270,6 +270,27 @@ export function parseBoundPathPrefix(entry: string): ParsedPathPrefix {
   return { kind: 'bare', prefix: bare };
 }
 
+function normalizeLegacyMainBarePrefix(barePrefix: string): string {
+  let value = barePrefix;
+  if (value === 'content/docs') {
+    value = '';
+  } else if (value.startsWith('content/docs/')) {
+    value = value.slice('content/docs/'.length);
+  }
+  value = value
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\/?\*+$/, '')
+    .replace(/^\/+|\/+$/g, '');
+  const lower = value.toLowerCase();
+  if (lower === '' || lower === 'main') {
+    return '';
+  }
+  if (lower.startsWith('main/')) {
+    return value.slice('main/'.length);
+  }
+  return value;
+}
+
 function resolveEntryPrefixForSpace(
   principal: ApiKeyPrincipal,
   spaceId: string,
@@ -285,10 +306,12 @@ function resolveEntryPrefixForSpace(
     return '';
   }
   // Legacy bare prefix (no `space:`): NEVER re-interpret via live visible spaces.
-  if (principal.spaceIds.length === 1 && principal.spaceIds[0] === spaceId) {
-    return parsed.prefix;
+  // For `space_main` ONLY, map v0.1/v0.2 legacy prefixes (`main`, `main/*`, `main/mcp/*`,
+  // `content/docs/main/mcp/*`, `content/docs/*`) to `space_main`-relative prefixes.
+  if (spaceId === DEFAULT_SPACE_ID_LITERAL && principal.spaceIds.includes(DEFAULT_SPACE_ID_LITERAL)) {
+    return normalizeLegacyMainBarePrefix(parsed.prefix);
   }
-  if (principal.spaceIds.length > 1 && spaceId === DEFAULT_SPACE_ID_LITERAL) {
+  if (principal.spaceIds.length === 1 && principal.spaceIds[0] === spaceId) {
     return parsed.prefix;
   }
   return null;

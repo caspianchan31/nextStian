@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { eq } from 'drizzle-orm';
 import { strToU8, zipSync } from 'fflate';
@@ -16,7 +17,10 @@ import {
   GET as listKeysRoute,
   POST as issueKeyRoute,
 } from '@/app/api/admin/keys/route';
-import { POST as restoreRevisionRoute } from '@/app/api/admin/revisions/route';
+import {
+  GET as revisionsGetRoute,
+  POST as restoreRevisionRoute,
+} from '@/app/api/admin/revisions/route';
 import {
   DELETE as deleteSpaceMemberRoute,
   GET as listSpaceMembersRoute,
@@ -46,7 +50,8 @@ import { verifyToken } from '@/lib/auth/keys';
 import { resolvePrincipal } from '@/lib/auth/principal';
 import { resetRateLimitsForTests } from '@/lib/auth/rate-limit';
 import { ANONYMOUS_PRINCIPAL, type Principal } from '@/lib/auth/types';
-import { closeDb, DEFAULT_SPACE_ID, getDb, resetDbForTests, schema } from '@/lib/db';
+import { closeDb, DEFAULT_SPACE_ID, getDb, getDbTarget, resetDbForTests, schema } from '@/lib/db';
+import { migrateLegacyApiKeyPrefixes, runMigrations } from '@/lib/db/migrate';
 import { parseDocsRouteSlug } from '@/lib/docs/paths';
 import * as docs from '@/lib/docs/service';
 import { buildSource, clearSearchCacheForTests } from '@/lib/docs/source';
@@ -1672,5 +1677,535 @@ describe('v0.3 identity × outlet space isolation security matrix', () => {
     expect(finalSpace.docCount).toBe(1);
     // Both visibility change (+1) and doc creation (+1) strictly incremented version
     expect(finalSpace.version).toBe(initialVersion + 2);
+  }, 30_000);
+
+  it('handles 6 concurrent same-space document creates without deadlock and returns clean version_conflict with currentVersion on concurrent updates', async () => {
+    const env = await seedMatrixEnvironment();
+
+    const batchSpaceRes = await createSpaceRoute(
+      makeReq('/api/admin/spaces', {
+        cookie: env.ownerCookie,
+        body: { slug: 'concurrent-batch', name: 'Concurrent Batch', visibility: 'private' },
+      }),
+    );
+    expect(batchSpaceRes.status).toBe(201);
+
+    // 1. 6 concurrent creates of distinct documents in the exact same space must all succeed (no PG19 FOR SHARE -> UPDATE deadlock)
+    const createResponses = await Promise.all(
+      Array.from({ length: 6 }, (_, idx) =>
+        docPostRoute(
+          makeReq('/api/admin/doc', {
+            method: 'POST',
+            cookie: env.ownerCookie,
+            body: {
+              space: 'concurrent-batch',
+              path: `batch/doc-${idx + 1}.mdx`,
+              title: `Batch Doc ${idx + 1}`,
+              content: `## Body ${idx + 1}\n\nConcurrent document #${idx + 1}.`,
+            },
+          }),
+        ),
+      ),
+    );
+
+    const createdPayloads = await Promise.all(createResponses.map((r) => r.json()));
+    for (let i = 0; i < createResponses.length; i += 1) {
+      expect(createResponses[i].status, `doc-${i + 1} failed: ${JSON.stringify(createdPayloads[i])}`).toBe(201);
+      expect(createdPayloads[i].version).toBe(1);
+    }
+
+    const listRes = await docGetRoute(
+      makeReq('/api/admin/doc?space=concurrent-batch', { cookie: env.ownerCookie }),
+    );
+    expect(listRes.status).toBe(200);
+    const listData = (await listRes.json()) as { docs: Array<{ path: string }> };
+    expect(listData.docs).toHaveLength(6);
+
+    // 2. Concurrent updates to the exact same document: exactly 1 succeeds, others get 409 version_conflict + currentVersion
+    const updateResponses = await Promise.all(
+      ['alpha', 'beta', 'gamma', 'delta'].map((tag) =>
+        docPutRoute(
+          makeReq('/api/admin/doc', {
+            method: 'PUT',
+            cookie: env.ownerCookie,
+            body: {
+              space: 'concurrent-batch',
+              path: 'batch/doc-1.mdx',
+              content: `---\ntitle: Batch Doc 1\n---\n\n## Body 1\n\nUpdated by ${tag}.\n`,
+              expectedVersion: 1,
+            },
+          }),
+        ),
+      ),
+    );
+    const updateBodies = await Promise.all(updateResponses.map((r) => r.json()));
+    const winners = updateResponses.filter((r) => r.status === 200);
+    const conflicts = updateResponses
+      .map((r, idx) => ({ status: r.status, body: updateBodies[idx] }))
+      .filter((entry) => entry.status !== 200);
+
+    expect(winners).toHaveLength(1);
+    expect(conflicts).toHaveLength(3);
+    for (const conflict of conflicts) {
+      expect(conflict.status).toBe(409);
+      expect(conflict.body.error).toBe('version_conflict');
+      expect(conflict.body.currentVersion).toBe(2);
+    }
+  }, 30_000);
+
+  it('opens, saves, lists revisions, previews, and rolls back via /api/admin/doc & /api/admin/revisions using explicit space + pure relative path (including same-name directory guide/intro.mdx)', async () => {
+    const env = await seedMatrixEnvironment();
+
+    // Seed starter-like docs in main: index.mdx (exists from seedMatrixEnvironment) + mcp/overview.mdx
+    const createMcpOverview = await docPostRoute(
+      makeReq('/api/admin/doc', {
+        method: 'POST',
+        cookie: env.ownerCookie,
+        body: {
+          space: 'main',
+          path: 'mcp/overview.mdx',
+          title: 'MCP Overview',
+          content: '## MCP Intro\n\nOriginal overview body.',
+        },
+      }),
+    );
+    expect(createMcpOverview.status).toBe(201);
+
+    // 1. Open, save, inspect revisions, and rollback `?space=main&path=index.mdx` and `?space=main&path=mcp/overview.mdx`
+    for (const relPath of ['index.mdx', 'mcp/overview.mdx']) {
+      const openRes = await docGetRoute(
+        makeReq(`/api/admin/doc?space=main&path=${encodeURIComponent(relPath)}`, {
+          cookie: env.ownerCookie,
+        }),
+      );
+      expect(openRes.status).toBe(200);
+      const opened = (await openRes.json()) as { path: string; version: number; content: string };
+      expect(opened.path).toBe(relPath);
+
+      const saveRes = await docPutRoute(
+        makeReq('/api/admin/doc', {
+          method: 'PUT',
+          cookie: env.ownerCookie,
+          body: {
+            space: 'main',
+            path: relPath,
+            content: `${opened.content.trimEnd()}\n\nEdited marker for ${relPath}\n`,
+            expectedVersion: opened.version,
+          },
+        }),
+      );
+      expect(saveRes.status).toBe(200);
+      const saved = (await saveRes.json()) as { version: number };
+      expect(saved.version).toBe(opened.version + 1);
+
+      const revListRes = await revisionsGetRoute(
+        makeReq(`/api/admin/revisions?space=main&path=${encodeURIComponent(relPath)}`, {
+          cookie: env.ownerCookie,
+        }),
+      );
+      expect(revListRes.status).toBe(200);
+      const revList = (await revListRes.json()) as { revisions: Array<{ version: number }> };
+      expect(revList.revisions.length).toBeGreaterThanOrEqual(2);
+
+      const revGetRes = await revisionsGetRoute(
+        makeReq(
+          `/api/admin/revisions?space=main&path=${encodeURIComponent(relPath)}&version=${opened.version}`,
+          { cookie: env.ownerCookie },
+        ),
+      );
+      expect(revGetRes.status).toBe(200);
+      const revSnap = (await revGetRes.json()) as { content: string };
+      expect(revSnap.content).not.toContain(`Edited marker for ${relPath}`);
+
+      const rollbackRes = await restoreRevisionRoute(
+        makeReq('/api/admin/revisions', {
+          method: 'POST',
+          cookie: env.ownerCookie,
+          body: {
+            space: 'main',
+            path: relPath,
+            version: opened.version,
+            expectedVersion: saved.version,
+          },
+        }),
+      );
+      expect(rollbackRes.status).toBe(200);
+      const rolled = (await rollbackRes.json()) as { version: number };
+      expect(rolled.version).toBe(saved.version + 1);
+    }
+
+    // 2. Create space `guide` containing BOTH `intro.mdx` and `guide/intro.mdx` — zero interference, zero 404
+    const createGuideSpace = await createSpaceRoute(
+      makeReq('/api/admin/spaces', {
+        cookie: env.ownerCookie,
+        body: { slug: 'guide', name: 'Guide Space', visibility: 'private' },
+      }),
+    );
+    expect(createGuideSpace.status).toBe(201);
+
+    const createRootIntro = await docPostRoute(
+      makeReq('/api/admin/doc', {
+        method: 'POST',
+        cookie: env.ownerCookie,
+        body: {
+          space: 'guide',
+          path: 'intro.mdx',
+          title: 'Root Intro',
+          content: '## Root\n\nROOT_INTRO_UNIQUE_V1',
+        },
+      }),
+    );
+    expect(createRootIntro.status).toBe(201);
+
+    const createNestedIntro = await docPostRoute(
+      makeReq('/api/admin/doc', {
+        method: 'POST',
+        cookie: env.ownerCookie,
+        body: {
+          space: 'guide',
+          path: 'guide/intro.mdx',
+          title: 'Nested Guide Intro',
+          content: '## Nested\n\nNESTED_GUIDE_INTRO_UNIQUE_V1',
+        },
+      }),
+    );
+    expect(createNestedIntro.status).toBe(201);
+
+    // Save distinct v2 edits to both documents
+    const saveRoot = await docPutRoute(
+      makeReq('/api/admin/doc', {
+        method: 'PUT',
+        cookie: env.ownerCookie,
+        body: {
+          space: 'guide',
+          path: 'intro.mdx',
+          content: '---\ntitle: Root Intro\n---\n\n## Root\n\nROOT_INTRO_UNIQUE_V2\n',
+          expectedVersion: 1,
+        },
+      }),
+    );
+    expect(saveRoot.status).toBe(200);
+
+    const saveNested = await docPutRoute(
+      makeReq('/api/admin/doc', {
+        method: 'PUT',
+        cookie: env.ownerCookie,
+        body: {
+          space: 'guide',
+          path: 'guide/intro.mdx',
+          content: '---\ntitle: Nested Guide Intro\n---\n\n## Nested\n\nNESTED_GUIDE_INTRO_UNIQUE_V2\n',
+          expectedVersion: 1,
+        },
+      }),
+    );
+    expect(saveNested.status).toBe(200);
+
+    // Read both back via `?space=guide&path=...` and verify zero cross-talk
+    const openRoot = await (
+      await docGetRoute(
+        makeReq('/api/admin/doc?space=guide&path=intro.mdx', { cookie: env.ownerCookie }),
+      )
+    ).json();
+    const openNested = await (
+      await docGetRoute(
+        makeReq('/api/admin/doc?space=guide&path=guide%2Fintro.mdx', { cookie: env.ownerCookie }),
+      )
+    ).json();
+    expect(openRoot.path).toBe('intro.mdx');
+    expect(openRoot.content).toContain('ROOT_INTRO_UNIQUE_V2');
+    expect(openRoot.content).not.toContain('NESTED_GUIDE_INTRO');
+    expect(openNested.path).toBe('guide/intro.mdx');
+    expect(openNested.content).toContain('NESTED_GUIDE_INTRO_UNIQUE_V2');
+    expect(openNested.content).not.toContain('ROOT_INTRO_UNIQUE');
+
+    // Roll back ONLY `guide/intro.mdx` to v1 -> `intro.mdx` remains at v2!
+    const rollbackNested = await restoreRevisionRoute(
+      makeReq('/api/admin/revisions', {
+        method: 'POST',
+        cookie: env.ownerCookie,
+        body: { space: 'guide', path: 'guide/intro.mdx', version: 1, expectedVersion: 2 },
+      }),
+    );
+    expect(rollbackNested.status).toBe(200);
+
+    const afterRoot = await (
+      await docGetRoute(
+        makeReq('/api/admin/doc?space=guide&path=intro.mdx', { cookie: env.ownerCookie }),
+      )
+    ).json();
+    const afterNested = await (
+      await docGetRoute(
+        makeReq('/api/admin/doc?space=guide&path=guide%2Fintro.mdx', { cookie: env.ownerCookie }),
+      )
+    ).json();
+    expect(afterRoot.version).toBe(2);
+    expect(afterRoot.content).toContain('ROOT_INTRO_UNIQUE_V2');
+    expect(afterNested.version).toBe(3);
+    expect(afterNested.content).toContain('NESTED_GUIDE_INTRO_UNIQUE_V1');
+
+    // MCP search_docs with explicit space='guide' and pathPrefix='guide' matches ONLY guide/intro.mdx
+    const searchRes = await callMcp(env.ownerPrincipal, 'search_docs', {
+      space: 'guide',
+      pathPrefix: 'guide',
+      query: 'NESTED_GUIDE_INTRO_UNIQUE_V1',
+    });
+    expect(searchRes.isError).toBe(false);
+    const searchHits = (searchRes.data as { hits: Array<{ path: string }> }).hits;
+    expect(searchHits.length).toBeGreaterThan(0);
+    expect(new Set(searchHits.map((h) => h.path))).toEqual(new Set(['guide/intro.mdx']));
+
+    const searchRootExcluded = await callMcp(env.ownerPrincipal, 'search_docs', {
+      space: 'guide',
+      pathPrefix: 'guide',
+      query: 'ROOT_INTRO_UNIQUE_V2',
+    });
+    expect(searchRootExcluded.isError).toBe(false);
+    expect((searchRootExcluded.data as { hits: unknown[] }).hits).toEqual([]);
+  }, 30_000);
+
+  it('preserves legacy v0.2 bare path_prefixes on space_main (main, main/*, main/mcp/*, content/docs/main/mcp/*) without leaking private spaces', async () => {
+    const env = await seedMatrixEnvironment();
+    const db = getDb();
+
+    // Seed an `mcp/overview.mdx` doc in main alongside existing `index.mdx`
+    await docs.createDoc(env.ownerPrincipal, {
+      space: 'main',
+      path: 'mcp/overview.mdx',
+      title: 'MCP Overview',
+      content: '## MCP\n\nLegacy key compatibility test.',
+    });
+
+    async function insertLegacyDbKey(name: string, rawPrefixes: string[]) {
+      const token = `sk_doc_legacy_${randomBytes(16).toString('base64url')}`;
+      const keyHash = createHash('sha256').update(token, 'utf8').digest('hex');
+      const id = `key_legacy_${randomBytes(5).toString('hex')}`;
+      await db.insert(schema.apiKeys).values({
+        id,
+        userId: env.ownerUser.id,
+        name,
+        keyPrefix: token.slice(0, 11),
+        keyHash,
+        scopes: ['read', 'write'],
+        pathPrefixes: rawPrefixes,
+        spaceIds: [DEFAULT_SPACE_ID],
+      });
+      const principal = await verifyToken(token);
+      expect(principal).not.toBeNull();
+      return { token, principal: principal! };
+    }
+
+    const fullMainKey1 = await insertLegacyDbKey('v02-main', ['main']);
+    const fullMainKey2 = await insertLegacyDbKey('v02-main-star', ['main/*']);
+    const mcpKey1 = await insertLegacyDbKey('v02-main-mcp-star', ['main/mcp/*']);
+    const mcpKey2 = await insertLegacyDbKey('v02-content-docs-main-mcp-star', [
+      'content/docs/main/mcp/*',
+    ]);
+
+    // 1. ['main'] and ['main/*'] can read, write, and list tree across the entire main space
+    for (const [idx, keyObj] of [fullMainKey1, fullMainKey2].entries()) {
+      const readIdx = await docGetRoute(
+        makeReq('/api/admin/doc?space=main&path=index.mdx', { bearer: keyObj.token }),
+      );
+      expect(readIdx.status).toBe(200);
+      const readMcp = await docGetRoute(
+        makeReq('/api/admin/doc?space=main&path=mcp%2Foverview.mdx', { bearer: keyObj.token }),
+      );
+      expect(readMcp.status).toBe(200);
+
+      const createDocRes = await docPostRoute(
+        makeReq('/api/admin/doc', {
+          method: 'POST',
+          bearer: keyObj.token,
+          body: {
+            space: 'main',
+            path: `legacy-full-${idx}.mdx`,
+            title: `Legacy Full ${idx}`,
+            content: 'Written by legacy full-main key.',
+          },
+        }),
+      );
+      expect(createDocRes.status).toBe(201);
+
+      const treeRes = await callMcp(keyObj.principal, 'get_tree', { space: 'main' });
+      expect(treeRes.isError).toBe(false);
+      expect((treeRes.data as { tree: Array<{ name: string }> }).tree.length).toBeGreaterThanOrEqual(2);
+    }
+
+    // 2. ['main/mcp/*'] and ['content/docs/main/mcp/*'] can read/write/tree under mcp/*,
+    //    and are strictly rejected with 403 on non-mcp docs (index.mdx)
+    for (const [idx, keyObj] of [mcpKey1, mcpKey2].entries()) {
+      const readMcp = await docGetRoute(
+        makeReq('/api/admin/doc?space=main&path=mcp%2Foverview.mdx', { bearer: keyObj.token }),
+      );
+      expect(readMcp.status).toBe(200);
+
+      const createMcpDoc = await docPostRoute(
+        makeReq('/api/admin/doc', {
+          method: 'POST',
+          bearer: keyObj.token,
+          body: {
+            space: 'main',
+            path: `mcp/legacy-sub-${idx}.mdx`,
+            title: `Legacy MCP ${idx}`,
+            content: 'Written under mcp/ by legacy key.',
+          },
+        }),
+      );
+      expect(createMcpDoc.status).toBe(201);
+
+      const treeRes = await callMcp(keyObj.principal, 'get_tree', { space: 'main' });
+      expect(treeRes.isError).toBe(false);
+      expect((treeRes.data as { tree: Array<{ name: string }> }).tree.map((node) => node.name)).toEqual([
+        'mcp',
+      ]);
+
+      // Non-mcp doc in main -> 403 forbidden
+      const readIndexForbidden = await docGetRoute(
+        makeReq('/api/admin/doc?space=main&path=index.mdx', { bearer: keyObj.token }),
+      );
+      expect(readIndexForbidden.status).toBe(403);
+
+      const writeRootForbidden = await docPostRoute(
+        makeReq('/api/admin/doc', {
+          method: 'POST',
+          bearer: keyObj.token,
+          body: {
+            space: 'main',
+            path: `outside-mcp-${idx}.mdx`,
+            title: 'Forbidden',
+            content: 'Should be rejected.',
+          },
+        }),
+      );
+      expect(writeRootForbidden.status).toBe(403);
+    }
+
+    // 3. All 4 legacy keys are strictly denied with uniform 404 on private spaces
+    for (const keyObj of [fullMainKey1, fullMainKey2, mcpKey1, mcpKey2]) {
+      const privRead = await docGetRoute(
+        makeReq('/api/admin/doc?space=secret-ops&path=launch.mdx', { bearer: keyObj.token }),
+      );
+      expect(privRead.status).toBe(404);
+
+      const privMcp = await callMcp(keyObj.principal, 'read_doc', {
+        space: 'secret-ops',
+        path: 'launch.mdx',
+      });
+      expect(privMcp.isError).toBe(true);
+      expect((privMcp.data as { error: string }).error).toBe('not_found');
+    }
+
+    // 4. Issuing new keys with legacy prefix syntaxes normalizes cleanly to space:space_main:<rel>
+    const issuedRes = await issueKeyRoute(
+      makeReq('/api/admin/keys', {
+        cookie: env.ownerCookie,
+        body: {
+          name: 'Normalized Legacy Syntax Key',
+          scopes: ['read'],
+          pathPrefixes: ['main/*', 'main/mcp/*', 'content/docs/main/mcp/*'],
+        },
+      }),
+    );
+    expect(issuedRes.status).toBe(200);
+    const issued = await issuedRes.json();
+    const verifiedIssued = await verifyToken(issued.token);
+    expect(verifiedIssued?.pathPrefixes).toEqual([
+      `space:${DEFAULT_SPACE_ID}:`,
+      `space:${DEFAULT_SPACE_ID}:mcp`,
+    ]);
+  }, 30_000);
+
+  it('idempotently migrates legacy bare API key prefixes in runMigrations() and preserves space:space_main:drafts when deleting a "drafts" space', async () => {
+    const env = await seedMatrixEnvironment();
+    const db = getDb();
+
+    async function insertRawKey(name: string, rawPrefixes: string[], spaceIds: string[]) {
+      const token = `sk_doc_mig_${randomBytes(16).toString('base64url')}`;
+      const keyHash = createHash('sha256').update(token, 'utf8').digest('hex');
+      const id = `key_mig_${randomBytes(5).toString('hex')}`;
+      await db.insert(schema.apiKeys).values({
+        id,
+        userId: env.ownerUser.id,
+        name,
+        keyPrefix: token.slice(0, 11),
+        keyHash,
+        scopes: ['read', 'write'],
+        pathPrefixes: rawPrefixes,
+        spaceIds,
+      });
+      return { id, token };
+    }
+
+    const kMain = await insertRawKey('mig-main', ['main'], [DEFAULT_SPACE_ID]);
+    const kMainStar = await insertRawKey('mig-main-star', ['main/*'], [DEFAULT_SPACE_ID]);
+    const kMainMcp = await insertRawKey('mig-main-mcp', ['main/mcp/*'], [DEFAULT_SPACE_ID]);
+    const kContentMcp = await insertRawKey(
+      'mig-content-mcp',
+      ['content/docs/main/mcp/*'],
+      [DEFAULT_SPACE_ID],
+    );
+    const kDrafts = await insertRawKey('mig-drafts', ['drafts'], [DEFAULT_SPACE_ID]);
+    const kUnattributable = await insertRawKey(
+      'mig-orphan',
+      ['main/secret/*'],
+      ['space_nonexistent_ghost'],
+    );
+
+    // Run runMigrations() twice in a row to verify persistence + strict idempotency
+    const target = getDbTarget();
+    await runMigrations(target);
+    const secondRunMutated = await migrateLegacyApiKeyPrefixes(db);
+    expect(secondRunMutated).toBe(0);
+    await runMigrations(target);
+
+    async function readKeyRow(id: string) {
+      const [row] = await db
+        .select({
+          pathPrefixes: schema.apiKeys.pathPrefixes,
+          revokedAt: schema.apiKeys.revokedAt,
+        })
+        .from(schema.apiKeys)
+        .where(eq(schema.apiKeys.id, id));
+      return row;
+    }
+
+    expect((await readKeyRow(kMain.id))?.pathPrefixes).toEqual([`space:${DEFAULT_SPACE_ID}:`]);
+    expect((await readKeyRow(kMainStar.id))?.pathPrefixes).toEqual([`space:${DEFAULT_SPACE_ID}:`]);
+    expect((await readKeyRow(kMainMcp.id))?.pathPrefixes).toEqual([`space:${DEFAULT_SPACE_ID}:mcp`]);
+    expect((await readKeyRow(kContentMcp.id))?.pathPrefixes).toEqual([
+      `space:${DEFAULT_SPACE_ID}:mcp`,
+    ]);
+    expect((await readKeyRow(kDrafts.id))?.pathPrefixes).toEqual([
+      `space:${DEFAULT_SPACE_ID}:drafts`,
+    ]);
+    expect((await readKeyRow(kDrafts.id))?.revokedAt).toBeNull();
+
+    // Unattributable key whose non-empty pathPrefixes became empty MUST be revoked to prevent widening
+    const orphanRow = await readKeyRow(kUnattributable.id);
+    expect(orphanRow?.pathPrefixes).toEqual([]);
+    expect(orphanRow?.revokedAt).not.toBeNull();
+    expect(await verifyToken(kUnattributable.token)).toBeNull();
+
+    // Creating and deleting a space literally named `drafts` MUST NOT revoke the migrated `space:space_main:drafts` key!
+    const createDraftsSpace = await createSpaceRoute(
+      makeReq('/api/admin/spaces', {
+        cookie: env.ownerCookie,
+        body: { slug: 'drafts', name: 'Drafts Space', visibility: 'private' },
+      }),
+    );
+    expect(createDraftsSpace.status).toBe(201);
+
+    const deleteDraftsSpace = await deleteSpaceRoute(
+      makeReq('/api/admin/spaces/drafts', { method: 'DELETE', cookie: env.ownerCookie }),
+      slugCtx('drafts'),
+    );
+    expect(deleteDraftsSpace.status).toBe(200);
+
+    const draftsKeyAfter = await readKeyRow(kDrafts.id);
+    expect(draftsKeyAfter?.pathPrefixes).toEqual([`space:${DEFAULT_SPACE_ID}:drafts`]);
+    expect(draftsKeyAfter?.revokedAt).toBeNull();
+    const verifiedDrafts = await verifyToken(kDrafts.token);
+    expect(verifiedDrafts).not.toBeNull();
+    expect(verifiedDrafts?.pathPrefixes).toEqual([`space:${DEFAULT_SPACE_ID}:drafts`]);
   }, 30_000);
 });
