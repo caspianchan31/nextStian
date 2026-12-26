@@ -1,10 +1,26 @@
+# Build & VCS artifacts
 node_modules
 .next
+out
+.source
 .git
+*.log
+*.tsbuildinfo
+.DS_Store
+
+# Local secrets & runtime state (never include in image build context)
 .env*
 !.env.example
 .nextstian
 .tools
+
+# Non-runtime repository files
 docs/assets
-*.log
-*.tsbuildinfo
+tests
+docker-compose.yml
+Dockerfile
+README.md
+README.zh-CN.md
+ROADMAP.md
+
+# Note: Do NOT ignore drizzle/, content/, lib/, or scripts/ — they are copied into the runtime image.
