@@ -1,0 +1,39 @@
+name: Bug Report
+description: Report a reproducible bug, security edge case, or UI issue in NextStian
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+      placeholder: Calling patch_section with ... returned ...
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Start NextStian with `npm run dev`
+        2. Issue a key with scopes [...]
+        3. Call ...
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, Node.js version, deployment mode (local / Docker / Postgres), and MCP client (Claude Code / Cursor / Playground) if relevant.
+      placeholder: Windows 11 / Node 22.x / Claude Code
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Screenshots
+      description: Paste error output or attach screenshots (redact any API keys or secrets).
+      render: shell
+    validations:
+      required: false

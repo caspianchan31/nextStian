@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Roadmap & Architecture
+    url: https://github.com/caspianchan31/nextStian/blob/main/ROADMAP.md
+    about: Check planned milestones (v0.2 ~ v0.5+) before filing a duplicate request.

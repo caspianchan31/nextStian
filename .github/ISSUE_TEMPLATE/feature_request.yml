@@ -1,0 +1,32 @@
+name: Feature Request
+description: Propose a new MCP tool, documentation capability, or UX improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow is missing or painful today (human editing, AI agent MCP automation, self-hosting, etc.)?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the API, MCP tool, or UI behavior you envision.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Primary Area
+      options:
+        - MCP Server / Tools
+        - Storage / Spaces / Permissions
+        - Editor & Revision History
+        - Search & llms.txt
+        - UI / UX
+        - Deployment / Docker / CLI
+    validations:
+      required: false

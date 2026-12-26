@@ -28,7 +28,9 @@
   <a href="#快速启动">快速启动</a> ·
   <a href="#接入-claude-code-与-cursor">接入 Claude Code / Cursor</a> ·
   <a href="#架构与安全边界">安全模型</a> ·
-  <a href="#常见问题-faq">常见问题</a>
+  <a href="#常见问题-faq">常见问题</a> ·
+  <a href="./ROADMAP.md">路线图</a> ·
+  <a href="./CONTRIBUTING.md">参与贡献</a>
 </p>
 
 </div>

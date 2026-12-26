@@ -28,7 +28,9 @@
   <a href="#quick-start">Quick Start</a> ·
   <a href="#connect-claude-code--cursor">Connect Claude Code &amp; Cursor</a> ·
   <a href="#security-model">Security</a> ·
-  <a href="#faq">FAQ</a>
+  <a href="#faq">FAQ</a> ·
+  <a href="./ROADMAP.md">Roadmap</a> ·
+  <a href="./CONTRIBUTING.md">Contributing</a>
 </p>
 
 </div>
