@@ -9,6 +9,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Image as ImageIcon,
   Info,
   RefreshCw,
   RotateCcw,
@@ -16,6 +17,11 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, ApiError, copyText, formatTime } from '@/lib/client/api';
+import {
+  registerAssetInsertHandler,
+  toggleAssetDrawer,
+  useAssetDrawerState,
+} from '@/lib/client/assets';
 import { DEFAULT_SPACE_SLUG, extractSpaceFromPathname } from '@/lib/client/spaces';
 import { refreshStats, useStats } from '@/lib/client/stats';
 import {
@@ -96,7 +102,7 @@ function splitTableRow(line: string): string[] {
 
 function renderInline(text: string): ReactNode[] {
   const tokens: ReactNode[] = [];
-  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\(([^)]+)\))/g;
+  const pattern = /(!\[([^\]]*)\]\(([^)]+)\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\(([^)]+)\))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let idx = 0;
@@ -106,7 +112,25 @@ function renderInline(text: string): ReactNode[] {
       tokens.push(<Fragment key={idx++}>{text.slice(lastIndex, match.index)}</Fragment>);
     }
     const raw = match[0];
-    if (raw.startsWith('`')) {
+    if (raw.startsWith('![')) {
+      const alt = match[2] ?? '';
+      const src = match[3] ?? '';
+      const safe = /^(?:https?:\/\/|\/)/.test(src);
+      if (safe) {
+        tokens.push(
+          <img
+            key={idx++}
+            src={src}
+            alt={alt}
+            loading="lazy"
+            decoding="async"
+            className="my-2 max-h-[320px] max-w-full rounded-[10px] border border-[var(--lg-border)] object-contain"
+          />,
+        );
+      } else {
+        tokens.push(<span key={idx++}>{alt || src}</span>);
+      }
+    } else if (raw.startsWith('`')) {
       tokens.push(
         <code
           key={idx++}
@@ -123,16 +147,16 @@ function renderInline(text: string): ReactNode[] {
       );
     } else if (raw.startsWith('*')) {
       tokens.push(<em key={idx++}>{raw.slice(1, -1)}</em>);
-    } else if (match[2] && match[3]) {
-      const href = match[3];
+    } else if (match[4] && match[5]) {
+      const href = match[5];
       const safe = /^(?:https?:\/\/|\/|#)/.test(href);
       tokens.push(
         safe ? (
           <a key={idx++} href={href} className="underline decoration-[var(--lg-border-strong)] underline-offset-2 text-[var(--lg-text)]">
-            {match[2]}
+            {match[4]}
           </a>
         ) : (
-          <span key={idx++}>{match[2]}</span>
+          <span key={idx++}>{match[4]}</span>
         ),
       );
     }
@@ -507,6 +531,40 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
   const [confirmVersion, setConfirmVersion] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const gutterRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const { open: assetsOpen } = useAssetDrawerState();
+
+  const insertAtCursor = useCallback((markdown: string) => {
+    const textarea = textareaRef.current;
+    if (!textarea) {
+      setDraft((prev) => (prev.endsWith('\n') || prev === '' ? `${prev}${markdown}\n` : `${prev}\n${markdown}\n`));
+      toast.success('已插入图片 Markdown');
+      return;
+    }
+
+    const start = textarea.selectionStart ?? textarea.value.length;
+    const end = textarea.selectionEnd ?? start;
+
+    setDraft((prev) => {
+      const safeStart = Math.min(start, prev.length);
+      const safeEnd = Math.min(end, prev.length);
+      return `${prev.slice(0, safeStart)}${markdown}${prev.slice(safeEnd)}`;
+    });
+
+    const nextCaret = start + markdown.length;
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(nextCaret, nextCaret);
+    });
+    toast.success('已插入光标处', { description: markdown });
+  }, []);
+
+  useEffect(() => {
+    if (!doc) return;
+    return registerAssetInsertHandler(insertAtCursor);
+  }, [doc, insertAtCursor]);
 
   const dirty = doc !== null && draft !== doc.content;
   const remoteVersion = stats?.docs.find((item) => item.path === doc?.path)?.version;
@@ -700,6 +758,18 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={toggleAssetDrawer}
+            aria-expanded={assetsOpen}
+            className={`lg-btn lg-btn-sm !h-[32px] ${
+              assetsOpen ? '!border-transparent !bg-[var(--lg-ink)] !text-[var(--lg-ink-fg)]' : ''
+            }`}
+          >
+            <ImageIcon className="h-3.5 w-3.5" strokeWidth={1.9} />
+            <span>附件库</span>
+          </button>
+
           <SegmentedControl
             value={mode}
             onChange={setMode}
@@ -770,6 +840,7 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
                 ))}
               </div>
               <textarea
+                ref={textareaRef}
                 id="doc-source"
                 wrap="off"
                 className="lg-mono min-h-[480px] w-full flex-1 resize-none overflow-x-auto whitespace-pre bg-transparent py-4 pe-5 ps-4 text-[12.5px] leading-[1.72] text-[var(--lg-text)] outline-none sm:ps-1"

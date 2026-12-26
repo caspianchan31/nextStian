@@ -31,7 +31,7 @@ import {
   Users,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { isAdminRole, isOwnerRole, type UserRole } from '@/lib/auth/types';
+import { isAdminRole, isOwnerRole, type ApiKeyWriteMode, type UserRole } from '@/lib/auth/types';
 import { api, copyText, formatTime } from '@/lib/client/api';
 import { setPlaygroundKey } from '@/lib/client/key-store';
 import { useSessionState } from '@/lib/client/session';
@@ -59,6 +59,7 @@ interface Key {
   pathPrefixes: string[];
   spaceIds?: string[];
   spaceSlugs?: string[];
+  writeMode?: ApiKeyWriteMode;
   createdAt: string;
   lastUsedAt?: string;
   revokedAt?: string;
@@ -869,6 +870,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
   const [name, setName] = useState('Claude Code');
   const [prefixes, setPrefixes] = useState('*');
   const [scopes, setScopes] = useState<string[]>(['read']);
+  const [writeMode, setWriteMode] = useState<ApiKeyWriteMode>('direct');
   const [issued, setIssued] = useState<{ token: string; key: Key } | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
@@ -1031,21 +1033,30 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
         ),
       }),
       columnHelper.accessor('scopes', {
-        header: '权限',
+        header: '权限 / 写入模式',
         enableSorting: false,
-        cell: (info) => (
-          <div className="flex flex-wrap gap-1.5">
-            {info.getValue().map((scope) => (
+        cell: (info) => {
+          const mode: ApiKeyWriteMode = info.row.original.writeMode === 'propose' ? 'propose' : 'direct';
+          return (
+            <div className="flex flex-wrap items-center gap-1.5">
               <span
-                key={scope}
-                className="lg-chip !px-2 !py-0.5 !text-[10.5px] uppercase"
-                data-tone={scope === 'read' ? 'green' : scope === 'delete' ? 'red' : undefined}
+                className="lg-chip !px-2 !py-0.5 !text-[10.5px]"
+                data-tone={mode === 'propose' ? 'amber' : undefined}
               >
-                {scope}
+                {mode === 'propose' ? 'Proposal' : '直写'}
               </span>
-            ))}
-          </div>
-        ),
+              {info.getValue().map((scope) => (
+                <span
+                  key={scope}
+                  className="lg-chip !px-2 !py-0.5 !text-[10.5px] uppercase"
+                  data-tone={scope === 'read' ? 'green' : scope === 'delete' ? 'red' : undefined}
+                >
+                  {scope}
+                </span>
+              ))}
+            </div>
+          );
+        },
       }),
       columnHelper.accessor('createdAt', {
         header: '签发时间',
@@ -1124,6 +1135,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
             const result = await api<{ token: string; key: Key }>('/api/admin/keys', 'POST', {
               name,
               scopes,
+              writeMode,
               spaceIds: selectedSpaceIds,
               pathPrefixes: prefixes
                 .split(/[\n,，]/)
@@ -1204,6 +1216,28 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
           </div>
         </div>
 
+        {/* Write Mode Segmented Control (v0.4 Direct vs Propose) */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[11px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] px-3.5 py-2.5 shadow-[var(--lg-shadow-xs)]">
+          <div className="min-w-0">
+            <div className="text-[12px] font-semibold text-[var(--lg-text)]">Agent 写入策略</div>
+            <p className="mt-0.5 text-[11.5px] text-[var(--lg-text-3)]">
+              {writeMode === 'propose'
+                ? '仅提议草稿：Agent 写入自动进入 Proposal 审批队列，经人工 Diff 确认后方可合入线上文档。'
+                : '直写落盘：Agent 携带 write 权限时可直接写入新版本快照并刷新 /llms.txt。'}
+            </p>
+          </div>
+          <SegmentedControl
+            value={writeMode}
+            onChange={setWriteMode}
+            layoutId="key-write-mode-pill"
+            ariaLabel="切换 API Key 写入策略"
+            options={[
+              { id: 'direct', label: '直写落盘 direct' },
+              { id: 'propose', label: '仅提议草稿 propose' },
+            ]}
+          />
+        </div>
+
         {/* 5 crisp bordered switch cards with Apple green IOSSwitch */}
         <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
           {scopeHelp.map((scope) => {
@@ -1255,10 +1289,18 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
           transition={APPLE_SPRING}
           className="flex flex-col gap-3 rounded-[14px] border border-[var(--lg-border-strong)] bg-[var(--lg-surface-subtle)] p-4"
         >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[13.5px] font-semibold text-[var(--lg-text)]">
-              请立即保存明文密钥：{issued.key.name}
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[13.5px] font-semibold text-[var(--lg-text)]">
+                请立即保存明文密钥：{issued.key.name}
+              </span>
+              <span
+                className="lg-chip !text-[10.5px]"
+                data-tone={issued.key.writeMode === 'propose' ? 'amber' : undefined}
+              >
+                {issued.key.writeMode === 'propose' ? 'Proposal 仅提议' : '直写落盘'}
+              </span>
+            </div>
             <span className="lg-chip" data-tone="amber">
               仅显示一次
             </span>

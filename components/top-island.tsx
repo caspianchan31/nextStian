@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { motion } from 'motion/react';
 import { useTheme } from 'fumadocs-ui/provider/base';
-import { LogIn, LogOut, Moon, PanelLeft, Search, ShieldCheck, Sparkles, Sun } from 'lucide-react';
+import { Image as ImageIcon, LogIn, LogOut, Moon, PanelLeft, Search, ShieldCheck, Sparkles, Sun } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '@/lib/client/api';
 import { refreshSession, useSessionState, type SessionUser } from '@/lib/client/session';
@@ -65,6 +65,8 @@ export function TopIsland({
   onSearch,
   onAskAI,
   aiOpen = false,
+  onToggleAssets,
+  assetsOpen = false,
   sidebarCollapsed = false,
   initialUser,
   activeSpace = DEFAULT_SPACE_SLUG,
@@ -74,6 +76,8 @@ export function TopIsland({
   onSearch: () => void;
   onAskAI: () => void;
   aiOpen?: boolean;
+  onToggleAssets?: () => void;
+  assetsOpen?: boolean;
   sidebarCollapsed?: boolean;
   initialUser?: SessionUser | null;
   activeSpace?: string;
@@ -93,6 +97,7 @@ export function TopIsland({
   const tabs = [
     { id: 'docs', label: '文档阅读', shortLabel: '文档', href: `/docs/${encodedSpace}${subpath}` },
     { id: 'edit', label: '在线编辑', shortLabel: '编辑', href: `/edit/${encodedSpace}${subpath}` },
+    { id: 'proposals', label: '提案审批', shortLabel: '提案', href: `/proposals${spaceSuffix}` },
     { id: 'playground', label: 'MCP 演练台', shortLabel: '演练台', href: `/playground${spaceSuffix}` },
     { id: 'spaces', label: '空间设置', shortLabel: '空间', href: `/spaces/${encodedSpace}` },
     { id: 'keys', label: 'API Key', shortLabel: 'Keys', href: `/keys${spaceSuffix}` },
@@ -149,7 +154,7 @@ export function TopIsland({
 
         {/* Center: Apple iOS 26 Liquid Glass Segmented Lens Nav */}
         <nav
-          className={`lg-tabs ${refract ? 'lg-refract' : ''} max-[780px]:order-3 max-[780px]:grid max-[780px]:w-full max-[780px]:grid-cols-5`}
+          className={`lg-tabs ${refract ? 'lg-refract' : ''} max-[860px]:order-3 max-[860px]:grid max-[860px]:w-full max-[860px]:grid-cols-6`}
           aria-label="主视图"
         >
           {tabs.map(({ id, label, shortLabel, href }) => {
@@ -158,7 +163,7 @@ export function TopIsland({
               <Link
                 key={id}
                 href={href}
-                className="lg-tab !px-3 max-[780px]:!px-1.5 max-[780px]:py-1.5 max-[780px]:text-[11.5px]"
+                className="lg-tab !px-2.5 max-[860px]:!px-1 max-[860px]:py-1.5 max-[860px]:text-[11px] xl:!px-3"
                 aria-current={isCurrent ? 'page' : undefined}
               >
                 {isCurrent && (
@@ -171,7 +176,7 @@ export function TopIsland({
           })}
         </nav>
 
-        {/* Right: Ask AI frosted pill + Session Pill + Sun/Moon switcher */}
+        {/* Right: Assets frosted pill + Ask AI frosted pill + Session Pill + Sun/Moon switcher */}
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <button
             type="button"
@@ -181,6 +186,21 @@ export function TopIsland({
           >
             <Search className="h-3.5 w-3.5 text-[var(--lg-text-2)]" strokeWidth={1.9} />
           </button>
+
+          {onToggleAssets && (
+            <button
+              type="button"
+              onClick={onToggleAssets}
+              aria-label="打开空间附件与图片库"
+              aria-expanded={assetsOpen}
+              className={`lg-btn lg-btn-pill !h-8 !px-3 max-md:!w-8 max-md:!px-0 ${
+                assetsOpen ? '!border-transparent !bg-[var(--lg-ink)] !text-[var(--lg-ink-fg)]' : ''
+              }`}
+            >
+              <ImageIcon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+              <span className="max-md:hidden">附件库</span>
+            </button>
+          )}
 
           <button
             type="button"
