@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { normalizeEmail } from '@/lib/auth/setup';
 import {
+  ANONYMOUS_PRINCIPAL,
   canAssignSpaceRole,
   canManageSpace,
   canReadSpaceWithRole,
@@ -37,10 +38,10 @@ export interface SpaceSummary {
   description: string;
   visibility: SpaceVisibility;
   allowMcpWrite: boolean;
-  createdBy: string | null;
+  createdBy?: string | null;
   version: number;
   docCount: number;
-  memberCount: number;
+  memberCount?: number;
   myRole: SpaceRole | null;
   canManage: boolean;
   createdAt: string;
@@ -97,14 +98,46 @@ function notFoundError(): DocsError {
   return new DocsError('not_found', SPACE_NOT_FOUND_MESSAGE);
 }
 
-function isUniqueViolation(error: unknown): boolean {
+function isPgErrorCode(error: unknown, targetCode: string): boolean {
   let current: unknown = error;
   for (let depth = 0; depth < 6 && current && typeof current === 'object'; depth += 1) {
     const err = current as { code?: unknown; cause?: unknown };
-    if (err.code === '23505') return true;
+    if (err.code === targetCode) return true;
     current = err.cause;
   }
   return false;
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return isPgErrorCode(error, '23505');
+}
+
+function isDeadlockError(error: unknown): boolean {
+  return isPgErrorCode(error, '40P01');
+}
+
+function mapSpaceDbError(error: unknown): never {
+  if (isDeadlockError(error)) {
+    throw new DocsError('version_conflict', 'Concurrent modification conflict; please retry');
+  }
+  throw error;
+}
+
+function isDeletedSpacePathPrefix(
+  rawPrefix: string,
+  deletedSpaceId: string,
+  deletedSpaceSlug: string,
+): boolean {
+  if (rawPrefix.startsWith(`space:${deletedSpaceId}:`)) return true;
+  if (rawPrefix.startsWith('space:')) return false;
+  const norm = rawPrefix
+    .normalize('NFC')
+    .trim()
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\/?\*+$/, '')
+    .toLowerCase();
+  const slugLower = deletedSpaceSlug.toLowerCase();
+  return norm === slugLower || norm.startsWith(`${slugLower}/`);
 }
 
 function normalizeLookupSlug(slug: string): string | null {
@@ -165,24 +198,98 @@ function buildSpaceSummary(
   space: SpaceRow,
   principal: Principal,
   memberRole: SpaceRole | null,
-  counts: { docCount: number; memberCount: number },
+  counts: { docCount: number; memberCount?: number },
 ): SpaceSummary {
-  return {
+  const summary: SpaceSummary = {
     id: space.id,
     slug: space.slug,
     name: space.name,
     description: space.description,
     visibility: space.visibility,
     allowMcpWrite: space.allowMcpWrite,
-    createdBy: space.createdBy ?? null,
     version: space.version,
     docCount: counts.docCount,
-    memberCount: counts.memberCount,
     myRole: principal.kind === 'user' ? effectiveSpaceRole(principal.role, memberRole) : null,
     canManage: canManageSpace(principal, memberRole),
     createdAt: space.createdAt.toISOString(),
     updatedAt: space.updatedAt.toISOString(),
   };
+
+  // Security hygiene: never expose creator user ID or member count to anonymous callers.
+  if (principal.kind !== 'anonymous') {
+    summary.createdBy = space.createdBy ?? null;
+    summary.memberCount = counts.memberCount ?? 0;
+  }
+
+  return summary;
+}
+
+/**
+ * Global lock order Step 1: lock the target `spaces` row FIRST, then re-read the
+ * actor's live `user` record (active + live site role) and live `space_members` role.
+ */
+async function loadLockedSpaceAndActorRoleTx(
+  tx: AppTx,
+  actor: UserPrincipal,
+  slug: string,
+  lockMode: 'update' | 'no key update',
+): Promise<{ space: SpaceRow; liveActor: UserPrincipal; memberRole: SpaceRole | null }> {
+  const normalizedSlug = normalizeLookupSlug(slug);
+  if (!normalizedSlug) {
+    throw notFoundError();
+  }
+
+  const [space] = await tx
+    .select()
+    .from(schema.spaces)
+    .where(eq(schema.spaces.slug, normalizedSlug))
+    .limit(1)
+    .for(lockMode);
+
+  if (!space) {
+    throw notFoundError();
+  }
+
+  const [liveUser] = await tx
+    .select({
+      role: schema.user.role,
+      disabledAt: schema.user.disabledAt,
+    })
+    .from(schema.user)
+    .where(eq(schema.user.id, actor.userId))
+    .limit(1);
+
+  if (!liveUser || liveUser.disabledAt !== null) {
+    if (!canReadSpaceWithRole(ANONYMOUS_PRINCIPAL, space, null)) {
+      throw notFoundError();
+    }
+    throw new DocsError('unauthorized', 'Sign in with your account first');
+  }
+
+  const liveSiteRole: UserRole = isValidUserRole(liveUser.role) ? liveUser.role : 'member';
+  const liveActor: UserPrincipal = {
+    ...actor,
+    role: liveSiteRole,
+  };
+
+  const [memberRow] = await tx
+    .select({ role: schema.spaceMembers.role })
+    .from(schema.spaceMembers)
+    .where(
+      and(
+        eq(schema.spaceMembers.spaceId, space.id),
+        eq(schema.spaceMembers.userId, actor.userId),
+      ),
+    )
+    .limit(1);
+
+  const memberRole = memberRow && isValidSpaceRole(memberRow.role) ? memberRow.role : null;
+
+  if (!canReadSpaceWithRole(liveActor, space, memberRole)) {
+    throw notFoundError();
+  }
+
+  return { space, liveActor, memberRole };
 }
 
 async function getMemberRole(
@@ -230,11 +337,16 @@ async function loadReadableSpace(
 async function loadSingleSpaceCounts(
   db: AppDbOrTx,
   spaceId: string,
-): Promise<{ docCount: number; memberCount: number }> {
+  includeMemberCount = true,
+): Promise<{ docCount: number; memberCount?: number }> {
   const [docRow] = await db
     .select({ count: sql<number>`count(*)::int` })
     .from(schema.documents)
     .where(and(eq(schema.documents.spaceId, spaceId), isNull(schema.documents.deletedAt)));
+
+  if (!includeMemberCount) {
+    return { docCount: Number(docRow?.count ?? 0) };
+  }
 
   const [memberRow] = await db
     .select({ count: sql<number>`count(*)::int` })
@@ -315,27 +427,31 @@ export async function listSpacesForPrincipal(principal: Principal): Promise<Spac
     .where(isNull(schema.documents.deletedAt))
     .groupBy(schema.documents.spaceId);
 
-  const memberCountRows = await db
-    .select({
-      spaceId: schema.spaceMembers.spaceId,
-      count: sql<number>`count(*)::int`,
-    })
-    .from(schema.spaceMembers)
-    .innerJoin(schema.user, eq(schema.spaceMembers.userId, schema.user.id))
-    .where(isNull(schema.user.disabledAt))
-    .groupBy(schema.spaceMembers.spaceId);
-
   const docCountMap = new Map<string, number>(
     docCountRows.map((row) => [row.spaceId, Number(row.count)]),
   );
-  const memberCountMap = new Map<string, number>(
-    memberCountRows.map((row) => [row.spaceId, Number(row.count)]),
-  );
+
+  let memberCountMap: Map<string, number> | null = null;
+  if (principal.kind !== 'anonymous') {
+    const memberCountRows = await db
+      .select({
+        spaceId: schema.spaceMembers.spaceId,
+        count: sql<number>`count(*)::int`,
+      })
+      .from(schema.spaceMembers)
+      .innerJoin(schema.user, eq(schema.spaceMembers.userId, schema.user.id))
+      .where(isNull(schema.user.disabledAt))
+      .groupBy(schema.spaceMembers.spaceId);
+
+    memberCountMap = new Map<string, number>(
+      memberCountRows.map((row) => [row.spaceId, Number(row.count)]),
+    );
+  }
 
   return visibleSpaces.map((space) =>
     buildSpaceSummary(space, principal, memberRoleMap.get(space.id) ?? null, {
       docCount: docCountMap.get(space.id) ?? 0,
-      memberCount: memberCountMap.get(space.id) ?? 0,
+      ...(memberCountMap ? { memberCount: memberCountMap.get(space.id) ?? 0 } : {}),
     }),
   );
 }
@@ -346,7 +462,7 @@ export async function getSpaceForPrincipal(
 ): Promise<SpaceSummary> {
   const db = await ensureDbReady();
   const { space, memberRole } = await loadReadableSpace(db, principal, slug);
-  const counts = await loadSingleSpaceCounts(db, space.id);
+  const counts = await loadSingleSpaceCounts(db, space.id, principal.kind !== 'anonymous');
   return buildSpaceSummary(space, principal, memberRole, counts);
 }
 
@@ -373,6 +489,45 @@ export async function createSpace(
 
   try {
     const inserted = await db.transaction(async (tx) => {
+      // Prevent route collisions with existing top-level pages or folders in the default `main` space.
+      const slugLower = slug.toLowerCase();
+      const [conflictingDoc] = await tx
+        .select({ id: schema.documents.id })
+        .from(schema.documents)
+        .where(
+          and(
+            eq(schema.documents.spaceId, DEFAULT_SPACE_ID),
+            isNull(schema.documents.deletedAt),
+            sql`(lower(${schema.documents.path}) = ${`${slugLower}.md`} OR lower(${schema.documents.path}) = ${`${slugLower}.mdx`} OR lower(${schema.documents.path}) LIKE ${`${slugLower}/%`})`,
+          ),
+        )
+        .limit(1);
+
+      if (conflictingDoc) {
+        throw new DocsError(
+          'already_exists',
+          `Space slug "${slug}" conflicts with an existing page or directory in the "main" space`,
+        );
+      }
+
+      const [conflictingFolder] = await tx
+        .select({ folder: schema.folderMeta.folder })
+        .from(schema.folderMeta)
+        .where(
+          and(
+            eq(schema.folderMeta.spaceId, DEFAULT_SPACE_ID),
+            sql`(lower(${schema.folderMeta.folder}) = ${slugLower} OR lower(${schema.folderMeta.folder}) LIKE ${`${slugLower}/%`})`,
+          ),
+        )
+        .limit(1);
+
+      if (conflictingFolder) {
+        throw new DocsError(
+          'already_exists',
+          `Space slug "${slug}" conflicts with an existing directory in the "main" space`,
+        );
+      }
+
       const [created] = await tx
         .insert(schema.spaces)
         .values({
@@ -415,7 +570,7 @@ export async function createSpace(
     if (isUniqueViolation(error)) {
       throw new DocsError('already_exists', `Space "${slug}" already exists`);
     }
-    throw error;
+    mapSpaceDbError(error);
   }
 }
 
@@ -442,49 +597,68 @@ export async function updateSpace(
 
   const now = new Date();
 
-  const { updated, memberRole, counts } = await db.transaction(async (tx) => {
-    const { space: current, memberRole: currentRole } = await loadReadableSpace(tx, actor, slug);
-    if (!canManageSpace(actor, currentRole)) {
-      throw new DocsError('forbidden', 'You do not have permission to manage this space');
-    }
+  try {
+    const { updated, liveActor, memberRole, counts } = await db.transaction(async (tx) => {
+      const {
+        space: current,
+        liveActor: lockedActor,
+        memberRole: currentRole,
+      } = await loadLockedSpaceAndActorRoleTx(tx, actor, slug, 'no key update');
 
-    const finalName = nextName ?? current.name;
-    const finalDescription = nextDescription ?? current.description;
-    const finalVisibility = nextVisibility ?? current.visibility;
-    const finalAllowMcpWrite = nextAllowMcpWrite ?? current.allowMcpWrite;
+      if (!canManageSpace(lockedActor, currentRole)) {
+        throw new DocsError('forbidden', 'You do not have permission to manage this space');
+      }
 
-    const bumpVersion =
-      finalVisibility !== current.visibility || finalAllowMcpWrite !== current.allowMcpWrite;
-    const finalVersion = bumpVersion ? current.version + 1 : current.version;
+      const bumpVersion =
+        (nextVisibility !== undefined && nextVisibility !== current.visibility) ||
+        (nextAllowMcpWrite !== undefined && nextAllowMcpWrite !== current.allowMcpWrite);
 
-    const [row] = await tx
-      .update(schema.spaces)
-      .set({
-        name: finalName,
-        description: finalDescription,
-        visibility: finalVisibility,
-        allowMcpWrite: finalAllowMcpWrite,
-        version: finalVersion,
-        updatedAt: now,
-      })
-      .where(eq(schema.spaces.id, current.id))
-      .returning();
+      const patchSet: Partial<{
+        name: string;
+        description: string;
+        visibility: SpaceVisibility;
+        allowMcpWrite: boolean;
+        version: ReturnType<typeof sql<number>>;
+        updatedAt: Date;
+      }> = {};
 
-    if (bumpVersion) {
-      await tx
-        .update(schema.spaceStats)
-        .set({
-          version: sql`${schema.spaceStats.version} + 1`,
-          updatedAt: now,
-        })
-        .where(eq(schema.spaceStats.spaceId, current.id));
-    }
+      if (nextName !== undefined) patchSet.name = nextName;
+      if (nextDescription !== undefined) patchSet.description = nextDescription;
+      if (nextVisibility !== undefined) patchSet.visibility = nextVisibility;
+      if (nextAllowMcpWrite !== undefined) patchSet.allowMcpWrite = nextAllowMcpWrite;
 
-    const latestCounts = await loadSingleSpaceCounts(tx, current.id);
-    return { updated: row, memberRole: currentRole, counts: latestCounts };
-  });
+      let row = current;
+      if (Object.keys(patchSet).length > 0) {
+        const [updatedRow] = await tx
+          .update(schema.spaces)
+          .set({
+            ...patchSet,
+            ...(bumpVersion ? { version: sql`${schema.spaces.version} + 1` } : {}),
+            updatedAt: now,
+          })
+          .where(eq(schema.spaces.id, current.id))
+          .returning();
+        row = updatedRow;
+      }
 
-  return buildSpaceSummary(updated, actor, memberRole, counts);
+      if (bumpVersion) {
+        await tx
+          .update(schema.spaceStats)
+          .set({
+            version: sql`${schema.spaceStats.version} + 1`,
+            updatedAt: now,
+          })
+          .where(eq(schema.spaceStats.spaceId, current.id));
+      }
+
+      const latestCounts = await loadSingleSpaceCounts(tx, current.id, true);
+      return { updated: row, liveActor: lockedActor, memberRole: currentRole, counts: latestCounts };
+    });
+
+    return buildSpaceSummary(updated, liveActor, memberRole, counts);
+  } catch (error) {
+    mapSpaceDbError(error);
+  }
 }
 
 export async function deleteSpace(
@@ -494,54 +668,78 @@ export async function deleteSpace(
   const db = await ensureDbReady();
   const now = new Date();
 
-  return db.transaction(async (tx) => {
-    const { space, memberRole } = await loadReadableSpace(tx, actor, slug);
+  try {
+    return await db.transaction(async (tx) => {
+      // Lock the space row FIRST with FOR UPDATE, then re-read live actor role.
+      const { space, liveActor, memberRole } = await loadLockedSpaceAndActorRoleTx(
+        tx,
+        actor,
+        slug,
+        'update',
+      );
 
-    if (space.slug === DEFAULT_SPACE_SLUG || space.id === DEFAULT_SPACE_ID) {
-      throw new DocsError('forbidden', 'The default "main" space cannot be deleted');
-    }
+      if (space.slug === DEFAULT_SPACE_SLUG || space.id === DEFAULT_SPACE_ID) {
+        throw new DocsError('forbidden', 'The default "main" space cannot be deleted');
+      }
 
-    const effRole = effectiveSpaceRole(actor.role, memberRole);
-    if (effRole !== 'owner') {
-      throw new DocsError('forbidden', 'Only the site owner or a space owner can delete a space');
-    }
+      const effRole = effectiveSpaceRole(liveActor.role, memberRole);
+      if (effRole !== 'owner') {
+        throw new DocsError('forbidden', 'Only the site owner or a space owner can delete a space');
+      }
 
-    // Lock the space row before cleanup & deletion.
-    await tx.execute(sql`SELECT id FROM spaces WHERE id = ${space.id} FOR UPDATE`);
+      // Remove this space from all API keys & strip bound pathPrefixes.
+      // Revoke any key whose remaining spaceIds becomes empty OR whose non-empty
+      // pathPrefixes becomes empty (preventing accidental widening into an unrestricted key).
+      const allKeys = await tx
+        .select({
+          id: schema.apiKeys.id,
+          spaceIds: schema.apiKeys.spaceIds,
+          pathPrefixes: schema.apiKeys.pathPrefixes,
+          revokedAt: schema.apiKeys.revokedAt,
+        })
+        .from(schema.apiKeys);
 
-    // Remove this space from all API keys; revoke any key whose remaining spaceIds becomes empty.
-    const allKeys = await tx
-      .select({
-        id: schema.apiKeys.id,
-        spaceIds: schema.apiKeys.spaceIds,
-        revokedAt: schema.apiKeys.revokedAt,
-      })
-      .from(schema.apiKeys);
+      for (const key of allKeys) {
+        const currentSpaceIds = Array.isArray(key.spaceIds)
+          ? key.spaceIds.filter((id): id is string => typeof id === 'string')
+          : [];
+        const hasSpaceId = currentSpaceIds.includes(space.id);
 
-    for (const key of allKeys) {
-      if (!Array.isArray(key.spaceIds) || !key.spaceIds.includes(space.id)) continue;
-      const remaining = key.spaceIds.filter((id) => id !== space.id);
-      if (remaining.length === 0) {
+        const oldPrefixes = Array.isArray(key.pathPrefixes)
+          ? key.pathPrefixes.filter((p): p is string => typeof p === 'string')
+          : [];
+        const newPrefixes = oldPrefixes.filter(
+          (p) => !isDeletedSpacePathPrefix(p, space.id, space.slug),
+        );
+        const prefixesChanged = newPrefixes.length !== oldPrefixes.length;
+
+        if (!hasSpaceId && !prefixesChanged) continue;
+
+        const remainingSpaceIds = hasSpaceId
+          ? currentSpaceIds.filter((id) => id !== space.id)
+          : currentSpaceIds;
+
+        const shouldRevoke =
+          remainingSpaceIds.length === 0 || (oldPrefixes.length > 0 && newPrefixes.length === 0);
+
         await tx
           .update(schema.apiKeys)
           .set({
-            spaceIds: [],
-            revokedAt: key.revokedAt ?? now,
+            spaceIds: remainingSpaceIds,
+            pathPrefixes: newPrefixes,
+            ...(shouldRevoke ? { revokedAt: key.revokedAt ?? now } : {}),
           })
           .where(eq(schema.apiKeys.id, key.id));
-      } else {
-        await tx
-          .update(schema.apiKeys)
-          .set({ spaceIds: remaining })
-          .where(eq(schema.apiKeys.id, key.id));
       }
-    }
 
-    // Cascades to documents, revisions, folder_meta, space_members, and space_stats.
-    await tx.delete(schema.spaces).where(eq(schema.spaces.id, space.id));
+      // Cascades to documents, revisions, folder_meta, space_members, and space_stats.
+      await tx.delete(schema.spaces).where(eq(schema.spaces.id, space.id));
 
-    return { deleted: true as const, slug: space.slug };
-  });
+      return { deleted: true as const, slug: space.slug };
+    });
+  } catch (error) {
+    mapSpaceDbError(error);
+  }
 }
 
 export async function listSpaceMembers(
@@ -651,92 +849,99 @@ export async function addSpaceMember(
 
   const now = new Date();
 
-  return db.transaction(async (tx) => {
-    const { space, memberRole } = await loadReadableSpace(tx, actor, slug);
-    if (!canManageSpace(actor, memberRole)) {
-      throw new DocsError('forbidden', 'You do not have permission to manage members of this space');
-    }
-    if (!canAssignSpaceRole(actor.role, memberRole, input.role)) {
-      throw new DocsError(
-        'forbidden',
-        'Only space or site owners can assign "owner" or "admin" space roles',
+  try {
+    return await db.transaction(async (tx) => {
+      const { space, liveActor, memberRole } = await loadLockedSpaceAndActorRoleTx(
+        tx,
+        actor,
+        slug,
+        'no key update',
       );
-    }
+      if (!canManageSpace(liveActor, memberRole)) {
+        throw new DocsError('forbidden', 'You do not have permission to manage members of this space');
+      }
+      if (!canAssignSpaceRole(liveActor.role, memberRole, input.role)) {
+        throw new DocsError(
+          'forbidden',
+          'Only space or site owners can assign "owner" or "admin" space roles',
+        );
+      }
 
-    await tx.execute(sql`SELECT id FROM spaces WHERE id = ${space.id} FOR UPDATE`);
+      const [targetUser] = await tx
+        .select({
+          id: schema.user.id,
+          name: schema.user.name,
+          email: schema.user.email,
+          role: schema.user.role,
+          disabledAt: schema.user.disabledAt,
+        })
+        .from(schema.user)
+        .where(
+          targetUserId !== undefined
+            ? eq(schema.user.id, targetUserId)
+            : eq(schema.user.email, targetEmail!),
+        )
+        .limit(1);
 
-    const [targetUser] = await tx
-      .select({
-        id: schema.user.id,
-        name: schema.user.name,
-        email: schema.user.email,
-        role: schema.user.role,
-        disabledAt: schema.user.disabledAt,
-      })
-      .from(schema.user)
-      .where(
-        targetUserId !== undefined
-          ? eq(schema.user.id, targetUserId)
-          : eq(schema.user.email, targetEmail!),
-      )
-      .limit(1);
+      if (!targetUser) {
+        throw new DocsError('not_found', 'User not found');
+      }
+      if (targetEmail !== undefined && targetUser.email.toLowerCase() !== targetEmail) {
+        throw new DocsError('bad_request', '"userId" and "email" refer to different users');
+      }
+      if (targetUser.disabledAt !== null) {
+        throw new DocsError('bad_request', 'Cannot add a disabled user to a space');
+      }
 
-    if (!targetUser) {
-      throw new DocsError('not_found', 'User not found');
-    }
-    if (targetEmail !== undefined && targetUser.email.toLowerCase() !== targetEmail) {
-      throw new DocsError('bad_request', '"userId" and "email" refer to different users');
-    }
-    if (targetUser.disabledAt !== null) {
-      throw new DocsError('bad_request', 'Cannot add a disabled user to a space');
-    }
+      const existing = await tx
+        .select({ userId: schema.spaceMembers.userId })
+        .from(schema.spaceMembers)
+        .where(
+          and(
+            eq(schema.spaceMembers.spaceId, space.id),
+            eq(schema.spaceMembers.userId, targetUser.id),
+          ),
+        )
+        .limit(1);
 
-    const existing = await tx
-      .select({ userId: schema.spaceMembers.userId })
-      .from(schema.spaceMembers)
-      .where(
-        and(
-          eq(schema.spaceMembers.spaceId, space.id),
-          eq(schema.spaceMembers.userId, targetUser.id),
-        ),
-      )
-      .limit(1);
+      if (existing.length > 0) {
+        throw new DocsError('already_exists', 'User is already a member of this space');
+      }
 
-    if (existing.length > 0) {
-      throw new DocsError('already_exists', 'User is already a member of this space');
-    }
+      const [inserted] = await tx
+        .insert(schema.spaceMembers)
+        .values({
+          spaceId: space.id,
+          userId: targetUser.id,
+          role: input.role,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
 
-    const [inserted] = await tx
-      .insert(schema.spaceMembers)
-      .values({
-        spaceId: space.id,
+      await tx
+        .update(schema.spaces)
+        .set({
+          version: sql`${schema.spaces.version} + 1`,
+          updatedAt: now,
+        })
+        .where(eq(schema.spaces.id, space.id));
+
+      const siteRole: UserRole = isValidUserRole(targetUser.role) ? targetUser.role : 'member';
+      return {
         userId: targetUser.id,
-        role: input.role,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
-
-    await tx
-      .update(schema.spaces)
-      .set({
-        version: sql`${schema.spaces.version} + 1`,
-        updatedAt: now,
-      })
-      .where(eq(schema.spaces.id, space.id));
-
-    const siteRole: UserRole = isValidUserRole(targetUser.role) ? targetUser.role : 'member';
-    return {
-      userId: targetUser.id,
-      name: targetUser.name,
-      email: targetUser.email,
-      siteRole,
-      role: inserted.role,
-      isSiteOwner: siteRole === 'owner',
-      createdAt: inserted.createdAt.toISOString(),
-      updatedAt: inserted.updatedAt.toISOString(),
-    };
-  });
+        name: targetUser.name,
+        email: targetUser.email,
+        siteRole,
+        role: inserted.role,
+        isSiteOwner: siteRole === 'owner',
+        createdAt: inserted.createdAt.toISOString(),
+        updatedAt: inserted.updatedAt.toISOString(),
+      };
+    });
+  } catch (error) {
+    mapSpaceDbError(error);
+  }
 }
 
 export async function updateSpaceMemberRole(
@@ -759,91 +964,98 @@ export async function updateSpaceMemberRole(
 
   const now = new Date();
 
-  return db.transaction(async (tx) => {
-    const { space, memberRole } = await loadReadableSpace(tx, actor, slug);
-    if (!canManageSpace(actor, memberRole)) {
-      throw new DocsError('forbidden', 'You do not have permission to manage members of this space');
-    }
-
-    await tx.execute(sql`SELECT id FROM spaces WHERE id = ${space.id} FOR UPDATE`);
-
-    const [target] = await tx
-      .select({
-        userId: schema.spaceMembers.userId,
-        role: schema.spaceMembers.role,
-        createdAt: schema.spaceMembers.createdAt,
-        name: schema.user.name,
-        email: schema.user.email,
-        siteRole: schema.user.role,
-        disabledAt: schema.user.disabledAt,
-      })
-      .from(schema.spaceMembers)
-      .innerJoin(schema.user, eq(schema.spaceMembers.userId, schema.user.id))
-      .where(
-        and(
-          eq(schema.spaceMembers.spaceId, space.id),
-          eq(schema.spaceMembers.userId, targetUserId),
-        ),
-      )
-      .limit(1);
-
-    if (!target) {
-      throw new DocsError('not_found', 'Space member not found');
-    }
-    if (target.disabledAt !== null) {
-      throw new DocsError('bad_request', 'Cannot update role of a disabled user');
-    }
-
-    // Check permission on both target's current role and the new role.
-    if (!canAssignSpaceRole(actor.role, memberRole, target.role)) {
-      throw new DocsError('forbidden', 'You do not have permission to modify this member');
-    }
-    if (!canAssignSpaceRole(actor.role, memberRole, role)) {
-      throw new DocsError(
-        'forbidden',
-        'Only space or site owners can assign "owner" or "admin" space roles',
+  try {
+    return await db.transaction(async (tx) => {
+      const { space, liveActor, memberRole } = await loadLockedSpaceAndActorRoleTx(
+        tx,
+        actor,
+        slug,
+        'no key update',
       );
-    }
-
-    // Protect the last active space owner from demotion.
-    if (target.role === 'owner' && role !== 'owner') {
-      const activeOwners = await countActiveSpaceOwnersTx(tx, space.id);
-      if (activeOwners <= 1) {
-        throw new DocsError('bad_request', 'Cannot demote the last active owner of this space');
+      if (!canManageSpace(liveActor, memberRole)) {
+        throw new DocsError('forbidden', 'You do not have permission to manage members of this space');
       }
-    }
 
-    const [updated] = await tx
-      .update(schema.spaceMembers)
-      .set({ role, updatedAt: now })
-      .where(
-        and(
-          eq(schema.spaceMembers.spaceId, space.id),
-          eq(schema.spaceMembers.userId, targetUserId),
-        ),
-      )
-      .returning();
+      const [target] = await tx
+        .select({
+          userId: schema.spaceMembers.userId,
+          role: schema.spaceMembers.role,
+          createdAt: schema.spaceMembers.createdAt,
+          name: schema.user.name,
+          email: schema.user.email,
+          siteRole: schema.user.role,
+          disabledAt: schema.user.disabledAt,
+        })
+        .from(schema.spaceMembers)
+        .innerJoin(schema.user, eq(schema.spaceMembers.userId, schema.user.id))
+        .where(
+          and(
+            eq(schema.spaceMembers.spaceId, space.id),
+            eq(schema.spaceMembers.userId, targetUserId),
+          ),
+        )
+        .limit(1);
 
-    await tx
-      .update(schema.spaces)
-      .set({
-        version: sql`${schema.spaces.version} + 1`,
-        updatedAt: now,
-      })
-      .where(eq(schema.spaces.id, space.id));
+      if (!target) {
+        throw new DocsError('not_found', 'Space member not found');
+      }
+      if (target.disabledAt !== null) {
+        throw new DocsError('bad_request', 'Cannot update role of a disabled user');
+      }
 
-    const siteRole: UserRole = isValidUserRole(target.siteRole) ? target.siteRole : 'member';
-    return {
-      userId: target.userId,
-      name: target.name,
-      email: target.email,
-      siteRole,
-      role: updated.role,
-      isSiteOwner: siteRole === 'owner',
-      createdAt: target.createdAt.toISOString(),
-      updatedAt: updated.updatedAt.toISOString(),
-    };
-  });
+      // Check permission on both target's current role and the new role.
+      if (!canAssignSpaceRole(liveActor.role, memberRole, target.role)) {
+        throw new DocsError('forbidden', 'You do not have permission to modify this member');
+      }
+      if (!canAssignSpaceRole(liveActor.role, memberRole, role)) {
+        throw new DocsError(
+          'forbidden',
+          'Only space or site owners can assign "owner" or "admin" space roles',
+        );
+      }
+
+      // Protect the last active space owner from demotion.
+      if (target.role === 'owner' && role !== 'owner') {
+        const activeOwners = await countActiveSpaceOwnersTx(tx, space.id);
+        if (activeOwners <= 1) {
+          throw new DocsError('bad_request', 'Cannot demote the last active owner of this space');
+        }
+      }
+
+      const [updated] = await tx
+        .update(schema.spaceMembers)
+        .set({ role, updatedAt: now })
+        .where(
+          and(
+            eq(schema.spaceMembers.spaceId, space.id),
+            eq(schema.spaceMembers.userId, targetUserId),
+          ),
+        )
+        .returning();
+
+      await tx
+        .update(schema.spaces)
+        .set({
+          version: sql`${schema.spaces.version} + 1`,
+          updatedAt: now,
+        })
+        .where(eq(schema.spaces.id, space.id));
+
+      const siteRole: UserRole = isValidUserRole(target.siteRole) ? target.siteRole : 'member';
+      return {
+        userId: target.userId,
+        name: target.name,
+        email: target.email,
+        siteRole,
+        role: updated.role,
+        isSiteOwner: siteRole === 'owner',
+        createdAt: target.createdAt.toISOString(),
+        updatedAt: updated.updatedAt.toISOString(),
+      };
+    });
+  } catch (error) {
+    mapSpaceDbError(error);
+  }
 }
 
 export async function removeSpaceMember(
@@ -861,63 +1073,70 @@ export async function removeSpaceMember(
   const targetUserId = validateUserId(userId);
   const now = new Date();
 
-  return db.transaction(async (tx) => {
-    const { space, memberRole } = await loadReadableSpace(tx, actor, slug);
-    if (!canManageSpace(actor, memberRole)) {
-      throw new DocsError('forbidden', 'You do not have permission to manage members of this space');
-    }
-
-    await tx.execute(sql`SELECT id FROM spaces WHERE id = ${space.id} FOR UPDATE`);
-
-    const [target] = await tx
-      .select({
-        userId: schema.spaceMembers.userId,
-        role: schema.spaceMembers.role,
-        disabledAt: schema.user.disabledAt,
-      })
-      .from(schema.spaceMembers)
-      .innerJoin(schema.user, eq(schema.spaceMembers.userId, schema.user.id))
-      .where(
-        and(
-          eq(schema.spaceMembers.spaceId, space.id),
-          eq(schema.spaceMembers.userId, targetUserId),
-        ),
-      )
-      .limit(1);
-
-    if (!target) {
-      throw new DocsError('not_found', 'Space member not found');
-    }
-
-    if (!canAssignSpaceRole(actor.role, memberRole, target.role)) {
-      throw new DocsError('forbidden', 'You do not have permission to remove this member');
-    }
-
-    // Protect the last active space owner from removal.
-    if (target.role === 'owner' && target.disabledAt === null) {
-      const activeOwners = await countActiveSpaceOwnersTx(tx, space.id);
-      if (activeOwners <= 1) {
-        throw new DocsError('bad_request', 'Cannot remove the last active owner of this space');
-      }
-    }
-
-    await tx
-      .delete(schema.spaceMembers)
-      .where(
-        and(
-          eq(schema.spaceMembers.spaceId, space.id),
-          eq(schema.spaceMembers.userId, targetUserId),
-        ),
+  try {
+    return await db.transaction(async (tx) => {
+      const { space, liveActor, memberRole } = await loadLockedSpaceAndActorRoleTx(
+        tx,
+        actor,
+        slug,
+        'no key update',
       );
+      if (!canManageSpace(liveActor, memberRole)) {
+        throw new DocsError('forbidden', 'You do not have permission to manage members of this space');
+      }
 
-    await tx
-      .update(schema.spaces)
-      .set({
-        version: sql`${schema.spaces.version} + 1`,
-        updatedAt: now,
-      })
-      .where(eq(schema.spaces.id, space.id));
+      const [target] = await tx
+        .select({
+          userId: schema.spaceMembers.userId,
+          role: schema.spaceMembers.role,
+          disabledAt: schema.user.disabledAt,
+        })
+        .from(schema.spaceMembers)
+        .innerJoin(schema.user, eq(schema.spaceMembers.userId, schema.user.id))
+        .where(
+          and(
+            eq(schema.spaceMembers.spaceId, space.id),
+            eq(schema.spaceMembers.userId, targetUserId),
+          ),
+        )
+        .limit(1);
 
-    return { removed: true as const, userId: targetUserId };
-  });
+      if (!target) {
+        throw new DocsError('not_found', 'Space member not found');
+      }
+
+      if (!canAssignSpaceRole(liveActor.role, memberRole, target.role)) {
+        throw new DocsError('forbidden', 'You do not have permission to remove this member');
+      }
+
+      // Protect the last active space owner from removal.
+      if (target.role === 'owner' && target.disabledAt === null) {
+        const activeOwners = await countActiveSpaceOwnersTx(tx, space.id);
+        if (activeOwners <= 1) {
+          throw new DocsError('bad_request', 'Cannot remove the last active owner of this space');
+        }
+      }
+
+      await tx
+        .delete(schema.spaceMembers)
+        .where(
+          and(
+            eq(schema.spaceMembers.spaceId, space.id),
+            eq(schema.spaceMembers.userId, targetUserId),
+          ),
+        );
+
+      await tx
+        .update(schema.spaces)
+        .set({
+          version: sql`${schema.spaces.version} + 1`,
+          updatedAt: now,
+        })
+        .where(eq(schema.spaces.id, space.id));
+
+      return { removed: true as const, userId: targetUserId };
+    });
+  } catch (error) {
+    mapSpaceDbError(error);
+  }
 }

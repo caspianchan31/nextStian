@@ -2,6 +2,7 @@ import { and, eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { POST as createInvitationRoute } from '@/app/api/admin/invitations/route';
 import {
+  DELETE as revokeKeyRoute,
   GET as listKeysRoute,
   POST as issueKeyRoute,
 } from '@/app/api/admin/keys/route';
@@ -20,7 +21,7 @@ import {
   GET as listSpacesRoute,
   POST as createSpaceRoute,
 } from '@/app/api/admin/spaces/route';
-import { PATCH as patchUserRoute } from '@/app/api/admin/users/route';
+import { DELETE as deleteUserRoute, PATCH as patchUserRoute } from '@/app/api/admin/users/route';
 import { POST as postInviteRoute } from '@/app/api/auth/invite/route';
 import { POST as postSetupRoute } from '@/app/api/auth/setup/route';
 import { resetAuthCache } from '@/lib/auth/better-auth';
@@ -1166,5 +1167,848 @@ describe('v0.3 Wave 2A: delete space protection & API key space scoping / cleanu
     expect(multiKeyRow?.spaceIds).toEqual([DEFAULT_SPACE_ID]);
     expect(multiKeyRow?.spaceSlugs).toEqual(['main']);
     expect(multiKeyRow?.revokedAt).toBeUndefined();
+  }, 20_000);
+});
+
+describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key scoping & prefix binding', () => {
+  it('synchronizes space_main membership and bumps main versions on site role promotion/demotion without altering other private spaces', async () => {
+    const owner = await setupOwner();
+    const admin = await inviteUser(owner.cookie, {
+      email: 'sync-admin@example.com',
+      name: 'Sync Admin',
+      role: 'admin',
+    });
+    const member = await inviteUser(owner.cookie, {
+      email: 'sync-member@example.com',
+      name: 'Sync Member',
+      role: 'member',
+    });
+
+    // Admin creates a custom private space (becomes space owner) and grants member viewer access
+    const privRes = await createSpaceRoute(
+      makeRequest('/api/admin/spaces', {
+        cookie: admin.cookie,
+        body: { slug: 'private-hub', name: 'Private Hub', visibility: 'private' },
+      }),
+    );
+    expect(privRes.status).toBe(201);
+    const privSpace = (await privRes.json()).space;
+
+    const addViewerRes = await addSpaceMemberRoute(
+      makeRequest('/api/admin/spaces/private-hub/members', {
+        cookie: admin.cookie,
+        body: { userId: member.user.id, role: 'viewer' },
+      }),
+      slugContext('private-hub'),
+    );
+    expect(addViewerRes.status).toBe(201);
+
+    const db = getDb();
+    const [mainBefore] = await db
+      .select({ version: schema.spaces.version })
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+    const [statsBefore] = await db
+      .select({ version: schema.spaceStats.version })
+      .from(schema.spaceStats)
+      .where(eq(schema.spaceStats.spaceId, DEFAULT_SPACE_ID));
+
+    // Demote site admin -> member: space_main drops to 'editor', private-hub stays 'owner'
+    const demoteRes = await patchUserRoute(
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: owner.cookie,
+        body: { id: admin.user.id, action: 'role', role: 'member' },
+      }),
+    );
+    expect(demoteRes.status).toBe(200);
+
+    const [adminMainAfterDemote] = await db
+      .select({ role: schema.spaceMembers.role })
+      .from(schema.spaceMembers)
+      .where(
+        and(
+          eq(schema.spaceMembers.spaceId, DEFAULT_SPACE_ID),
+          eq(schema.spaceMembers.userId, admin.user.id),
+        ),
+      );
+    expect(adminMainAfterDemote?.role).toBe('editor');
+
+    const [adminPrivAfterDemote] = await db
+      .select({ role: schema.spaceMembers.role })
+      .from(schema.spaceMembers)
+      .where(
+        and(
+          eq(schema.spaceMembers.spaceId, privSpace.id),
+          eq(schema.spaceMembers.userId, admin.user.id),
+        ),
+      );
+    expect(adminPrivAfterDemote?.role).toBe('owner');
+
+    const [mainAfterDemote] = await db
+      .select({ version: schema.spaces.version })
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+    const [statsAfterDemote] = await db
+      .select({ version: schema.spaceStats.version })
+      .from(schema.spaceStats)
+      .where(eq(schema.spaceStats.spaceId, DEFAULT_SPACE_ID));
+    expect(mainAfterDemote.version).toBe(mainBefore.version + 1);
+    expect(statsAfterDemote.version).toBe(statsBefore.version + 1);
+
+    // Promote site member -> admin: space_main rises to 'admin', private-hub stays 'viewer'
+    // Delete member's space_main row first to also cover the insert path
+    await db
+      .delete(schema.spaceMembers)
+      .where(
+        and(
+          eq(schema.spaceMembers.spaceId, DEFAULT_SPACE_ID),
+          eq(schema.spaceMembers.userId, member.user.id),
+        ),
+      );
+
+    const promoteRes = await patchUserRoute(
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: owner.cookie,
+        body: { id: member.user.id, action: 'role', role: 'admin' },
+      }),
+    );
+    expect(promoteRes.status).toBe(200);
+
+    const [memberMainAfterPromote] = await db
+      .select({ role: schema.spaceMembers.role })
+      .from(schema.spaceMembers)
+      .where(
+        and(
+          eq(schema.spaceMembers.spaceId, DEFAULT_SPACE_ID),
+          eq(schema.spaceMembers.userId, member.user.id),
+        ),
+      );
+    expect(memberMainAfterPromote?.role).toBe('admin');
+
+    const [memberPrivAfterPromote] = await db
+      .select({ role: schema.spaceMembers.role })
+      .from(schema.spaceMembers)
+      .where(
+        and(
+          eq(schema.spaceMembers.spaceId, privSpace.id),
+          eq(schema.spaceMembers.userId, member.user.id),
+        ),
+      );
+    expect(memberPrivAfterPromote?.role).toBe('viewer');
+
+    const [mainAfterPromote] = await db
+      .select({ version: schema.spaces.version })
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+    const [statsAfterPromote] = await db
+      .select({ version: schema.spaceStats.version })
+      .from(schema.spaceStats)
+      .where(eq(schema.spaceStats.spaceId, DEFAULT_SPACE_ID));
+    expect(mainAfterPromote.version).toBe(mainAfterDemote.version + 1);
+    expect(statsAfterPromote.version).toBe(statsAfterDemote.version + 1);
+  }, 20_000);
+
+  it('blocks disabling or removing any user who is the sole remaining active owner of any space (400), and succeeds after transferring ownership', async () => {
+    const siteOwner = await setupOwner();
+    const spaceOwner = await inviteUser(siteOwner.cookie, {
+      email: 'solo-owner@example.com',
+      name: 'Solo Owner',
+      role: 'admin',
+    });
+    const successor = await inviteUser(siteOwner.cookie, {
+      email: 'successor@example.com',
+      name: 'Successor',
+      role: 'member',
+    });
+    const disabledCoOwner = await inviteUser(siteOwner.cookie, {
+      email: 'disabled-coowner@example.com',
+      name: 'Disabled CoOwner',
+      role: 'member',
+    });
+
+    // Disable disabledCoOwner first
+    const disRes = await patchUserRoute(
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: siteOwner.cookie,
+        body: { id: disabledCoOwner.user.id, action: 'disable' },
+      }),
+    );
+    expect(disRes.status).toBe(200);
+
+    // spaceOwner creates private space `solo-space`
+    const createRes = await createSpaceRoute(
+      makeRequest('/api/admin/spaces', {
+        cookie: spaceOwner.cookie,
+        body: { slug: 'solo-space', name: 'Solo Space' },
+      }),
+    );
+    expect(createRes.status).toBe(201);
+    const soloSpace = (await createRes.json()).space;
+
+    // Even with a disabled user also holding an owner row, spaceOwner is the sole ACTIVE owner
+    const db = getDb();
+    await db.insert(schema.spaceMembers).values({
+      spaceId: soloSpace.id,
+      userId: disabledCoOwner.user.id,
+      role: 'owner',
+    });
+
+    const disableAttempt = await patchUserRoute(
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: siteOwner.cookie,
+        body: { id: spaceOwner.user.id, action: 'disable' },
+      }),
+    );
+    expect(disableAttempt.status).toBe(400);
+    const disablePayload = await disableAttempt.json();
+    expect(disablePayload.error).toBe('bad_request');
+    expect(disablePayload.message).toContain('solo-space');
+
+    const deleteAttempt = await deleteUserRoute(
+      makeRequest('/api/admin/users', {
+        method: 'DELETE',
+        cookie: siteOwner.cookie,
+        body: { id: spaceOwner.user.id },
+      }),
+    );
+    expect(deleteAttempt.status).toBe(400);
+    const deletePayload = await deleteAttempt.json();
+    expect(deletePayload.error).toBe('bad_request');
+    expect(deletePayload.message).toContain('solo-space');
+
+    // Add active successor as co-owner -> now disable & delete succeed
+    const addSuccessor = await addSpaceMemberRoute(
+      makeRequest('/api/admin/spaces/solo-space/members', {
+        cookie: spaceOwner.cookie,
+        body: { userId: successor.user.id, role: 'owner' },
+      }),
+      slugContext('solo-space'),
+    );
+    expect(addSuccessor.status).toBe(201);
+
+    const disableAfterTransfer = await patchUserRoute(
+      makeRequest('/api/admin/users', {
+        method: 'PATCH',
+        cookie: siteOwner.cookie,
+        body: { id: spaceOwner.user.id, action: 'disable' },
+      }),
+    );
+    expect(disableAfterTransfer.status).toBe(200);
+
+    const deleteAfterTransfer = await deleteUserRoute(
+      makeRequest('/api/admin/users', {
+        method: 'DELETE',
+        cookie: siteOwner.cookie,
+        body: { id: spaceOwner.user.id },
+      }),
+    );
+    expect(deleteAfterTransfer.status).toBe(200);
+  }, 20_000);
+
+  it('preserves both partial fields and strictly increments version under concurrent PATCH /api/admin/spaces/[slug]', async () => {
+    const owner = await setupOwner();
+    const createRes = await createSpaceRoute(
+      makeRequest('/api/admin/spaces', {
+        cookie: owner.cookie,
+        body: { slug: 'concurrent-space', name: 'Original Name', visibility: 'public' },
+      }),
+    );
+    expect(createRes.status).toBe(201);
+    const space = (await createRes.json()).space;
+    expect(space.version).toBe(1);
+
+    // Concurrent PATCH modifying visibility: 'private' and name: 'Updated Name'
+    const [resVis, resName] = await Promise.all([
+      patchSpaceRoute(
+        makeRequest('/api/admin/spaces/concurrent-space', {
+          method: 'PATCH',
+          cookie: owner.cookie,
+          body: { visibility: 'private' },
+        }),
+        slugContext('concurrent-space'),
+      ),
+      patchSpaceRoute(
+        makeRequest('/api/admin/spaces/concurrent-space', {
+          method: 'PATCH',
+          cookie: owner.cookie,
+          body: { name: 'Updated Name' },
+        }),
+        slugContext('concurrent-space'),
+      ),
+    ]);
+    expect(resVis.status).toBe(200);
+    expect(resName.status).toBe(200);
+
+    const afterFirst = (
+      await (
+        await getSpaceRoute(
+          makeRequest('/api/admin/spaces/concurrent-space', { cookie: owner.cookie }),
+          slugContext('concurrent-space'),
+        )
+      ).json()
+    ).space;
+    expect(afterFirst.visibility).toBe('private');
+    expect(afterFirst.name).toBe('Updated Name');
+    expect(afterFirst.version).toBe(2);
+
+    // Concurrent PATCH modifying two version-bumping fields (visibility + allowMcpWrite)
+    const [resVis2, resMcp] = await Promise.all([
+      patchSpaceRoute(
+        makeRequest('/api/admin/spaces/concurrent-space', {
+          method: 'PATCH',
+          cookie: owner.cookie,
+          body: { visibility: 'internal' },
+        }),
+        slugContext('concurrent-space'),
+      ),
+      patchSpaceRoute(
+        makeRequest('/api/admin/spaces/concurrent-space', {
+          method: 'PATCH',
+          cookie: owner.cookie,
+          body: { allowMcpWrite: false },
+        }),
+        slugContext('concurrent-space'),
+      ),
+    ]);
+    expect(resVis2.status).toBe(200);
+    expect(resMcp.status).toBe(200);
+
+    const afterSecond = (
+      await (
+        await getSpaceRoute(
+          makeRequest('/api/admin/spaces/concurrent-space', { cookie: owner.cookie }),
+          slugContext('concurrent-space'),
+        )
+      ).json()
+    ).space;
+    expect(afterSecond.visibility).toBe('internal');
+    expect(afterSecond.allowMcpWrite).toBe(false);
+    expect(afterSecond.version).toBe(4);
+
+    const db = getDb();
+    const [stats] = await db
+      .select({ version: schema.spaceStats.version })
+      .from(schema.spaceStats)
+      .where(eq(schema.spaceStats.spaceId, space.id));
+    expect(stats.version).toBe(4);
+  }, 20_000);
+
+  it('prevents a concurrently removed space owner from adding a new owner by locking the space row before re-reading live role', async () => {
+    const siteOwner = await setupOwner();
+    const coOwner = await inviteUser(siteOwner.cookie, {
+      email: 'co-owner@example.com',
+      name: 'Co Owner',
+      role: 'admin',
+    });
+    const nominee = await inviteUser(siteOwner.cookie, {
+      email: 'nominee@example.com',
+      name: 'Nominee',
+      role: 'member',
+    });
+
+    const createRes = await createSpaceRoute(
+      makeRequest('/api/admin/spaces', {
+        cookie: siteOwner.cookie,
+        body: { slug: 'race-vault', name: 'Race Vault', visibility: 'private' },
+      }),
+    );
+    expect(createRes.status).toBe(201);
+    const raceSpace = (await createRes.json()).space;
+
+    const addCoOwnerRes = await addSpaceMemberRoute(
+      makeRequest('/api/admin/spaces/race-vault/members', {
+        cookie: siteOwner.cookie,
+        body: { userId: coOwner.user.id, role: 'owner' },
+      }),
+      slugContext('race-vault'),
+    );
+    expect(addCoOwnerRes.status).toBe(201);
+
+    // Concurrent race: siteOwner removes coOwner while coOwner tries to add nominee as owner
+    const [removeRes, addRes] = await Promise.all([
+      deleteSpaceMemberRoute(
+        makeRequest('/api/admin/spaces/race-vault/members', {
+          method: 'DELETE',
+          cookie: siteOwner.cookie,
+          body: { userId: coOwner.user.id },
+        }),
+        slugContext('race-vault'),
+      ),
+      addSpaceMemberRoute(
+        makeRequest('/api/admin/spaces/race-vault/members', {
+          cookie: coOwner.cookie,
+          body: { userId: nominee.user.id, role: 'owner' },
+        }),
+        slugContext('race-vault'),
+      ),
+    ]);
+
+    expect(removeRes.status).toBe(200);
+    // Because space row is locked first and coOwner's live role is re-read inside the tx,
+    // coOwner's addSpaceMember must fail with 404 (private space non-member) instead of succeeding!
+    expect(addRes.status).toBe(404);
+
+    const db = getDb();
+    const remainingMembers = await db
+      .select({ userId: schema.spaceMembers.userId })
+      .from(schema.spaceMembers)
+      .where(eq(schema.spaceMembers.spaceId, raceSpace.id));
+    expect(remainingMembers.map((m) => m.userId)).toEqual([siteOwner.user.id]);
+  }, 20_000);
+
+  it('rejects creating a space whose slug collides case-insensitively with an active main doc or folder_meta (409), while allowing soft-deleted paths', async () => {
+    const owner = await setupOwner();
+    const db = getDb();
+
+    await db.insert(schema.documents).values([
+      {
+        id: 'd_main_roadmap',
+        spaceId: DEFAULT_SPACE_ID,
+        path: 'Roadmap.mdx',
+        title: 'Roadmap',
+        description: '',
+        content: '---\ntitle: Roadmap\n---\n\nPlan',
+        frontmatter: { title: 'Roadmap' },
+        contentHash: 'h_roadmap',
+        version: 1,
+      },
+      {
+        id: 'd_main_changelog',
+        spaceId: DEFAULT_SPACE_ID,
+        path: 'changelog.md',
+        title: 'Changelog',
+        description: '',
+        content: '---\ntitle: Changelog\n---\n\nLog',
+        frontmatter: { title: 'Changelog' },
+        contentHash: 'h_changelog',
+        version: 1,
+      },
+      {
+        id: 'd_main_guides',
+        spaceId: DEFAULT_SPACE_ID,
+        path: 'Guides/getting-started.mdx',
+        title: 'Getting Started',
+        description: '',
+        content: '---\ntitle: Getting Started\n---\n\nStart',
+        frontmatter: { title: 'Getting Started' },
+        contentHash: 'h_guides',
+        version: 1,
+      },
+      {
+        id: 'd_main_deleted',
+        spaceId: DEFAULT_SPACE_ID,
+        path: 'archived-page.mdx',
+        title: 'Archived',
+        description: '',
+        content: '---\ntitle: Archived\n---\n\nOld',
+        frontmatter: { title: 'Archived' },
+        contentHash: 'h_archived',
+        version: 1,
+        deletedAt: new Date(),
+      },
+    ]);
+
+    await db.insert(schema.folderMeta).values([
+      {
+        spaceId: DEFAULT_SPACE_ID,
+        folder: 'runbooks',
+        meta: { title: 'Runbooks' },
+        version: 1,
+      },
+      {
+        spaceId: DEFAULT_SPACE_ID,
+        folder: 'PlayBooks/ops',
+        meta: { title: 'Ops' },
+        version: 1,
+      },
+    ]);
+
+    for (const collidingSlug of ['roadmap', 'changelog', 'guides', 'runbooks', 'playbooks']) {
+      const res = await createSpaceRoute(
+        makeRequest('/api/admin/spaces', {
+          cookie: owner.cookie,
+          body: { slug: collidingSlug, name: `Space ${collidingSlug}` },
+        }),
+      );
+      expect(res.status, `expected 409 for colliding slug "${collidingSlug}"`).toBe(409);
+      expect((await res.json()).error).toBe('already_exists');
+    }
+
+    // Soft-deleted doc does NOT block space creation
+    const allowedRes = await createSpaceRoute(
+      makeRequest('/api/admin/spaces', {
+        cookie: owner.cookie,
+        body: { slug: 'archived-page', name: 'Archived Page Space' },
+      }),
+    );
+    expect(allowedRes.status).toBe(201);
+  }, 20_000);
+
+  it('omits createdBy and memberCount for anonymous GET /api/admin/spaces and GET /api/admin/spaces/[slug]', async () => {
+    const owner = await setupOwner();
+    await createSpaceRoute(
+      makeRequest('/api/admin/spaces', {
+        cookie: owner.cookie,
+        body: { slug: 'public-kb', name: 'Public KB', visibility: 'public' },
+      }),
+    );
+
+    const anonListRes = await listSpacesRoute(makeRequest('/api/admin/spaces'));
+    expect(anonListRes.status).toBe(200);
+    expect(anonListRes.headers.get('cache-control')).toBe('no-store');
+    const anonList = (await anonListRes.json()).spaces as Array<Record<string, unknown>>;
+    expect(anonList.length).toBe(2);
+    for (const item of anonList) {
+      expect('createdBy' in item).toBe(false);
+      expect('memberCount' in item).toBe(false);
+    }
+
+    const anonGetRes = await getSpaceRoute(
+      makeRequest('/api/admin/spaces/public-kb'),
+      slugContext('public-kb'),
+    );
+    expect(anonGetRes.status).toBe(200);
+    const anonItem = (await anonGetRes.json()).space as Record<string, unknown>;
+    expect('createdBy' in anonItem).toBe(false);
+    expect('memberCount' in anonItem).toBe(false);
+
+    // Authenticated requests still receive createdBy and memberCount
+    const authGetRes = await getSpaceRoute(
+      makeRequest('/api/admin/spaces/public-kb', { cookie: owner.cookie }),
+      slugContext('public-kb'),
+    );
+    expect(authGetRes.status).toBe(200);
+    const authItem = (await authGetRes.json()).space as Record<string, unknown>;
+    expect(authItem.createdBy).toBe(owner.user.id);
+    expect(authItem.memberCount).toBe(1);
+  }, 20_000);
+
+  it('filters GET /api/admin/keys and guards DELETE /api/admin/keys for non-owner site admins without leaking private space keys', async () => {
+    const siteOwner = await setupOwner();
+    const siteAdmin = await inviteUser(siteOwner.cookie, {
+      email: 'scoped-admin@example.com',
+      name: 'Scoped Admin',
+      role: 'admin',
+    });
+
+    // Owner creates a private space (admin is NOT a member) and a public space (admin is NOT a manager)
+    const vaultRes = await createSpaceRoute(
+      makeRequest('/api/admin/spaces', {
+        cookie: siteOwner.cookie,
+        body: { slug: 'top-secret', name: 'Top Secret', visibility: 'private' },
+      }),
+    );
+    expect(vaultRes.status).toBe(201);
+    const vaultSpace = (await vaultRes.json()).space;
+
+    const pubRes = await createSpaceRoute(
+      makeRequest('/api/admin/spaces', {
+        cookie: siteOwner.cookie,
+        body: { slug: 'community-docs', name: 'Community Docs', visibility: 'public' },
+      }),
+    );
+    expect(pubRes.status).toBe(201);
+    const pubSpace = (await pubRes.json()).space;
+
+    // Owner issues 4 keys: main-only, private-only, mixed(main+private), public-only
+    const ownerMainKey = await (
+      await issueKeyRoute(
+        makeRequest('/api/admin/keys', {
+          cookie: siteOwner.cookie,
+          body: {
+            name: 'Owner Main Key',
+            scopes: ['read'],
+            pathPrefixes: ['*'],
+            spaceIds: [DEFAULT_SPACE_ID],
+          },
+        }),
+      )
+    ).json();
+
+    const ownerVaultKey = await (
+      await issueKeyRoute(
+        makeRequest('/api/admin/keys', {
+          cookie: siteOwner.cookie,
+          body: {
+            name: 'Secret Vault Bot',
+            scopes: ['read'],
+            pathPrefixes: ['*'],
+            spaceIds: [vaultSpace.id],
+          },
+        }),
+      )
+    ).json();
+
+    const ownerMixedKey = await (
+      await issueKeyRoute(
+        makeRequest('/api/admin/keys', {
+          cookie: siteOwner.cookie,
+          body: {
+            name: 'Mixed Vault Bot',
+            scopes: ['read'],
+            pathPrefixes: ['*'],
+            spaceIds: [DEFAULT_SPACE_ID, vaultSpace.id],
+          },
+        }),
+      )
+    ).json();
+
+    const ownerPubKey = await (
+      await issueKeyRoute(
+        makeRequest('/api/admin/keys', {
+          cookie: siteOwner.cookie,
+          body: {
+            name: 'Community Bot',
+            scopes: ['read'],
+            pathPrefixes: ['*'],
+            spaceIds: [pubSpace.id],
+          },
+        }),
+      )
+    ).json();
+
+    // Site admin issues own key on main and own key on public space
+    const adminOwnMainKey = await (
+      await issueKeyRoute(
+        makeRequest('/api/admin/keys', {
+          cookie: siteAdmin.cookie,
+          body: {
+            name: 'Admin Own Main Key',
+            scopes: ['read'],
+            pathPrefixes: ['*'],
+            spaceIds: [DEFAULT_SPACE_ID],
+          },
+        }),
+      )
+    ).json();
+
+    const adminOwnPubKey = await (
+      await issueKeyRoute(
+        makeRequest('/api/admin/keys', {
+          cookie: siteAdmin.cookie,
+          body: {
+            name: 'Admin Own Community Key',
+            scopes: ['read'],
+            pathPrefixes: ['*'],
+            spaceIds: [pubSpace.id],
+          },
+        }),
+      )
+    ).json();
+
+    // Non-owner site admin GET /api/admin/keys sees ONLY manageable-space keys & own keys (zero leak of top-secret)
+    const adminListRes = await listKeysRoute(
+      makeRequest('/api/admin/keys', { cookie: siteAdmin.cookie }),
+    );
+    expect(adminListRes.status).toBe(200);
+    const adminRawText = await adminListRes.text();
+    expect(adminRawText).not.toContain('top-secret');
+    expect(adminRawText).not.toContain('Secret Vault Bot');
+    expect(adminRawText).not.toContain('Mixed Vault Bot');
+    expect(adminRawText).not.toContain(ownerVaultKey.key.id);
+    expect(adminRawText).not.toContain(ownerMixedKey.key.id);
+    expect(adminRawText).not.toContain(ownerPubKey.key.id);
+
+    const adminKeys = (JSON.parse(adminRawText).keys as Array<{ id: string }>).map((k) => k.id);
+    expect(adminKeys.sort()).toEqual(
+      [ownerMainKey.key.id, adminOwnMainKey.key.id, adminOwnPubKey.key.id].sort(),
+    );
+
+    // Site admin CANNOT revoke private-only or mixed-private key -> 404 (no existence leak)
+    const revokeVaultRes = await revokeKeyRoute(
+      makeRequest('/api/admin/keys', {
+        method: 'DELETE',
+        cookie: siteAdmin.cookie,
+        body: { id: ownerVaultKey.key.id },
+      }),
+    );
+    expect(revokeVaultRes.status).toBe(404);
+
+    const revokeMixedRes = await revokeKeyRoute(
+      makeRequest('/api/admin/keys', {
+        method: 'DELETE',
+        cookie: siteAdmin.cookie,
+        body: { id: ownerMixedKey.key.id },
+      }),
+    );
+    expect(revokeMixedRes.status).toBe(404);
+
+    // Site admin CANNOT revoke other user's key on public space they don't manage -> 403
+    const revokePubRes = await revokeKeyRoute(
+      makeRequest('/api/admin/keys', {
+        method: 'DELETE',
+        cookie: siteAdmin.cookie,
+        body: { id: ownerPubKey.key.id },
+      }),
+    );
+    expect(revokePubRes.status).toBe(403);
+
+    // Site admin CAN revoke ownerMainKey (manages space_main) and adminOwnPubKey (own key)
+    const revokeMainRes = await revokeKeyRoute(
+      makeRequest('/api/admin/keys', {
+        method: 'DELETE',
+        cookie: siteAdmin.cookie,
+        body: { id: ownerMainKey.key.id },
+      }),
+    );
+    expect(revokeMainRes.status).toBe(200);
+
+    const revokeOwnPubRes = await revokeKeyRoute(
+      makeRequest('/api/admin/keys', {
+        method: 'DELETE',
+        cookie: siteAdmin.cookie,
+        body: { id: adminOwnPubKey.key.id },
+      }),
+    );
+    expect(revokeOwnPubRes.status).toBe(200);
+
+    // Site owner retains global governance view across all 6 keys and can revoke vault key
+    const ownerListRes = await listKeysRoute(
+      makeRequest('/api/admin/keys', { cookie: siteOwner.cookie }),
+    );
+    expect(ownerListRes.status).toBe(200);
+    expect((await ownerListRes.json()).keys).toHaveLength(6);
+
+    const ownerRevokeVaultRes = await revokeKeyRoute(
+      makeRequest('/api/admin/keys', {
+        method: 'DELETE',
+        cookie: siteOwner.cookie,
+        body: { id: ownerVaultKey.key.id },
+      }),
+    );
+    expect(ownerRevokeVaultRes.status).toBe(200);
+  }, 20_000);
+
+  it('binds key pathPrefixes immutably to space:<spaceId>:<rel>, rejects ambiguous multi-space prefixes (400), and revokes keys whose prefixes empty on space deletion', async () => {
+    const owner = await setupOwner();
+    const designRes = await createSpaceRoute(
+      makeRequest('/api/admin/spaces', {
+        cookie: owner.cookie,
+        body: { slug: 'design', name: 'Design', visibility: 'private' },
+      }),
+    );
+    expect(designRes.status).toBe(201);
+    const designSpace = (await designRes.json()).space;
+
+    // 1. Single-space main key persists space:space_main:<rel> and formats PublicKey cleanly
+    const mainKeyRes = await issueKeyRoute(
+      makeRequest('/api/admin/keys', {
+        cookie: owner.cookie,
+        body: {
+          name: 'Main Scoped Key',
+          scopes: ['read'],
+          pathPrefixes: ['main/mcp/*', 'guides/*'],
+        },
+      }),
+    );
+    expect(mainKeyRes.status).toBe(200);
+    const mainKey = await mainKeyRes.json();
+    expect(mainKey.key.pathPrefixes).toEqual(['mcp', 'guides']);
+
+    const mainPrincipal = await verifyToken(mainKey.token);
+    expect(mainPrincipal?.pathPrefixes).toEqual([
+      `space:${DEFAULT_SPACE_ID}:mcp`,
+      `space:${DEFAULT_SPACE_ID}:guides`,
+    ]);
+
+    // 2. Multi-space key rejects ambiguous bare prefix with 400
+    const ambiguousRes = await issueKeyRoute(
+      makeRequest('/api/admin/keys', {
+        cookie: owner.cookie,
+        body: {
+          name: 'Ambiguous Multi Key',
+          scopes: ['read'],
+          pathPrefixes: ['guides/*'],
+          spaceIds: [DEFAULT_SPACE_ID, designSpace.id],
+        },
+      }),
+    );
+    expect(ambiguousRes.status).toBe(400);
+
+    // Unbound explicit space:<id>:<rel> is also rejected with 400
+    const unboundExplicitRes = await issueKeyRoute(
+      makeRequest('/api/admin/keys', {
+        cookie: owner.cookie,
+        body: {
+          name: 'Unbound Prefix Key',
+          scopes: ['read'],
+          pathPrefixes: [`space:${designSpace.id}:specs`],
+          spaceIds: [DEFAULT_SPACE_ID],
+        },
+      }),
+    );
+    expect(unboundExplicitRes.status).toBe(400);
+
+    // 3. Multi-space key with prefixes in BOTH main & design
+    const bothPrefixedRes = await issueKeyRoute(
+      makeRequest('/api/admin/keys', {
+        cookie: owner.cookie,
+        body: {
+          name: 'Both Prefixed Key',
+          scopes: ['read'],
+          pathPrefixes: ['main/guides/*', 'design/specs/*'],
+          spaceIds: [DEFAULT_SPACE_ID, designSpace.id],
+        },
+      }),
+    );
+    expect(bothPrefixedRes.status).toBe(200);
+    const bothPrefixed = await bothPrefixedRes.json();
+    expect(bothPrefixed.key.pathPrefixes).toEqual(['main/guides', 'design/specs']);
+    expect((await verifyToken(bothPrefixed.token))?.pathPrefixes).toEqual([
+      `space:${DEFAULT_SPACE_ID}:guides`,
+      `space:${designSpace.id}:specs`,
+    ]);
+
+    // 4. Multi-space key bound to [main, design] whose ONLY pathPrefix targets design/only/*
+    const designOnlyPrefixedRes = await issueKeyRoute(
+      makeRequest('/api/admin/keys', {
+        cookie: owner.cookie,
+        body: {
+          name: 'Design Prefix Only Multi Key',
+          scopes: ['read'],
+          pathPrefixes: ['design/only/*'],
+          spaceIds: [DEFAULT_SPACE_ID, designSpace.id],
+        },
+      }),
+    );
+    expect(designOnlyPrefixedRes.status).toBe(200);
+    const designOnlyPrefixed = await designOnlyPrefixedRes.json();
+    expect((await verifyToken(designOnlyPrefixed.token))?.pathPrefixes).toEqual([
+      `space:${designSpace.id}:only`,
+    ]);
+
+    // Delete `design` space
+    const delDesignRes = await deleteSpaceRoute(
+      makeRequest('/api/admin/spaces/design', {
+        method: 'DELETE',
+        cookie: owner.cookie,
+      }),
+      slugContext('design'),
+    );
+    expect(delDesignRes.status).toBe(200);
+
+    // Key with remaining main prefix stays active with ONLY space_main prefix left
+    const bothAfter = await verifyToken(bothPrefixed.token);
+    expect(bothAfter).not.toBeNull();
+    expect(bothAfter?.spaceIds).toEqual([DEFAULT_SPACE_ID]);
+    expect(bothAfter?.pathPrefixes).toEqual([`space:${DEFAULT_SPACE_ID}:guides`]);
+
+    // Key whose prefix list became empty MUST be revoked immediately (never becomes wildcard on main!)
+    expect(await verifyToken(designOnlyPrefixed.token)).toBeNull();
+
+    const db = getDb();
+    const [revokedRow] = await db
+      .select({
+        pathPrefixes: schema.apiKeys.pathPrefixes,
+        revokedAt: schema.apiKeys.revokedAt,
+      })
+      .from(schema.apiKeys)
+      .where(eq(schema.apiKeys.id, designOnlyPrefixed.key.id));
+    expect(revokedRow?.pathPrefixes).toEqual([]);
+    expect(revokedRow?.revokedAt).not.toBeNull();
   }, 20_000);
 });
