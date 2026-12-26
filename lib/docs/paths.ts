@@ -3,6 +3,7 @@ import { lstat, readdir, realpath } from 'node:fs/promises';
 import { DocsError } from '../errors';
 
 export const DOCS_PREFIX = 'content/docs';
+export const DEFAULT_SPACE_SLUG = 'main' as const;
 
 export function projectRoot(): string {
   return process.env.NEXTSTIAN_ROOT ? path.resolve(process.env.NEXTSTIAN_ROOT) : process.cwd();
@@ -13,16 +14,34 @@ export function docsDir(): string {
 }
 
 export function dataDir(): string {
+  if (process.env.NEXTSTIAN_DATA_DIR?.trim()) {
+    return path.resolve(process.env.NEXTSTIAN_DATA_DIR.trim());
+  }
   return path.join(/* turbopackIgnore: true */ projectRoot(), '.nextstian');
 }
 
 const segmentPattern = /^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/u;
 const reservedWindowsName = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;
+const spaceSlugPattern = /^[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?$/;
 
 function checkSegment(segment: string, input: string) {
   if (!segmentPattern.test(segment) || segment.endsWith('.') || reservedWindowsName.test(segment)) {
     throw new DocsError('bad_request', `Illegal path segment "${segment}" in "${input}"`);
   }
+}
+
+export function normalizeSpaceSlug(input: string): string {
+  if (typeof input !== 'string') {
+    throw new DocsError('bad_request', 'Space slug must be a string');
+  }
+  const slug = input.trim().toLowerCase();
+  if (!spaceSlugPattern.test(slug)) {
+    throw new DocsError(
+      'bad_request',
+      `Invalid space slug "${input}": use 1-50 lowercase letters, digits, or hyphens`,
+    );
+  }
+  return slug;
 }
 
 /** Splits a user supplied path into checked segments relative to content/docs. */
@@ -42,7 +61,7 @@ export function toSegments(input: string): string[] {
   return segments;
 }
 
-/** Canonical document path relative to content/docs, always ending in .md or .mdx. */
+/** Canonical document path relative to a space root (or content/docs), always ending in .md or .mdx. */
 export function normalizeDocPath(input: string): string {
   const segments = toSegments(input);
   if (segments.length === 0) throw new DocsError('bad_request', 'Document path is empty');
@@ -63,7 +82,7 @@ export function normalizeFolderPath(input: string): string {
 }
 
 /**
- * Prefix rules are stored relative to content/docs. `""` grants the whole tree,
+ * Prefix rules are stored relative to a space (or content/docs). `""` grants the whole tree,
  * `"mcp"` grants the folder `mcp/` and the document `mcp.mdx`.
  */
 export function normalizePathPrefix(input: string): string {
@@ -71,13 +90,134 @@ export function normalizePathPrefix(input: string): string {
   return toSegments(trimmed).join('/');
 }
 
-export function isWithinPrefixes(relativePath: string, prefixes: string[]): boolean {
+export function isWithinPrefixes(relativePath: string, prefixes: readonly string[]): boolean {
   const target = relativePath;
   return prefixes.some((rule) => {
     if (rule === '') return true;
     if (target === rule || target.startsWith(`${rule}/`)) return true;
     return target === `${rule}.md` || target === `${rule}.mdx`;
   });
+}
+
+/**
+ * Resolves a space-aware document path.
+ * Accepts both bare paths (`mcp/overview`, `content/docs/mcp/overview.mdx`)
+ * and space-prefixed paths (`main/mcp/overview`, `main/mcp/overview.mdx`).
+ */
+export function parseSpaceDocPath(
+  input: string,
+  knownSpaces: readonly string[] = [DEFAULT_SPACE_SLUG],
+): { spaceSlug: string; path: string } {
+  const segments = toSegments(input);
+  if (segments.length === 0) throw new DocsError('bad_request', 'Document path is empty');
+  const known = new Set(knownSpaces.map((s) => s.toLowerCase()));
+  const firstLower = segments[0].toLowerCase();
+  if (segments.length >= 2 && known.has(firstLower)) {
+    return {
+      spaceSlug: firstLower,
+      path: normalizeDocPath(segments.slice(1).join('/')),
+    };
+  }
+  return {
+    spaceSlug: DEFAULT_SPACE_SLUG,
+    path: normalizeDocPath(segments.join('/')),
+  };
+}
+
+/**
+ * Resolves a space-aware folder path.
+ * `""`, `"main"`, `"main/"` -> `{ spaceSlug: "main", folder: "" }`.
+ * `"main/mcp"` or `"mcp"` -> `{ spaceSlug: "main", folder: "mcp" }`.
+ */
+export function parseSpaceFolderPath(
+  input: string,
+  knownSpaces: readonly string[] = [DEFAULT_SPACE_SLUG],
+): { spaceSlug: string; folder: string } {
+  const segments = toSegments(input);
+  if (segments.length === 0) {
+    return { spaceSlug: DEFAULT_SPACE_SLUG, folder: '' };
+  }
+  const known = new Set(knownSpaces.map((s) => s.toLowerCase()));
+  const firstLower = segments[0].toLowerCase();
+  if (known.has(firstLower)) {
+    return {
+      spaceSlug: firstLower,
+      folder: segments.slice(1).join('/'),
+    };
+  }
+  return {
+    spaceSlug: DEFAULT_SPACE_SLUG,
+    folder: segments.join('/'),
+  };
+}
+
+/**
+ * Checks whether a document at `(spaceSlug, relativePath)` is covered by a principal's `pathPrefixes`.
+ * Supports both space-qualified prefixes (e.g. `main/mcp`, `main`) and legacy space-relative prefixes
+ * (`""`, `mcp`) which apply to the default space `main` (or all spaces when `""`).
+ */
+export function isWithinSpacePrefixes(
+  spaceSlug: string,
+  relativePath: string,
+  prefixes: readonly string[],
+  knownSpaces: readonly string[] = [DEFAULT_SPACE_SLUG],
+): boolean {
+  const normalizedSpace = spaceSlug.toLowerCase();
+  const known = new Set([...knownSpaces.map((s) => s.toLowerCase()), normalizedSpace]);
+  return prefixes.some((rawRule) => {
+    const rule = rawRule.replace(/^\/+|\/+$/g, '');
+    if (rule === '') return true;
+    const slash = rule.indexOf('/');
+    const head = (slash === -1 ? rule : rule.slice(0, slash)).toLowerCase();
+    if (known.has(head)) {
+      if (head !== normalizedSpace) return false;
+      const rest = slash === -1 ? '' : rule.slice(slash + 1);
+      return isWithinPrefixes(relativePath, [rest]);
+    }
+    if (normalizedSpace !== DEFAULT_SPACE_SLUG) return false;
+    return isWithinPrefixes(relativePath, [rule]);
+  });
+}
+
+/**
+ * Parses `/docs/[[...slug]]` route params into `(spaceSlug, docSlug, hasExplicitSpace)`.
+ * Rejects any unsafe segments to prevent traversal.
+ */
+export function parseDocsRouteSlug(
+  slug: readonly string[] | undefined,
+  knownSpaces: readonly string[] = [DEFAULT_SPACE_SLUG],
+): { spaceSlug: string; docSlug: string[]; hasExplicitSpace: boolean } {
+  if (!slug || slug.length === 0) {
+    return { spaceSlug: DEFAULT_SPACE_SLUG, docSlug: [], hasExplicitSpace: false };
+  }
+  const checked = slug.map((raw) => {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      throw new DocsError('bad_request', `Invalid URL segment "${raw}"`);
+    }
+    const parts = toSegments(decoded);
+    if (parts.length !== 1) {
+      throw new DocsError('bad_request', `Illegal route segment "${raw}"`);
+    }
+    return parts[0];
+  });
+
+  const known = new Set(knownSpaces.map((s) => s.toLowerCase()));
+  const firstLower = checked[0].toLowerCase();
+  if (known.has(firstLower)) {
+    return {
+      spaceSlug: firstLower,
+      docSlug: checked.slice(1),
+      hasExplicitSpace: true,
+    };
+  }
+  return {
+    spaceSlug: DEFAULT_SPACE_SLUG,
+    docSlug: checked,
+    hasExplicitSpace: false,
+  };
 }
 
 /** Absolute path inside content/docs; rejects links and names whose case differs from disk. */
@@ -107,12 +247,30 @@ export async function resolveInDocs(relativePath: string): Promise<string> {
   return absolute;
 }
 
-/** `mcp/overview.mdx` -> `/docs/mcp/overview` */
-export function docUrl(relativePath: string): string {
+/**
+ * Space-aware document URL.
+ * `spaceDocUrl('index.mdx')` -> `/docs/main`
+ * `spaceDocUrl('mcp/overview.mdx')` -> `/docs/main/mcp/overview`
+ */
+export function spaceDocUrl(relativePath: string, spaceSlug: string = DEFAULT_SPACE_SLUG): string {
+  const slug = normalizeSpaceSlug(spaceSlug);
   const slugs = relativePath
     .replace(/\.mdx?$/, '')
     .split('/')
-    .filter((segment) => !/^\(.+\)$/.test(segment));
+    .filter((segment) => segment !== '' && !/^\(.+\)$/.test(segment));
+  if (slugs[slugs.length - 1] === 'index') slugs.pop();
+  return ['/docs', slug, ...slugs.map((segment) => encodeURI(segment))].join('/');
+}
+
+/**
+ * Legacy helper: `mcp/overview.mdx` -> `/docs/mcp/overview` (or `/docs/<space>/mcp/overview` when `spaceSlug` is given).
+ */
+export function docUrl(relativePath: string, spaceSlug?: string): string {
+  if (spaceSlug) return spaceDocUrl(relativePath, spaceSlug);
+  const slugs = relativePath
+    .replace(/\.mdx?$/, '')
+    .split('/')
+    .filter((segment) => segment !== '' && !/^\(.+\)$/.test(segment));
   if (slugs[slugs.length - 1] === 'index') slugs.pop();
   return ['/docs', ...slugs.map((segment) => encodeURI(segment))].join('/');
 }

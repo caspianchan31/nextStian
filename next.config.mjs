@@ -4,6 +4,7 @@ const config = {
   poweredByHeader: false,
   agentRules: false,
   devIndicators: false,
+  serverExternalPackages: ['@electric-sql/pglite', 'pg', 'pg-native'],
   experimental: { agentUpgrade: false },
   async rewrites() {
     return [
