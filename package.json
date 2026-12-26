@@ -1,6 +1,34 @@
 {
   "name": "nextstian",
   "version": "0.1.0",
+  "description": "AI-native open-source documentation platform built on Fumadocs with a 16-tool scoped read/write Streamable HTTP MCP server, live /llms.txt, revision rollback, and Apple Liquid Glass UI.",
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/caspianchan31/nextStian#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/caspianchan31/nextStian.git"
+  },
+  "bugs": {
+    "url": "https://github.com/caspianchan31/nextStian/issues"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "fumadocs",
+    "ai-documentation",
+    "llms-txt",
+    "knowledge-base",
+    "documentation-platform",
+    "nextjs",
+    "mdx",
+    "markdown",
+    "ai-agents",
+    "claude-code",
+    "cursor",
+    "self-hosted",
+    "liquid-glass"
+  ],
   "private": true,
   "type": "module",
   "engines": {
