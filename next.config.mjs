@@ -5,7 +5,10 @@ const config = {
   agentRules: false,
   devIndicators: false,
   serverExternalPackages: ['@electric-sql/pglite', 'pg', 'pg-native'],
-  experimental: { agentUpgrade: false },
+  experimental: {
+    agentUpgrade: false,
+    proxyClientMaxBodySize: '30mb',
+  },
   async rewrites() {
     return [
       { source: '/docs.md', destination: '/llms.mdx/docs.md' },

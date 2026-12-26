@@ -18,8 +18,18 @@ function parseMode(raw: string | null | undefined): ImportMode {
   return value;
 }
 
+function parseConfirmFlag(raw: unknown): boolean {
+  if (raw === true) return true;
+  if (typeof raw === 'string') {
+    return raw.trim().toLowerCase() === 'true';
+  }
+  return false;
+}
+
 export async function POST(request: Request): Promise<Response> {
   try {
+    // Excluded from proxy.ts matcher so >10 MiB ZIP uploads are never truncated;
+    // enforce Host allowlist, same-origin checks, and admin auth directly first.
     assertTrustedRequest(request.headers);
     const admin = await requireAdmin(request);
 
@@ -34,6 +44,7 @@ export async function POST(request: Request): Promise<Response> {
     let zipBytes: Uint8Array;
     let spaceSlug: string;
     let mode: ImportMode;
+    let confirmReplace = false;
 
     if (contentType.includes('multipart/form-data')) {
       const form = await request.formData();
@@ -54,6 +65,7 @@ export async function POST(request: Request): Promise<Response> {
         typeof rawSpace === 'string' && rawSpace.trim() ? rawSpace : DEFAULT_SPACE_SLUG,
       );
       mode = parseMode(typeof rawMode === 'string' ? rawMode : undefined);
+      confirmReplace = parseConfirmFlag(form.get('confirmReplace'));
       zipBytes = new Uint8Array(await fileEntry.arrayBuffer());
     } else if (
       contentType.includes('application/zip') ||
@@ -63,6 +75,7 @@ export async function POST(request: Request): Promise<Response> {
       const rawSpace = url.searchParams.get('space')?.trim() || DEFAULT_SPACE_SLUG;
       spaceSlug = normalizeSpaceSlug(rawSpace);
       mode = parseMode(url.searchParams.get('mode'));
+      confirmReplace = parseConfirmFlag(url.searchParams.get('confirmReplace'));
 
       const buffer = await request.arrayBuffer();
       if (buffer.byteLength === 0) {
@@ -79,9 +92,17 @@ export async function POST(request: Request): Promise<Response> {
       );
     }
 
+    if (mode === 'replace' && !confirmReplace) {
+      throw new DocsError(
+        'bad_request',
+        'Replace mode requires explicit confirmation (confirmReplace=true)',
+      );
+    }
+
     const result = await importFromZip(zipBytes, {
       spaceSlug,
       mode,
+      confirmReplace,
       actor: admin.actor,
     });
 
@@ -110,6 +131,8 @@ export async function POST(request: Request): Promise<Response> {
         headers: { 'Cache-Control': 'private, no-store' },
       });
     }
-    return errorResponse(error);
+    const response = errorResponse(error);
+    response.headers.set('Cache-Control', 'private, no-store');
+    return response;
   }
 }

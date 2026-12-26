@@ -170,7 +170,7 @@ npm run start   # Serves on http://127.0.0.1:3000
 2. Sign in at `http://127.0.0.1:3000/login` with your Owner account (or complete `/setup` if using `NEXTSTIAN_SETUP_TOKEN`).
 3. Open `http://127.0.0.1:3000/keys` to issue a user-bound scoped API key (e.g. `read` + `write`) and test it immediately in `/playground` or connect Claude Code / Cursor below.
 
-> **PGlite concurrency note:** Embedded PGlite uses a single-process directory lock under `.nextstian/pglite`. Do not run `next dev` and a separate CLI command (`docs:import`, `docs:export`, `db:migrate`) against the same PGlite directory simultaneously. For multi-process or team deployments, use PostgreSQL via Docker Compose below.
+> **PGlite concurrency note:** Embedded PGlite acquires an exclusive process lockfile (`.nextstian/pglite/.nextstian-pglite.lock` with PID tracking and stale-lock recovery). If a second process (`docs:import`, `docs:export`, `db:migrate`, or another server) tries to open the same PGlite data directory while NextStian is running, it exits immediately with a lock-conflict error naming the active PID rather than corrupting data. Stop the running server before running CLI commands against the same PGlite directory, or configure `DATABASE_URL` with PostgreSQL via Docker Compose below for multi-process access.
 
 ---
 
@@ -198,17 +198,18 @@ docker compose up -d --build
 
 Visit `http://127.0.0.1:3000/setup`, enter your `NEXTSTIAN_SETUP_TOKEN` to create the initial Owner account, and then remove `NEXTSTIAN_SETUP_TOKEN` from `.env` and restart `nextstian`.
 
-> **Reverse proxy (HTTPS):** `docker-compose.yml` binds `127.0.0.1:3000` by default. Put Nginx, Caddy, or Traefik in front to terminate TLS, forward `Host` and `X-Forwarded-Proto: https`, and set `BETTER_AUTH_URL=https://docs.example.com` and `NEXTSTIAN_ALLOWED_HOSTS=docs.example.com`.
+> **Reverse proxy (HTTPS) & rate limiting:** `docker-compose.yml` binds `127.0.0.1:3000` by default. Put Nginx, Caddy, or Traefik in front to terminate TLS, forward `Host`, `X-Forwarded-Proto: https`, and client IP headers (`X-Forwarded-For` / `X-Real-IP`), and set `BETTER_AUTH_URL=https://docs.example.com`, `NEXTSTIAN_ALLOWED_HOSTS=docs.example.com`, and `NEXTSTIAN_TRUST_PROXY=1` (enables proxy-aware IP rate limiting for login and setup endpoints; keep unset when exposed directly so spoofed headers are ignored).
 
 ### 2. CLI Operations (Migrations, Setup, Import & Export)
 
-Run locally (or prefix with `docker compose exec nextstian` in Docker):
+Run locally (or prefix with `docker compose exec nextstian` in Docker; the container already injects `DATABASE_URL` and runtime env vars from `.env` / `docker-compose.yml`, and you can pass `-it` for interactive `npm run setup` so passwords are not exposed in process arguments):
 
 ```bash
 # Run Drizzle SQL migrations and ensure default space `main` exists
 npm run db:migrate
 
 # Interactive Owner bootstrap / local secret setup
+# Inside Docker: docker compose exec -it nextstian npm run setup
 npm run setup
 
 # Import a folder of Markdown/MDX + meta.json into space `main`
@@ -220,7 +221,25 @@ npm run docs:export -- ./export-docs
 
 You can also upload or download ZIP bundles directly from the web UI via the admin import/export endpoints (`/api/admin/import` and `/api/admin/export`).
 
-### 3. PostgreSQL Backup & Restore
+### 3. Upgrading from v0.1 to v0.2
+
+To migrate an existing v0.1 file-based instance (`content/docs/`, `.nextstian/revisions/`, `.nextstian/api-keys.json`, `.nextstian/stats.json`) into PostgreSQL / PGlite without losing revision history or invalidating issued API keys:
+
+```bash
+# 1. Run migrations and create your initial Owner account
+npm run db:migrate
+npm run setup
+
+# 2. Preview migration safely without writing to the database
+npm run migrate:v01 -- --from /path/to/v01-nextstian --dry-run
+
+# 3. Execute idempotent migration (binds migrated v0.1 API keys to the Owner)
+npm run migrate:v01 -- --from /path/to/v01-nextstian --owner-email owner@example.com --space main
+```
+
+`migrate:v01` validates all documents and `meta.json` files, preserves historical revision snapshots (including soft-deleted docs), keeps existing SHA-256 API key hashes and revocation states intact so issued `sk_doc_...` keys keep working immediately, syncs `space_stats`, and marks the space as seeded (`spaces.seeded_at`).
+
+### 4. PostgreSQL Backup & Restore
 
 ```bash
 # Compressed custom-format backup
