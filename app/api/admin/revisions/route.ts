@@ -1,6 +1,6 @@
-import { errorResponse, int, readBody, str } from '@/lib/auth/guard';
+import { assertNoNul, errorResponse, int, readBody, str } from '@/lib/auth/guard';
 import { assertTrustedRequest } from '@/lib/auth/network';
-import { cacheControlFor, requireAdmin, requireAuthenticated } from '@/lib/auth/principal';
+import { cacheControlFor, requireAuthenticated } from '@/lib/auth/principal';
 import { getRevision, listRevisions, restoreRevision } from '@/lib/docs/service';
 import { DocsError } from '@/lib/errors';
 
@@ -11,12 +11,15 @@ export async function GET(request: Request) {
     assertTrustedRequest(request.headers);
     const principal = await requireAuthenticated(request);
     const params = new URL(request.url).searchParams;
-    const path = params.get('path');
-    if (!path) throw new DocsError('bad_request', 'Missing "path"');
+    const rawPath = params.get('path');
+    if (!rawPath) throw new DocsError('bad_request', 'Missing "path"');
+    const path = assertNoNul(rawPath, 'path');
+    const rawSpace = params.get('space')?.trim();
+    const space = rawSpace ? assertNoNul(rawSpace, 'space') : undefined;
     const version = params.get('version');
     const data = version
-      ? await getRevision(principal, path, Number(version))
-      : await listRevisions(principal, path);
+      ? await getRevision(principal, path, Number(version), space)
+      : await listRevisions(principal, path, space);
     return Response.json(data, {
       headers: {
         'Cache-Control': cacheControlFor(principal),
@@ -31,10 +34,12 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   try {
     assertTrustedRequest(request.headers);
-    const principal = await requireAdmin(request);
+    const principal = await requireAuthenticated(request);
     const body = await readBody(request);
+    const space = body.space === undefined ? undefined : str(body, 'space').trim() || undefined;
     const result = await restoreRevision(principal, {
       path: str(body, 'path'),
+      space,
       version: int(body, 'version'),
       expectedVersion: body.expectedVersion === undefined ? undefined : int(body, 'expectedVersion'),
     });

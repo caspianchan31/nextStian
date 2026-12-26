@@ -40,6 +40,7 @@ const PRIVATE_NO_STORE = 'private, no-store';
 function withPrivateNoStore(response: Response): Response {
   const headers = new Headers(response.headers);
   headers.set('Cache-Control', PRIVATE_NO_STORE);
+  headers.set('Vary', 'Authorization');
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,

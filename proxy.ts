@@ -14,7 +14,9 @@ export default function proxy(request: NextRequest) {
   const target =
     isMarkdownPreferred(request) && !/\.(md|txt)$/.test(normalizedPath) && rewriteDocs(normalizedPath);
   if (target) {
-    return NextResponse.rewrite(new URL(target, request.nextUrl), { headers: { Vary: 'Accept' } });
+    return NextResponse.rewrite(new URL(target, request.nextUrl), {
+      headers: { Vary: 'Accept, Authorization, Cookie' },
+    });
   }
   return NextResponse.next();
 }

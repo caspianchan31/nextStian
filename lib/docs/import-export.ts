@@ -4,14 +4,17 @@ import path from 'node:path';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { strToU8, unzipSync, zipSync, type UnzipFileInfo, type Zippable } from 'fflate';
 import {
-  canReadSpace,
-  hasScope,
-  isAdminPrincipal,
+  canReadSpaceWithRole,
+  canWriteSpaceWithRole,
+  effectiveSpaceRole,
+  isValidSpaceRole,
   SYSTEM_ACTOR,
   type ActorInfo,
   type Principal,
+  type SpaceRole,
+  type SpaceVisibility,
 } from '../auth/types';
-import { ensureDbReady, schema, type AppDb, type AppTx } from '../db';
+import { ensureDbReady, schema, type AppDb, type AppDbOrTx, type AppTx } from '../db';
 import type { FolderMetaRow } from '../db/schema';
 import { DocsError } from '../errors';
 import {
@@ -26,6 +29,44 @@ import {
   normalizeFolderPath,
   normalizeSpaceSlug,
 } from './paths';
+
+const NOT_FOUND_MESSAGE = 'Document or space not found';
+
+async function getSpaceMemberRole(
+  db: AppDbOrTx,
+  principal: Principal,
+  spaceId: string,
+): Promise<SpaceRole | null> {
+  if (principal.kind === 'anonymous') return null;
+  const [row] = await db
+    .select({ role: schema.spaceMembers.role })
+    .from(schema.spaceMembers)
+    .where(
+      and(
+        eq(schema.spaceMembers.spaceId, spaceId),
+        eq(schema.spaceMembers.userId, principal.userId),
+      ),
+    )
+    .limit(1);
+  return row && isValidSpaceRole(row.role) ? row.role : null;
+}
+
+function isSpaceVisible(
+  principal: Principal,
+  space: { id: string; visibility: SpaceVisibility },
+  memberRole: SpaceRole | null,
+): boolean {
+  if (principal.kind === 'anonymous') {
+    return space.visibility === 'public';
+  }
+  if (principal.kind === 'user') {
+    if (space.visibility === 'public' || space.visibility === 'internal') return true;
+    return effectiveSpaceRole(principal.role, memberRole) !== null;
+  }
+  if (!principal.spaceIds.includes(space.id)) return false;
+  if (space.visibility === 'public' || space.visibility === 'internal') return true;
+  return effectiveSpaceRole(principal.userRole, memberRole) !== null;
+}
 import { contentSignature } from './signature';
 import { validateDocument, type Frontmatter } from './validate';
 
@@ -43,6 +84,8 @@ export interface ImportOptions {
   mode?: ImportMode;
   /** Must be explicitly `true` when `mode === 'replace'` to guard against accidental wipes. */
   confirmReplace?: boolean;
+  /** Optional calling principal; when provided, enforces real-time space visibility (404) & admin scope (403). */
+  principal?: Principal;
   actor?: ActorInfo;
   /** Optional DB handle (used internally by post-seed bootstrap to avoid re-entering ensureDbReady). */
   db?: AppDb;
@@ -449,7 +492,7 @@ async function applyImport(
 ): Promise<ImportResult> {
   const spaceSlug = normalizeSpaceSlug(options.spaceSlug ?? DEFAULT_SPACE_SLUG);
   const mode = validateImportMode(options.mode);
-  const actor = options.actor ?? SYSTEM_ACTOR;
+  const actor = options.actor ?? options.principal?.actor ?? SYSTEM_ACTOR;
 
   if (mode === 'replace' && options.confirmReplace !== true) {
     throw new DocsError(
@@ -467,7 +510,19 @@ async function applyImport(
     .limit(1);
   const space = spaceRows[0];
   if (!space) {
-    throw new DocsError('not_found', `Space not found: ${spaceSlug}`);
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
+
+  if (options.principal) {
+    const memberRole = await getSpaceMemberRole(db, options.principal, space.id);
+    if (!isSpaceVisible(options.principal, space, memberRole)) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    if (!canWriteSpaceWithRole(options.principal, space, 'admin', memberRole)) {
+      throw new DocsError('forbidden', 'Space administrator permission required for import', {
+        requiredScope: 'admin',
+      });
+    }
   }
 
   const { docs, metas, errors } = validateEntries(rawEntries);
@@ -1532,14 +1587,15 @@ async function collectSpaceExportFiles(
     .limit(1);
   const space = spaceRows[0];
   if (!space) {
-    throw new DocsError('not_found', `Space not found: ${spaceSlug}`);
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
 
-  if (!canReadSpace(principal, space.visibility)) {
-    throw new DocsError('not_found', `Space not found: ${spaceSlug}`);
+  const memberRole = await getSpaceMemberRole(db, principal, space.id);
+  if (!isSpaceVisible(principal, space, memberRole)) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
-  if (!isAdminPrincipal(principal) && !hasScope(principal, 'read')) {
-    throw new DocsError('forbidden', 'Missing read permission for export');
+  if (!canReadSpaceWithRole(principal, space, memberRole)) {
+    throw new DocsError('forbidden', 'Missing read permission for export', { requiredScope: 'read' });
   }
 
   const liveDocs = await db

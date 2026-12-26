@@ -1,8 +1,12 @@
+import { eq } from 'drizzle-orm';
 import { errorResponse } from '@/lib/auth/guard';
 import { assertTrustedRequest } from '@/lib/auth/network';
-import { requireAdmin } from '@/lib/auth/principal';
+import { requireUser } from '@/lib/auth/principal';
+import { canManageSpace, canReadSpaceWithRole } from '@/lib/auth/types';
+import { ensureDbReady, schema } from '@/lib/db';
 import { importFromZip, type ImportMode } from '@/lib/docs/import-export';
 import { DEFAULT_SPACE_SLUG, normalizeSpaceSlug } from '@/lib/docs/paths';
+import { getPrincipalMemberRole, NOT_FOUND_MESSAGE } from '@/lib/docs/service';
 import { DocsError } from '@/lib/errors';
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MiB
@@ -29,9 +33,9 @@ function parseConfirmFlag(raw: unknown): boolean {
 export async function POST(request: Request): Promise<Response> {
   try {
     // Excluded from proxy.ts matcher so >10 MiB ZIP uploads are never truncated;
-    // enforce Host allowlist, same-origin checks, and admin auth directly first.
+    // enforce Host allowlist, same-origin checks, and space admin auth directly first.
     assertTrustedRequest(request.headers);
-    const admin = await requireAdmin(request);
+    const user = await requireUser(request);
 
     const declaredLength = Number(request.headers.get('content-length') ?? '0');
     if (Number.isFinite(declaredLength) && declaredLength > MAX_UPLOAD_BYTES) {
@@ -92,6 +96,22 @@ export async function POST(request: Request): Promise<Response> {
       );
     }
 
+    const db = await ensureDbReady();
+    const [space] = await db
+      .select()
+      .from(schema.spaces)
+      .where(eq(schema.spaces.slug, spaceSlug))
+      .limit(1);
+    const memberRole = space ? await getPrincipalMemberRole(db, user, space.id) : null;
+    if (!space || !canReadSpaceWithRole(user, space, memberRole)) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    if (!canManageSpace(user, memberRole)) {
+      throw new DocsError('forbidden', 'Space administrator permission required for import', {
+        requiredScope: 'admin',
+      });
+    }
+
     if (mode === 'replace' && !confirmReplace) {
       throw new DocsError(
         'bad_request',
@@ -100,10 +120,11 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     const result = await importFromZip(zipBytes, {
-      spaceSlug,
+      spaceSlug: space.slug,
       mode,
       confirmReplace,
-      actor: admin.actor,
+      principal: user,
+      actor: user.actor,
     });
 
     if (result.errors.length > 0) {
@@ -115,20 +136,20 @@ export async function POST(request: Request): Promise<Response> {
         },
         {
           status: 400,
-          headers: { 'Cache-Control': 'private, no-store' },
+          headers: { 'Cache-Control': 'private, no-store', Vary: 'Authorization, Cookie' },
         },
       );
     }
 
     return Response.json(result, {
       status: 200,
-      headers: { 'Cache-Control': 'private, no-store' },
+      headers: { 'Cache-Control': 'private, no-store', Vary: 'Authorization, Cookie' },
     });
   } catch (error) {
     if (error instanceof DocsError && error.code === 'invalid_content') {
       return Response.json(error.toJSON(), {
         status: 400,
-        headers: { 'Cache-Control': 'private, no-store' },
+        headers: { 'Cache-Control': 'private, no-store', Vary: 'Authorization, Cookie' },
       });
     }
     const response = errorResponse(error);
