@@ -17,6 +17,7 @@ type SpaceMembersRouteContext = {
 
 export async function GET(request: Request, context: SpaceMembersRouteContext) {
   try {
+    assertTrustedRequest(request.headers);
     const principal = await resolvePrincipal(request);
     const { slug } = await context.params;
 
@@ -27,7 +28,10 @@ export async function GET(request: Request, context: SpaceMembersRouteContext) {
 
     const result = await listSpaceMembers(principal, slug);
     return Response.json(result, {
-      headers: { 'Cache-Control': cacheControlFor(principal) },
+      headers: {
+        'Cache-Control': cacheControlFor(principal),
+        Vary: 'Authorization, Cookie',
+      },
     });
   } catch (error) {
     return errorResponse(error);

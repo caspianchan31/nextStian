@@ -116,8 +116,7 @@ export function AskAI({ open, onClose }: { open: boolean; onClose: () => void })
             {/* Body */}
             <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto p-4">
               <div className="rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3.5 py-3 text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
-                本站不外传任何数据。输入问题后从当前 <code className="lg-mono">content/docs</code>{' '}
-                检索最新原文片段，点击引用芯片直达章节，或一键复制完整 Prompt。
+                本站不外传任何数据。输入问题后从当前知识空间检索最新原文片段，点击引用芯片直达章节，或一键复制完整 Prompt。
               </div>
 
               {!question && (
@@ -169,7 +168,7 @@ export function AskAI({ open, onClose }: { open: boolean; onClose: () => void })
                     </div>
 
                     {loading ? (
-                      <p className="text-[12.5px] text-[var(--lg-text-3)]">正在扫描最新 content/docs 索引…</p>
+                      <p className="text-[12.5px] text-[var(--lg-text-3)]">正在扫描最新知识库索引…</p>
                     ) : hits.length === 0 ? (
                       <p className="text-[12.5px] text-[var(--lg-text-2)]">
                         可以换一个关键词，例如「乐观锁」「MCP」或「llms.txt」。

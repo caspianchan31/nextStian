@@ -1,0 +1,1015 @@
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { GET as docGetRoute, PUT as docPutRoute } from '@/app/api/admin/doc/route';
+import { GET as exportRoute } from '@/app/api/admin/export/route';
+import { POST as createInvitationRoute } from '@/app/api/admin/invitations/route';
+import {
+  DELETE as revokeKeyRoute,
+  POST as issueKeyRoute,
+} from '@/app/api/admin/keys/route';
+import { POST as restoreRevisionRoute } from '@/app/api/admin/revisions/route';
+import {
+  DELETE as deleteSpaceMemberRoute,
+  GET as listSpaceMembersRoute,
+  PATCH as patchSpaceMemberRoute,
+  POST as addSpaceMemberRoute,
+} from '@/app/api/admin/spaces/[slug]/members/route';
+import {
+  GET as getSpaceRoute,
+  PATCH as patchSpaceRoute,
+} from '@/app/api/admin/spaces/[slug]/route';
+import {
+  GET as listSpacesRoute,
+  POST as createSpaceRoute,
+} from '@/app/api/admin/spaces/route';
+import { POST as postInviteRoute } from '@/app/api/auth/invite/route';
+import { POST as postSetupRoute } from '@/app/api/auth/setup/route';
+import { POST as mcpPostRoute } from '@/app/api/mcp/route';
+import { GET as searchRoute } from '@/app/api/search/route';
+import { GET as statsRoute } from '@/app/api/stats/route';
+import { GET as llmsFullRoute } from '@/app/llms-full.txt/route';
+import { GET as llmsMdxRoute } from '@/app/llms.mdx/[...path]/route';
+import { GET as llmsTxtRoute } from '@/app/llms.txt/route';
+import { resetAuthCache } from '@/lib/auth/better-auth';
+import { resolvePrincipal } from '@/lib/auth/principal';
+import { resetRateLimitsForTests } from '@/lib/auth/rate-limit';
+import { ANONYMOUS_PRINCIPAL, type Principal } from '@/lib/auth/types';
+import { closeDb, DEFAULT_SPACE_ID, resetDbForTests } from '@/lib/db';
+import { parseDocsRouteSlug } from '@/lib/docs/paths';
+import * as docs from '@/lib/docs/service';
+import { buildSource, clearSearchCacheForTests } from '@/lib/docs/source';
+import { DocsError } from '@/lib/errors';
+import { createDocsMcpServer } from '@/lib/mcp/server';
+
+const ENV_KEYS = [
+  'BETTER_AUTH_SECRET',
+  'BETTER_AUTH_URL',
+  'NEXTSTIAN_SETUP_TOKEN',
+  'NEXTSTIAN_SKIP_STARTER_SEED',
+] as const;
+
+const savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> = {};
+
+const PUBLIC_SECRET = 'MAIN_PUBLIC_SUNSHINE_TOKEN';
+const INTERNAL_SECRET = 'INTERNAL_COBALT_ROADMAP_TOKEN';
+const PRIVATE_SECRET = 'PRIVATE_OBSIDIAN_LAUNCHCODE_TOKEN';
+const PRIVATE_SUB_SECRET = 'PRIVATE_RESTRICTED_SUBFOLDER_TOKEN';
+
+function extractCookie(response: Response): string {
+  const maybeGetSetCookie = (
+    response.headers as Headers & { getSetCookie?: () => string[] }
+  ).getSetCookie;
+  const list =
+    typeof maybeGetSetCookie === 'function'
+      ? maybeGetSetCookie.call(response.headers)
+      : response.headers.get('set-cookie')
+        ? [response.headers.get('set-cookie')!]
+        : [];
+  return list.map((entry) => entry.split(';')[0]).join('; ');
+}
+
+function makeReq(
+  urlPath: string,
+  options: {
+    method?: string;
+    body?: unknown;
+    cookie?: string;
+    bearer?: string;
+    rawAuth?: string;
+    headers?: Record<string, string>;
+  } = {},
+): Request {
+  const origin = 'http://127.0.0.1:3000';
+  const headers = new Headers({
+    host: '127.0.0.1:3000',
+    ...(options.headers ?? {}),
+  });
+  if (options.cookie) headers.set('cookie', options.cookie);
+  if (options.bearer !== undefined) headers.set('authorization', `Bearer ${options.bearer}`);
+  if (options.rawAuth !== undefined) headers.set('authorization', options.rawAuth);
+  if (options.body !== undefined) headers.set('content-type', 'application/json');
+  return new Request(`${origin}${urlPath}`, {
+    method: options.method ?? (options.body !== undefined ? 'POST' : 'GET'),
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+}
+
+function slugCtx(slug: string) {
+  return { params: Promise.resolve({ slug }) };
+}
+
+function mdxCtx(path: string[]) {
+  return { params: Promise.resolve({ path }) } as Parameters<typeof llmsMdxRoute>[1];
+}
+
+function assertPrivateNoStore(response: Response, label: string) {
+  const cc = response.headers.get('cache-control') ?? '';
+  expect(cc, `${label} missing private, no-store`).toContain('private');
+  expect(cc, `${label} missing no-store`).toContain('no-store');
+}
+
+async function callMcp(principal: Principal, toolName: string, args: Record<string, unknown> = {}) {
+  const server = createDocsMcpServer(principal);
+  const client = new Client({ name: 'matrix-test-client', version: '0.3.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    const res = await client.callTool({ name: toolName, arguments: args });
+    const content = (res.content ?? []) as Array<{ type: string; text?: string }>;
+    const text = content.find((c) => c.type === 'text')?.text ?? '';
+    let data: unknown = text;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      // plain markdown text (list_pages / get_page)
+    }
+    return { isError: Boolean(res.isError), text, data: data as Record<string, unknown> };
+  } finally {
+    await client.close();
+    await server.close();
+  }
+}
+
+async function inviteAndAccept(
+  ownerCookie: string,
+  opts: { email: string; name: string; role: 'admin' | 'member'; password: string },
+) {
+  const invRes = await createInvitationRoute(
+    makeReq('/api/admin/invitations', {
+      cookie: ownerCookie,
+      body: { email: opts.email, role: opts.role },
+    }),
+  );
+  expect(invRes.status).toBe(200);
+  const { token } = (await invRes.json()) as { token: string };
+
+  const accRes = await postInviteRoute(
+    makeReq('/api/auth/invite', {
+      body: {
+        action: 'accept',
+        token,
+        email: opts.email,
+        name: opts.name,
+        password: opts.password,
+      },
+    }),
+  );
+  expect(accRes.status).toBe(201);
+  const payload = (await accRes.json()) as { user: { id: string; email: string; name: string; role: string } };
+  return { user: payload.user, cookie: extractCookie(accRes) };
+}
+
+async function issueUserKey(
+  cookie: string,
+  input: { name: string; scopes: string[]; pathPrefixes: string[]; spaceIds?: string[] },
+) {
+  const res = await issueKeyRoute(
+    makeReq('/api/admin/keys', {
+      cookie,
+      body: input,
+    }),
+  );
+  expect(res.status).toBe(200);
+  return (await res.json()) as { token: string; key: { id: string; spaceIds: string[] } };
+}
+
+/**
+ * Mirrors `/docs/[[...slug]]` page & `generateMetadata` lookup so we verify identical 404 behavior
+ * and zero `<title>` leakage between hidden private spaces and non-existent spaces.
+ */
+async function resolveDocsPageOutlet(principal: Principal, slugSegments: string[]) {
+  const visibleSpaces = await docs.listVisibleSpaceSlugs(principal);
+  const parsed = parseDocsRouteSlug(slugSegments, visibleSpaces);
+  if (!parsed.hasExplicitSpace) {
+    try {
+      const source = await buildSource(principal, parsed.spaceSlug);
+      const legacy = source.getPage(parsed.docSlug);
+      if (!legacy) return { status: 404 as const, title: null };
+      return { status: 307 as const, title: null };
+    } catch (error) {
+      if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) {
+        return { status: 404 as const, title: null };
+      }
+      throw error;
+    }
+  }
+  try {
+    const source = await buildSource(principal, parsed.spaceSlug);
+    const page = source.getPage(parsed.docSlug);
+    if (!page) return { status: 404 as const, title: null };
+    return { status: 200 as const, title: page.data.title };
+  } catch (error) {
+    if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) {
+      return { status: 404 as const, title: null };
+    }
+    throw error;
+  }
+}
+
+beforeEach(async () => {
+  for (const key of ENV_KEYS) {
+    savedEnv[key] = process.env[key];
+    delete process.env[key];
+  }
+  process.env.BETTER_AUTH_SECRET = 'space-isolation-matrix-secret-v03-9999999999';
+  process.env.NEXTSTIAN_SETUP_TOKEN = 'space-isolation-setup-token-v03-24chars';
+  process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+  resetAuthCache();
+  resetRateLimitsForTests();
+  clearSearchCacheForTests();
+  await resetDbForTests({ dataDir: 'memory://' });
+}, 25_000);
+
+afterEach(() => {
+  for (const key of ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
+  resetAuthCache();
+  resetRateLimitsForTests();
+  clearSearchCacheForTests();
+});
+
+afterAll(async () => {
+  await closeDb();
+}, 20_000);
+
+describe('v0.3 identity × outlet space isolation security matrix', () => {
+  async function seedMatrixEnvironment() {
+    // 1. Site Owner
+    const setupRes = await postSetupRoute(
+      makeReq('/api/auth/setup', {
+        body: {
+          setupToken: process.env.NEXTSTIAN_SETUP_TOKEN,
+          email: 'owner@example.com',
+          name: 'Alice Owner',
+          password: 'OwnerPassword123!',
+        },
+      }),
+    );
+    expect(setupRes.status).toBe(201);
+    const ownerCookie = extractCookie(setupRes);
+    const ownerUser = (await setupRes.json()).user as { id: string };
+
+    // 2. Invite users covering every identity class
+    const nonMemberSiteAdmin = await inviteAndAccept(ownerCookie, {
+      email: 'site-admin-outsider@example.com',
+      name: 'Carl OutsiderAdmin',
+      role: 'admin',
+      password: 'Password123!',
+    });
+    const nonMemberSiteMember = await inviteAndAccept(ownerCookie, {
+      email: 'site-member-outsider@example.com',
+      name: 'Dana OutsiderMember',
+      role: 'member',
+      password: 'Password123!',
+    });
+    const privViewer = await inviteAndAccept(ownerCookie, {
+      email: 'priv-viewer@example.com',
+      name: 'Eve Viewer',
+      role: 'member',
+      password: 'Password123!',
+    });
+    const privEditor = await inviteAndAccept(ownerCookie, {
+      email: 'priv-editor@example.com',
+      name: 'Frank Editor',
+      role: 'member',
+      password: 'Password123!',
+    });
+    const privAdmin = await inviteAndAccept(ownerCookie, {
+      email: 'priv-admin@example.com',
+      name: 'Grace SpaceAdmin',
+      role: 'member',
+      password: 'Password123!',
+    });
+    const ephemeralMember = await inviteAndAccept(ownerCookie, {
+      email: 'ephemeral@example.com',
+      name: 'Henry Ephemeral',
+      role: 'admin',
+      password: 'Password123!',
+    });
+
+    // 3. Create internal space `team-hub` and private space `secret-lab`
+    const teamRes = await createSpaceRoute(
+      makeReq('/api/admin/spaces', {
+        cookie: ownerCookie,
+        body: {
+          slug: 'team-hub',
+          name: 'Team Hub',
+          description: 'Internal team docs',
+          visibility: 'internal',
+          allowMcpWrite: true,
+        },
+      }),
+    );
+    expect(teamRes.status).toBe(201);
+    const teamSpace = (await teamRes.json()).space as { id: string; slug: string };
+
+    const secretRes = await createSpaceRoute(
+      makeReq('/api/admin/spaces', {
+        cookie: ownerCookie,
+        body: {
+          slug: 'secret-lab',
+          name: 'Secret Lab',
+          description: 'Classified space',
+          visibility: 'private',
+          allowMcpWrite: true,
+        },
+      }),
+    );
+    expect(secretRes.status).toBe(201);
+    const secretSpace = (await secretRes.json()).space as { id: string; slug: string };
+
+    // Assign explicit memberships on secret-lab
+    for (const entry of [
+      { userId: privViewer.user.id, role: 'viewer' },
+      { userId: privEditor.user.id, role: 'editor' },
+      { userId: privAdmin.user.id, role: 'admin' },
+      { userId: ephemeralMember.user.id, role: 'admin' },
+    ]) {
+      const addRes = await addSpaceMemberRoute(
+        makeReq('/api/admin/spaces/secret-lab/members', {
+          cookie: ownerCookie,
+          body: entry,
+        }),
+        slugCtx('secret-lab'),
+      );
+      expect(addRes.status).toBe(201);
+    }
+
+    // 4. Seed documents across all 3 spaces
+    const ownerPrincipal = await resolvePrincipal(makeReq('/docs', { cookie: ownerCookie }));
+
+    await docs.createDoc(ownerPrincipal, {
+      path: 'index.mdx',
+      space: 'main',
+      title: 'Public Welcome',
+      content: `## Public Overview\n\n${PUBLIC_SECRET}\n`,
+    });
+    await docs.createDoc(ownerPrincipal, {
+      path: 'handbook.mdx',
+      space: 'team-hub',
+      title: 'Team Handbook',
+      content: `## Internal Guide\n\n${INTERNAL_SECRET}\n`,
+    });
+    const vaultV1 = await docs.createDoc(ownerPrincipal, {
+      path: 'vault.mdx',
+      space: 'secret-lab',
+      title: 'Classified Vault',
+      content: `## Launch Procedure\n\n${PRIVATE_SECRET} v1\n`,
+    });
+    await docs.patchSection(ownerPrincipal, {
+      path: 'vault.mdx',
+      space: 'secret-lab',
+      heading: 'Launch Procedure',
+      content: `${PRIVATE_SECRET} v2`,
+      mode: 'replace',
+      expectedVersion: vaultV1.version,
+    });
+    await docs.createDoc(ownerPrincipal, {
+      path: 'sub/restricted.mdx',
+      space: 'secret-lab',
+      title: 'Restricted Subdoc',
+      content: `## Sub Detail\n\n${PRIVATE_SUB_SECRET}\n`,
+    });
+
+    // 5. Issue API keys for identities 6, 7, 8, 9, 10
+    const mainOnlyReadKey = await issueUserKey(ownerCookie, {
+      name: 'Main Only Reader',
+      scopes: ['read'],
+      pathPrefixes: ['*'],
+      spaceIds: [DEFAULT_SPACE_ID],
+    });
+    const privWriteKey = await issueUserKey(privEditor.cookie, {
+      name: 'Secret Lab Writer',
+      scopes: ['read', 'write', 'tree', 'delete'],
+      pathPrefixes: ['*'],
+      spaceIds: [secretSpace.id],
+    });
+    const privOwnerAdminKey = await issueUserKey(ownerCookie, {
+      name: 'Secret Lab Full Admin Key',
+      scopes: ['admin'],
+      pathPrefixes: ['*'],
+      spaceIds: [DEFAULT_SPACE_ID, secretSpace.id],
+    });
+    const privPrefixRestrictedKey = await issueUserKey(ownerCookie, {
+      name: 'Secret Lab Sub-Only Key',
+      scopes: ['read'],
+      pathPrefixes: ['secret-lab/sub/*'],
+      spaceIds: [secretSpace.id],
+    });
+    const ephemeralAdminKey = await issueUserKey(ephemeralMember.cookie, {
+      name: 'Ephemeral Admin Key',
+      scopes: ['admin'],
+      pathPrefixes: ['*'],
+      spaceIds: [secretSpace.id],
+    });
+    const revokedOwnerKey = await issueUserKey(ownerCookie, {
+      name: 'Revoked Owner Key',
+      scopes: ['admin'],
+      pathPrefixes: ['*'],
+      spaceIds: [DEFAULT_SPACE_ID, secretSpace.id],
+    });
+    const revokeRes = await revokeKeyRoute(
+      makeReq('/api/admin/keys', {
+        method: 'DELETE',
+        cookie: ownerCookie,
+        body: { id: revokedOwnerKey.key.id },
+      }),
+    );
+    expect(revokeRes.status).toBe(200);
+
+    return {
+      ownerCookie,
+      ownerUser,
+      ownerPrincipal,
+      nonMemberSiteAdmin,
+      nonMemberSiteMember,
+      privViewer,
+      privEditor,
+      privAdmin,
+      ephemeralMember,
+      teamSpace,
+      secretSpace,
+      mainOnlyReadKey,
+      privWriteKey,
+      privOwnerAdminKey,
+      privPrefixRestrictedKey,
+      ephemeralAdminKey,
+      revokedOwnerKey,
+    };
+  }
+
+  it('enforces uniform 404 isolation, zero cache/title/layout leakage, and strict Cache-Control across identities 1–7 and all outlets', async () => {
+    const env = await seedMatrixEnvironment();
+
+    // Prime the search cache first with an authorized user (site Owner & space Admin)
+    const ownerSearch = await searchRoute(
+      makeReq(`/api/search?query=${PRIVATE_SECRET}`, { cookie: env.ownerCookie }),
+    );
+    expect(ownerSearch.status).toBe(200);
+    assertPrivateNoStore(ownerSearch, 'owner /api/search');
+    expect(await ownerSearch.text()).toContain(PRIVATE_SECRET);
+
+    const privAdminSearch = await searchRoute(
+      makeReq(`/api/search?space=secret-lab&query=${PRIVATE_SECRET}`, { cookie: env.privAdmin.cookie }),
+    );
+    expect(privAdminSearch.status).toBe(200);
+    assertPrivateNoStore(privAdminSearch, 'privAdmin /api/search');
+    expect(await privAdminSearch.text()).toContain(PRIVATE_SECRET);
+
+    // Identities that MUST have ZERO visibility into `secret-lab` (uniform 404 identical to ghost-space-xyz)
+    const unauthorizedCases: Array<{
+      label: string;
+      reqOpts: { cookie?: string; bearer?: string };
+      expectInternalVisible: boolean;
+    }> = [
+      { label: '1. anonymous', reqOpts: {}, expectInternalVisible: false },
+      {
+        label: '2a. non-member site member',
+        reqOpts: { cookie: env.nonMemberSiteMember.cookie },
+        expectInternalVisible: true,
+      },
+      {
+        label: '2b. non-member site admin',
+        reqOpts: { cookie: env.nonMemberSiteAdmin.cookie },
+        expectInternalVisible: true,
+      },
+      {
+        label: '6. main-only read API key',
+        reqOpts: { bearer: env.mainOnlyReadKey.token },
+        expectInternalVisible: false,
+      },
+    ];
+
+    for (const c of unauthorizedCases) {
+      const principal = await resolvePrincipal(makeReq('/docs', c.reqOpts));
+
+      // Outlet A: /docs/<space>/<slug> page & generateMetadata title -> uniform 404 vs ghost-space-xyz
+      const secretPage = await resolveDocsPageOutlet(principal, ['secret-lab', 'vault']);
+      const ghostPage = await resolveDocsPageOutlet(principal, ['ghost-space-xyz', 'vault']);
+      expect(secretPage, `${c.label} /docs/secret-lab/vault`).toEqual({ status: 404, title: null });
+      expect(ghostPage, `${c.label} /docs/ghost-space-xyz/vault`).toEqual({ status: 404, title: null });
+
+      // Outlet B: Layout space list (/api/admin/spaces) -> zero private space leakage
+      const spacesRes = await listSpacesRoute(makeReq('/api/admin/spaces', c.reqOpts));
+      expect(spacesRes.status).toBe(200);
+      if (principal.kind !== 'anonymous') assertPrivateNoStore(spacesRes, `${c.label} /api/admin/spaces`);
+      const spaceSlugs = ((await spacesRes.json()).spaces as Array<{ slug: string }>).map((s) => s.slug);
+      expect(spaceSlugs, `${c.label} spaces list`).not.toContain('secret-lab');
+      if (c.expectInternalVisible) {
+        expect(spaceSlugs).toContain('team-hub');
+      } else {
+        expect(spaceSlugs).not.toContain('team-hub');
+      }
+
+      // Outlet C: /api/admin/spaces/[slug] & /members -> uniform 404 vs ghost-space-xyz
+      const secretMeta = await getSpaceRoute(
+        makeReq('/api/admin/spaces/secret-lab', c.reqOpts),
+        slugCtx('secret-lab'),
+      );
+      const ghostMeta = await getSpaceRoute(
+        makeReq('/api/admin/spaces/ghost-space-xyz', c.reqOpts),
+        slugCtx('ghost-space-xyz'),
+      );
+      expect(secretMeta.status).toBe(404);
+      expect(ghostMeta.status).toBe(404);
+      assertPrivateNoStore(secretMeta, `${c.label} secret space 404`);
+
+      const secretMembers = await listSpaceMembersRoute(
+        makeReq('/api/admin/spaces/secret-lab/members', c.reqOpts),
+        slugCtx('secret-lab'),
+      );
+      expect(secretMembers.status).toBe(404);
+      assertPrivateNoStore(secretMembers, `${c.label} secret members 404`);
+
+      // Outlet D: /docs/<space>/<slug>.md (/llms.mdx/[...path]) -> uniform 404
+      const secretMd = await llmsMdxRoute(
+        makeReq('/llms.mdx/docs/secret-lab/vault.md', c.reqOpts),
+        mdxCtx(['docs', 'secret-lab', 'vault.md']),
+      );
+      const ghostMd = await llmsMdxRoute(
+        makeReq('/llms.mdx/docs/ghost-space-xyz/vault.md', c.reqOpts),
+        mdxCtx(['docs', 'ghost-space-xyz', 'vault.md']),
+      );
+      expect(secretMd.status).toBe(404);
+      expect(ghostMd.status).toBe(404);
+      assertPrivateNoStore(secretMd, `${c.label} secret md 404`);
+
+      // Outlet E: /llms.txt & /llms-full.txt (global & ?space=secret-lab)
+      for (const [name, routeFn, pathUrl] of [
+        ['llms.txt', llmsTxtRoute, '/llms.txt'],
+        ['llms-full.txt', llmsFullRoute, '/llms-full.txt'],
+      ] as const) {
+        const globalRes = await routeFn(makeReq(pathUrl, c.reqOpts));
+        expect(globalRes.status).toBe(200);
+        if (principal.kind !== 'anonymous') assertPrivateNoStore(globalRes, `${c.label} ${name}`);
+        const text = await globalRes.text();
+        expect(text, `${c.label} ${name} leaked private`).not.toContain(PRIVATE_SECRET);
+        expect(text, `${c.label} ${name} leaked private title`).not.toContain('Classified Vault');
+        if (!c.expectInternalVisible) {
+          expect(text, `${c.label} ${name} leaked internal`).not.toContain(INTERNAL_SECRET);
+        }
+
+        const scopedSecret = await routeFn(makeReq(`${pathUrl}?space=secret-lab`, c.reqOpts));
+        const scopedGhost = await routeFn(makeReq(`${pathUrl}?space=ghost-space-xyz`, c.reqOpts));
+        expect(scopedSecret.status).toBe(404);
+        expect(scopedGhost.status).toBe(404);
+        assertPrivateNoStore(scopedSecret, `${c.label} ${name}?space=secret-lab 404`);
+      }
+
+      // Outlet F: /api/search (even IMMEDIATELY after owner/admin primed the search cache!)
+      const globalSearch = await searchRoute(
+        makeReq(`/api/search?query=${PRIVATE_SECRET}`, c.reqOpts),
+      );
+      expect(globalSearch.status).toBe(200);
+      expect(await globalSearch.json(), `${c.label} search cache isolation`).toEqual([]);
+
+      const scopedSearchSecret = await searchRoute(
+        makeReq(`/api/search?space=secret-lab&query=${PRIVATE_SECRET}`, c.reqOpts),
+      );
+      const scopedSearchGhost = await searchRoute(
+        makeReq(`/api/search?space=ghost-space-xyz&query=${PRIVATE_SECRET}`, c.reqOpts),
+      );
+      expect(scopedSearchSecret.status).toBe(404);
+      expect(scopedSearchGhost.status).toBe(404);
+      assertPrivateNoStore(scopedSearchSecret, `${c.label} search 404`);
+
+      // Outlet G: /api/stats?space=secret-lab vs ghost-space-xyz
+      const secretStats = await statsRoute(makeReq('/api/stats?space=secret-lab', c.reqOpts));
+      const ghostStats = await statsRoute(makeReq('/api/stats?space=ghost-space-xyz', c.reqOpts));
+      expect(secretStats.status).toBe(404);
+      expect(ghostStats.status).toBe(404);
+      assertPrivateNoStore(secretStats, `${c.label} stats 404`);
+
+      // Outlet H: /api/admin/export?space=secret-lab (401 for anon/api_key, 404 for logged-in non-member)
+      const secretExport = await exportRoute(makeReq('/api/admin/export?space=secret-lab', c.reqOpts));
+      if (principal.kind === 'user') {
+        expect(secretExport.status).toBe(404);
+      } else {
+        expect(secretExport.status).toBe(401);
+      }
+      assertPrivateNoStore(secretExport, `${c.label} export`);
+
+      // Outlet I: MCP tools (when API key or direct MCP principal)
+      if (principal.kind === 'api_key') {
+        const readRes = await callMcp(principal, 'read_doc', { space: 'secret-lab', path: 'vault.mdx' });
+        expect(readRes.isError).toBe(true);
+        expect(readRes.data.error).toBe('not_found');
+
+        const treeRes = await callMcp(principal, 'get_tree', { space: 'secret-lab' });
+        expect(treeRes.isError).toBe(true);
+        expect(treeRes.data.error).toBe('not_found');
+
+        const searchMcp = await callMcp(principal, 'search_docs', { query: PRIVATE_SECRET });
+        expect(searchMcp.isError).toBe(false);
+        expect(searchMcp.data.hits).toEqual([]);
+
+        const listPages = await callMcp(principal, 'list_pages', {});
+        expect(listPages.isError).toBe(false);
+        expect(listPages.text).not.toContain('secret-lab');
+
+        const getPage = await callMcp(principal, 'get_page', { url: '/docs/secret-lab/vault' });
+        expect(getPage.isError).toBe(true);
+        expect(getPage.data.error).toBe('not_found');
+      }
+    }
+
+    // Prefix-restricted key in the SAME private space must not see cached hits from sibling docs
+    const subKeySearchVault = await searchRoute(
+      makeReq(`/api/search?space=secret-lab&query=${PRIVATE_SECRET}`, {
+        bearer: env.privPrefixRestrictedKey.token,
+      }),
+    );
+    expect(subKeySearchVault.status).toBe(200);
+    assertPrivateNoStore(subKeySearchVault, 'prefix key search');
+    expect(await subKeySearchVault.json()).toEqual([]);
+
+    const subKeySearchSub = await searchRoute(
+      makeReq(`/api/search?space=secret-lab&query=${PRIVATE_SUB_SECRET}`, {
+        bearer: env.privPrefixRestrictedKey.token,
+      }),
+    );
+    expect(subKeySearchSub.status).toBe(200);
+    expect(await subKeySearchSub.text()).toContain(PRIVATE_SUB_SECRET);
+
+    // Anonymous actor redaction on /api/stats (main space) vs authenticated full actor name
+    const anonMainStats = await statsRoute(makeReq('/api/stats?space=main'));
+    expect(anonMainStats.status).toBe(200);
+    const anonStatsJson = (await anonMainStats.json()) as { docs: Array<{ actor: string }> };
+    expect(anonStatsJson.docs.length).toBeGreaterThan(0);
+    expect(anonStatsJson.docs[0].actor).toBe('Maintainer');
+    expect(JSON.stringify(anonStatsJson)).not.toContain('Alice Owner');
+
+    const authMainStats = await statsRoute(makeReq('/api/stats?space=main', { cookie: env.ownerCookie }));
+    expect(authMainStats.status).toBe(200);
+    assertPrivateNoStore(authMainStats, 'auth stats');
+    const authStatsJson = (await authMainStats.json()) as { docs: Array<{ actor: string }> };
+    expect(authStatsJson.docs[0].actor).toBe('Alice Owner');
+
+    // Identities 3, 4, 5: viewer vs editor vs admin role boundaries inside `secret-lab`
+    // 3. Viewer: can read /docs, .md, llms, search, stats; CANNOT edit (403), restore (403), export (403), or manage members (403)
+    const viewerPrincipal = await resolvePrincipal(makeReq('/docs', { cookie: env.privViewer.cookie }));
+    expect(await resolveDocsPageOutlet(viewerPrincipal, ['secret-lab', 'vault'])).toEqual({
+      status: 200,
+      title: 'Classified Vault',
+    });
+    const viewerMd = await llmsMdxRoute(
+      makeReq('/llms.mdx/docs/secret-lab/vault.md', { cookie: env.privViewer.cookie }),
+      mdxCtx(['docs', 'secret-lab', 'vault.md']),
+    );
+    expect(viewerMd.status).toBe(200);
+    assertPrivateNoStore(viewerMd, 'viewer md');
+
+    const viewerPut = await docPutRoute(
+      makeReq('/api/admin/doc', {
+        method: 'PUT',
+        cookie: env.privViewer.cookie,
+        body: {
+          space: 'secret-lab',
+          path: 'vault.mdx',
+          content: '---\ntitle: Hacked\n---\n\nviewer write attempt',
+          expectedVersion: 2,
+        },
+      }),
+    );
+    expect(viewerPut.status).toBe(403);
+    assertPrivateNoStore(viewerPut, 'viewer put 403');
+
+    const viewerExport = await exportRoute(
+      makeReq('/api/admin/export?space=secret-lab', { cookie: env.privViewer.cookie }),
+    );
+    expect(viewerExport.status).toBe(403);
+
+    // 4. Editor: can edit (200), CANNOT restore_revision (403), CANNOT export (403), CANNOT manage members (403)
+    const editorPut = await docPutRoute(
+      makeReq('/api/admin/doc', {
+        method: 'PUT',
+        cookie: env.privEditor.cookie,
+        body: {
+          space: 'secret-lab',
+          path: 'vault.mdx',
+          content: `---\ntitle: Classified Vault\n---\n\n## Launch Procedure\n\n${PRIVATE_SECRET} v3 by editor\n`,
+          expectedVersion: 2,
+        },
+      }),
+    );
+    expect(editorPut.status).toBe(200);
+    assertPrivateNoStore(editorPut, 'editor put');
+
+    const editorRestore = await restoreRevisionRoute(
+      makeReq('/api/admin/revisions', {
+        cookie: env.privEditor.cookie,
+        body: { space: 'secret-lab', path: 'vault.mdx', version: 1, expectedVersion: 3 },
+      }),
+    );
+    expect(editorRestore.status).toBe(403);
+    assertPrivateNoStore(editorRestore, 'editor restore 403');
+
+    const editorExport = await exportRoute(
+      makeReq('/api/admin/export?space=secret-lab', { cookie: env.privEditor.cookie }),
+    );
+    expect(editorExport.status).toBe(403);
+
+    const editorMembers = await listSpaceMembersRoute(
+      makeReq('/api/admin/spaces/secret-lab/members', { cookie: env.privEditor.cookie }),
+      slugCtx('secret-lab'),
+    );
+    expect(editorMembers.status).toBe(403);
+
+    // 5. Space Admin: CAN restore_revision (200), CAN export (200), CAN list members (200)
+    const adminRestore = await restoreRevisionRoute(
+      makeReq('/api/admin/revisions', {
+        cookie: env.privAdmin.cookie,
+        body: { space: 'secret-lab', path: 'vault.mdx', version: 2, expectedVersion: 3 },
+      }),
+    );
+    expect(adminRestore.status).toBe(200);
+    assertPrivateNoStore(adminRestore, 'admin restore');
+
+    const adminExport = await exportRoute(
+      makeReq('/api/admin/export?space=secret-lab', { cookie: env.privAdmin.cookie }),
+    );
+    expect(adminExport.status).toBe(200);
+    assertPrivateNoStore(adminExport, 'admin export');
+
+    // 7. Space-bound write API key: can read & patch `secret-lab`, cannot cross-space move or access `main`
+    const writeKeyPrincipal = await resolvePrincipal(
+      makeReq('/api/mcp', { bearer: env.privWriteKey.token }),
+    );
+    const writeKeyPatch = await callMcp(writeKeyPrincipal, 'patch_section', {
+      space: 'secret-lab',
+      path: 'vault.mdx',
+      heading: 'Launch Procedure',
+      content: `${PRIVATE_SECRET} v5 by key`,
+      mode: 'replace',
+      expectedVersion: 4,
+    });
+    expect(writeKeyPatch.isError).toBe(false);
+
+    const writeKeyMainRead = await callMcp(writeKeyPrincipal, 'read_doc', {
+      space: 'main',
+      path: 'index.mdx',
+    });
+    expect(writeKeyMainRead.isError).toBe(true);
+    expect(writeKeyMainRead.data.error).toBe('not_found');
+
+    // Cross-space move_doc rejected even for full admin API key holding both spaces
+    const fullAdminKeyPrincipal = await resolvePrincipal(
+      makeReq('/api/mcp', { bearer: env.privOwnerAdminKey.token }),
+    );
+    const crossSpaceMove = await callMcp(fullAdminKeyPrincipal, 'move_doc', {
+      from: 'secret-lab/vault.mdx',
+      to: 'main/leaked-vault.mdx',
+    });
+    expect(crossSpaceMove.isError).toBe(true);
+    expect(crossSpaceMove.data.error).toBe('bad_request');
+  }, 30_000);
+
+  it('enforces immediate dynamic downgrade/removal on API keys (identity 8) and allow_mcp_write=false kill-switch (identity 9)', async () => {
+    const env = await seedMatrixEnvironment();
+
+    // Baseline: ephemeralAdminKey can read, patch, list_revisions, and restore_revision in secret-lab
+    const ephPrincipal = await resolvePrincipal(
+      makeReq('/api/mcp', { bearer: env.ephemeralAdminKey.token }),
+    );
+    expect((await callMcp(ephPrincipal, 'read_doc', { space: 'secret-lab', path: 'vault.mdx' })).isError).toBe(false);
+    expect((await callMcp(ephPrincipal, 'list_revisions', { space: 'secret-lab', path: 'vault.mdx' })).isError).toBe(false);
+
+    // 8a. Demote ephemeral creator from admin -> editor: restore_revision immediately forbidden, patch_section still works
+    const demoteToEditor = await patchSpaceMemberRoute(
+      makeReq('/api/admin/spaces/secret-lab/members', {
+        method: 'PATCH',
+        cookie: env.ownerCookie,
+        body: { userId: env.ephemeralMember.user.id, role: 'editor' },
+      }),
+      slugCtx('secret-lab'),
+    );
+    expect(demoteToEditor.status).toBe(200);
+
+    const ephAfterEditor = await resolvePrincipal(
+      makeReq('/api/mcp', { bearer: env.ephemeralAdminKey.token }),
+    );
+    const restoreAsEditor = await callMcp(ephAfterEditor, 'restore_revision', {
+      space: 'secret-lab',
+      path: 'vault.mdx',
+      version: 1,
+      expectedVersion: 2,
+    });
+    expect(restoreAsEditor.isError).toBe(true);
+    expect(restoreAsEditor.data.error).toBe('forbidden');
+
+    const patchAsEditor = await callMcp(ephAfterEditor, 'patch_section', {
+      space: 'secret-lab',
+      path: 'vault.mdx',
+      heading: 'Launch Procedure',
+      content: 'editor key patch ok',
+      mode: 'replace',
+      expectedVersion: 2,
+    });
+    expect(patchAsEditor.isError).toBe(false);
+
+    // 8b. Demote ephemeral creator from editor -> viewer: patch_section immediately forbidden, read still works
+    const demoteToViewer = await patchSpaceMemberRoute(
+      makeReq('/api/admin/spaces/secret-lab/members', {
+        method: 'PATCH',
+        cookie: env.ownerCookie,
+        body: { userId: env.ephemeralMember.user.id, role: 'viewer' },
+      }),
+      slugCtx('secret-lab'),
+    );
+    expect(demoteToViewer.status).toBe(200);
+
+    const patchAsViewer = await callMcp(ephAfterEditor, 'patch_section', {
+      space: 'secret-lab',
+      path: 'vault.mdx',
+      heading: 'Launch Procedure',
+      content: 'viewer key patch denied',
+      mode: 'replace',
+      expectedVersion: 3,
+    });
+    expect(patchAsViewer.isError).toBe(true);
+    expect(patchAsViewer.data.error).toBe('forbidden');
+    expect((await callMcp(ephAfterEditor, 'read_doc', { space: 'secret-lab', path: 'vault.mdx' })).isError).toBe(false);
+
+    // 8c. Remove ephemeral creator from secret-lab completely: old key IMMEDIATELY returns 404 everywhere!
+    const removeRes = await deleteSpaceMemberRoute(
+      makeReq('/api/admin/spaces/secret-lab/members', {
+        method: 'DELETE',
+        cookie: env.ownerCookie,
+        body: { userId: env.ephemeralMember.user.id },
+      }),
+      slugCtx('secret-lab'),
+    );
+    expect(removeRes.status).toBe(200);
+
+    const removedMcpRead = await callMcp(ephAfterEditor, 'read_doc', {
+      space: 'secret-lab',
+      path: 'vault.mdx',
+    });
+    expect(removedMcpRead.isError).toBe(true);
+    expect(removedMcpRead.data.error).toBe('not_found');
+
+    const removedLlms = await llmsTxtRoute(
+      makeReq('/llms.txt?space=secret-lab', { bearer: env.ephemeralAdminKey.token }),
+    );
+    expect(removedLlms.status).toBe(404);
+
+    const removedSearch = await searchRoute(
+      makeReq(`/api/search?space=secret-lab&query=${PRIVATE_SECRET}`, {
+        bearer: env.ephemeralAdminKey.token,
+      }),
+    );
+    expect(removedSearch.status).toBe(404);
+
+    const removedStats = await statsRoute(
+      makeReq('/api/stats?space=secret-lab', { bearer: env.ephemeralAdminKey.token }),
+    );
+    expect(removedStats.status).toBe(404);
+
+    // 9. Turn off `allow_mcp_write = false` on secret-lab
+    const disableMcpRes = await patchSpaceRoute(
+      makeReq('/api/admin/spaces/secret-lab', {
+        method: 'PATCH',
+        cookie: env.ownerCookie,
+        body: { allowMcpWrite: false },
+      }),
+      slugCtx('secret-lab'),
+    );
+    expect(disableMcpRes.status).toBe(200);
+    expect((await disableMcpRes.json()).space.allowMcpWrite).toBe(false);
+
+    const ownerKeyPrincipal = await resolvePrincipal(
+      makeReq('/api/mcp', { bearer: env.privOwnerAdminKey.token }),
+    );
+
+    // All MCP write/tree/delete/admin tools MUST fail with forbidden when allow_mcp_write = false
+    for (const [toolName, args] of [
+      ['patch_section', { space: 'secret-lab', path: 'vault.mdx', heading: 'Launch Procedure', content: 'blocked', mode: 'append', expectedVersion: 3 }],
+      ['create_doc', { space: 'secret-lab', path: 'blocked.mdx', title: 'Blocked', content: 'nope' }],
+      ['delete_doc', { space: 'secret-lab', path: 'vault.mdx', expectedVersion: 3 }],
+      ['restore_revision', { space: 'secret-lab', path: 'vault.mdx', version: 1, expectedVersion: 3 }],
+    ] as const) {
+      const res = await callMcp(ownerKeyPrincipal, toolName, args);
+      expect(res.isError, `MCP ${toolName} should be blocked`).toBe(true);
+      expect(res.data.error, `MCP ${toolName} error code`).toBe('forbidden');
+    }
+
+    // MCP read tools STILL succeed when allow_mcp_write = false
+    expect((await callMcp(ownerKeyPrincipal, 'read_doc', { space: 'secret-lab', path: 'vault.mdx' })).isError).toBe(false);
+    expect((await callMcp(ownerKeyPrincipal, 'get_tree', { space: 'secret-lab' })).isError).toBe(false);
+    expect((await callMcp(ownerKeyPrincipal, 'get_page', { url: '/docs/secret-lab/vault' })).isError).toBe(false);
+
+    // Web editor (cookie) STILL succeeds when allow_mcp_write = false
+    const webEditStillWorks = await docPutRoute(
+      makeReq('/api/admin/doc', {
+        method: 'PUT',
+        cookie: env.privEditor.cookie,
+        body: {
+          space: 'secret-lab',
+          path: 'vault.mdx',
+          content: `---\ntitle: Classified Vault\n---\n\n## Launch Procedure\n\n${PRIVATE_SECRET} web edit ok\n`,
+          expectedVersion: 3,
+        },
+      }),
+    );
+    expect(webEditStillWorks.status).toBe(200);
+    assertPrivateNoStore(webEditStillWorks, 'web edit with allowMcpWrite=false');
+  }, 30_000);
+
+  it('never falls back to attached Owner Cookie when Authorization Bearer header is invalid, revoked, or malformed (identity 10)', async () => {
+    const env = await seedMatrixEnvironment();
+
+    const badAuthVariants: Array<{ label: string; opts: { cookie: string; bearer?: string; rawAuth?: string } }> = [
+      {
+        label: 'invalid Bearer + Owner Cookie',
+        opts: { cookie: env.ownerCookie, bearer: 'sk_doc_invalid_nonexistent_token_99999999' },
+      },
+      {
+        label: 'revoked Owner Bearer + Owner Cookie',
+        opts: { cookie: env.ownerCookie, bearer: env.revokedOwnerKey.token },
+      },
+      {
+        label: 'blank Bearer + Owner Cookie',
+        opts: { cookie: env.ownerCookie, rawAuth: 'Bearer   ' },
+      },
+    ];
+
+    for (const variant of badAuthVariants) {
+      // resolvePrincipal must return ANONYMOUS_PRINCIPAL
+      const principal = await resolvePrincipal(makeReq('/docs', variant.opts));
+      expect(principal, variant.label).toEqual(ANONYMOUS_PRINCIPAL);
+
+      // /api/admin/spaces must NOT list secret-lab or team-hub
+      const spacesRes = await listSpacesRoute(makeReq('/api/admin/spaces', variant.opts));
+      expect(spacesRes.status).toBe(200);
+      const slugs = ((await spacesRes.json()).spaces as Array<{ slug: string }>).map((s) => s.slug);
+      expect(slugs, `${variant.label} /api/admin/spaces`).toEqual(['main']);
+
+      // /api/admin/spaces/secret-lab -> 404
+      const secretSpaceRes = await getSpaceRoute(
+        makeReq('/api/admin/spaces/secret-lab', variant.opts),
+        slugCtx('secret-lab'),
+      );
+      expect(secretSpaceRes.status, `${variant.label} space get`).toBe(404);
+
+      // /llms.txt & /llms-full.txt -> never leak private/internal, ?space=secret-lab -> 404
+      const llmsRes = await llmsTxtRoute(makeReq('/llms.txt', variant.opts));
+      expect(llmsRes.status).toBe(200);
+      const llmsText = await llmsRes.text();
+      expect(llmsText).not.toContain(PRIVATE_SECRET);
+      expect(llmsText).not.toContain(INTERNAL_SECRET);
+
+      const llmsSecret = await llmsFullRoute(makeReq('/llms-full.txt?space=secret-lab', variant.opts));
+      expect(llmsSecret.status, `${variant.label} llms-full secret`).toBe(404);
+
+      // /llms.mdx/docs/secret-lab/vault.md -> 404
+      const mdRes = await llmsMdxRoute(
+        makeReq('/llms.mdx/docs/secret-lab/vault.md', variant.opts),
+        mdxCtx(['docs', 'secret-lab', 'vault.md']),
+      );
+      expect(mdRes.status, `${variant.label} md secret`).toBe(404);
+
+      // /api/search -> zero private hits, ?space=secret-lab -> 404
+      const searchGlobal = await searchRoute(
+        makeReq(`/api/search?query=${PRIVATE_SECRET}`, variant.opts),
+      );
+      expect(searchGlobal.status).toBe(200);
+      expect(await searchGlobal.json()).toEqual([]);
+
+      const searchSecret = await searchRoute(
+        makeReq(`/api/search?space=secret-lab&query=${PRIVATE_SECRET}`, variant.opts),
+      );
+      expect(searchSecret.status, `${variant.label} search secret`).toBe(404);
+
+      // /api/stats?space=secret-lab -> 404
+      const statsSecret = await statsRoute(makeReq('/api/stats?space=secret-lab', variant.opts));
+      expect(statsSecret.status, `${variant.label} stats secret`).toBe(404);
+
+      // /api/mcp -> 401 with private, no-store
+      const mcpRes = await mcpPostRoute(
+        makeReq('/api/mcp', {
+          ...variant.opts,
+          headers: { accept: 'application/json, text/event-stream' },
+          body: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+        }),
+      );
+      expect(mcpRes.status, `${variant.label} /api/mcp`).toBe(401);
+      assertPrivateNoStore(mcpRes, `${variant.label} /api/mcp 401`);
+
+      // /api/admin/export & /api/admin/doc -> 401 (not authorized as Owner!)
+      const exportRes = await exportRoute(
+        makeReq('/api/admin/export?space=secret-lab', variant.opts),
+      );
+      expect(exportRes.status, `${variant.label} export`).toBe(401);
+      assertPrivateNoStore(exportRes, `${variant.label} export 401`);
+
+      const docRes = await docGetRoute(
+        makeReq('/api/admin/doc?space=secret-lab&path=vault.mdx', variant.opts),
+      );
+      expect(docRes.status, `${variant.label} admin doc`).toBe(401);
+      assertPrivateNoStore(docRes, `${variant.label} admin doc 401`);
+    }
+  }, 25_000);
+});

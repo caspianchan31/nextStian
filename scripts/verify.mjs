@@ -175,11 +175,16 @@ const issuedTokens = [];
 const secretStringsToScan = [authSecret, setupToken, ownerPassword, memberPassword, memberResetPassword];
 const mcpClients = [];
 
-async function issueMcpClient(sessionCookie, name, scopes, pathPrefixes) {
+async function issueMcpClient(sessionCookie, name, scopes, pathPrefixes, spaceIds) {
   const res = await jsonReq('/api/admin/keys', {
     method: 'POST',
     cookie: sessionCookie,
-    body: { name, scopes, pathPrefixes },
+    body: {
+      name,
+      scopes,
+      pathPrefixes,
+      ...(spaceIds ? { spaceIds } : {}),
+    },
   });
   assert.equal(res.status, 200, `issueKey ${name} failed: ${res.text}`);
   const { token, key } = res.body;
@@ -512,6 +517,8 @@ try {
       body: { email: 'bob@example.com', password: memberResetPassword },
     });
     assert.equal(bobLogin3.status, 200, bobLogin3.text);
+    memberCookie = extractCookies(bobLogin3.headers);
+    assert.ok(memberCookie.length > 0, 'bob post-reset session cookie should be set');
   });
 
   // -------------------------------------------------------------------------
@@ -1007,7 +1014,429 @@ try {
   });
 
   // -------------------------------------------------------------------------
-  // 10. Zero secret or SQL params leakage in captured server stdout/stderr
+  // 10. v0.3 Multi-space governance lifecycle (CRUD, members RBAC, main/owner protection)
+  // -------------------------------------------------------------------------
+  const outsiderPassword = `OutsiderPass!${randomBytes(8).toString('hex')}`;
+  const spaceAdminPassword = `SpaceAdminPass!${randomBytes(8).toString('hex')}`;
+  secretStringsToScan.push(outsiderPassword, spaceAdminPassword);
+
+  let outsiderCookie = '';
+  let spaceAdminCookie = '';
+  let spaceAdminUser = null;
+  let engVaultSpace = null;
+  let teamIntSpace = null;
+  const privateMarker = `VERIFY_V03_PRIVATE_${randomBytes(6).toString('hex')}`;
+
+  await check('v0.3 multi-space CRUD, reserved slug rejection, members RBAC, and last-owner / main protection', async () => {
+    // Invite an outsider (site admin — NOT a member of eng-vault!) and a space admin (site member)
+    const outsiderInv = await jsonReq('/api/admin/invitations', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { email: 'outsider-admin@example.com', role: 'admin', expiresInDays: 7 },
+    });
+    assert.equal(outsiderInv.status, 200, outsiderInv.text);
+    secretStringsToScan.push(outsiderInv.body.token);
+    const outsiderAcc = await jsonReq('/api/auth/invite', {
+      method: 'POST',
+      body: {
+        action: 'accept',
+        token: outsiderInv.body.token,
+        email: 'outsider-admin@example.com',
+        name: 'Outsider SiteAdmin',
+        password: outsiderPassword,
+      },
+    });
+    assert.equal(outsiderAcc.status, 201, outsiderAcc.text);
+    outsiderCookie = extractCookies(outsiderAcc.headers);
+
+    const saInv = await jsonReq('/api/admin/invitations', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { email: 'carol@example.com', role: 'member', expiresInDays: 7 },
+    });
+    assert.equal(saInv.status, 200, saInv.text);
+    secretStringsToScan.push(saInv.body.token);
+    const saAcc = await jsonReq('/api/auth/invite', {
+      method: 'POST',
+      body: {
+        action: 'accept',
+        token: saInv.body.token,
+        email: 'carol@example.com',
+        name: 'Carol SpaceAdmin',
+        password: spaceAdminPassword,
+      },
+    });
+    assert.equal(saAcc.status, 201, saAcc.text);
+    spaceAdminUser = saAcc.body.user;
+    spaceAdminCookie = extractCookies(saAcc.headers);
+
+    // Reject invalid & reserved slugs
+    for (const badSlug of ['Bad_Slug', 'spaces', 'llms.txt', 'admin', '-dash']) {
+      const badRes = await jsonReq('/api/admin/spaces', {
+        method: 'POST',
+        cookie: ownerCookie,
+        body: { slug: badSlug, name: 'Bad Space' },
+      });
+      assert.equal(badRes.status, 400, `expected 400 for slug "${badSlug}", got ${badRes.status}`);
+    }
+
+    // Create private space (defaults: visibility='private', allowMcpWrite=true)
+    const createPriv = await jsonReq('/api/admin/spaces', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { slug: 'eng-vault', name: 'Engineering Vault', description: 'Private eng docs' },
+    });
+    assert.equal(createPriv.status, 201, createPriv.text);
+    engVaultSpace = createPriv.body.space;
+    assert.equal(engVaultSpace.visibility, 'private');
+    assert.equal(engVaultSpace.allowMcpWrite, true);
+    assert.match(createPriv.headers.get('cache-control') ?? '', /private, no-store/i);
+
+    // Create internal space
+    const createInt = await jsonReq('/api/admin/spaces', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { slug: 'team-int', name: 'Team Internal', visibility: 'internal' },
+    });
+    assert.equal(createInt.status, 201, createInt.text);
+    teamIntSpace = createInt.body.space;
+    assert.equal(teamIntSpace.visibility, 'internal');
+
+    // Add Carol as space admin & Bob as viewer on eng-vault
+    const addCarol = await jsonReq('/api/admin/spaces/eng-vault/members', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { userId: spaceAdminUser.id, role: 'admin' },
+    });
+    assert.equal(addCarol.status, 201, addCarol.text);
+
+    const addBob = await jsonReq('/api/admin/spaces/eng-vault/members', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { userId: memberUser.id, role: 'viewer' },
+    });
+    assert.equal(addBob.status, 201, addBob.text);
+
+    // Space admin (Carol) CANNOT promote Bob to admin or demote Owner, CAN promote Bob to editor
+    const carolEscalate = await jsonReq('/api/admin/spaces/eng-vault/members', {
+      method: 'PATCH',
+      cookie: spaceAdminCookie,
+      body: { userId: memberUser.id, role: 'admin' },
+    });
+    assert.equal(carolEscalate.status, 403);
+
+    const carolDemoteOwner = await jsonReq('/api/admin/spaces/eng-vault/members', {
+      method: 'PATCH',
+      cookie: spaceAdminCookie,
+      body: { userId: ownerUser.id, role: 'viewer' },
+    });
+    assert.equal(carolDemoteOwner.status, 403);
+
+    const carolSetEditor = await jsonReq('/api/admin/spaces/eng-vault/members', {
+      method: 'PATCH',
+      cookie: spaceAdminCookie,
+      body: { userId: memberUser.id, role: 'editor' },
+    });
+    assert.equal(carolSetEditor.status, 200, carolSetEditor.text);
+
+    // Last active space owner protection
+    const ownerSelfDemote = await jsonReq('/api/admin/spaces/eng-vault/members', {
+      method: 'PATCH',
+      cookie: ownerCookie,
+      body: { userId: ownerUser.id, role: 'admin' },
+    });
+    assert.equal(ownerSelfDemote.status, 400);
+
+    const ownerSelfRemove = await jsonReq('/api/admin/spaces/eng-vault/members', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+      body: { userId: ownerUser.id },
+    });
+    assert.equal(ownerSelfRemove.status, 400);
+
+    // Deleting default `main` space is strictly forbidden
+    const delMain = await jsonReq('/api/admin/spaces/main', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+    });
+    assert.equal(delMain.status, 403);
+
+    // Seed a classified doc in eng-vault
+    const createDocRes = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: {
+        space: 'eng-vault',
+        path: 'secret-note.mdx',
+        title: 'Classified Verify Vault',
+        content: `## Secret Procedure\n\n${privateMarker}\n`,
+      },
+    });
+    assert.equal(createDocRes.status, 201, createDocRes.text);
+  });
+
+  // -------------------------------------------------------------------------
+  // 11. v0.3 Live next start Identity × Outlet Security Matrix
+  // -------------------------------------------------------------------------
+  await check('v0.3 live HTTP matrix isolates private spaces (uniform 404, zero RSC/title/cache/fallback leaks, MCP allow_mcp_write & anonymous redaction)', async () => {
+    // 1. Prime search cache as Owner first
+    const ownerSearchRes = await jsonReq(`/api/search?query=${encodeURIComponent(privateMarker)}`, {
+      cookie: ownerCookie,
+    });
+    assert.equal(ownerSearchRes.status, 200);
+    assert.ok(ownerSearchRes.text.includes(privateMarker), 'owner search should find private doc');
+    assert.match(ownerSearchRes.headers.get('cache-control') ?? '', /private, no-store/i);
+
+    // 2. Unauthorized callers (anonymous & outsider site admin!) see uniform 404 & ZERO leakage
+    for (const [label, cookie] of [
+      ['anonymous', ''],
+      ['outsider-site-admin', outsiderCookie],
+    ]) {
+      // /docs/eng-vault/secret-note vs /docs/does-not-exist-xyz/secret-note -> identical 404 + zero title/RSC leak
+      const privDocPage = await fetch(`${base}/docs/eng-vault/secret-note`, {
+        headers: cookie ? { Cookie: cookie } : {},
+        redirect: 'manual',
+      });
+      const missingDocPage = await fetch(`${base}/docs/does-not-exist-xyz/secret-note`, {
+        headers: cookie ? { Cookie: cookie } : {},
+        redirect: 'manual',
+      });
+      assert.equal(privDocPage.status, 404, `${label} /docs/eng-vault/secret-note`);
+      assert.equal(missingDocPage.status, 404, `${label} /docs/does-not-exist-xyz/secret-note`);
+      const privHtml = await privDocPage.text();
+      assert.ok(!privHtml.includes('Classified Verify Vault'), `${label} leaked private <title>`);
+      assert.ok(!privHtml.includes(privateMarker), `${label} leaked private body`);
+      assert.ok(!privHtml.includes('Engineering Vault'), `${label} leaked private space in RSC/layout`);
+
+      // /spaces/eng-vault -> 404 for unauthorized
+      const privSettings = await fetch(`${base}/spaces/eng-vault`, {
+        headers: cookie ? { Cookie: cookie } : {},
+        redirect: 'manual',
+      });
+      assert.equal(privSettings.status, 404, `${label} /spaces/eng-vault`);
+
+      // .md & Accept: text/markdown -> 404
+      const privMd = await fetch(`${base}/docs/eng-vault/secret-note.md`, {
+        headers: cookie ? { Cookie: cookie } : {},
+      });
+      assert.equal(privMd.status, 404, `${label} .md`);
+      const privAcceptMd = await fetch(`${base}/docs/eng-vault/secret-note`, {
+        headers: { Accept: 'text/markdown', ...(cookie ? { Cookie: cookie } : {}) },
+      });
+      assert.equal(privAcceptMd.status, 404, `${label} Accept: text/markdown`);
+
+      // /llms.txt & /llms-full.txt (global zero leak + ?space=eng-vault 404)
+      for (const ep of ['/llms.txt', '/llms-full.txt']) {
+        const gRes = await fetch(`${base}${ep}`, { headers: cookie ? { Cookie: cookie } : {} });
+        assert.equal(gRes.status, 200);
+        const gText = await gRes.text();
+        assert.ok(!gText.includes(privateMarker), `${label} ${ep} leaked private content`);
+        assert.ok(!gText.includes('Classified Verify Vault'), `${label} ${ep} leaked private title`);
+
+        const sRes = await fetch(`${base}${ep}?space=eng-vault`, {
+          headers: cookie ? { Cookie: cookie } : {},
+        });
+        assert.equal(sRes.status, 404, `${label} ${ep}?space=eng-vault`);
+      }
+
+      // /api/search -> 0 hits (cache isolation!) & ?space=eng-vault -> 404
+      const sGlobal = await jsonReq(`/api/search?query=${encodeURIComponent(privateMarker)}`, { cookie });
+      assert.equal(sGlobal.status, 200);
+      assert.deepEqual(sGlobal.body, [], `${label} search leaked cached private doc`);
+
+      const sScoped = await jsonReq(`/api/search?space=eng-vault&query=${encodeURIComponent(privateMarker)}`, { cookie });
+      assert.equal(sScoped.status, 404, `${label} scoped search`);
+
+      // /api/stats?space=eng-vault -> 404
+      const statsScoped = await jsonReq('/api/stats?space=eng-vault', { cookie });
+      assert.equal(statsScoped.status, 404, `${label} scoped stats`);
+    }
+
+    // 3. Anonymous actor redaction on /api/stats?space=main vs authenticated real actor name
+    const anonStats = await jsonReq('/api/stats?space=main');
+    assert.equal(anonStats.status, 200);
+    assert.ok(!anonStats.text.includes('Alice Owner'), 'anonymous stats must redact member names');
+    const authStats = await jsonReq('/api/stats?space=main', { cookie: ownerCookie });
+    assert.equal(authStats.status, 200);
+    assert.ok(authStats.text.includes('Alice Owner'), 'authenticated stats should show real actor name');
+
+    // 4. Authorized member reads /docs/eng-vault/secret-note, .md, Accept: text/markdown, /spaces/eng-vault & export role matrix
+    const authMd = await fetch(`${base}/docs/eng-vault/secret-note`, {
+      headers: { Accept: 'text/markdown', Cookie: spaceAdminCookie },
+    });
+    assert.equal(authMd.status, 200);
+    assert.ok((await authMd.text()).includes(privateMarker));
+    assert.match(authMd.headers.get('cache-control') ?? '', /private, no-store/i);
+
+    const authSettings = await fetch(`${base}/spaces/eng-vault`, {
+      headers: { Cookie: spaceAdminCookie },
+    });
+    assert.equal(authSettings.status, 200);
+
+    // Export matrix: outsider -> 404, editor (Bob) -> 403, space admin (Carol) -> 200
+    assert.equal(
+      (await fetch(`${base}/api/admin/export?space=eng-vault`, { headers: { Cookie: outsiderCookie } })).status,
+      404,
+    );
+    assert.equal(
+      (await fetch(`${base}/api/admin/export?space=eng-vault`, { headers: { Cookie: memberCookie } })).status,
+      403,
+    );
+    const carolExport = await fetch(`${base}/api/admin/export?space=eng-vault`, {
+      headers: { Cookie: spaceAdminCookie },
+    });
+    assert.equal(carolExport.status, 200);
+    assert.match(carolExport.headers.get('cache-control') ?? '', /private, no-store/i);
+
+    // 5. Space-scoped MCP client, cross-space move_doc rejection, allow_mcp_write=false kill-switch, and member removal
+    const vaultKeyClient = await issueMcpClient(
+      memberCookie,
+      'bob-vault-writer',
+      ['read', 'write', 'tree'],
+      ['*'],
+      [engVaultSpace.id],
+    );
+    const ownerDualClient = await issueMcpClient(
+      ownerCookie,
+      'owner-dual-space',
+      ['admin'],
+      ['*'],
+      ['space_main', engVaultSpace.id],
+    );
+
+    // Bob's vault-only key reads & patches eng-vault, cannot read main
+    const vaultRead = await vaultKeyClient.ok('read_doc', { space: 'eng-vault', path: 'secret-note.mdx' });
+    assert.ok(vaultRead.content.includes(privateMarker));
+    await vaultKeyClient.denied('read_doc', { space: 'main', path: 'index.mdx' }, 'not_found');
+
+    // Cross-space move_doc rejected even for owner dual-space key
+    await ownerDualClient.denied(
+      'move_doc',
+      { from: 'eng-vault/secret-note.mdx', to: 'main/leaked-secret.mdx' },
+      'bad_request',
+    );
+
+    // Toggle allow_mcp_write = false -> MCP writes blocked, MCP reads & Web editor still succeed
+    const disableMcp = await jsonReq('/api/admin/spaces/eng-vault', {
+      method: 'PATCH',
+      cookie: ownerCookie,
+      body: { allowMcpWrite: false },
+    });
+    assert.equal(disableMcp.status, 200);
+
+    await vaultKeyClient.denied(
+      'patch_section',
+      {
+        space: 'eng-vault',
+        path: 'secret-note.mdx',
+        heading: 'Secret Procedure',
+        content: 'blocked by mcp kill-switch',
+        mode: 'append',
+        expectedVersion: vaultRead.version,
+      },
+      'forbidden',
+    );
+    await vaultKeyClient.ok('read_doc', { space: 'eng-vault', path: 'secret-note.mdx' });
+
+    const webEdit = await jsonReq('/api/admin/doc', {
+      method: 'PUT',
+      cookie: memberCookie,
+      body: {
+        space: 'eng-vault',
+        path: 'secret-note.mdx',
+        content: `---\ntitle: Classified Verify Vault\n---\n\n## Secret Procedure\n\n${privateMarker} web ok\n`,
+        expectedVersion: vaultRead.version,
+      },
+    });
+    assert.equal(webEdit.status, 200, webEdit.text);
+
+    // Re-enable allow_mcp_write, then remove Bob from eng-vault -> Bob's old vault key IMMEDIATELY gets 404!
+    await jsonReq('/api/admin/spaces/eng-vault', {
+      method: 'PATCH',
+      cookie: ownerCookie,
+      body: { allowMcpWrite: true },
+    });
+    const removeBob = await jsonReq('/api/admin/spaces/eng-vault/members', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+      body: { userId: memberUser.id },
+    });
+    assert.equal(removeBob.status, 200, removeBob.text);
+
+    await vaultKeyClient.denied('read_doc', { space: 'eng-vault', path: 'secret-note.mdx' }, 'not_found');
+    const bobOldKeyLlms = await fetch(`${base}/llms.txt?space=eng-vault`, {
+      headers: { Authorization: `Bearer ${vaultKeyClient.token}` },
+    });
+    assert.equal(bobOldKeyLlms.status, 404);
+
+    // 6. Invalid / revoked Bearer + valid Owner Cookie NEVER falls back to Owner Cookie
+    for (const authVal of [`Bearer ${reader.token}`, 'Bearer sk_doc_invalid_combo_token_9999', 'Bearer ']) {
+      const comboHeaders = { Authorization: authVal, Cookie: ownerCookie };
+      assert.equal(
+        (await fetch(`${base}/api/admin/spaces/eng-vault`, { headers: comboHeaders })).status,
+        404,
+        `combo ${authVal} space get`,
+      );
+      assert.equal(
+        (await fetch(`${base}/llms.txt?space=eng-vault`, { headers: comboHeaders })).status,
+        404,
+        `combo ${authVal} llms`,
+      );
+      assert.equal(
+        (await fetch(`${base}/api/search?space=eng-vault&query=${encodeURIComponent(privateMarker)}`, { headers: comboHeaders })).status,
+        404,
+        `combo ${authVal} search`,
+      );
+      assert.equal(
+        (await fetch(`${base}/api/stats?space=eng-vault`, { headers: comboHeaders })).status,
+        404,
+        `combo ${authVal} stats`,
+      );
+      assert.equal(
+        (await fetch(`${base}/api/admin/export?space=eng-vault`, { headers: comboHeaders })).status,
+        401,
+        `combo ${authVal} export`,
+      );
+      const comboMcp = await fetch(`${base}/api/mcp`, {
+        method: 'POST',
+        headers: {
+          ...comboHeaders,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'tools/list' }),
+      });
+      assert.equal(comboMcp.status, 401, `combo ${authVal} mcp`);
+    }
+
+    // 7. Delete custom spaces & verify cleanup (key bound solely to deleted space is immediately revoked)
+    const delVault = await jsonReq('/api/admin/spaces/eng-vault', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+    });
+    assert.equal(delVault.status, 200, delVault.text);
+    assert.equal(delVault.body.deleted, true);
+
+    const deletedKeyProbe = await fetch(`${base}/api/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${vaultKeyClient.token}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 78, method: 'tools/list' }),
+    });
+    assert.equal(deletedKeyProbe.status, 401);
+
+    const delTeam = await jsonReq('/api/admin/spaces/team-int', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+    });
+    assert.equal(delTeam.status, 200, delTeam.text);
+  });
+
+  // -------------------------------------------------------------------------
+  // 12. Zero secret or SQL params leakage in captured server stdout/stderr
   // -------------------------------------------------------------------------
   await check('server stdout/stderr contains zero secrets, passwords, tokens, or raw SQL params dumps', async () => {
     for (const secret of secretStringsToScan) {
@@ -1016,7 +1445,7 @@ try {
     assert.ok(!/\bparams:\s*\[/i.test(serverLog), 'Detected raw Drizzle SQL params dump in server logs!');
   });
 
-  console.log(`\nAll ${passed} v0.2 end-to-end checks passed!`);
+  console.log(`\nAll ${passed} v0.3 end-to-end checks passed!`);
 } catch (error) {
   console.error(`\nFAILED after ${passed} checks:`, error);
   console.error('--- SERVER LOG TAIL ---');

@@ -40,9 +40,12 @@ function extractBearerToken(hdrs: Headers): string | null {
 export async function resolvePrincipal(request?: Request | Headers): Promise<Principal> {
   const hdrs = await resolveHeaders(request);
 
-  // 1. Explicit Authorization: Bearer ... takes precedence and never falls back to cookies.
-  const bearer = extractBearerToken(hdrs);
-  if (bearer !== null) {
+  // 1. Any explicit Authorization header takes precedence and NEVER falls back to cookies
+  //    (even if the header is blank, malformed, revoked, or non-Bearer).
+  const authHeader = hdrs.get('authorization');
+  if (authHeader !== null) {
+    const bearer = extractBearerToken(hdrs);
+    if (!bearer) return ANONYMOUS_PRINCIPAL;
     const keyPrincipal = await verifyToken(bearer);
     return keyPrincipal ?? ANONYMOUS_PRINCIPAL;
   }

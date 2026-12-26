@@ -15,11 +15,17 @@ function optionalBool(body: Record<string, unknown>, key: string): boolean | und
 
 export async function GET(request: Request) {
   try {
+    assertTrustedRequest(request.headers);
     const principal = await resolvePrincipal(request);
     const spaces = await listSpacesForPrincipal(principal);
     return Response.json(
       { spaces },
-      { headers: { 'Cache-Control': cacheControlFor(principal) } },
+      {
+        headers: {
+          'Cache-Control': cacheControlFor(principal),
+          Vary: 'Authorization, Cookie',
+        },
+      },
     );
   } catch (error) {
     return errorResponse(error);

@@ -24,12 +24,18 @@ function optionalBool(body: Record<string, unknown>, key: string): boolean | und
 
 export async function GET(request: Request, context: SpaceRouteContext) {
   try {
+    assertTrustedRequest(request.headers);
     const principal = await resolvePrincipal(request);
     const { slug } = await context.params;
     const space = await getSpaceForPrincipal(principal, slug);
     return Response.json(
       { space },
-      { headers: { 'Cache-Control': cacheControlFor(principal) } },
+      {
+        headers: {
+          'Cache-Control': cacheControlFor(principal),
+          Vary: 'Authorization, Cookie',
+        },
+      },
     );
   } catch (error) {
     return errorResponse(error);

@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import { notFound, redirect } from 'next/navigation';
+import { notFound, redirect, unstable_rethrow } from 'next/navigation';
 import { ChevronRight } from 'lucide-react';
 import { DocActions } from '@/components/doc-actions';
 import { EmbeddedToc } from '@/components/embedded-toc';
@@ -35,6 +35,7 @@ async function loadPageForRoute(slug: readonly string[] | undefined) {
   try {
     source = await getSource(principal, parsed.spaceSlug);
   } catch (error) {
+    unstable_rethrow(error);
     if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) {
       notFound();
     }

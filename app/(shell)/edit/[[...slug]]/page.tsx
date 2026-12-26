@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
-import { notFound } from 'next/navigation';
+import { notFound, unstable_rethrow } from 'next/navigation';
 import { ShieldAlert } from 'lucide-react';
 import { AdminGate } from '@/components/admin-gate';
 import { Editor } from '@/components/editor';
@@ -40,6 +40,7 @@ export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
     try {
       authSpace = await resolveAuthorizedSpaceWithRole(db, principal, parsed.spaceSlug, 'read');
     } catch (error) {
+      unstable_rethrow(error);
       if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) {
         notFound();
       }
@@ -49,6 +50,7 @@ export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
     try {
       authSpace = await resolveAuthorizedSpaceWithRole(db, principal, DEFAULT_SPACE_SLUG, 'read');
     } catch (error) {
+      unstable_rethrow(error);
       if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) {
         notFound();
       }
@@ -60,6 +62,7 @@ export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
       try {
         source = await getSource(principal, DEFAULT_SPACE_SLUG);
       } catch (error) {
+        unstable_rethrow(error);
         if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) {
           notFound();
         }

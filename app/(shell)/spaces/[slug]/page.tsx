@@ -95,7 +95,10 @@ async function loadSpacePageData(rawSlug: string) {
       db
         .select({ count: sql<number>`count(*)::int` })
         .from(schema.spaceMembers)
-        .where(eq(schema.spaceMembers.spaceId, space.id)),
+        .innerJoin(schema.user, eq(schema.spaceMembers.userId, schema.user.id))
+        .where(
+          and(eq(schema.spaceMembers.spaceId, space.id), isNull(schema.user.disabledAt)),
+        ),
     ]);
 
     const initialSpace: SpaceSummary = {
@@ -132,7 +135,9 @@ async function loadSpacePageData(rawSlug: string) {
           })
           .from(schema.spaceMembers)
           .innerJoin(schema.user, eq(schema.spaceMembers.userId, schema.user.id))
-          .where(eq(schema.spaceMembers.spaceId, space.id)),
+          .where(
+            and(eq(schema.spaceMembers.spaceId, space.id), isNull(schema.user.disabledAt)),
+          ),
         db
           .select({
             id: schema.user.id,
