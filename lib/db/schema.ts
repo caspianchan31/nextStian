@@ -91,6 +91,7 @@ export const spaces = pgTable('spaces', {
   description: text('description').notNull().default(''),
   visibility: text('visibility').$type<SpaceVisibility>().notNull().default('private'),
   version: integer('version').notNull().default(1),
+  seededAt: timestamp('seeded_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });

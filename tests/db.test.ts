@@ -302,7 +302,7 @@ function extractPgErrorCode(error: unknown): string | undefined {
 }
 
 describe('Wave R1 database hardening (migration 0001, stem index, directory lock, advisory lock, pool errors)', () => {
-  it('supports user.disabledAt column from migration 0001', async () => {
+  it('supports user.disabledAt and spaces.seededAt columns from migration 0001', async () => {
     const db = await resetDbForTests({ dataDir: 'memory://' });
 
     await db.insert(schema.user).values({
@@ -330,6 +330,24 @@ describe('Wave R1 database hardening (migration 0001, stem index, directory lock
       .from(schema.user)
       .where(eq(schema.user.id, 'u_disable_test'));
     expect(after.disabledAt?.toISOString()).toBe(disabledAt.toISOString());
+
+    const [spaceBefore] = await db
+      .select()
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+    expect(spaceBefore.seededAt).toBeNull();
+
+    const seededAt = new Date('2026-12-25T13:30:00.000Z');
+    await db
+      .update(schema.spaces)
+      .set({ seededAt })
+      .where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+
+    const [spaceAfter] = await db
+      .select()
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+    expect(spaceAfter.seededAt?.toISOString()).toBe(seededAt.toISOString());
   });
 
   it('enforces case-insensitive stem partial unique index across .md and .mdx with PostgreSQL 23505', async () => {
