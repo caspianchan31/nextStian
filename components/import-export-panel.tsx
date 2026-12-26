@@ -256,11 +256,14 @@ export function ImportExportPanel({
           formData.append('confirmReplace', 'true');
         }
 
-        const response = await fetch('/api/admin/import', {
-          method: 'POST',
-          credentials: 'same-origin',
-          body: formData,
-        });
+        const response = await fetch(
+          `/api/admin/import?space=${encodeURIComponent(spaceSlug)}`,
+          {
+            method: 'POST',
+            credentials: 'same-origin',
+            body: formData,
+          },
+        );
 
         const data = (await response.json().catch(() => null)) as
           | (ImportApiResult & { error?: string; message?: string })
