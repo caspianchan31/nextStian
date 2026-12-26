@@ -267,12 +267,18 @@ describe('import/export engine — directory & ZIP roundtrip', () => {
     expect(indexAfterMerge.title).toBe('V2');
     expect(indexAfterMerge.version).toBe(2);
 
-    // replace soft-deletes omitted docs (old.mdx, new.mdx) and upserts included docs.
+    // replace without confirmReplace: true must be rejected without mutating DB.
     const replaceZip = zipSync({
       'index.mdx': strToU8('---\ntitle: V3\n---\n\nReplaced'),
       'meta.json': strToU8(JSON.stringify({ title: 'Clean', pages: ['index'] })),
     });
-    const replaceRes = await importFromZip(replaceZip, { mode: 'replace' });
+    await expect(importFromZip(replaceZip, { mode: 'replace' })).rejects.toMatchObject({
+      code: 'bad_request',
+      status: 400,
+    });
+
+    // replace with confirmReplace: true soft-deletes omitted docs (old.mdx, new.mdx) and upserts included docs.
+    const replaceRes = await importFromZip(replaceZip, { mode: 'replace', confirmReplace: true });
     expect(replaceRes.errors).toEqual([]);
     expect(replaceRes.importedDocs).toBe(1);
 
@@ -362,16 +368,171 @@ describe('security — Zip-Slip & MDX whitelist protection', () => {
     process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
     const db = await resetDbForTests({ dataDir: 'memory://' });
 
-    const badMetaZip = zipSync({
+    for (const badPayload of [
+      '[1, 2, 3]',
+      JSON.stringify({ pages: [123] }),
+      JSON.stringify({ pages: 5 }),
+      JSON.stringify({ pages: ['[x](javascript:alert(1))'] }),
+      JSON.stringify({ pages: ['../escape'] }),
+      JSON.stringify({ title: 'Ok', unknownField: true }),
+    ]) {
+      const badMetaZip = zipSync({
+        'index.mdx': strToU8('---\ntitle: Home\n---\n\nHello'),
+        'meta.json': strToU8(badPayload),
+      });
+
+      const result = await importFromZip(badMetaZip);
+      expect(result.importedDocs).toBe(0);
+      expect(result.errors).toHaveLength(1);
+      expect(result.errors[0].path).toBe('meta.json');
+      expect(await hasAnyDocuments(db, DEFAULT_SPACE_ID)).toBe(false);
+    }
+  });
+
+  it('rejects documents and meta.json containing raw or YAML-escaped NUL bytes', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    const rawNulZip = zipSync({
+      'raw-nul.mdx': strToU8('---\ntitle: Bad\n---\n\nHello\0World'),
+    });
+    const rawRes = await importFromZip(rawNulZip);
+    expect(rawRes.importedDocs).toBe(0);
+    expect(rawRes.errors).toHaveLength(1);
+    expect(await hasAnyDocuments(db, DEFAULT_SPACE_ID)).toBe(false);
+
+    // YAML double-quoted "\0" escapes into a NUL character only after YAML parsing.
+    const yamlNulZip = zipSync({
+      'yaml-nul.mdx': strToU8('---\ntitle: "a\\0b"\n---\n\nBody text'),
+    });
+    const yamlRes = await importFromZip(yamlNulZip);
+    expect(yamlRes.importedDocs).toBe(0);
+    expect(yamlRes.errors).toHaveLength(1);
+    expect(await hasAnyDocuments(db, DEFAULT_SPACE_ID)).toBe(false);
+
+    const metaNulZip = zipSync({
       'index.mdx': strToU8('---\ntitle: Home\n---\n\nHello'),
-      'meta.json': strToU8('[1, 2, 3]'),
+      'meta.json': strToU8('{"title":"a\\u0000b"}'),
+    });
+    const metaRes = await importFromZip(metaNulZip);
+    expect(metaRes.importedDocs).toBe(0);
+    expect(metaRes.errors).toHaveLength(1);
+    expect(await hasAnyDocuments(db, DEFAULT_SPACE_ID)).toBe(false);
+  });
+
+  it('rejects same-stem conflicts within a ZIP and against existing DB documents', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    // 1. Intra-ZIP stem collision (dup/a.md + dup/a.mdx)
+    const intraZip = zipSync({
+      'dup/a.md': strToU8('---\ntitle: A MD\n---\n\nMD'),
+      'dup/a.mdx': strToU8('---\ntitle: A MDX\n---\n\nMDX'),
+    });
+    const intraRes = await importFromZip(intraZip);
+    expect(intraRes.importedDocs).toBe(0);
+    expect(intraRes.errors.length).toBeGreaterThanOrEqual(1);
+    expect(intraRes.errors.some((e) => e.message.toLowerCase().includes('stem'))).toBe(true);
+    expect(await hasAnyDocuments(db, DEFAULT_SPACE_ID)).toBe(false);
+
+    // 2. DB-level stem collision (DB has twin/page.mdx, import tries to merge/skip-existing twin/page.md)
+    const seedZip = zipSync({
+      'twin/page.mdx': strToU8('---\ntitle: Twin MDX\n---\n\nOriginal'),
+    });
+    const seedRes = await importFromZip(seedZip);
+    expect(seedRes.importedDocs).toBe(1);
+
+    const collideZip = zipSync({
+      'twin/page.md': strToU8('---\ntitle: Twin MD\n---\n\nCollision'),
+      'other.mdx': strToU8('---\ntitle: Other\n---\n\nShould rollback'),
+    });
+    await expect(importFromZip(collideZip, { mode: 'merge' })).rejects.toMatchObject({
+      code: 'already_exists',
+      status: 409,
+    });
+    await expect(importFromZip(collideZip, { mode: 'skip-existing' })).rejects.toMatchObject({
+      code: 'already_exists',
+      status: 409,
     });
 
-    const result = await importFromZip(badMetaZip);
-    expect(result.importedDocs).toBe(0);
-    expect(result.errors).toHaveLength(1);
-    expect(result.errors[0].path).toBe('meta.json');
-    expect(await hasAnyDocuments(db, DEFAULT_SPACE_ID)).toBe(false);
+    const liveDocs = await db
+      .select()
+      .from(schema.documents)
+      .where(and(eq(schema.documents.spaceId, DEFAULT_SPACE_ID), isNull(schema.documents.deletedAt)));
+    expect(liveDocs.map((d) => d.path)).toEqual(['twin/page.mdx']);
+  });
+
+  it('refuses replace mode on empty or image-only ZIPs without touching existing docs or folder_meta', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    const seedZip = zipSync({
+      'index.mdx': strToU8('---\ntitle: Keep Me\n---\n\nSafe'),
+      'meta.json': strToU8(JSON.stringify({ title: 'Root', pages: ['index'] })),
+    });
+    await importFromZip(seedZip);
+
+    // Image-only ZIP (0 valid docs)
+    const imageOnlyZip = zipSync({
+      'picture.png': new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    });
+    await expect(
+      importFromZip(imageOnlyZip, { mode: 'replace', confirmReplace: true }),
+    ).rejects.toMatchObject({
+      code: 'bad_request',
+      status: 400,
+    });
+
+    // Completely empty ZIP
+    const emptyZip = zipSync({});
+    await expect(
+      importFromZip(emptyZip, { mode: 'replace', confirmReplace: true }),
+    ).rejects.toMatchObject({
+      code: 'bad_request',
+      status: 400,
+    });
+
+    // Existing documents and folder_meta must remain completely intact.
+    const snap = await snapshotSpace();
+    expect(snap.docs.map((d) => d.path)).toEqual(['index.mdx']);
+    expect(snap.metas).toEqual([{ folder: '', meta: { title: 'Root', pages: ['index'] } }]);
+  });
+
+  it('appends newly imported documents into existing explicit folder_meta pages without duplicates', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    const baseZip = zipSync({
+      'a.mdx': strToU8('---\ntitle: Page A\n---\n\nA'),
+      'meta.json': strToU8(JSON.stringify({ title: 'Root', pages: ['a'] })),
+    });
+    await importFromZip(baseZip);
+
+    // Import b.mdx and sub/c.mdx without a root meta.json.
+    const addZip = zipSync({
+      'b.mdx': strToU8('---\ntitle: Page B\n---\n\nB'),
+      'sub/c.mdx': strToU8('---\ntitle: Page C\n---\n\nC'),
+    });
+    const addRes = await importFromZip(addZip, { mode: 'merge' });
+    expect(addRes.errors).toEqual([]);
+    expect(addRes.importedDocs).toBe(2);
+
+    const [rootMeta1] = await db
+      .select()
+      .from(schema.folderMeta)
+      .where(and(eq(schema.folderMeta.spaceId, DEFAULT_SPACE_ID), eq(schema.folderMeta.folder, '')));
+    expect(rootMeta1.meta.pages).toEqual(['a', 'b', 'sub']);
+
+    // Re-importing b.mdx must not duplicate 'b' in pages.
+    await importFromZip(
+      zipSync({ 'b.mdx': strToU8('---\ntitle: Page B v2\n---\n\nB updated') }),
+      { mode: 'merge' },
+    );
+    const [rootMeta2] = await db
+      .select()
+      .from(schema.folderMeta)
+      .where(and(eq(schema.folderMeta.spaceId, DEFAULT_SPACE_ID), eq(schema.folderMeta.folder, '')));
+    expect(rootMeta2.meta.pages).toEqual(['a', 'b', 'sub']);
   });
 });
 
@@ -398,7 +559,13 @@ describe('bootstrap — empty-DB starter docs seeding', () => {
       .set({ title: 'User Customized Title' })
       .where(eq(schema.documents.path, 'index.mdx'));
 
-    // 3. Second call is a no-op
+    // 3. Second call is a no-op and spaces.seededAt is set
+    const [spaceAfterSeed] = await dbSkipped
+      .select()
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+    expect(spaceAfterSeed.seededAt).not.toBeNull();
+
     const secondSeed = await seedStarterDocsIfEmpty(dbSkipped);
     expect(secondSeed).toBeNull();
 
@@ -408,7 +575,29 @@ describe('bootstrap — empty-DB starter docs seeding', () => {
       .where(eq(schema.documents.path, 'index.mdx'));
     expect(indexDoc.title).toBe('User Customized Title');
 
-    // 4. Registered post-seed hook runs seamlessly inside ensureDbReady() without deadlocking
+    // 4. Deleting ALL documents must NEVER cause starter docs to be re-imported because spaces.seededAt is set
+    await dbSkipped.delete(schema.documents).where(eq(schema.documents.spaceId, DEFAULT_SPACE_ID));
+    expect(await hasAnyDocuments(dbSkipped, DEFAULT_SPACE_ID)).toBe(false);
+    const afterDeleteSeed = await seedStarterDocsIfEmpty(dbSkipped);
+    expect(afterDeleteSeed).toBeNull();
+    expect(await hasAnyDocuments(dbSkipped, DEFAULT_SPACE_ID)).toBe(false);
+
+    // 5. If a fresh space already has manually imported docs, seedStarterDocsIfEmpty stamps seededAt
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const dbManual = await resetDbForTests({ dataDir: 'memory://' });
+    await importFromZip(zipSync({ 'custom.mdx': strToU8('---\ntitle: Custom\n---\n\nMine') }));
+    delete process.env.NEXTSTIAN_SKIP_STARTER_SEED;
+    expect(await seedStarterDocsIfEmpty(dbManual)).toBeNull();
+    const [manualSpace] = await dbManual
+      .select()
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+    expect(manualSpace.seededAt).not.toBeNull();
+    await dbManual.delete(schema.documents).where(eq(schema.documents.spaceId, DEFAULT_SPACE_ID));
+    expect(await seedStarterDocsIfEmpty(dbManual)).toBeNull();
+    expect(await hasAnyDocuments(dbManual, DEFAULT_SPACE_ID)).toBe(false);
+
+    // 6. Registered post-seed hook runs seamlessly inside ensureDbReady() without deadlocking
     registerStarterDocsBootstrap();
     const dbAuto = await resetDbForTests({ dataDir: 'memory://' });
     expect(await hasAnyDocuments(dbAuto, DEFAULT_SPACE_ID)).toBe(true);
@@ -489,6 +678,73 @@ describe('permissions — space visibility & prefix filtering on export', () => 
   });
 });
 
+/**
+ * Builds a raw ZIP archive where `entryCount` Central Directory headers all point to the
+ * exact same stored Local File Header at offset 0 (optionally forging `uncompressedSize = 0`).
+ */
+function buildOverlappingStoredBombZip(options: {
+  payloadBytes: number;
+  entryCount: number;
+  forgeUncompressedZero: boolean;
+}): Uint8Array {
+  const { payloadBytes, entryCount, forgeUncompressedZero } = options;
+  const localName = strToU8('b0.mdx');
+  const payload = new Uint8Array(payloadBytes);
+  payload.fill(0x41); // 'A'
+
+  const lfhSize = 30 + localName.length;
+  const cdOffset = lfhSize + payload.length;
+
+  const cdChunks: Uint8Array[] = [];
+  let cdSize = 0;
+  for (let i = 0; i < entryCount; i += 1) {
+    const nameBytes = strToU8(`b${i}.mdx`);
+    const cd = new Uint8Array(46 + nameBytes.length);
+    const cdView = new DataView(cd.buffer);
+    cdView.setUint32(0, 0x02014b50, true); // Central directory signature
+    cdView.setUint16(4, 20, true); // Version made by
+    cdView.setUint16(6, 20, true); // Version needed
+    cdView.setUint16(8, 0, true); // Flags
+    cdView.setUint16(10, 0, true); // Compression method = 0 (stored)
+    cdView.setUint32(20, payloadBytes, true); // Compressed size
+    cdView.setUint32(24, forgeUncompressedZero ? 0 : payloadBytes, true); // Uncompressed size
+    cdView.setUint16(28, nameBytes.length, true); // File name length
+    cdView.setUint32(42, 0, true); // Local header offset = 0 (ALL entries overlap!)
+    cd.set(nameBytes, 46);
+    cdChunks.push(cd);
+    cdSize += cd.length;
+  }
+
+  const totalLen = cdOffset + cdSize + 22;
+  const out = new Uint8Array(totalLen);
+  const view = new DataView(out.buffer);
+
+  // Local File Header at offset 0
+  view.setUint32(0, 0x04034b50, true);
+  view.setUint16(4, 20, true);
+  view.setUint16(8, 0, true); // Compression = stored
+  view.setUint32(18, payloadBytes, true);
+  view.setUint32(22, forgeUncompressedZero ? 0 : payloadBytes, true);
+  view.setUint16(26, localName.length, true);
+  out.set(localName, 30);
+  out.set(payload, lfhSize);
+
+  let cursor = cdOffset;
+  for (const chunk of cdChunks) {
+    out.set(chunk, cursor);
+    cursor += chunk.length;
+  }
+
+  // EOCD at cursor
+  view.setUint32(cursor, 0x06054b50, true);
+  view.setUint16(cursor + 8, entryCount, true);
+  view.setUint16(cursor + 10, entryCount, true);
+  view.setUint32(cursor + 12, cdSize, true);
+  view.setUint32(cursor + 16, cdOffset, true);
+
+  return out;
+}
+
 describe('security — Zip Bomb limits', () => {
   it('rejects ZIP archives with an oversized single file before DB mutation', async () => {
     process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
@@ -503,6 +759,41 @@ describe('security — Zip Bomb limits', () => {
       code: 'bad_request',
       status: 400,
     });
+    expect(await hasAnyDocuments(db, DEFAULT_SPACE_ID)).toBe(false);
+  });
+
+  it('immediately rejects forged originalSize=0 and overlapping stored-block Zip Bombs in prescan without decompressing', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    // Variant A: 150 CD entries pointing to the same 5 MiB stored block with forged originalSize = 0
+    const forgedZeroBomb = buildOverlappingStoredBombZip({
+      payloadBytes: 5 * 1024 * 1024,
+      entryCount: 150,
+      forgeUncompressedZero: true,
+    });
+    const t0 = performance.now();
+    await expect(importFromZip(forgedZeroBomb)).rejects.toMatchObject({
+      code: 'bad_request',
+      status: 400,
+    });
+    const elapsedA = performance.now() - t0;
+    expect(elapsedA).toBeLessThan(500);
+
+    // Variant B: 150 CD entries pointing to the same 1 MiB stored block with matching sizes (150 MiB overlap bomb)
+    const overlappingBomb = buildOverlappingStoredBombZip({
+      payloadBytes: 1 * 1024 * 1024,
+      entryCount: 150,
+      forgeUncompressedZero: false,
+    });
+    const t1 = performance.now();
+    await expect(importFromZip(overlappingBomb)).rejects.toMatchObject({
+      code: 'bad_request',
+      status: 400,
+    });
+    const elapsedB = performance.now() - t1;
+    expect(elapsedB).toBeLessThan(500);
+
     expect(await hasAnyDocuments(db, DEFAULT_SPACE_ID)).toBe(false);
   });
 });

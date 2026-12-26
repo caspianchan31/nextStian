@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useRef, useState, type DragEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { refreshStats } from '@/lib/client/stats';
+import { refreshStats, useStats } from '@/lib/client/stats';
 import {
   APPLE_SPRING,
   PrimaryActionButton,
@@ -75,8 +75,40 @@ export function ImportExportPanel({
   const [dragging, setDragging] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false);
+  const [spaceDocCount, setSpaceDocCount] = useState<number | null>(null);
   const [result, setResult] = useState<ImportApiResult | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const liveStats = useStats();
+
+  useEffect(() => {
+    if (!confirmReplaceOpen) return;
+    let active = true;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !importing) {
+        setConfirmReplaceOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+
+    fetch(`/api/stats?space=${encodeURIComponent(spaceSlug)}`, {
+      credentials: 'same-origin',
+      cache: 'no-store',
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { docs?: unknown[] } | null) => {
+        if (!active) return;
+        if (Array.isArray(data?.docs)) {
+          setSpaceDocCount(data.docs.length);
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [confirmReplaceOpen, importing, spaceSlug]);
 
   const acceptFile = useCallback((file: File | null) => {
     if (!file) return;
@@ -93,6 +125,7 @@ export function ImportExportPanel({
       return;
     }
     setSelectedFile(file);
+    setConfirmReplaceOpen(false);
     setResult(null);
   }, []);
 
@@ -147,63 +180,80 @@ export function ImportExportPanel({
     }
   }, [spaceSlug]);
 
-  const handleImport = useCallback(async () => {
-    if (!selectedFile) return;
-    setImporting(true);
-    setResult(null);
+  const executeImport = useCallback(
+    async (confirmReplace: boolean) => {
+      if (!selectedFile) return;
+      setImporting(true);
+      setConfirmReplaceOpen(false);
+      setResult(null);
 
-    try {
-      const formData = new FormData();
-      formData.append('file', selectedFile);
-      formData.append('space', spaceSlug);
-      formData.append('mode', mode);
+      try {
+        const formData = new FormData();
+        formData.append('file', selectedFile);
+        formData.append('space', spaceSlug);
+        formData.append('mode', mode);
+        if (mode === 'replace' && confirmReplace) {
+          formData.append('confirmReplace', 'true');
+        }
 
-      const response = await fetch('/api/admin/import', {
-        method: 'POST',
-        credentials: 'same-origin',
-        body: formData,
-      });
+        const response = await fetch('/api/admin/import', {
+          method: 'POST',
+          credentials: 'same-origin',
+          body: formData,
+        });
 
-      const data = (await response.json().catch(() => null)) as
-        | (ImportApiResult & { error?: string; message?: string })
-        | null;
+        const data = (await response.json().catch(() => null)) as
+          | (ImportApiResult & { error?: string; message?: string })
+          | null;
 
-      if (!response.ok) {
-        const normalized: ImportApiResult = {
+        if (!response.ok) {
+          const normalized: ImportApiResult = {
+            spaceSlug: data?.spaceSlug ?? spaceSlug,
+            importedDocs: data?.importedDocs ?? 0,
+            skippedDocs: data?.skippedDocs ?? 0,
+            importedMeta: data?.importedMeta ?? 0,
+            errors: Array.isArray(data?.errors) ? data.errors : [],
+            message: data?.message || `导入失败（HTTP ${response.status}）`,
+          };
+          setResult(normalized);
+          toast.error(normalized.message || '导入被安全策略拦截');
+          return;
+        }
+
+        const okResult: ImportApiResult = {
           spaceSlug: data?.spaceSlug ?? spaceSlug,
           importedDocs: data?.importedDocs ?? 0,
           skippedDocs: data?.skippedDocs ?? 0,
           importedMeta: data?.importedMeta ?? 0,
           errors: Array.isArray(data?.errors) ? data.errors : [],
-          message: data?.message || `导入失败（HTTP ${response.status}）`,
         };
-        setResult(normalized);
-        toast.error(normalized.message || '导入被安全策略拦截');
-        return;
+        setResult(okResult);
+        setSelectedFile(null);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+
+        await refreshStats().catch(() => undefined);
+        onImported?.(okResult);
+        toast.success('ZIP 导入完成', {
+          description: `导入 ${okResult.importedDocs} 篇文档，跳过 ${okResult.skippedDocs} 篇，更新 ${okResult.importedMeta} 个目录配置`,
+        });
+      } catch (error) {
+        toast.error((error as Error).message || '导入请求失败');
+      } finally {
+        setImporting(false);
       }
+    },
+    [mode, onImported, selectedFile, spaceSlug],
+  );
 
-      const okResult: ImportApiResult = {
-        spaceSlug: data?.spaceSlug ?? spaceSlug,
-        importedDocs: data?.importedDocs ?? 0,
-        skippedDocs: data?.skippedDocs ?? 0,
-        importedMeta: data?.importedMeta ?? 0,
-        errors: Array.isArray(data?.errors) ? data.errors : [],
-      };
-      setResult(okResult);
-      setSelectedFile(null);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-
-      await refreshStats().catch(() => undefined);
-      onImported?.(okResult);
-      toast.success('ZIP 导入完成', {
-        description: `导入 ${okResult.importedDocs} 篇文档，跳过 ${okResult.skippedDocs} 篇，更新 ${okResult.importedMeta} 个目录配置`,
-      });
-    } catch (error) {
-      toast.error((error as Error).message || '导入请求失败');
-    } finally {
-      setImporting(false);
+  const handleImport = useCallback(() => {
+    if (!selectedFile || importing) return;
+    if (mode === 'replace') {
+      setSpaceDocCount(spaceSlug === 'main' && liveStats ? liveStats.docs.length : null);
+      setConfirmReplaceOpen(true);
+      return;
     }
-  }, [mode, onImported, selectedFile, spaceSlug]);
+    void executeImport(false);
+  }, [executeImport, importing, liveStats, mode, selectedFile, spaceSlug]);
 
   const hasMultipleSpaces = Array.isArray(spaces) && spaces.length > 1;
   const hasErrors = Boolean(result && (result.errors.length > 0 || result.message));
@@ -234,6 +284,7 @@ export function ImportExportPanel({
               value={spaceSlug}
               onChange={(event) => {
                 setSpaceSlug(event.target.value);
+                setConfirmReplaceOpen(false);
                 setResult(null);
               }}
               className="lg-input !w-auto !py-1.5 !text-[12.5px]"
@@ -292,6 +343,7 @@ export function ImportExportPanel({
               value={mode}
               onChange={(next) => {
                 setMode(next);
+                setConfirmReplaceOpen(false);
                 setResult(null);
               }}
               layoutId="import-mode-pill"
@@ -393,11 +445,104 @@ export function ImportExportPanel({
               onClick={handleImport}
             >
               <Upload className="h-3.5 w-3.5" strokeWidth={2} />
-              开始导入
+              {mode === 'replace' ? '全量替换导入…' : '开始导入'}
             </PrimaryActionButton>
           </div>
         </div>
       </div>
+
+      {/* Liquid Glass Confirmation Dialog for Replace Mode */}
+      <AnimatePresence>
+        {confirmReplaceOpen && selectedFile && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[80] flex items-center justify-center bg-black/35 p-4 backdrop-blur-md"
+            onClick={() => {
+              if (!importing) setConfirmReplaceOpen(false);
+            }}
+          >
+            <motion.div
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby="replace-confirm-title"
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.97, y: 6 }}
+              transition={APPLE_SPRING}
+              onClick={(event) => event.stopPropagation()}
+              className="w-full max-w-md rounded-[20px] border border-[var(--lg-border-strong)] bg-[var(--lg-sheet)] p-6 shadow-[0_24px_60px_-16px_rgba(0,0,0,0.4)]"
+            >
+              <div className="flex items-start gap-3">
+                <span
+                  className="grid h-10 w-10 shrink-0 place-items-center rounded-[12px] border"
+                  style={{
+                    borderColor: 'rgba(255, 59, 48, 0.28)',
+                    background: 'var(--lg-red-soft)',
+                    color: 'var(--lg-red)',
+                  }}
+                >
+                  <AlertTriangle className="h-5 w-5" strokeWidth={2} />
+                </span>
+                <div className="min-w-0">
+                  <h3
+                    id="replace-confirm-title"
+                    className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--lg-text)]"
+                  >
+                    确认全量替换空间文档？
+                  </h3>
+                  <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
+                    即将使用 <code className="lg-mono">{selectedFile.name}</code> 覆盖空间{' '}
+                    <code className="lg-mono">{spaceSlug}</code>
+                    {spaceDocCount !== null ? (
+                      <>
+                        （当前共有 <strong className="text-[var(--lg-text)]">{spaceDocCount}</strong> 篇现有文档）
+                      </>
+                    ) : null}
+                    。
+                  </p>
+                </div>
+              </div>
+
+              <div
+                className="mt-4 rounded-[12px] border px-3.5 py-3 text-[12px] leading-relaxed text-[var(--lg-text-2)]"
+                style={{
+                  borderColor: 'rgba(255, 59, 48, 0.22)',
+                  background: 'var(--lg-red-soft)',
+                }}
+              >
+                未包含在本次 ZIP 内的现有文档将被软删除（可在修订历史中恢复），未包含的目录{' '}
+                <code className="lg-mono">meta.json</code> 配置将被移除。若 ZIP 内不含任何有效文档，服务端将自动拒绝本次替换。
+              </div>
+
+              <div className="mt-5 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  disabled={importing}
+                  onClick={() => setConfirmReplaceOpen(false)}
+                  className="lg-btn"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={importing}
+                  onClick={() => void executeImport(true)}
+                  className="lg-btn"
+                  style={{
+                    background: 'var(--lg-red)',
+                    color: '#ffffff',
+                    borderColor: 'transparent',
+                  }}
+                >
+                  确认全量替换
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Import Result / Validation Error Banner */}
       <AnimatePresence>

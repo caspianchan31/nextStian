@@ -18,3 +18,9 @@ export default function proxy(request: NextRequest) {
   }
   return NextResponse.next();
 }
+
+export const config = {
+  // Exclude /api/admin/import so >10 MiB ZIP uploads stream directly to the route handler,
+  // which enforces assertTrustedRequest (Host/Origin allowlist) and requireAdmin directly.
+  matcher: ['/((?!api/admin/import(?:/|$)).*)'],
+};

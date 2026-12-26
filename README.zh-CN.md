@@ -170,7 +170,7 @@ npm run start   # 默认仅监听 http://127.0.0.1:3000
 2. 访问 `http://127.0.0.1:3000/login` 使用 Owner 账号登录（或使用 `NEXTSTIAN_SETUP_TOKEN` 访问 `/setup` 完成初始化）。
 3. 访问 `http://127.0.0.1:3000/keys` 签发一枚最小权限 Key（例如 `read` + `write`），即可在 `/playground` 实测或接入下方 AI 客户端。
 
-> **PGlite 并发提示：** 本地内置 PGlite 对 `.nextstian/pglite` 目录采用单进程锁，请避免在 `next dev` 运行时从另一个终端同时操作同一 PGlite 目录执行 CLI 导入/导出。团队或生产部署请直接使用下方 Docker Compose + PostgreSQL 19。
+> **PGlite 并发锁提示：** 本地内置 PGlite 会在数据目录创建排他进程锁文件 `.nextstian/pglite/.nextstian-pglite.lock`（记录持有进程 PID，并在进程异常退出后自动清理陈旧锁）。若服务运行期间另一个进程（`docs:import`、`docs:export`、`db:migrate` 或第二个服务实例）尝试访问同一 PGlite 目录，会立即以明确的锁冲突错误退出并提示当前持有 PID，防止静默丢数据。执行 CLI 操作前请先停止运行中的服务，或配置 `DATABASE_URL` 切换到下方 Docker Compose + PostgreSQL 19 以支持多进程并发。
 
 ---
 
@@ -198,17 +198,18 @@ docker compose up -d --build
 
 浏览器打开 `http://127.0.0.1:3000/setup`，凭 `NEXTSTIAN_SETUP_TOKEN` 创建首个 Owner 管理员账号；完成后请从 `.env` 中清空 `NEXTSTIAN_SETUP_TOKEN` 并重启 `nextstian`。
 
-> **HTTPS 反向代理说明：** `docker-compose.yml` 默认仅绑定 `127.0.0.1:3000`。对外提供服务时，请在 Nginx、Caddy 或 Traefik 层终止 HTTPS，透传 `Host` 与 `X-Forwarded-Proto: https`，并配置 `BETTER_AUTH_URL=https://docs.example.com` 与 `NEXTSTIAN_ALLOWED_HOSTS=docs.example.com`。
+> **HTTPS 反向代理与限流说明：** `docker-compose.yml` 默认仅绑定 `127.0.0.1:3000`。对外提供服务时，请在 Nginx、Caddy 或 Traefik 层终止 HTTPS，透传 `Host`、`X-Forwarded-Proto: https` 与客户端真实 IP 头（`X-Forwarded-For` / `X-Real-IP`），并配置 `BETTER_AUTH_URL=https://docs.example.com`、`NEXTSTIAN_ALLOWED_HOSTS=docs.example.com` 与 `NEXTSTIAN_TRUST_PROXY=1`（开启基于可信反代头的登录/初始化限流；直连部署时保持未设置以防伪造请求头绕过限流）。
 
 ### 2. 常用 CLI 命令（迁移、初始化、导入与导出）
 
-本地可直接运行，Docker 部署时在命令前加 `docker compose exec nextstian`：
+本地可直接运行，Docker 部署时在命令前加 `docker compose exec nextstian`（容器内已通过 `docker-compose.yml` 与 `.env` 自动注入 `DATABASE_URL` 等运行时环境变量；交互式运行 `npm run setup` 时建议加 `-it`，避免把明文密码留在命令行进程列表中）：
 
 ```bash
 # 执行 Drizzle SQL 迁移并确保默认空间 main 就绪
 npm run db:migrate
 
 # 交互式初始化本地密钥与首个 Owner 账号
+# 容器内执行：docker compose exec -it nextstian npm run setup
 npm run setup
 
 # 将本地 Markdown/MDX + meta.json 目录导入默认空间 main
@@ -220,7 +221,25 @@ npm run docs:export -- ./export-docs
 
 网页端也支持通过管理员接口直接上传或导出 ZIP 归档包（`/api/admin/import` 与 `/api/admin/export`）。
 
-### 3. PostgreSQL 备份与恢复
+### 3. 从 v0.1 升级到 v0.2
+
+若你正在从 v0.1（文件系统 `content/docs/` + `.nextstian/revisions/` + `.nextstian/api-keys.json` + `.nextstian/stats.json`）升级到 v0.2，可使用一次性幂等迁移命令平滑导入全部资产：
+
+```bash
+# 1. 执行数据库迁移并创建首个 Owner 账号
+npm run db:migrate
+npm run setup
+
+# 2. 预演迁移（只做校验与统计，不写入数据库）
+npm run migrate:v01 -- --from /path/to/v01-nextstian --dry-run
+
+# 3. 正式执行幂等迁移（旧 API Key 自动绑定到 Owner 账号）
+npm run migrate:v01 -- --from /path/to/v01-nextstian --owner-email owner@example.com --space main
+```
+
+`migrate:v01` 会严格校验所有文档与 `meta.json`，完整迁入历史修订快照（含已软删文档），保留原 API Key 的 SHA-256 哈希、权限前缀与吊销状态（已发放的 `sk_doc_...` 升级后无需重新签发即可继续使用），同步更新 `space_stats`，并写入一次性初始化标记 `spaces.seeded_at`。
+
+### 4. PostgreSQL 备份与恢复
 
 ```bash
 # 压缩格式备份（推荐）
