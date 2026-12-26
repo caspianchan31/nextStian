@@ -2071,3 +2071,72 @@ describe('Wave R2A: NUL byte rejection, Cache-Control on errors & zero-leak erro
     }
   });
 });
+
+describe('Wave R1A: cacheControlFor non-empty Authorization header hygiene', () => {
+  it('returns private, no-store for requests with invalid, non-Bearer, or revoked Authorization headers while keeping plain anonymous no-store', async () => {
+    process.env.NEXTSTIAN_SETUP_TOKEN = 'setup-token-r1a-cache-control-123';
+    const setupRes = await postSetupRoute(
+      makeRequest('/api/auth/setup', {
+        body: {
+          setupToken: 'setup-token-r1a-cache-control-123',
+          email: 'owner@example.com',
+          name: 'Owner',
+          password: 'OwnerPassword123!',
+        },
+      }),
+    );
+    expect(setupRes.status).toBe(201);
+    const ownerCookie = extractCookieHeader(setupRes);
+
+    // Issue and immediately revoke an API key
+    const issued = await (
+      await issueKeyRoute(
+        makeRequest('/api/admin/keys', {
+          cookie: ownerCookie,
+          body: { name: 'Revoked Cache Key', scopes: ['read'], pathPrefixes: ['*'] },
+        }),
+      )
+    ).json();
+    const revokeRes = await revokeKeyRoute(
+      makeRequest('/api/admin/keys', {
+        method: 'DELETE',
+        cookie: ownerCookie,
+        body: { id: issued.key.id },
+      }),
+    );
+    expect(revokeRes.status).toBe(200);
+
+    // 1. Invalid Bearer token -> anonymous principal, but cacheControlFor MUST be private, no-store
+    const invalidBearerPrincipal = await resolvePrincipal(
+      makeRequest('/api/admin/spaces', {
+        headers: { authorization: 'Bearer sk_doc_does_not_exist_12345' },
+      }),
+    );
+    expect(invalidBearerPrincipal).toEqual(ANONYMOUS_PRINCIPAL);
+    expect(cacheControlFor(invalidBearerPrincipal)).toBe('private, no-store');
+
+    // 2. Revoked Bearer token -> anonymous principal, cacheControlFor MUST be private, no-store
+    const revokedBearerPrincipal = await resolvePrincipal(
+      makeRequest('/api/admin/spaces', {
+        headers: { authorization: `Bearer ${issued.token}` },
+      }),
+    );
+    expect(revokedBearerPrincipal).toEqual(ANONYMOUS_PRINCIPAL);
+    expect(cacheControlFor(revokedBearerPrincipal)).toBe('private, no-store');
+
+    // 3. Non-Bearer non-empty Authorization header -> private, no-store
+    const basicAuthPrincipal = await resolvePrincipal(
+      makeRequest('/api/admin/spaces', {
+        headers: { authorization: 'Basic dXNlcjpwYXNz' },
+      }),
+    );
+    expect(basicAuthPrincipal).toEqual(ANONYMOUS_PRINCIPAL);
+    expect(cacheControlFor(basicAuthPrincipal)).toBe('private, no-store');
+
+    // 4. Plain anonymous request without Authorization header still gets no-store (singleton not polluted)
+    const plainAnonPrincipal = await resolvePrincipal(makeRequest('/api/admin/spaces'));
+    expect(plainAnonPrincipal).toEqual(ANONYMOUS_PRINCIPAL);
+    expect(cacheControlFor(plainAnonPrincipal)).toBe('no-store');
+    expect(cacheControlFor(ANONYMOUS_PRINCIPAL)).toBe('no-store');
+  }, 20_000);
+});

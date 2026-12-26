@@ -1,11 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import { hashPassword } from 'better-auth/crypto';
-import { and, asc, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { asAdmin, readBody, str } from '@/lib/auth/guard';
 import { revokePendingInvitationsByCreatorTx } from '@/lib/auth/invitations';
 import { validatePassword } from '@/lib/auth/setup';
-import { isOwnerRole, type UserPrincipal, type UserRole } from '@/lib/auth/types';
-import { ensureDbReady, schema, type AppTx } from '@/lib/db';
+import { isOwnerRole, type SpaceRole, type UserPrincipal, type UserRole } from '@/lib/auth/types';
+import { DEFAULT_SPACE_ID, ensureDbReady, schema, type AppTx } from '@/lib/db';
 import { DocsError } from '@/lib/errors';
 
 export interface PublicUserSummary {
@@ -43,6 +43,164 @@ async function countActiveOwnersTx(tx: AppTx): Promise<number> {
   return Number(result.rows[0]?.count ?? 0);
 }
 
+function isDeadlockError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current && typeof current === 'object'; depth += 1) {
+    const err = current as { code?: unknown; cause?: unknown };
+    if (err.code === '40P01') return true;
+    current = err.cause;
+  }
+  return false;
+}
+
+function mapUserTxError(error: unknown): never {
+  if (isDeadlockError(error)) {
+    throw new DocsError('version_conflict', 'Concurrent modification conflict; please retry');
+  }
+  throw error;
+}
+
+/**
+ * Synchronizes `(space_main, targetUserId)` membership in the same DB transaction
+ * whenever a user's site role changes, leaving all other custom spaces untouched.
+ */
+async function syncMainSpaceRoleForSiteRoleTx(
+  tx: AppTx,
+  targetUserId: string,
+  nextSiteRole: UserRole,
+  now: Date,
+): Promise<void> {
+  // Follow global lock order: lock `spaces` row before mutating `space_members` / `space_stats`.
+  const [mainSpace] = await tx
+    .select({ id: schema.spaces.id })
+    .from(schema.spaces)
+    .where(eq(schema.spaces.id, DEFAULT_SPACE_ID))
+    .limit(1)
+    .for('no key update');
+
+  if (!mainSpace) return;
+
+  const [existing] = await tx
+    .select({ role: schema.spaceMembers.role })
+    .from(schema.spaceMembers)
+    .where(
+      and(
+        eq(schema.spaceMembers.spaceId, DEFAULT_SPACE_ID),
+        eq(schema.spaceMembers.userId, targetUserId),
+      ),
+    )
+    .limit(1);
+
+  let targetMainRole: SpaceRole;
+  if (nextSiteRole === 'owner') {
+    targetMainRole = 'owner';
+  } else if (nextSiteRole === 'admin') {
+    targetMainRole = existing?.role === 'owner' ? 'owner' : 'admin';
+  } else {
+    // Demoting to site `member` always downgrades main space role (including admin/owner) to `editor`.
+    targetMainRole = 'editor';
+  }
+
+  if (!existing) {
+    await tx.insert(schema.spaceMembers).values({
+      spaceId: DEFAULT_SPACE_ID,
+      userId: targetUserId,
+      role: targetMainRole,
+      createdAt: now,
+      updatedAt: now,
+    });
+  } else if (existing.role !== targetMainRole) {
+    await tx
+      .update(schema.spaceMembers)
+      .set({ role: targetMainRole, updatedAt: now })
+      .where(
+        and(
+          eq(schema.spaceMembers.spaceId, DEFAULT_SPACE_ID),
+          eq(schema.spaceMembers.userId, targetUserId),
+        ),
+      );
+  }
+
+  await tx
+    .update(schema.spaces)
+    .set({
+      version: sql`${schema.spaces.version} + 1`,
+      updatedAt: now,
+    })
+    .where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+
+  await tx
+    .update(schema.spaceStats)
+    .set({
+      version: sql`${schema.spaceStats.version} + 1`,
+      updatedAt: now,
+    })
+    .where(eq(schema.spaceStats.spaceId, DEFAULT_SPACE_ID));
+}
+
+/**
+ * Prevents disabling or removing a user who is the sole remaining active `owner`
+ * in `space_members` for any space.
+ */
+async function assertNotLastActiveSpaceOwnerTx(
+  tx: AppTx,
+  targetUserId: string,
+  verb: 'disable' | 'remove',
+): Promise<void> {
+  const ownedSpaces = await tx
+    .select({
+      spaceId: schema.spaces.id,
+      slug: schema.spaces.slug,
+    })
+    .from(schema.spaceMembers)
+    .innerJoin(schema.spaces, eq(schema.spaceMembers.spaceId, schema.spaces.id))
+    .where(
+      and(
+        eq(schema.spaceMembers.userId, targetUserId),
+        eq(schema.spaceMembers.role, 'owner'),
+      ),
+    )
+    .orderBy(asc(schema.spaces.id));
+
+  if (ownedSpaces.length === 0) return;
+
+  // Lock involved spaces in deterministic ID order before verifying remaining active owners.
+  await tx
+    .select({ id: schema.spaces.id })
+    .from(schema.spaces)
+    .where(inArray(schema.spaces.id, ownedSpaces.map((s) => s.spaceId)))
+    .orderBy(asc(schema.spaces.id))
+    .for('no key update');
+
+  const soleOwnedSlugs: string[] = [];
+  for (const space of ownedSpaces) {
+    const [otherActiveOwners] = await tx
+      .select({ count: sql<number>`count(*)::int` })
+      .from(schema.spaceMembers)
+      .innerJoin(schema.user, eq(schema.spaceMembers.userId, schema.user.id))
+      .where(
+        and(
+          eq(schema.spaceMembers.spaceId, space.spaceId),
+          eq(schema.spaceMembers.role, 'owner'),
+          ne(schema.spaceMembers.userId, targetUserId),
+          isNull(schema.user.disabledAt),
+        ),
+      );
+
+    if (Number(otherActiveOwners?.count ?? 0) === 0) {
+      soleOwnedSlugs.push(space.slug);
+    }
+  }
+
+  if (soleOwnedSlugs.length > 0) {
+    soleOwnedSlugs.sort();
+    throw new DocsError(
+      'bad_request',
+      `Cannot ${verb} user: transfer ownership first for space(s) where this user is the last active owner (${soleOwnedSlugs.join(', ')})`,
+    );
+  }
+}
+
 function assertCanManageNonOwnerAction(
   actor: UserPrincipal,
   target: { id: string; role: UserRole },
@@ -57,43 +215,51 @@ async function removeUserById(actor: UserPrincipal, id: string) {
   const db = await ensureDbReady();
   const now = new Date();
 
-  await db.transaction(async (tx) => {
-    const [target] = await tx
-      .select({
-        id: schema.user.id,
-        role: schema.user.role,
-        disabledAt: schema.user.disabledAt,
-      })
-      .from(schema.user)
-      .where(eq(schema.user.id, id))
-      .limit(1);
+  try {
+    await db.transaction(async (tx) => {
+      const [target] = await tx
+        .select({
+          id: schema.user.id,
+          role: schema.user.role,
+          disabledAt: schema.user.disabledAt,
+        })
+        .from(schema.user)
+        .where(eq(schema.user.id, id))
+        .limit(1);
 
-    if (!target) {
-      throw new DocsError('not_found', 'User not found');
-    }
-
-    if (target.role === 'owner') {
-      const activeOwners = await countActiveOwnersTx(tx);
-      if (target.disabledAt === null && activeOwners <= 1) {
-        throw new DocsError('forbidden', 'Cannot remove the last active owner');
+      if (!target) {
+        throw new DocsError('not_found', 'User not found');
       }
-      throw new DocsError('forbidden', 'Cannot remove an owner account');
-    }
 
-    if (id === actor.userId) {
-      throw new DocsError('forbidden', 'Cannot remove your own account');
-    }
+      if (target.role === 'owner') {
+        const activeOwners = await countActiveOwnersTx(tx);
+        if (target.disabledAt === null && activeOwners <= 1) {
+          throw new DocsError('forbidden', 'Cannot remove the last active owner');
+        }
+        throw new DocsError('forbidden', 'Cannot remove an owner account');
+      }
 
-    assertCanManageNonOwnerAction(actor, target, 'remove');
+      if (id === actor.userId) {
+        throw new DocsError('forbidden', 'Cannot remove your own account');
+      }
 
-    await tx.delete(schema.session).where(eq(schema.session.userId, id));
-    await tx
-      .update(schema.apiKeys)
-      .set({ revokedAt: now })
-      .where(and(eq(schema.apiKeys.userId, id), isNull(schema.apiKeys.revokedAt)));
-    await revokePendingInvitationsByCreatorTx(tx, id, now);
-    await tx.delete(schema.user).where(eq(schema.user.id, id));
-  });
+      assertCanManageNonOwnerAction(actor, target, 'remove');
+
+      if (target.disabledAt === null) {
+        await assertNotLastActiveSpaceOwnerTx(tx, id, 'remove');
+      }
+
+      await tx.delete(schema.session).where(eq(schema.session.userId, id));
+      await tx
+        .update(schema.apiKeys)
+        .set({ revokedAt: now })
+        .where(and(eq(schema.apiKeys.userId, id), isNull(schema.apiKeys.revokedAt)));
+      await revokePendingInvitationsByCreatorTx(tx, id, now);
+      await tx.delete(schema.user).where(eq(schema.user.id, id));
+    });
+  } catch (error) {
+    mapUserTxError(error);
+  }
 
   return { ok: true, removedUserId: id };
 }
@@ -174,106 +340,123 @@ export async function PATCH(request: Request) {
         throw new DocsError('bad_request', 'Role must be "admin" or "member"');
       }
 
-      const updated = await db.transaction(async (tx) => {
-        const [target] = await tx
-          .select({
-            id: schema.user.id,
-            role: schema.user.role,
-            disabledAt: schema.user.disabledAt,
-          })
-          .from(schema.user)
-          .where(eq(schema.user.id, id))
-          .limit(1);
+      let updated;
+      try {
+        updated = await db.transaction(async (tx) => {
+          const [target] = await tx
+            .select({
+              id: schema.user.id,
+              role: schema.user.role,
+              disabledAt: schema.user.disabledAt,
+            })
+            .from(schema.user)
+            .where(eq(schema.user.id, id))
+            .limit(1);
 
-        if (!target) {
-          throw new DocsError('not_found', 'User not found');
-        }
-        if (target.role === 'owner') {
-          const activeOwners = await countActiveOwnersTx(tx);
-          if (target.disabledAt === null && activeOwners <= 1) {
-            throw new DocsError('forbidden', 'Cannot demote the last active owner');
+          if (!target) {
+            throw new DocsError('not_found', 'User not found');
           }
-          throw new DocsError('forbidden', 'Cannot modify an owner account role');
-        }
-        if (id === actor.userId) {
-          throw new DocsError('bad_request', 'Cannot change your own owner role');
-        }
+          if (target.role === 'owner') {
+            const activeOwners = await countActiveOwnersTx(tx);
+            if (target.disabledAt === null && activeOwners <= 1) {
+              throw new DocsError('forbidden', 'Cannot demote the last active owner');
+            }
+            throw new DocsError('forbidden', 'Cannot modify an owner account role');
+          }
+          if (id === actor.userId) {
+            throw new DocsError('bad_request', 'Cannot change your own owner role');
+          }
 
-        const [row] = await tx
-          .update(schema.user)
-          .set({ role, updatedAt: now })
-          .where(eq(schema.user.id, id))
-          .returning({
-            id: schema.user.id,
-            name: schema.user.name,
-            email: schema.user.email,
-            role: schema.user.role,
-            disabledAt: schema.user.disabledAt,
-            createdAt: schema.user.createdAt,
-          });
+          const [row] = await tx
+            .update(schema.user)
+            .set({ role, updatedAt: now })
+            .where(eq(schema.user.id, id))
+            .returning({
+              id: schema.user.id,
+              name: schema.user.name,
+              email: schema.user.email,
+              role: schema.user.role,
+              disabledAt: schema.user.disabledAt,
+              createdAt: schema.user.createdAt,
+            });
 
-        // Atomically revoke all unused invitations issued by a demoted user.
-        if (target.role !== 'member' && role === 'member') {
-          await revokePendingInvitationsByCreatorTx(tx, id, now);
-        }
+          // Synchronize space_main membership and bump main versions in the same transaction.
+          await syncMainSpaceRoleForSiteRoleTx(tx, id, role, now);
 
-        return row;
-      });
+          // Atomically revoke all unused invitations issued by a demoted user.
+          if (target.role !== 'member' && role === 'member') {
+            await revokePendingInvitationsByCreatorTx(tx, id, now);
+          }
+
+          return row;
+        });
+      } catch (error) {
+        mapUserTxError(error);
+      }
 
       return { user: serializeUserRow(updated) };
     }
 
     if (action === 'disable') {
-      const updated = await db.transaction(async (tx) => {
-        const [target] = await tx
-          .select({
-            id: schema.user.id,
-            role: schema.user.role,
-            disabledAt: schema.user.disabledAt,
-          })
-          .from(schema.user)
-          .where(eq(schema.user.id, id))
-          .limit(1);
+      let updated;
+      try {
+        updated = await db.transaction(async (tx) => {
+          const [target] = await tx
+            .select({
+              id: schema.user.id,
+              role: schema.user.role,
+              disabledAt: schema.user.disabledAt,
+            })
+            .from(schema.user)
+            .where(eq(schema.user.id, id))
+            .limit(1);
 
-        if (!target) {
-          throw new DocsError('not_found', 'User not found');
-        }
-        if (target.role === 'owner') {
-          const activeOwners = await countActiveOwnersTx(tx);
-          if (target.disabledAt === null && activeOwners <= 1) {
-            throw new DocsError('forbidden', 'Cannot disable the last active owner');
+          if (!target) {
+            throw new DocsError('not_found', 'User not found');
           }
-          throw new DocsError('forbidden', 'Cannot disable an owner account');
-        }
-        if (id === actor.userId) {
-          throw new DocsError('forbidden', 'Cannot disable your own account');
-        }
+          if (target.role === 'owner') {
+            const activeOwners = await countActiveOwnersTx(tx);
+            if (target.disabledAt === null && activeOwners <= 1) {
+              throw new DocsError('forbidden', 'Cannot disable the last active owner');
+            }
+            throw new DocsError('forbidden', 'Cannot disable an owner account');
+          }
+          if (id === actor.userId) {
+            throw new DocsError('forbidden', 'Cannot disable your own account');
+          }
 
-        assertCanManageNonOwnerAction(actor, target, 'disable');
+          assertCanManageNonOwnerAction(actor, target, 'disable');
 
-        const [row] = await tx
-          .update(schema.user)
-          .set({ disabledAt: target.disabledAt ?? now, updatedAt: now })
-          .where(eq(schema.user.id, id))
-          .returning({
-            id: schema.user.id,
-            name: schema.user.name,
-            email: schema.user.email,
-            role: schema.user.role,
-            disabledAt: schema.user.disabledAt,
-            createdAt: schema.user.createdAt,
-          });
+          if (target.disabledAt === null) {
+            await assertNotLastActiveSpaceOwnerTx(tx, id, 'disable');
+          }
 
-        // In the same transaction: terminate all sessions, revoke all API keys, revoke unused invites.
-        await tx.delete(schema.session).where(eq(schema.session.userId, id));
-        await tx
-          .update(schema.apiKeys)
-          .set({ revokedAt: now })
-          .where(and(eq(schema.apiKeys.userId, id), isNull(schema.apiKeys.revokedAt)));
-        await revokePendingInvitationsByCreatorTx(tx, id, now);
+          const [row] = await tx
+            .update(schema.user)
+            .set({ disabledAt: target.disabledAt ?? now, updatedAt: now })
+            .where(eq(schema.user.id, id))
+            .returning({
+              id: schema.user.id,
+              name: schema.user.name,
+              email: schema.user.email,
+              role: schema.user.role,
+              disabledAt: schema.user.disabledAt,
+              createdAt: schema.user.createdAt,
+            });
 
-        return row;
-      });
+          // In the same transaction: terminate all sessions, revoke all API keys, revoke unused invites.
+          await tx.delete(schema.session).where(eq(schema.session.userId, id));
+          await tx
+            .update(schema.apiKeys)
+            .set({ revokedAt: now })
+            .where(and(eq(schema.apiKeys.userId, id), isNull(schema.apiKeys.revokedAt)));
+          await revokePendingInvitationsByCreatorTx(tx, id, now);
+
+          return row;
+        });
+      } catch (error) {
+        mapUserTxError(error);
+      }
 
       return { user: serializeUserRow(updated) };
     }
