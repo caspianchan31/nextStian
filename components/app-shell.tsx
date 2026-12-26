@@ -1,11 +1,22 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { AnimatePresence, motion } from 'motion/react';
 import { ChevronDown, FileText, Folder, PanelLeft, Search, X } from 'lucide-react';
 import { isAdminRole } from '@/lib/auth/types';
+import {
+  closeAssetDrawer,
+  toggleAssetDrawer,
+  useAssetDrawerState,
+} from '@/lib/client/assets';
 import { useSessionState, type SessionUser } from '@/lib/client/session';
 import {
   DEFAULT_SPACE_SLUG,
@@ -15,6 +26,7 @@ import {
   type SpaceNavItem,
   type SpaceSummary,
 } from '@/lib/client/spaces';
+import { AssetDrawer } from './asset-drawer';
 import { LiveSync } from './live-sync';
 import { useShell } from './providers';
 import { SidebarMetrics } from './sidebar-metrics';
@@ -222,8 +234,18 @@ export function AppShell({
 
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const { open: assetsOpen, insertHandler } = useAssetDrawerState();
   const [spaces, setSpaces] = useState<SpaceNavItem[]>(initialSpaces);
   const rememberedSpace = useRememberedSpace();
+
+  useEffect(() => {
+    if (aiOpen) closeAssetDrawer();
+  }, [aiOpen]);
+
+  const handleToggleAI = useCallback(() => {
+    closeAssetDrawer();
+    toggleAI();
+  }, [toggleAI]);
 
   useEffect(() => {
     setSpaces(initialSpaces);
@@ -261,6 +283,14 @@ export function AppShell({
   const activeTree = treesBySpace[activeSpace] ?? (activeSpace === DEFAULT_SPACE_SLUG ? tree : []);
   const activeSignature =
     signaturesBySpace[activeSpace] ?? (activeSpace === DEFAULT_SPACE_SLUG ? rendered : '');
+
+  const canWriteActiveSpace = useMemo(() => {
+    if (!activeUser) return false;
+    if (activeUser.role === 'owner') return true;
+    const item = spaces.find((s) => s.slug === activeSpace);
+    const role = item?.myRole;
+    return role === 'owner' || role === 'admin' || role === 'editor';
+  }, [activeSpace, activeUser, spaces]);
 
   useEffect(() => {
     setMobileOpen(false);
@@ -369,8 +399,10 @@ export function AppShell({
           <TopIsland
             onToggleSidebar={handleToggleSidebar}
             onSearch={openSearch}
-            onAskAI={toggleAI}
+            onAskAI={handleToggleAI}
             aiOpen={aiOpen}
+            onToggleAssets={toggleAssetDrawer}
+            assetsOpen={assetsOpen}
             sidebarCollapsed={collapsed}
             initialUser={initialUser}
             activeSpace={activeSpace}
@@ -379,6 +411,14 @@ export function AppShell({
           <main className="flex min-w-0 flex-1 flex-col">{children}</main>
         </div>
       </div>
+
+      <AssetDrawer
+        open={assetsOpen}
+        onClose={closeAssetDrawer}
+        spaceSlug={activeSpace}
+        canWrite={canWriteActiveSpace}
+        onInsertMarkdown={insertHandler}
+      />
     </div>
   );
 }

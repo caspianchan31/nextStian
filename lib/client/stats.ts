@@ -10,6 +10,7 @@ export interface Stats {
   calls: number;
   keys: number;
   revisions: number;
+  pendingProposals?: number;
   docs: { path: string; url: string; title: string; heading?: string; version: number; actor: string }[];
 }
 
