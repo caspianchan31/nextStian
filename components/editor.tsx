@@ -458,6 +458,20 @@ function SafeMarkdownPreview({ source }: { source: string }) {
   );
 }
 
+/**
+ * Unconditionally qualifies a space-relative document path with its owning space slug.
+ * The server always strips at most one leading space prefix, so a directory sharing
+ * the space slug (e.g. `guide` + `guide/intro.mdx`) must still be prefixed once
+ * (`guide/guide/intro.mdx`) to avoid mis-resolving to `intro.mdx`.
+ */
+export function qualifySpaceDocPath(spaceSlug: string, relPath: string): string {
+  const cleanSpace = spaceSlug.trim().replace(/^\/+|\/+$/g, '');
+  const cleanRel = relPath.trim().replace(/^\/+|\/+$/g, '');
+  if (!cleanSpace) return cleanRel;
+  if (!cleanRel) return cleanSpace;
+  return `${cleanSpace}/${cleanRel}`;
+}
+
 export function Editor({ initialUrl }: { initialUrl: string }) {
   const router = useRouter();
   const spaceSlug = useMemo(
@@ -465,10 +479,7 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
     [initialUrl],
   );
   const qualifyPath = useCallback(
-    (docPath: string) => {
-      if (spaceSlug === DEFAULT_SPACE_SLUG) return docPath;
-      return docPath.startsWith(`${spaceSlug}/`) ? docPath : `${spaceSlug}/${docPath}`;
-    },
+    (docPath: string) => qualifySpaceDocPath(spaceSlug, docPath),
     [spaceSlug],
   );
 

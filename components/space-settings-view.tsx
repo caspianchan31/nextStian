@@ -14,6 +14,7 @@ import {
   AlertTriangle,
   Check,
   ChevronDown,
+  Globe,
   Info,
   Lock,
   Pencil,
@@ -585,6 +586,117 @@ function DeleteSpaceModal({ open, space, onClose, onDeleted }: DeleteSpaceModalP
   );
 }
 
+interface ConfirmPublicVisibilityModalProps {
+  open: boolean;
+  space: SpaceSummary;
+  busy: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}
+
+function ConfirmPublicVisibilityModal({
+  open,
+  space,
+  busy,
+  onClose,
+  onConfirm,
+}: ConfirmPublicVisibilityModalProps) {
+  const prefersReducedMotion = useReducedMotion();
+  const titleId = useId();
+  const transition = prefersReducedMotion ? { duration: 0.01 } : MODAL_SPRING;
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !busy) onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [busy, onClose, open]);
+
+  return (
+    <FloatingPortal>
+      <AnimatePresence>
+        {open && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={prefersReducedMotion ? { duration: 0.01 } : { duration: 0.16 }}
+            onClick={() => {
+              if (!busy) onClose();
+            }}
+            className="fixed inset-0 z-[80] flex items-center justify-center bg-black/28 p-4 backdrop-blur-[8px] dark:bg-black/60"
+          >
+            <motion.div
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby={titleId}
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.97, y: 6 }}
+              transition={transition}
+              onClick={(event) => event.stopPropagation()}
+              className="lg-float w-full max-w-[440px] p-6"
+            >
+              <div className="flex items-start gap-3">
+                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-[11px] border border-[var(--lg-border-strong)] bg-[var(--lg-surface-subtle)] text-[var(--lg-text)]">
+                  <Globe className="h-4.5 w-4.5" strokeWidth={1.9} />
+                </span>
+                <div className="min-w-0">
+                  <div className="lg-mono text-[11px] font-medium text-[var(--lg-text-3)]">
+                    space · {space.slug}
+                  </div>
+                  <h3
+                    id={titleId}
+                    className="mt-0.5 text-[15.5px] font-bold tracking-[-0.02em] text-[var(--lg-text)]"
+                  >
+                    确认切换为 Public · 公开？
+                  </h3>
+                </div>
+              </div>
+
+              <p className="mt-3 text-[13px] leading-relaxed text-[var(--lg-text-2)]">
+                将空间 <strong className="font-semibold text-[var(--lg-text)]">{space.name}</strong>
+                （<code className="lg-mono text-[12px] text-[var(--lg-text)]">{space.slug}</code>）切换为{' '}
+                <strong className="font-semibold text-[var(--lg-text)]">Public · 公开</strong> 后，该空间内所有文档将对互联网匿名访客可读，并出现在匿名{' '}
+                <code className="lg-mono text-[12px] text-[var(--lg-text)]">
+                  /llms.txt?space={space.slug}
+                </code>{' '}
+                与搜索结果中。
+              </p>
+
+              <div className="mt-3.5 rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--lg-text-2)]">
+                请确认该空间不包含内部机密、凭据或仅限团队查阅的文档；如仅需团队成员可读，建议保持{' '}
+                <strong className="font-medium text-[var(--lg-text)]">Internal · 团队内</strong>。
+              </div>
+
+              <div className="mt-5 flex items-center justify-end gap-2.5 border-t border-[var(--lg-hairline)] pt-4">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onClose}
+                  className="lg-btn lg-btn-pill !px-4"
+                >
+                  取消
+                </button>
+                <PrimaryActionButton
+                  loading={busy}
+                  disabled={busy}
+                  onClick={onConfirm}
+                  className="lg-btn-pill !border-[#18181B] !bg-[#18181B] !px-4 !text-white hover:!bg-[#27272A] dark:!border-[#F4F4F5] dark:!bg-[#F4F4F5] dark:!text-[#090A0D] dark:hover:!bg-white"
+                >
+                  <span>确认设为公开</span>
+                </PrimaryActionButton>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </FloatingPortal>
+  );
+}
+
 export interface SpaceSettingsViewProps {
   initialSpace: SpaceSummary;
   initialMembers: SpaceMemberItem[];
@@ -614,6 +726,7 @@ export function SpaceSettingsView({
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<SpaceMemberItem | null>(null);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [confirmPublicOpen, setConfirmPublicOpen] = useState(false);
 
   useEffect(() => {
     setSpace(initialSpace);
@@ -621,6 +734,7 @@ export function SpaceSettingsView({
     setDraftDescription(initialSpace.description);
     setMembers(initialMembers);
     setAvailableUsers(initialAvailableUsers);
+    setConfirmPublicOpen(false);
     setRememberedSpace(initialSpace.slug);
   }, [initialAvailableUsers, initialMembers, initialSpace]);
 
@@ -674,8 +788,10 @@ export function SpaceSettingsView({
     space.slug !== DEFAULT_SPACE_SLUG &&
     (actorSiteRole === 'owner' || space.myRole === 'owner');
 
-  async function handleVisibilityChange(nextVisibility: SpaceVisibility) {
-    if (!space.canManage || updatingVisibility || space.visibility === nextVisibility) return;
+  async function commitVisibilityChange(nextVisibility: SpaceVisibility): Promise<boolean> {
+    if (!space.canManage || updatingVisibility || space.visibility === nextVisibility) {
+      return false;
+    }
     const previous = space.visibility;
     setSpace((prev) => ({ ...prev, visibility: nextVisibility }));
     setUpdatingVisibility(true);
@@ -686,11 +802,32 @@ export function SpaceSettingsView({
         description: `${space.slug} · ${VISIBILITY_META[updated.visibility].cardTitle}`,
       });
       router.refresh();
+      return true;
     } catch (error) {
       setSpace((prev) => ({ ...prev, visibility: previous }));
       toast.error((error as Error).message || '更新可见性失败');
+      return false;
     } finally {
       setUpdatingVisibility(false);
+    }
+  }
+
+  function handleVisibilityChange(nextVisibility: SpaceVisibility) {
+    if (!space.canManage || updatingVisibility || space.visibility === nextVisibility) return;
+    if (
+      nextVisibility === 'public' &&
+      (space.visibility === 'private' || space.visibility === 'internal')
+    ) {
+      setConfirmPublicOpen(true);
+      return;
+    }
+    void commitVisibilityChange(nextVisibility);
+  }
+
+  async function handleConfirmPublicVisibility() {
+    const ok = await commitVisibilityChange('public');
+    if (ok) {
+      setConfirmPublicOpen(false);
     }
   }
 
@@ -894,7 +1031,7 @@ export function SpaceSettingsView({
 
           if (isProtectedOwner) {
             return (
-              <div className="text-end text-[12.5px] text-[var(--lg-text-3)]">
+              <div className="shrink-0 whitespace-nowrap text-end text-[12.5px] text-[var(--lg-text-3)]">
                 空间所有者
               </div>
             );
@@ -902,17 +1039,19 @@ export function SpaceSettingsView({
 
           if (!canRemove) {
             return (
-              <div className="text-end text-[12.5px] text-[var(--lg-text-3)]">—</div>
+              <div className="shrink-0 whitespace-nowrap text-end text-[12.5px] text-[var(--lg-text-3)]">
+                —
+              </div>
             );
           }
 
           return (
-            <div className="flex justify-end">
+            <div className="flex shrink-0 justify-end whitespace-nowrap">
               <button
                 type="button"
                 disabled={busyMemberId === member.userId}
                 onClick={() => setRemoveTarget(member)}
-                className="lg-btn-destructive !h-[28px] !px-2.5"
+                className="lg-btn-destructive !h-[28px] shrink-0 whitespace-nowrap !px-2.5"
               >
                 移除
               </button>
@@ -1105,23 +1244,25 @@ export function SpaceSettingsView({
         </div>
 
         {/* Footer Hairline Bar: Dynamic /llms.txt?space=<slug> Policy + Apple Green MCP Write Switch */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-b-[16px] border-t border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)]/70 px-5 py-3.5">
+        <div className="flex flex-col gap-3 rounded-b-[16px] border-t border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)]/70 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex min-w-0 flex-1 items-start gap-2 text-[12.5px] leading-relaxed text-[var(--lg-text-2)] sm:items-center">
             <Info
               className="mt-0.5 h-4 w-4 shrink-0 text-[var(--lg-text-3)] sm:mt-0"
               strokeWidth={1.8}
             />
-            <span className="min-w-0">{llmsExposureNotice(space.visibility, space.slug)}</span>
+            <span className="min-w-0 break-words">
+              {llmsExposureNotice(space.visibility, space.slug)}
+            </span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2.5">
+          <div className="flex shrink-0 items-center gap-2.5 whitespace-nowrap">
             <IOSSwitch
               checked={space.allowMcpWrite}
               disabled={!space.canManage || updatingMcp}
               onChange={(next) => void handleMcpWriteToggle(next)}
               label="允许 MCP 写入"
             />
-            <span className="text-[12.5px] font-medium text-[var(--lg-text)]">
+            <span className="whitespace-nowrap text-[12.5px] font-medium text-[var(--lg-text)]">
               允许 MCP 写入
             </span>
           </div>
@@ -1164,7 +1305,7 @@ export function SpaceSettingsView({
                         return (
                           <th
                             key={header.id}
-                            className={`border-b border-[var(--lg-hairline)] px-4 py-3 text-[12px] font-medium text-[var(--lg-text-3)] sm:px-5 ${
+                            className={`whitespace-nowrap border-b border-[var(--lg-hairline)] px-4 py-3 text-[12px] font-medium text-[var(--lg-text-3)] sm:px-5 ${
                               centered
                                 ? 'text-center'
                                 : isRight
@@ -1196,8 +1337,8 @@ export function SpaceSettingsView({
                           <td
                             key={cell.id}
                             className={`px-4 py-3.5 align-middle text-[13px] sm:px-5 ${
-                              isLast ? '' : 'border-b border-[var(--lg-hairline)]'
-                            }`}
+                              cell.column.id === 'actions' ? 'shrink-0 whitespace-nowrap' : ''
+                            } ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}
                           >
                             {flexRender(cell.column.columnDef.cell, cell.getContext())}
                           </td>
@@ -1232,6 +1373,14 @@ export function SpaceSettingsView({
       )}
 
       {/* Modals */}
+      <ConfirmPublicVisibilityModal
+        open={confirmPublicOpen}
+        space={space}
+        busy={updatingVisibility}
+        onClose={() => setConfirmPublicOpen(false)}
+        onConfirm={() => void handleConfirmPublicVisibility()}
+      />
+
       <AddMemberModal
         open={addModalOpen}
         spaceSlug={space.slug}
