@@ -69,7 +69,11 @@ export async function PUT(request: Request) {
     const principal = await requireAuthenticated(request);
     const body = await readBody(request);
     const summary =
-      typeof body.summary === 'string' && body.summary.trim() ? body.summary : 'Web 在线编辑保存';
+      typeof body.summary === 'string' && body.summary.trim()
+        ? body.summary
+        : principal.kind === 'api_key'
+          ? undefined
+          : 'Web 在线编辑保存';
     const result = await replaceDoc(principal, {
       path: str(body, 'path'),
       space: optionalSpaceField(body),

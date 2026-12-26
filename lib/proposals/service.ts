@@ -1,0 +1,1024 @@
+import { randomBytes } from 'node:crypto';
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import {
+  canWriteSpaceWithRole,
+  hasScope,
+  isPathAllowedInSpace,
+  isValidProposalAction,
+  isValidProposalStatus,
+  type ApiKeyPrincipal,
+  type Principal,
+  type ProposalAction,
+  type ProposalStatus,
+  type UserPrincipal,
+} from '../auth/types';
+import { ensureDbReady, schema, type AppDbOrTx } from '../db';
+import type { ProposalRow } from '../db/schema';
+import { normalizeDocPath, normalizeSpaceSlug } from '../docs/paths';
+import { hashContent, insertRevisionTx, newDocId } from '../docs/revisions';
+import {
+  bumpSpaceStatsTx,
+  ensureListedTx,
+  getMemberRole,
+  isSpaceVisibleToPrincipal,
+  listVisibleSpaces,
+  resolveAuthorizedSpace,
+} from '../docs/service';
+import { assertNoNul, validateDocument } from '../docs/validate';
+import { DocsError } from '../errors';
+
+const NOT_FOUND_MESSAGE = 'Document or space not found';
+
+const formatOf = (docPath: string): 'md' | 'mdx' => (docPath.endsWith('.md') ? 'md' : 'mdx');
+
+function getPgErrorCode(error: unknown): string | undefined {
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current && typeof current === 'object'; depth++) {
+    const err = current as { code?: unknown; cause?: unknown };
+    if (typeof err.code === 'string' && err.code.length > 0) return err.code;
+    current = err.cause;
+  }
+  return undefined;
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return getPgErrorCode(error) === '23505';
+}
+
+function isDeadlockError(error: unknown): boolean {
+  return getPgErrorCode(error) === '40P01';
+}
+
+export interface ProposalCounts {
+  all: number;
+  pending: number;
+  stale: number;
+  approved: number;
+  rejected: number;
+}
+
+export interface ProposalSummary {
+  id: string;
+  spaceId: string;
+  spaceSlug: string;
+  documentId: string | null;
+  path: string;
+  title: string;
+  targetHeading: string | null;
+  action: ProposalAction;
+  baseVersion: number | null;
+  summary: string;
+  status: ProposalStatus;
+  authorKeyId: string | null;
+  authorName: string;
+  reviewerId: string | null;
+  reviewerName: string | null;
+  reviewNote: string | null;
+  mergedVersion: number | null;
+  createdAt: string;
+  reviewedAt: string | null;
+}
+
+export interface ProposalDetail extends ProposalSummary {
+  proposedContent: string;
+  /** Current live document content (null if document does not exist yet or was deleted). */
+  currentContent: string | null;
+  /** Current live document version (null if document does not exist yet or was deleted). */
+  currentVersion: number | null;
+  /** Historical revision content matching `baseVersion` (null for `create` or if unavailable). */
+  baseContent: string | null;
+}
+
+export interface CreateProposalInput {
+  spaceSlug: string;
+  documentId: string | null;
+  path: string;
+  title: string;
+  targetHeading?: string | null;
+  action: ProposalAction;
+  baseVersion: number | null;
+  proposedContent: string;
+  summary?: string;
+}
+
+function toProposalSummary(row: ProposalRow, spaceSlug: string): ProposalSummary {
+  return {
+    id: row.id,
+    spaceId: row.spaceId,
+    spaceSlug,
+    documentId: row.documentId,
+    path: row.path,
+    title: row.title,
+    targetHeading: row.targetHeading,
+    action: row.action,
+    baseVersion: row.baseVersion,
+    summary: row.summary,
+    status: row.status,
+    authorKeyId: row.authorKeyId,
+    authorName: row.authorName,
+    reviewerId: row.reviewerId,
+    reviewerName: row.reviewerName,
+    reviewNote: row.reviewNote,
+    mergedVersion: row.mergedVersion,
+    createdAt: row.createdAt.toISOString(),
+    reviewedAt: row.reviewedAt ? row.reviewedAt.toISOString() : null,
+  };
+}
+
+function emptyCounts(): ProposalCounts {
+  return { all: 0, pending: 0, stale: 0, approved: 0, rejected: 0 };
+}
+
+function computeCounts(rows: readonly ProposalRow[]): ProposalCounts {
+  const counts = emptyCounts();
+  for (const row of rows) {
+    counts.all += 1;
+    switch (row.status) {
+      case 'pending':
+        counts.pending += 1;
+        break;
+      case 'stale':
+        counts.stale += 1;
+        break;
+      case 'approved':
+        counts.approved += 1;
+        break;
+      case 'rejected':
+        counts.rejected += 1;
+        break;
+    }
+  }
+  return counts;
+}
+
+function normalizeStatusFilter(status?: ProposalStatus | 'all' | string): ProposalStatus | 'all' {
+  if (status === undefined || status === '' || status === 'all') return 'all';
+  if (!isValidProposalStatus(status)) {
+    throw new DocsError(
+      'bad_request',
+      'Invalid "status": expected one of all, pending, approved, rejected, stale',
+    );
+  }
+  return status;
+}
+
+function normalizeReviewNote(reviewNote?: string): string | null {
+  if (reviewNote === undefined) return null;
+  assertNoNul(reviewNote, 'Review note');
+  const trimmed = reviewNote.trim();
+  return trimmed ? trimmed.slice(0, 500) : null;
+}
+
+async function resolveExistingReviewerId(db: AppDbOrTx, userId: string): Promise<string | null> {
+  const [found] = await db
+    .select({ id: schema.user.id })
+    .from(schema.user)
+    .where(eq(schema.user.id, userId))
+    .limit(1);
+  return found ? found.id : null;
+}
+
+async function buildProposalDetail(
+  db: AppDbOrTx,
+  row: ProposalRow,
+  spaceSlug: string,
+): Promise<ProposalDetail> {
+  let liveDoc: { content: string; version: number } | undefined;
+
+  if (row.documentId) {
+    const [byId] = await db
+      .select({
+        content: schema.documents.content,
+        version: schema.documents.version,
+      })
+      .from(schema.documents)
+      .where(
+        and(
+          eq(schema.documents.id, row.documentId),
+          eq(schema.documents.spaceId, row.spaceId),
+          isNull(schema.documents.deletedAt),
+        ),
+      )
+      .limit(1);
+    liveDoc = byId;
+  }
+
+  if (!liveDoc) {
+    const stem = row.path.replace(/\.mdx?$/i, '').toLowerCase();
+    const mdPath = `${stem}.md`;
+    const mdxPath = `${stem}.mdx`;
+    const [byStem] = await db
+      .select({
+        content: schema.documents.content,
+        version: schema.documents.version,
+      })
+      .from(schema.documents)
+      .where(
+        and(
+          eq(schema.documents.spaceId, row.spaceId),
+          isNull(schema.documents.deletedAt),
+          sql`lower(${schema.documents.path}) IN (${mdPath}, ${mdxPath})`,
+        ),
+      )
+      .limit(1);
+    liveDoc = byStem;
+  }
+
+  let baseContent: string | null = null;
+  if (row.documentId !== null && row.baseVersion !== null) {
+    const [rev] = await db
+      .select({ content: schema.revisions.content })
+      .from(schema.revisions)
+      .where(
+        and(
+          eq(schema.revisions.spaceId, row.spaceId),
+          eq(schema.revisions.documentId, row.documentId),
+          eq(schema.revisions.version, row.baseVersion),
+        ),
+      )
+      .limit(1);
+    baseContent = rev?.content ?? null;
+  }
+
+  return {
+    ...toProposalSummary(row, spaceSlug),
+    proposedContent: row.proposedContent,
+    currentContent: liveDoc?.content ?? null,
+    currentVersion: liveDoc?.version ?? null,
+    baseContent,
+  };
+}
+
+export async function createProposal(
+  principal: ApiKeyPrincipal,
+  input: CreateProposalInput,
+): Promise<ProposalSummary> {
+  if (principal.kind !== 'api_key') {
+    throw new DocsError('forbidden', 'Only API keys can create proposals');
+  }
+  assertNoNul(input.spaceSlug, 'Space');
+  assertNoNul(input.path, 'Document path');
+  assertNoNul(input.title, 'Title');
+  assertNoNul(input.targetHeading, 'Target heading');
+  assertNoNul(input.proposedContent, 'Proposed content');
+  assertNoNul(input.summary, 'Summary');
+  assertNoNul(input.documentId, 'Document ID');
+
+  if (!isValidProposalAction(input.action)) {
+    throw new DocsError('bad_request', `Invalid proposal action "${String(input.action)}"`);
+  }
+
+  const spaceSlug = normalizeSpaceSlug(input.spaceSlug);
+  const docPath = normalizeDocPath(input.path);
+  const db = await ensureDbReady();
+
+  const space = await resolveAuthorizedSpace(db, principal, spaceSlug, 'write');
+  if (!isPathAllowedInSpace(principal, space.id, docPath)) {
+    throw new DocsError(
+      'forbidden',
+      `Path is outside the allowed prefixes of this key: ${space.slug}/${docPath}`,
+    );
+  }
+
+  const { data: fm } = validateDocument(input.proposedContent, formatOf(docPath));
+
+  const [existingKey] = await db
+    .select({ id: schema.apiKeys.id })
+    .from(schema.apiKeys)
+    .where(eq(schema.apiKeys.id, principal.keyId))
+    .limit(1);
+
+  const id = `prop_${randomBytes(6).toString('hex')}`;
+  const now = new Date();
+  const isCreate = input.action === 'create';
+
+  const [inserted] = await db
+    .insert(schema.proposals)
+    .values({
+      id,
+      spaceId: space.id,
+      documentId: isCreate ? null : input.documentId,
+      path: docPath,
+      title: input.title?.trim() || fm.title,
+      targetHeading: input.action === 'patch_section' ? (input.targetHeading ?? null) : null,
+      action: input.action,
+      baseVersion: isCreate ? null : input.baseVersion,
+      proposedContent: input.proposedContent,
+      summary: (input.summary ?? '').trim().slice(0, 240),
+      status: 'pending',
+      authorKeyId: existingKey ? existingKey.id : null,
+      authorName: principal.keyName,
+      createdAt: now,
+    })
+    .returning();
+
+  return toProposalSummary(inserted, space.slug);
+}
+
+export async function listProposals(
+  actor: UserPrincipal,
+  options?: { spaceSlug?: string; status?: ProposalStatus | 'all' },
+): Promise<{ proposals: ProposalSummary[]; counts: ProposalCounts }> {
+  if (actor.kind !== 'user') {
+    throw new DocsError('forbidden', 'Only signed-in users can view proposals');
+  }
+  assertNoNul(options?.spaceSlug, 'Space');
+  assertNoNul(options?.status, 'Status');
+
+  const statusFilter = normalizeStatusFilter(options?.status);
+  const db = await ensureDbReady();
+
+  const spaceSlugById = new Map<string, string>();
+  let targetSpaceIds: string[];
+
+  const trimmedSpace = options?.spaceSlug?.trim();
+  if (trimmedSpace) {
+    const space = await resolveAuthorizedSpace(db, actor, trimmedSpace, 'read');
+    targetSpaceIds = [space.id];
+    spaceSlugById.set(space.id, space.slug);
+  } else {
+    const visibleSpaces = await listVisibleSpaces(actor, db);
+    targetSpaceIds = visibleSpaces.map((space) => {
+      spaceSlugById.set(space.id, space.slug);
+      return space.id;
+    });
+  }
+
+  if (targetSpaceIds.length === 0) {
+    return { proposals: [], counts: emptyCounts() };
+  }
+
+  const rows = await db
+    .select()
+    .from(schema.proposals)
+    .where(inArray(schema.proposals.spaceId, targetSpaceIds))
+    .orderBy(desc(schema.proposals.createdAt));
+
+  const counts = computeCounts(rows);
+  const filtered = statusFilter === 'all' ? rows : rows.filter((row) => row.status === statusFilter);
+
+  return {
+    proposals: filtered.map((row) => toProposalSummary(row, spaceSlugById.get(row.spaceId) ?? '')),
+    counts,
+  };
+}
+
+export async function listProposalsForApiKey(
+  principal: ApiKeyPrincipal,
+  options?: {
+    spaceSlug?: string;
+    status?: ProposalStatus | 'all';
+    onAuthorizedSpace?: (spaceId: string) => void;
+  },
+): Promise<{ proposals: ProposalSummary[]; counts: ProposalCounts }> {
+  if (principal.kind !== 'api_key') {
+    throw new DocsError('forbidden', 'API key principal required');
+  }
+  if (!hasScope(principal, 'read')) {
+    throw new DocsError('forbidden', 'This key lacks the "read" scope', { requiredScope: 'read' });
+  }
+  assertNoNul(options?.spaceSlug, 'Space');
+  assertNoNul(options?.status, 'Status');
+
+  const statusFilter = normalizeStatusFilter(options?.status);
+  const db = await ensureDbReady();
+
+  const spaceSlugById = new Map<string, string>();
+  let targetSpaceIds: string[];
+
+  const trimmedSpace = options?.spaceSlug?.trim();
+  if (trimmedSpace) {
+    const space = await resolveAuthorizedSpace(db, principal, trimmedSpace, 'read');
+    targetSpaceIds = [space.id];
+    spaceSlugById.set(space.id, space.slug);
+    options?.onAuthorizedSpace?.(space.id);
+  } else {
+    const visibleSpaces = await listVisibleSpaces(principal, db);
+    targetSpaceIds = visibleSpaces.map((space) => {
+      spaceSlugById.set(space.id, space.slug);
+      return space.id;
+    });
+    if (visibleSpaces.length === 1) {
+      options?.onAuthorizedSpace?.(visibleSpaces[0].id);
+    }
+  }
+
+  if (targetSpaceIds.length === 0) {
+    return { proposals: [], counts: emptyCounts() };
+  }
+
+  const rows = await db
+    .select()
+    .from(schema.proposals)
+    .where(inArray(schema.proposals.spaceId, targetSpaceIds))
+    .orderBy(desc(schema.proposals.createdAt));
+
+  // Enforce strict per-space and per-prefix isolation before counting or returning.
+  const allowedRows = rows.filter((row) => isPathAllowedInSpace(principal, row.spaceId, row.path));
+  const counts = computeCounts(allowedRows);
+  const filtered =
+    statusFilter === 'all' ? allowedRows : allowedRows.filter((row) => row.status === statusFilter);
+
+  return {
+    proposals: filtered.map((row) => toProposalSummary(row, spaceSlugById.get(row.spaceId) ?? '')),
+    counts,
+  };
+}
+
+export async function getProposal(
+  actor: UserPrincipal,
+  proposalId: string,
+): Promise<ProposalDetail> {
+  if (actor.kind !== 'user') {
+    throw new DocsError('forbidden', 'Only signed-in users can view proposals');
+  }
+  assertNoNul(proposalId, 'Proposal ID');
+  const trimmedId = proposalId.trim();
+  if (!trimmedId) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
+
+  const db = await ensureDbReady();
+  const [found] = await db
+    .select({
+      proposal: schema.proposals,
+      space: schema.spaces,
+    })
+    .from(schema.proposals)
+    .innerJoin(schema.spaces, eq(schema.proposals.spaceId, schema.spaces.id))
+    .where(eq(schema.proposals.id, trimmedId))
+    .limit(1);
+
+  if (!found) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
+
+  const memberRole = await getMemberRole(db, found.space.id, actor.userId);
+  if (!isSpaceVisibleToPrincipal(actor, found.space, memberRole)) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
+
+  return buildProposalDetail(db, found.proposal, found.space.slug);
+}
+
+export async function approveProposal(
+  actor: UserPrincipal,
+  proposalId: string,
+  options?: { reviewNote?: string },
+): Promise<
+  | {
+      conflict: false;
+      proposal: ProposalDetail;
+      document: { id: string; spaceSlug: string; path: string; version: number };
+    }
+  | { conflict: true; proposal: ProposalDetail }
+> {
+  if (actor.kind !== 'user') {
+    throw new DocsError('forbidden', 'Only signed-in human users can approve proposals');
+  }
+  assertNoNul(proposalId, 'Proposal ID');
+  const trimmedId = proposalId.trim();
+  if (!trimmedId) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
+  const reviewNote = normalizeReviewNote(options?.reviewNote);
+
+  const db = await ensureDbReady();
+
+  // Pre-transaction lookup to identify spaceId and fail fast with unified 404 / 403.
+  const [initial] = await db
+    .select({
+      proposal: schema.proposals,
+      space: schema.spaces,
+    })
+    .from(schema.proposals)
+    .innerJoin(schema.spaces, eq(schema.proposals.spaceId, schema.spaces.id))
+    .where(eq(schema.proposals.id, trimmedId))
+    .limit(1);
+
+  if (!initial) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
+
+  const preMemberRole = await getMemberRole(db, initial.space.id, actor.userId);
+  if (!isSpaceVisibleToPrincipal(actor, initial.space, preMemberRole)) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
+  if (!canWriteSpaceWithRole(actor, initial.space, 'write', preMemberRole, false)) {
+    throw new DocsError('forbidden', 'You do not have permission to approve proposals in this space');
+  }
+
+  type TxOutcome =
+    | { conflict: true; proposalRow: ProposalRow; spaceSlug: string }
+    | {
+        conflict: false;
+        proposalRow: ProposalRow;
+        spaceSlug: string;
+        document: { id: string; spaceSlug: string; path: string; version: number };
+      };
+
+  let txOutcome: TxOutcome;
+
+  try {
+    txOutcome = await db.transaction(async (tx): Promise<TxOutcome> => {
+      // 1. Strict lock ordering: lock `spaces` FOR NO KEY UPDATE first.
+      const [lockedSpace] = await tx
+        .select()
+        .from(schema.spaces)
+        .where(eq(schema.spaces.id, initial.space.id))
+        .for('no key update')
+        .limit(1);
+      if (!lockedSpace) {
+        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      }
+
+      const liveMemberRole = await getMemberRole(tx, lockedSpace.id, actor.userId);
+      if (!isSpaceVisibleToPrincipal(actor, lockedSpace, liveMemberRole)) {
+        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      }
+      if (!canWriteSpaceWithRole(actor, lockedSpace, 'write', liveMemberRole, false)) {
+        throw new DocsError('forbidden', 'You do not have permission to approve proposals in this space');
+      }
+
+      // 2. Lock `proposals` row FOR UPDATE second.
+      const [lockedProposal] = await tx
+        .select()
+        .from(schema.proposals)
+        .where(and(eq(schema.proposals.id, trimmedId), eq(schema.proposals.spaceId, lockedSpace.id)))
+        .for('update')
+        .limit(1);
+      if (!lockedProposal) {
+        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      }
+
+      if (lockedProposal.status !== 'pending') {
+        throw new DocsError(
+          'version_conflict',
+          `Proposal cannot be approved because its status is already "${lockedProposal.status}"`,
+          { status: lockedProposal.status },
+        );
+      }
+
+      const now = new Date();
+      const reviewerId = await resolveExistingReviewerId(tx, actor.userId);
+      const dualActorName = `${actor.name} (approved ${lockedProposal.authorName})`;
+      const summaryParts = [
+        `审批合并 ${lockedProposal.id}`,
+        `来源 ${lockedProposal.authorName}`,
+        lockedProposal.summary || undefined,
+        reviewNote ? `批注: ${reviewNote}` : undefined,
+      ].filter(Boolean);
+      const revisionSummary = summaryParts.join(' · ').slice(0, 240);
+
+      // 3. Lock target `documents` row(s) FOR UPDATE third and verify freshness.
+      if (lockedProposal.action === 'create') {
+        const stem = lockedProposal.path.replace(/\.mdx?$/i, '').toLowerCase();
+        const mdPath = `${stem}.md`;
+        const mdxPath = `${stem}.mdx`;
+
+        const existingLive = await tx
+          .select({ id: schema.documents.id })
+          .from(schema.documents)
+          .where(
+            and(
+              eq(schema.documents.spaceId, lockedSpace.id),
+              isNull(schema.documents.deletedAt),
+              sql`lower(${schema.documents.path}) IN (${mdPath}, ${mdxPath})`,
+            ),
+          )
+          .for('update')
+          .limit(1);
+
+        if (existingLive.length > 0) {
+          // Persist stale status and return normally so the transaction COMMITS!
+          const staleNote =
+            reviewNote ?? `A document already exists at ${lockedProposal.path}`;
+          const [staleRow] = await tx
+            .update(schema.proposals)
+            .set({
+              status: 'stale',
+              reviewerId,
+              reviewerName: actor.name,
+              reviewNote: staleNote,
+              reviewedAt: now,
+            })
+            .where(eq(schema.proposals.id, lockedProposal.id))
+            .returning();
+          return { conflict: true, proposalRow: staleRow, spaceSlug: lockedSpace.slug };
+        }
+
+        // Defense-in-depth MDX validation
+        const { data: fm } = validateDocument(
+          lockedProposal.proposedContent,
+          formatOf(lockedProposal.path),
+        );
+        const description = typeof fm.description === 'string' ? fm.description : '';
+        const contentHash = hashContent(lockedProposal.proposedContent);
+
+        const [docMaxRow] = await tx
+          .select({ maxVer: sql<number>`coalesce(max(${schema.documents.version}), 0)::int` })
+          .from(schema.documents)
+          .where(
+            and(
+              eq(schema.documents.spaceId, lockedSpace.id),
+              sql`lower(${schema.documents.path}) IN (${mdPath}, ${mdxPath})`,
+            ),
+          );
+
+        const [revMaxRow] = await tx
+          .select({ maxVer: sql<number>`coalesce(max(${schema.revisions.version}), 0)::int` })
+          .from(schema.revisions)
+          .where(
+            and(
+              eq(schema.revisions.spaceId, lockedSpace.id),
+              sql`lower(${schema.revisions.path}) IN (${mdPath}, ${mdxPath})`,
+            ),
+          );
+
+        const maxHistoricalVersion = Math.max(docMaxRow?.maxVer ?? 0, revMaxRow?.maxVer ?? 0);
+        const startVersion = maxHistoricalVersion > 0 ? maxHistoricalVersion + 1 : 1;
+        const docId = newDocId();
+
+        await tx.insert(schema.documents).values({
+          id: docId,
+          spaceId: lockedSpace.id,
+          path: lockedProposal.path,
+          title: fm.title,
+          description,
+          content: lockedProposal.proposedContent,
+          frontmatter: fm,
+          contentHash,
+          version: startVersion,
+          updatedByType: 'user',
+          updatedById: actor.userId,
+          updatedByName: dualActorName,
+          createdAt: now,
+          updatedAt: now,
+          deletedAt: null,
+        });
+
+        await insertRevisionTx(tx, {
+          spaceId: lockedSpace.id,
+          documentId: docId,
+          path: lockedProposal.path,
+          title: fm.title,
+          description,
+          content: lockedProposal.proposedContent,
+          frontmatter: fm,
+          contentHash,
+          version: startVersion,
+          action: 'create',
+          summary: revisionSummary,
+          actor: { type: 'user', id: actor.userId, name: dualActorName },
+          createdAt: now,
+        });
+
+        await ensureListedTx(tx, lockedSpace.id, lockedProposal.path, now);
+        await bumpSpaceStatsTx(tx, lockedSpace.id, now);
+
+        const [approvedRow] = await tx
+          .update(schema.proposals)
+          .set({
+            status: 'approved',
+            documentId: docId,
+            mergedVersion: startVersion,
+            reviewerId,
+            reviewerName: actor.name,
+            reviewNote,
+            reviewedAt: now,
+          })
+          .where(eq(schema.proposals.id, lockedProposal.id))
+          .returning();
+
+        return {
+          conflict: false,
+          proposalRow: approvedRow,
+          spaceSlug: lockedSpace.slug,
+          document: {
+            id: docId,
+            spaceSlug: lockedSpace.slug,
+            path: lockedProposal.path,
+            version: startVersion,
+          },
+        };
+      }
+
+      // Non-create actions: patch_section | replace | update_frontmatter
+      const [liveDoc] = lockedProposal.documentId
+        ? await tx
+            .select()
+            .from(schema.documents)
+            .where(
+              and(
+                eq(schema.documents.id, lockedProposal.documentId),
+                eq(schema.documents.spaceId, lockedSpace.id),
+              ),
+            )
+            .for('update')
+            .limit(1)
+        : [];
+
+      const isStale =
+        !liveDoc ||
+        liveDoc.deletedAt !== null ||
+        lockedProposal.baseVersion === null ||
+        liveDoc.version !== lockedProposal.baseVersion;
+
+      if (isStale) {
+        // Persist stale status and return normally so the transaction COMMITS!
+        const defaultReason =
+          !liveDoc || liveDoc.deletedAt !== null
+            ? 'Target document was deleted since this proposal was created'
+            : `Base version v${lockedProposal.baseVersion} is stale (current live version is v${liveDoc.version})`;
+        const [staleRow] = await tx
+          .update(schema.proposals)
+          .set({
+            status: 'stale',
+            reviewerId,
+            reviewerName: actor.name,
+            reviewNote: reviewNote ?? defaultReason,
+            reviewedAt: now,
+          })
+          .where(eq(schema.proposals.id, lockedProposal.id))
+          .returning();
+        return { conflict: true, proposalRow: staleRow, spaceSlug: lockedSpace.slug };
+      }
+
+      // Defense-in-depth MDX validation
+      const { data: fm } = validateDocument(
+        lockedProposal.proposedContent,
+        formatOf(liveDoc.path),
+      );
+      const description = typeof fm.description === 'string' ? fm.description : '';
+      const contentHash = hashContent(lockedProposal.proposedContent);
+      const nextVersion = liveDoc.version + 1;
+
+      const updatedDocs = await tx
+        .update(schema.documents)
+        .set({
+          title: fm.title,
+          description,
+          content: lockedProposal.proposedContent,
+          frontmatter: fm,
+          contentHash,
+          version: nextVersion,
+          updatedByType: 'user',
+          updatedById: actor.userId,
+          updatedByName: dualActorName,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(schema.documents.id, liveDoc.id),
+            eq(schema.documents.version, liveDoc.version),
+            isNull(schema.documents.deletedAt),
+          ),
+        )
+        .returning({ id: schema.documents.id });
+
+      if (updatedDocs.length === 0) {
+        const [staleRow] = await tx
+          .update(schema.proposals)
+          .set({
+            status: 'stale',
+            reviewerId,
+            reviewerName: actor.name,
+            reviewNote: reviewNote ?? 'Document changed concurrently during approval',
+            reviewedAt: now,
+          })
+          .where(eq(schema.proposals.id, lockedProposal.id))
+          .returning();
+        return { conflict: true, proposalRow: staleRow, spaceSlug: lockedSpace.slug };
+      }
+
+      await insertRevisionTx(tx, {
+        spaceId: lockedSpace.id,
+        documentId: liveDoc.id,
+        path: liveDoc.path,
+        title: fm.title,
+        description,
+        content: lockedProposal.proposedContent,
+        frontmatter: fm,
+        contentHash,
+        version: nextVersion,
+        action: lockedProposal.action,
+        summary: revisionSummary,
+        actor: { type: 'user', id: actor.userId, name: dualActorName },
+        createdAt: now,
+      });
+
+      await bumpSpaceStatsTx(tx, lockedSpace.id, now);
+
+      const [approvedRow] = await tx
+        .update(schema.proposals)
+        .set({
+          status: 'approved',
+          mergedVersion: nextVersion,
+          reviewerId,
+          reviewerName: actor.name,
+          reviewNote,
+          reviewedAt: now,
+        })
+        .where(eq(schema.proposals.id, lockedProposal.id))
+        .returning();
+
+      return {
+        conflict: false,
+        proposalRow: approvedRow,
+        spaceSlug: lockedSpace.slug,
+        document: {
+          id: liveDoc.id,
+          spaceSlug: lockedSpace.slug,
+          path: liveDoc.path,
+          version: nextVersion,
+        },
+      };
+    });
+  } catch (error) {
+    if (error instanceof DocsError) throw error;
+    if (isDeadlockError(error)) {
+      throw new DocsError('version_conflict', 'Concurrent approval conflict; please retry');
+    }
+    if (isUniqueViolation(error)) {
+      // Concurrent create at the same path raced with our create approval: persist stale now.
+      const now = new Date();
+      const reviewerId = await resolveExistingReviewerId(db, actor.userId);
+      const [staleRow] = await db
+        .update(schema.proposals)
+        .set({
+          status: 'stale',
+          reviewerId,
+          reviewerName: actor.name,
+          reviewNote: reviewNote ?? `A document already exists at ${initial.proposal.path}`,
+          reviewedAt: now,
+        })
+        .where(and(eq(schema.proposals.id, trimmedId), eq(schema.proposals.status, 'pending')))
+        .returning();
+      if (staleRow) {
+        const proposal = await buildProposalDetail(db, staleRow, initial.space.slug);
+        return { conflict: true, proposal };
+      }
+      throw new DocsError('version_conflict', 'Concurrent modification conflict; please retry');
+    }
+    throw error;
+  }
+
+  const proposal = await buildProposalDetail(db, txOutcome.proposalRow, txOutcome.spaceSlug);
+  if (txOutcome.conflict) {
+    return { conflict: true, proposal };
+  }
+  return {
+    conflict: false,
+    proposal,
+    document: txOutcome.document,
+  };
+}
+
+export async function rejectProposal(
+  actor: UserPrincipal,
+  proposalId: string,
+  options?: { reviewNote?: string },
+): Promise<ProposalDetail> {
+  if (actor.kind !== 'user') {
+    throw new DocsError('forbidden', 'Only signed-in human users can reject proposals');
+  }
+  assertNoNul(proposalId, 'Proposal ID');
+  const trimmedId = proposalId.trim();
+  if (!trimmedId) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
+  const reviewNote = normalizeReviewNote(options?.reviewNote);
+
+  const db = await ensureDbReady();
+
+  const [initial] = await db
+    .select({
+      proposal: schema.proposals,
+      space: schema.spaces,
+    })
+    .from(schema.proposals)
+    .innerJoin(schema.spaces, eq(schema.proposals.spaceId, schema.spaces.id))
+    .where(eq(schema.proposals.id, trimmedId))
+    .limit(1);
+
+  if (!initial) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
+
+  const preMemberRole = await getMemberRole(db, initial.space.id, actor.userId);
+  if (!isSpaceVisibleToPrincipal(actor, initial.space, preMemberRole)) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
+  if (!canWriteSpaceWithRole(actor, initial.space, 'write', preMemberRole, false)) {
+    throw new DocsError('forbidden', 'You do not have permission to reject proposals in this space');
+  }
+
+  let updatedRow: ProposalRow;
+  let spaceSlug = initial.space.slug;
+
+  try {
+    const result = await db.transaction(async (tx) => {
+      const [lockedSpace] = await tx
+        .select()
+        .from(schema.spaces)
+        .where(eq(schema.spaces.id, initial.space.id))
+        .for('no key update')
+        .limit(1);
+      if (!lockedSpace) {
+        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      }
+
+      const liveMemberRole = await getMemberRole(tx, lockedSpace.id, actor.userId);
+      if (!isSpaceVisibleToPrincipal(actor, lockedSpace, liveMemberRole)) {
+        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      }
+      if (!canWriteSpaceWithRole(actor, lockedSpace, 'write', liveMemberRole, false)) {
+        throw new DocsError('forbidden', 'You do not have permission to reject proposals in this space');
+      }
+
+      const [lockedProposal] = await tx
+        .select()
+        .from(schema.proposals)
+        .where(and(eq(schema.proposals.id, trimmedId), eq(schema.proposals.spaceId, lockedSpace.id)))
+        .for('update')
+        .limit(1);
+      if (!lockedProposal) {
+        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      }
+
+      if (lockedProposal.status !== 'pending') {
+        throw new DocsError(
+          'version_conflict',
+          `Proposal cannot be rejected because its status is already "${lockedProposal.status}"`,
+          { status: lockedProposal.status },
+        );
+      }
+
+      const now = new Date();
+      const reviewerId = await resolveExistingReviewerId(tx, actor.userId);
+
+      const [rejected] = await tx
+        .update(schema.proposals)
+        .set({
+          status: 'rejected',
+          reviewerId,
+          reviewerName: actor.name,
+          reviewNote,
+          reviewedAt: now,
+        })
+        .where(eq(schema.proposals.id, lockedProposal.id))
+        .returning();
+
+      return { rejected, slug: lockedSpace.slug };
+    });
+    updatedRow = result.rejected;
+    spaceSlug = result.slug;
+  } catch (error) {
+    if (error instanceof DocsError) throw error;
+    if (isDeadlockError(error)) {
+      throw new DocsError('version_conflict', 'Concurrent review conflict; please retry');
+    }
+    throw error;
+  }
+
+  return buildProposalDetail(db, updatedRow, spaceSlug);
+}
+
+export async function countPendingProposalsForSpace(
+  principal: Principal,
+  spaceId: string,
+): Promise<number> {
+  if (principal.kind === 'anonymous') return 0;
+
+  const db = await ensureDbReady();
+  const [space] = await db
+    .select({
+      id: schema.spaces.id,
+      visibility: schema.spaces.visibility,
+    })
+    .from(schema.spaces)
+    .where(eq(schema.spaces.id, spaceId))
+    .limit(1);
+
+  if (!space) return 0;
+
+  const memberRole = await getMemberRole(db, space.id, principal.userId);
+  if (!isSpaceVisibleToPrincipal(principal, space, memberRole)) {
+    return 0;
+  }
+
+  if (principal.kind === 'api_key') {
+    if (!hasScope(principal, 'read')) return 0;
+    const rows = await db
+      .select({ path: schema.proposals.path })
+      .from(schema.proposals)
+      .where(and(eq(schema.proposals.spaceId, space.id), eq(schema.proposals.status, 'pending')));
+    return rows.filter((row) => isPathAllowedInSpace(principal, space.id, row.path)).length;
+  }
+
+  const [counted] = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(schema.proposals)
+    .where(and(eq(schema.proposals.spaceId, space.id), eq(schema.proposals.status, 'pending')));
+  return counted?.count ?? 0;
+}
