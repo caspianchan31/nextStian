@@ -8,6 +8,24 @@ import { DocsError } from '../errors';
 export const MAX_DOC_BYTES = 256 * 1024;
 const MAX_DEPTH = 40;
 
+export function containsNul(value: unknown, depth = 0): boolean {
+  if (depth > 32) return false;
+  if (typeof value === 'string') return value.includes('\0');
+  if (Array.isArray(value)) return value.some((item) => containsNul(item, depth + 1));
+  if (value && typeof value === 'object') {
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (key.includes('\0') || containsNul(entry, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+export function assertNoNul(value: unknown, label: string): void {
+  if (containsNul(value)) {
+    throw new DocsError('bad_request', `${label} must not contain NUL bytes`);
+  }
+}
+
 /** Fumadocs components authors may use, with the string attributes each accepts. */
 export const ALLOWED_COMPONENTS: Record<string, readonly string[]> = {
   Callout: ['title', 'type'],
@@ -78,6 +96,7 @@ export function readFrontmatter(yaml: string): Record<string, unknown> {
 }
 
 export function checkFrontmatter(data: Record<string, unknown>): Frontmatter {
+  assertNoNul(data, 'Frontmatter');
   if (typeof data.title !== 'string' || data.title.trim() === '') {
     throw new DocsError('invalid_content', 'Frontmatter needs a non-empty string "title"');
   }
@@ -185,7 +204,7 @@ export function validateDocument(source: string, format: 'md' | 'mdx'): { data: 
   if (Buffer.byteLength(source, 'utf8') > MAX_DOC_BYTES) {
     throw new DocsError('invalid_content', `Document exceeds ${MAX_DOC_BYTES / 1024} KiB`);
   }
-  if (source.includes('\0')) throw new DocsError('invalid_content', 'Document contains NUL bytes');
+  assertNoNul(source, 'Document');
   const { yaml, body } = splitFrontmatter(source);
   const data = checkFrontmatter(readFrontmatter(yaml));
   const lineOffset = source.slice(0, source.length - body.length).split('\n').length - 1;

@@ -14,6 +14,7 @@ import { DEFAULT_SPACE_SLUG, ensureDbReady, schema, type AppDbOrTx, type AppTx }
 import type { DocumentRow, FolderMetaRow, SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
 import { registerStarterDocsBootstrap } from './bootstrap';
+import { sanitizeFolderMeta, validateFolderMeta } from './meta-schema';
 import {
   isWithinSpacePrefixes,
   normalizeFolderPath,
@@ -36,7 +37,9 @@ import {
 } from './revisions';
 import { findSection, listSections, patchSectionBody, type PatchMode } from './sections';
 import { contentSignature } from './signature';
-import { splitFrontmatter, validateDocument } from './validate';
+import { assertNoNul, splitFrontmatter, validateDocument } from './validate';
+
+export const NOT_FOUND_MESSAGE = 'Document or space not found';
 
 const formatOf = (docPath: string): 'md' | 'mdx' => (docPath.endsWith('.md') ? 'md' : 'mdx');
 
@@ -46,11 +49,11 @@ const firstHeadingOf = (source: string): string | undefined => {
 };
 
 function isUniqueViolation(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
-  const err = error as { code?: unknown; cause?: unknown };
-  if (err.code === '23505') return true;
-  if (err.cause && typeof err.cause === 'object') {
-    return (err.cause as { code?: unknown }).code === '23505';
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current && typeof current === 'object'; depth++) {
+    const err = current as { code?: unknown; cause?: unknown };
+    if (err.code === '23505') return true;
+    current = err.cause;
   }
   return false;
 }
@@ -82,6 +85,20 @@ export async function listKnownSpaceSlugs(db?: AppDbOrTx): Promise<string[]> {
   return slugs;
 }
 
+export async function listVisibleSpaceSlugs(
+  principal: Principal,
+  db?: AppDbOrTx,
+): Promise<string[]> {
+  const activeDb = db ?? (await ensureDbReady());
+  const rows = await activeDb
+    .select({ slug: schema.spaces.slug, visibility: schema.spaces.visibility })
+    .from(schema.spaces)
+    .orderBy(asc(schema.spaces.slug));
+  return rows
+    .filter((row) => canSeeSpace(principal, row.visibility))
+    .map((row) => row.slug);
+}
+
 export async function listVisibleSpaces(principal: Principal, db?: AppDbOrTx): Promise<SpaceRow[]> {
   const activeDb = db ?? (await ensureDbReady());
   const rows = await activeDb
@@ -110,7 +127,7 @@ export async function resolveAuthorizedSpace(
     .where(eq(schema.spaces.slug, slug))
     .limit(1);
   if (!space || !canSeeSpace(principal, space.visibility)) {
-    throw new DocsError('not_found', `Space not found: ${slug}`);
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
   if (scope === 'read') {
     if (!canReadSpace(principal, space.visibility)) {
@@ -122,17 +139,26 @@ export async function resolveAuthorizedSpace(
   return space;
 }
 
-async function authorizeDoc(db: AppDbOrTx, principal: Principal, scope: Scope, input: string) {
-  const knownSpaces = await listKnownSpaceSlugs(db);
-  const { spaceSlug, path: docPath } = parseSpaceDocPath(input, knownSpaces);
-  const space = await resolveAuthorizedSpace(db, principal, spaceSlug, scope);
-  if (!isWithinSpacePrefixes(space.slug, docPath, principal.pathPrefixes, knownSpaces)) {
+function assertWithinSpacePrefixes(
+  spaceSlug: string,
+  actualPath: string,
+  principal: Principal,
+  visibleSpaces: readonly string[],
+) {
+  if (!isWithinSpacePrefixes(spaceSlug, actualPath, principal.pathPrefixes, visibleSpaces)) {
     throw new DocsError(
       'forbidden',
-      `Path is outside the allowed prefixes of this key: ${space.slug}/${docPath}`,
+      `Path is outside the allowed prefixes of this key: ${spaceSlug}/${actualPath}`,
     );
   }
-  return { space, docPath, knownSpaces };
+}
+
+async function authorizeDoc(db: AppDbOrTx, principal: Principal, scope: Scope, input: string) {
+  const visibleSpaces = await listVisibleSpaceSlugs(principal, db);
+  const { spaceSlug, path: docPath } = parseSpaceDocPath(input, visibleSpaces);
+  const space = await resolveAuthorizedSpace(db, principal, spaceSlug, scope);
+  assertWithinSpacePrefixes(space.slug, docPath, principal, visibleSpaces);
+  return { space, docPath, visibleSpaces };
 }
 
 async function authorizeFolder(
@@ -142,18 +168,15 @@ async function authorizeFolder(
   input: string,
   explicitSpaceSlug?: string,
 ) {
-  const knownSpaces = await listKnownSpaceSlugs(db);
+  const visibleSpaces = await listVisibleSpaceSlugs(principal, db);
   const parsed = explicitSpaceSlug
     ? { spaceSlug: normalizeSpaceSlug(explicitSpaceSlug), folder: normalizeFolderPath(input) }
-    : parseSpaceFolderPath(input, knownSpaces);
+    : parseSpaceFolderPath(input, visibleSpaces);
   const space = await resolveAuthorizedSpace(db, principal, parsed.spaceSlug, scope);
-  if (scope !== 'read' && !isWithinSpacePrefixes(space.slug, parsed.folder, principal.pathPrefixes, knownSpaces)) {
-    throw new DocsError(
-      'forbidden',
-      `Path is outside the allowed prefixes of this key: ${space.slug}/${parsed.folder || ''}`,
-    );
+  if (scope !== 'read') {
+    assertWithinSpacePrefixes(space.slug, parsed.folder, principal, visibleSpaces);
   }
-  return { space, folder: parsed.folder, knownSpaces };
+  return { space, folder: parsed.folder, visibleSpaces };
 }
 
 function buildOutline(source: string, docPath: string): { id: string; title: string; depth: number }[] {
@@ -330,11 +353,12 @@ async function ensureListedTx(
     const key = folderLockKey(spaceId, folder);
     const row = locked.get(key);
     if (!row) continue;
-    const pages = row.meta?.pages;
+    const baseMeta = sanitizeFolderMeta(row.meta);
+    const pages = baseMeta.pages;
     if (!Array.isArray(pages) || pages.some((page) => page === childName || page === '...' || page === 'z...a')) {
       continue;
     }
-    const nextMeta = { ...row.meta, pages: [...pages, childName] };
+    const nextMeta = validateFolderMeta({ ...baseMeta, pages: [...pages, childName] });
     const nextVersion = row.version + 1;
     const [updated] = await tx
       .update(schema.folderMeta)
@@ -379,12 +403,14 @@ async function removeFromFolderMetaTx(
   const key = folderLockKey(spaceId, folder);
   const locked = prelocked ?? (await lockFolderMetaRowsTx(tx, [{ spaceId, folder }]));
   const row = locked.get(key);
-  if (!row || !Array.isArray(row.meta?.pages)) return;
-  if (!row.meta.pages.includes(childName)) return;
+  if (!row) return;
+  const baseMeta = sanitizeFolderMeta(row.meta);
+  if (!Array.isArray(baseMeta.pages)) return;
+  if (!baseMeta.pages.includes(childName)) return;
   if (await folderStillHasChildTx(tx, spaceId, folder, childName)) return;
 
-  const nextPages = row.meta.pages.filter((entry) => entry !== childName);
-  const nextMeta = { ...row.meta, pages: nextPages };
+  const nextPages = baseMeta.pages.filter((entry) => entry !== childName);
+  const nextMeta = validateFolderMeta({ ...baseMeta, pages: nextPages });
   const nextVersion = row.version + 1;
   const [updated] = await tx
     .update(schema.folderMeta)
@@ -469,7 +495,7 @@ export async function summaries(
   spaceSlug?: string,
 ): Promise<DocSummary[]> {
   const db = await ensureDbReady();
-  const { space, folder: wanted, knownSpaces } = await authorizeFolder(
+  const { space, folder: wanted, visibleSpaces } = await authorizeFolder(
     db,
     principal,
     'read',
@@ -505,7 +531,7 @@ export async function summaries(
   return rows
     .filter(
       (row) =>
-        isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, knownSpaces) &&
+        isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, visibleSpaces) &&
         (!wanted || row.path.startsWith(`${wanted}/`)),
     )
     .map((row) => toDocSummary(row, space.slug));
@@ -519,7 +545,7 @@ export async function getSpaceStats(
   spaceSlug: string = DEFAULT_SPACE_SLUG,
 ): Promise<SpaceStatsSnapshot> {
   const db = await ensureDbReady();
-  const knownSpaces = await listKnownSpaceSlugs(db);
+  const visibleSpaces = await listVisibleSpaceSlugs(principal, db);
   const space = await resolveAuthorizedSpace(db, principal, spaceSlug, 'read');
 
   const [statsRow] = await db
@@ -529,7 +555,7 @@ export async function getSpaceStats(
     .limit(1);
 
   const docs = await summaries(principal, '', space.slug);
-  const hasFullSpaceAccess = isWithinSpacePrefixes(space.slug, '', principal.pathPrefixes, knownSpaces);
+  const hasFullSpaceAccess = isWithinSpacePrefixes(space.slug, '', principal.pathPrefixes, visibleSpaces);
   const signature = hasFullSpaceAccess
     ? statsRow?.contentSignature || contentSignature(docs)
     : contentSignature(docs);
@@ -548,7 +574,7 @@ export async function getSpaceStats(
 
 export async function readDoc(principal: Principal, input: string): Promise<DocContent> {
   const db = await ensureDbReady();
-  const { space, docPath } = await authorizeDoc(db, principal, 'read', input);
+  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'read', input);
 
   const [row] = await db
     .select({
@@ -583,8 +609,9 @@ export async function readDoc(principal: Principal, input: string): Promise<DocC
     .limit(1);
 
   if (!row) {
-    throw new DocsError('not_found', `Document not found: ${docPath}`);
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
+  assertWithinSpacePrefixes(space.slug, row.path, principal, visibleSpaces);
 
   return {
     ...toDocSummary(row, space.slug, firstHeadingOf(row.content)),
@@ -605,6 +632,7 @@ export async function getOutline(principal: Principal, input: string) {
 }
 
 export async function readSection(principal: Principal, input: string, heading: string) {
+  assertNoNul(heading, 'Heading');
   const doc = await readDoc(principal, input);
   const { body } = splitFrontmatter(doc.content);
   const section = findSection(listSections(body, formatOf(doc.path)), heading);
@@ -627,6 +655,11 @@ export interface CreateInput {
 }
 
 export async function createDoc(principal: Principal, input: CreateInput): Promise<WriteResult> {
+  assertNoNul(input.path, 'Document path');
+  assertNoNul(input.title, 'Title');
+  assertNoNul(input.description, 'Description');
+  assertNoNul(input.content, 'Document content');
+
   const db = await ensureDbReady();
   const { space, docPath } = await authorizeDoc(db, principal, 'write', input.path);
   const source = input.content.startsWith('---')
@@ -640,6 +673,33 @@ export async function createDoc(principal: Principal, input: CreateInput): Promi
     const now = new Date();
     await assertStemFreeTx(tx, space.id, docPath);
 
+    const stem = docPath.replace(/\.mdx?$/i, '').toLowerCase();
+    const mdPath = `${stem}.md`;
+    const mdxPath = `${stem}.mdx`;
+
+    const [docMaxRow] = await tx
+      .select({ maxVer: sql<number>`coalesce(max(${schema.documents.version}), 0)::int` })
+      .from(schema.documents)
+      .where(
+        and(
+          eq(schema.documents.spaceId, space.id),
+          sql`lower(${schema.documents.path}) IN (${mdPath}, ${mdxPath})`,
+        ),
+      );
+
+    const [revMaxRow] = await tx
+      .select({ maxVer: sql<number>`coalesce(max(${schema.revisions.version}), 0)::int` })
+      .from(schema.revisions)
+      .where(
+        and(
+          eq(schema.revisions.spaceId, space.id),
+          sql`lower(${schema.revisions.path}) IN (${mdPath}, ${mdxPath})`,
+        ),
+      );
+
+    const maxHistoricalVersion = Math.max(docMaxRow?.maxVer ?? 0, revMaxRow?.maxVer ?? 0);
+    const startVersion = maxHistoricalVersion > 0 ? maxHistoricalVersion + 1 : 1;
+
     const docId = newDocId();
     try {
       await tx.insert(schema.documents).values({
@@ -651,7 +711,7 @@ export async function createDoc(principal: Principal, input: CreateInput): Promi
         content: source,
         frontmatter: fm,
         contentHash,
-        version: 1,
+        version: startVersion,
         updatedByType: principal.actor.type,
         updatedById: principal.actor.id,
         updatedByName: principal.actor.name,
@@ -675,7 +735,7 @@ export async function createDoc(principal: Principal, input: CreateInput): Promi
       content: source,
       frontmatter: fm,
       contentHash,
-      version: 1,
+      version: startVersion,
       action: 'create',
       summary: '新建文档',
       actor: principal.actor,
@@ -688,7 +748,7 @@ export async function createDoc(principal: Principal, input: CreateInput): Promi
     return {
       path: docPath,
       url: spaceDocUrl(docPath, space.slug),
-      version: 1,
+      version: startVersion,
       docId,
     };
   });
@@ -706,8 +766,11 @@ export async function patchSection(principal: Principal, input: PatchInput): Pro
   if (!Number.isSafeInteger(input.expectedVersion)) {
     throw new DocsError('bad_request', 'patch_section requires an integer expectedVersion');
   }
+  assertNoNul(input.heading, 'Heading');
+  assertNoNul(input.content, 'Section content');
+
   const db = await ensureDbReady();
-  const { space, docPath } = await authorizeDoc(db, principal, 'write', input.path);
+  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'write', input.path);
 
   return db.transaction(async (tx) => {
     const [row] = await tx
@@ -724,8 +787,9 @@ export async function patchSection(principal: Principal, input: PatchInput): Pro
       .limit(1);
 
     if (!row) {
-      throw new DocsError('not_found', `Document not found: ${docPath}`);
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
+    assertWithinSpacePrefixes(space.slug, row.path, principal, visibleSpaces);
 
     checkVersion(input.expectedVersion, row.version, row.path, row.content);
 
@@ -813,15 +877,37 @@ export async function replaceDoc(
   if (!Number.isSafeInteger(input.expectedVersion)) {
     throw new DocsError('bad_request', 'replace_doc requires an integer expectedVersion');
   }
+  assertNoNul(input.content, 'Document content');
+  assertNoNul(input.summary, 'Summary');
+
   const db = await ensureDbReady();
-  const { space, docPath } = await authorizeDoc(db, principal, 'write', input.path);
+  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'write', input.path);
   const { data: fm } = validateDocument(input.content, formatOf(docPath));
   const description = typeof fm.description === 'string' ? fm.description : '';
   const contentHash = hashContent(input.content);
 
   return db.transaction(async (tx) => {
+    const [row] = await tx
+      .select()
+      .from(schema.documents)
+      .where(
+        and(
+          eq(schema.documents.spaceId, space.id),
+          sql`lower(${schema.documents.path}) = lower(${docPath})`,
+          isNull(schema.documents.deletedAt),
+        ),
+      )
+      .for('update')
+      .limit(1);
+
+    if (!row) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    assertWithinSpacePrefixes(space.slug, row.path, principal, visibleSpaces);
+    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+
     const now = new Date();
-    const nextVersion = input.expectedVersion + 1;
+    const nextVersion = row.version + 1;
 
     const updated = await tx
       .update(schema.documents)
@@ -839,30 +925,15 @@ export async function replaceDoc(
       })
       .where(
         and(
-          eq(schema.documents.spaceId, space.id),
-          sql`lower(${schema.documents.path}) = lower(${docPath})`,
-          eq(schema.documents.version, input.expectedVersion),
+          eq(schema.documents.id, row.id),
+          eq(schema.documents.version, row.version),
           isNull(schema.documents.deletedAt),
         ),
       )
       .returning();
 
     if (updated.length === 0) {
-      const [current] = await tx
-        .select()
-        .from(schema.documents)
-        .where(
-          and(
-            eq(schema.documents.spaceId, space.id),
-            sql`lower(${schema.documents.path}) = lower(${docPath})`,
-            isNull(schema.documents.deletedAt),
-          ),
-        )
-        .limit(1);
-      if (!current) {
-        throw new DocsError('not_found', `Document not found: ${docPath}`);
-      }
-      checkVersion(input.expectedVersion, current.version, current.path, current.content);
+      checkVersion(input.expectedVersion, row.version + 1, row.path, row.content);
     }
 
     const saved = updated[0];
@@ -897,8 +968,9 @@ export async function updateFrontmatter(
   principal: Principal,
   input: { path: string; set: Record<string, unknown>; expectedVersion?: number },
 ): Promise<WriteResult> {
+  assertNoNul(input.set, 'Frontmatter');
   const db = await ensureDbReady();
-  const { space, docPath } = await authorizeDoc(db, principal, 'write', input.path);
+  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'write', input.path);
 
   return db.transaction(async (tx) => {
     const [row] = await tx
@@ -915,8 +987,9 @@ export async function updateFrontmatter(
       .limit(1);
 
     if (!row) {
-      throw new DocsError('not_found', `Document not found: ${docPath}`);
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
+    assertWithinSpacePrefixes(space.slug, row.path, principal, visibleSpaces);
     checkVersion(input.expectedVersion, row.version, row.path, row.content);
 
     const { yaml, body } = splitFrontmatter(row.content);
@@ -1013,8 +1086,9 @@ export async function moveDoc(
       .limit(1);
 
     if (!row) {
-      throw new DocsError('not_found', `Document not found: ${sourceAuth.docPath}`);
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
+    assertWithinSpacePrefixes(sourceAuth.space.slug, row.path, principal, sourceAuth.visibleSpaces);
 
     checkVersion(input.expectedVersion, row.version, row.path, row.content);
 
@@ -1089,37 +1163,40 @@ export async function moveDoc(
     if (sourceAuth.space.id === targetAuth.space.id && fromFolder === toFolder) {
       const key = folderLockKey(sourceAuth.space.id, fromFolder);
       const metaRow = lockedMeta.get(key);
-      if (metaRow && Array.isArray(metaRow.meta?.pages)) {
-        const oldName = path.posix.basename(row.path).replace(/\.mdx?$/i, '');
-        const newName = path.posix.basename(targetAuth.docPath).replace(/\.mdx?$/i, '');
-        const pages = metaRow.meta.pages as unknown[];
-        let changed = false;
-        let nextPages = [...pages];
-        if (nextPages.includes(oldName)) {
-          if (nextPages.includes(newName)) {
-            nextPages = nextPages.filter((entry) => entry !== oldName);
-          } else {
-            nextPages = nextPages.map((entry) => (entry === oldName ? newName : entry));
+      if (metaRow) {
+        const baseMeta = sanitizeFolderMeta(metaRow.meta);
+        if (Array.isArray(baseMeta.pages)) {
+          const oldName = path.posix.basename(row.path).replace(/\.mdx?$/i, '');
+          const newName = path.posix.basename(targetAuth.docPath).replace(/\.mdx?$/i, '');
+          let changed = false;
+          let nextPages = [...baseMeta.pages];
+          if (nextPages.includes(oldName)) {
+            if (nextPages.includes(newName)) {
+              nextPages = nextPages.filter((entry) => entry !== oldName);
+            } else {
+              nextPages = nextPages.map((entry) => (entry === oldName ? newName : entry));
+            }
+            changed = true;
+          } else if (!nextPages.some((entry) => entry === newName || entry === '...' || entry === 'z...a')) {
+            nextPages.push(newName);
+            changed = true;
           }
-          changed = true;
-        } else if (!nextPages.some((entry) => entry === newName || entry === '...' || entry === 'z...a')) {
-          nextPages.push(newName);
-          changed = true;
-        }
-        if (changed) {
-          await tx
-            .update(schema.folderMeta)
-            .set({
-              meta: { ...metaRow.meta, pages: nextPages },
-              version: metaRow.version + 1,
-              updatedAt: now,
-            })
-            .where(
-              and(
-                eq(schema.folderMeta.spaceId, sourceAuth.space.id),
-                eq(schema.folderMeta.folder, fromFolder),
-              ),
-            );
+          if (changed) {
+            const nextMeta = validateFolderMeta({ ...baseMeta, pages: nextPages });
+            await tx
+              .update(schema.folderMeta)
+              .set({
+                meta: nextMeta,
+                version: metaRow.version + 1,
+                updatedAt: now,
+              })
+              .where(
+                and(
+                  eq(schema.folderMeta.spaceId, sourceAuth.space.id),
+                  eq(schema.folderMeta.folder, fromFolder),
+                ),
+              );
+          }
         }
       }
     } else {
@@ -1146,6 +1223,9 @@ export async function reorderTree(
   principal: Principal,
   input: { folder: string; pages: string[]; expectedVersion?: number },
 ): Promise<{ folder: string; pages: string[]; version: number }> {
+  assertNoNul(input.folder, 'Folder');
+  assertNoNul(input.pages, 'Pages');
+
   const db = await ensureDbReady();
   const { space, folder } = await authorizeFolder(db, principal, 'tree', input.folder);
 
@@ -1156,18 +1236,7 @@ export async function reorderTree(
     throw new DocsError('bad_request', 'expectedVersion must be a non-negative integer');
   }
 
-  const item = /^(\.\.\.|z\.\.\.a|---[^\n]{0,60}---|[\p{L}\p{N}_][\p{L}\p{N}_.-]*)$/u;
-  if (
-    input.pages.length > 200 ||
-    input.pages.some(
-      (page) => !item.test(page) || (page.includes('..') && page !== '...' && page !== 'z...a'),
-    )
-  ) {
-    throw new DocsError(
-      'bad_request',
-      'pages may hold child names, "...", "z...a" or "---Separator---" entries',
-    );
-  }
+  validateFolderMeta({ pages: input.pages });
 
   return db.transaction(async (tx) => {
     const docPaths = await tx
@@ -1193,12 +1262,20 @@ export async function reorderTree(
       .limit(1);
 
     if (folder !== '' && children.size === 0 && !existingMeta) {
-      throw new DocsError('not_found', `Folder not found: ${folder}`);
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
 
-    const missing = input.pages.filter(
-      (page) => !page.startsWith('---') && page !== '...' && page !== 'z...a' && !children.has(page),
-    );
+    const missing = input.pages.filter((page) => {
+      if (page.startsWith('---') || page === '...' || page === 'z...a' || page === 'a...z') {
+        return false;
+      }
+      const targetName = page.startsWith('...')
+        ? page.slice(3)
+        : page.startsWith('!')
+          ? page.slice(1)
+          : page;
+      return !children.has(targetName);
+    });
     if (missing.length > 0) {
       throw new DocsError('not_found', `Not in this folder: ${missing.join(', ')}`);
     }
@@ -1215,9 +1292,13 @@ export async function reorderTree(
       );
     }
 
-    const pages = input.pages.some((page) => page === '...' || page === 'z...a')
+    const pages = input.pages.some((page) => page === '...' || page === 'z...a' || page === 'a...z')
       ? [...input.pages]
       : [...input.pages, '...'];
+    const nextMeta = validateFolderMeta({
+      ...(existingMeta ? sanitizeFolderMeta(existingMeta.meta) : {}),
+      pages,
+    });
     const now = new Date();
     const nextVersion = currentVersion + 1;
 
@@ -1225,7 +1306,7 @@ export async function reorderTree(
       const updated = await tx
         .update(schema.folderMeta)
         .set({
-          meta: { ...existingMeta.meta, pages },
+          meta: nextMeta,
           version: nextVersion,
           updatedAt: now,
         })
@@ -1250,7 +1331,7 @@ export async function reorderTree(
         await tx.insert(schema.folderMeta).values({
           spaceId: space.id,
           folder,
-          meta: { pages },
+          meta: nextMeta,
           version: nextVersion,
           updatedAt: now,
         });
@@ -1277,7 +1358,7 @@ export async function deleteDoc(
   input: { path: string; expectedVersion?: number },
 ): Promise<WriteResult & { deleted: true }> {
   const db = await ensureDbReady();
-  const { space, docPath } = await authorizeDoc(db, principal, 'delete', input.path);
+  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'delete', input.path);
 
   return db.transaction(async (tx) => {
     const [row] = await tx
@@ -1294,8 +1375,9 @@ export async function deleteDoc(
       .limit(1);
 
     if (!row) {
-      throw new DocsError('not_found', `Document not found: ${docPath}`);
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
+    assertWithinSpacePrefixes(space.slug, row.path, principal, visibleSpaces);
 
     checkVersion(input.expectedVersion, row.version, row.path, row.content);
 
@@ -1382,11 +1464,12 @@ export async function listRevisions(
   revisions: RevisionMeta[];
 }> {
   const db = await ensureDbReady();
-  const { space, docPath, knownSpaces } = await authorizeDoc(db, principal, 'read', input);
+  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'read', input);
   const doc = await locateDoc(db, space.id, docPath);
   if (!doc) {
-    throw new DocsError('not_found', `No history for ${docPath}`);
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
+  assertWithinSpacePrefixes(space.slug, doc.path, principal, visibleSpaces);
 
   const rows = await db
     .select({
@@ -1410,7 +1493,7 @@ export async function listRevisions(
     .orderBy(desc(schema.revisions.version));
 
   const revisions = rows
-    .filter((row) => isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, knownSpaces))
+    .filter((row) => isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, visibleSpaces))
     .map(rowToRevisionMeta);
 
   return {
@@ -1430,11 +1513,12 @@ export async function getRevision(
     throw new DocsError('bad_request', 'Invalid revision version');
   }
   const db = await ensureDbReady();
-  const { space, docPath, knownSpaces } = await authorizeDoc(db, principal, 'read', input);
+  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'read', input);
   const doc = await locateDoc(db, space.id, docPath);
   if (!doc) {
-    throw new DocsError('not_found', `No history for ${docPath}`);
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
+  assertWithinSpacePrefixes(space.slug, doc.path, principal, visibleSpaces);
 
   const [rev] = await db
     .select()
@@ -1451,12 +1535,7 @@ export async function getRevision(
   if (!rev) {
     throw new DocsError('not_found', `Revision v${version} does not exist`);
   }
-  if (!isWithinSpacePrefixes(space.slug, rev.path, principal.pathPrefixes, knownSpaces)) {
-    throw new DocsError(
-      'forbidden',
-      `Path is outside the allowed prefixes of this key: ${space.slug}/${rev.path}`,
-    );
-  }
+  assertWithinSpacePrefixes(space.slug, rev.path, principal, visibleSpaces);
   return rowToRevision(rev);
 }
 
@@ -1469,13 +1548,14 @@ export async function restoreRevision(
     throw new DocsError('bad_request', 'restore_revision requires a positive integer version');
   }
   const db = await ensureDbReady();
-  const { space, docPath, knownSpaces } = await authorizeDoc(db, principal, 'admin', input.path);
+  const { space, docPath, visibleSpaces } = await authorizeDoc(db, principal, 'admin', input.path);
 
   return db.transaction(async (tx) => {
     const doc = await locateDoc(tx, space.id, docPath, true);
     if (!doc) {
-      throw new DocsError('not_found', `No history for ${docPath}`);
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
+    assertWithinSpacePrefixes(space.slug, doc.path, principal, visibleSpaces);
 
     checkVersion(
       input.expectedVersion,
@@ -1499,12 +1579,7 @@ export async function restoreRevision(
     if (!targetRev) {
       throw new DocsError('not_found', `Revision v${input.version} does not exist`);
     }
-    if (!isWithinSpacePrefixes(space.slug, targetRev.path, principal.pathPrefixes, knownSpaces)) {
-      throw new DocsError(
-        'forbidden',
-        `Path is outside the allowed prefixes of this key: ${space.slug}/${targetRev.path}`,
-      );
-    }
+    assertWithinSpacePrefixes(space.slug, targetRev.path, principal, visibleSpaces);
 
     const wasDeleted = doc.deletedAt !== null;
     if (wasDeleted) {
@@ -1577,7 +1652,7 @@ export async function listDeleted(
   spaceSlug: string = DEFAULT_SPACE_SLUG,
 ): Promise<Array<{ path: string; version: number; updatedAt: string; lastActor: ActorInfo }>> {
   const db = await ensureDbReady();
-  const knownSpaces = await listKnownSpaceSlugs(db);
+  const visibleSpaces = await listVisibleSpaceSlugs(principal, db);
   const space = await resolveAuthorizedSpace(db, principal, spaceSlug, 'read');
 
   const liveRows = await db
@@ -1604,7 +1679,7 @@ export async function listDeleted(
   for (const row of deletedRows) {
     const key = row.path.toLowerCase();
     if (liveLower.has(key) || seen.has(key)) continue;
-    if (!isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, knownSpaces)) continue;
+    if (!isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, visibleSpaces)) continue;
     seen.add(key);
     out.push({
       path: row.path,
@@ -1636,7 +1711,7 @@ export async function getTree(
   spaceSlug?: string,
 ): Promise<TreeNode[]> {
   const db = await ensureDbReady();
-  const { space, folder: start, knownSpaces } = await authorizeFolder(
+  const { space, folder: start, visibleSpaces } = await authorizeFolder(
     db,
     principal,
     'read',
@@ -1665,9 +1740,22 @@ export async function getTree(
 
   const visiblePages = docRows.filter(
     (row) =>
-      isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, knownSpaces) &&
+      isWithinSpacePrefixes(space.slug, row.path, principal.pathPrefixes, visibleSpaces) &&
       (!start || row.path.startsWith(`${start}/`)),
   );
+
+  const metaByFolder = new Map<string, { title?: string; pages?: string[] }>();
+  for (const row of metaRows) {
+    const clean = sanitizeFolderMeta(row.meta);
+    metaByFolder.set(row.folder, {
+      title: clean.title,
+      pages: clean.pages,
+    });
+  }
+
+  if (start !== '' && visiblePages.length === 0 && !metaByFolder.has(start)) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
 
   const folderSet = new Set<string>();
   for (const page of visiblePages) {
@@ -1677,17 +1765,6 @@ export async function getTree(
     }
   }
   const allFolders = [...folderSet].sort();
-
-  const metaByFolder = new Map<string, { title?: string; pages?: string[] }>();
-  for (const row of metaRows) {
-    const meta = row.meta ?? {};
-    metaByFolder.set(row.folder, {
-      title: typeof meta.title === 'string' ? meta.title : undefined,
-      pages: Array.isArray(meta.pages)
-        ? meta.pages.filter((entry): entry is string => typeof entry === 'string')
-        : undefined,
-    });
-  }
 
   function build(parent: string): TreeNode[] {
     const nodes: TreeNode[] = visiblePages
