@@ -1,6 +1,9 @@
 import { sanitizeErrorForLog } from '@/lib/auth/guard';
-import { cacheControlFor, resolvePrincipal } from '@/lib/auth/principal';
-import { ANONYMOUS_PRINCIPAL } from '@/lib/auth/types';
+import {
+  cacheControlFor,
+  createPrivateAnonymousPrincipal,
+  resolvePrincipal,
+} from '@/lib/auth/principal';
 import { serveLlmsText } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
 
@@ -11,7 +14,7 @@ export async function GET(request: Request) {
     const authHeader = request.headers.get('authorization');
     const principal =
       authHeader !== null && !/^Bearer\s+\S+/i.test(authHeader.trim())
-        ? ANONYMOUS_PRINCIPAL
+        ? createPrivateAnonymousPrincipal()
         : await resolvePrincipal(request);
     const spaceParam = new URL(request.url).searchParams.get('space')?.trim() || undefined;
     const response = await serveLlmsText(principal, 'index', spaceParam);

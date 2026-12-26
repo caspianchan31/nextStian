@@ -27,8 +27,10 @@ import { POST as postSetupRoute } from '@/app/api/auth/setup/route';
 import { resetAuthCache } from '@/lib/auth/better-auth';
 import { verifyToken } from '@/lib/auth/keys';
 import { resetRateLimitsForTests } from '@/lib/auth/rate-limit';
-import { intersectSpaceKeyScopes } from '@/lib/auth/types';
+import { createUserPrincipal, intersectSpaceKeyScopes } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, getDb, resetDbForTests, schema } from '@/lib/db';
+import { DocsError } from '@/lib/errors';
+import { addSpaceMember, removeSpaceMember } from '@/lib/spaces/service';
 
 const ENV_KEYS = [
   'BETTER_AUTH_SECRET',
@@ -1528,29 +1530,35 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
     );
     expect(addCoOwnerRes.status).toBe(201);
 
-    // Concurrent race: siteOwner removes coOwner while coOwner tries to add nominee as owner
-    const [removeRes, addRes] = await Promise.all([
-      deleteSpaceMemberRoute(
-        makeRequest('/api/admin/spaces/race-vault/members', {
-          method: 'DELETE',
-          cookie: siteOwner.cookie,
-          body: { userId: coOwner.user.id },
-        }),
-        slugContext('race-vault'),
-      ),
-      addSpaceMemberRoute(
-        makeRequest('/api/admin/spaces/race-vault/members', {
-          cookie: coOwner.cookie,
-          body: { userId: nominee.user.id, role: 'owner' },
-        }),
-        slugContext('race-vault'),
-      ),
+    // Deterministic concurrent TOCTOU race: both service calls pass precheck while coOwner is still
+    // an owner, then removeSpaceMember acquires FOR NO KEY UPDATE first and removes coOwner.
+    // Because addSpaceMember locks the space row FIRST and re-reads live membership inside the tx,
+    // coOwner's addSpaceMember MUST fail with 404 (not_found) instead of inserting nominee.
+    const siteOwnerPrincipal = createUserPrincipal({
+      id: siteOwner.user.id,
+      email: siteOwner.user.email,
+      name: siteOwner.user.name,
+      role: 'owner',
+    });
+    const coOwnerPrincipal = createUserPrincipal({
+      id: coOwner.user.id,
+      email: coOwner.user.email,
+      name: coOwner.user.name,
+      role: 'admin',
+    });
+
+    const [removeOutcome, addOutcome] = await Promise.allSettled([
+      removeSpaceMember(siteOwnerPrincipal, 'race-vault', coOwner.user.id),
+      addSpaceMember(coOwnerPrincipal, 'race-vault', {
+        userId: nominee.user.id,
+        role: 'owner',
+      }),
     ]);
 
-    expect(removeRes.status).toBe(200);
-    // Because space row is locked first and coOwner's live role is re-read inside the tx,
-    // coOwner's addSpaceMember must fail with 404 (private space non-member) instead of succeeding!
-    expect(addRes.status).toBe(404);
+    expect(removeOutcome.status).toBe('fulfilled');
+    expect(addOutcome.status).toBe('rejected');
+    expect((addOutcome as PromiseRejectedResult).reason).toBeInstanceOf(DocsError);
+    expect(((addOutcome as PromiseRejectedResult).reason as DocsError).status).toBe(404);
 
     const db = getDb();
     const remainingMembers = await db

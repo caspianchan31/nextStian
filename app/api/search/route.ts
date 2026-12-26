@@ -1,6 +1,9 @@
 import { errorResponse } from '@/lib/auth/guard';
-import { cacheControlFor, resolvePrincipal } from '@/lib/auth/principal';
-import { ANONYMOUS_PRINCIPAL } from '@/lib/auth/types';
+import {
+  cacheControlFor,
+  createPrivateAnonymousPrincipal,
+  resolvePrincipal,
+} from '@/lib/auth/principal';
 import { searchReadableSpaces } from '@/lib/docs/source';
 
 export const dynamic = 'force-dynamic';
@@ -10,7 +13,7 @@ export async function GET(request: Request) {
     const authHeader = request.headers.get('authorization');
     const principal =
       authHeader !== null && !/^Bearer\s+\S+/i.test(authHeader.trim())
-        ? ANONYMOUS_PRINCIPAL
+        ? createPrivateAnonymousPrincipal()
         : await resolvePrincipal(request);
     const url = new URL(request.url);
     const query = url.searchParams.get('query') ?? '';

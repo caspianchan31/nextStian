@@ -1,10 +1,19 @@
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
+import { eq } from 'drizzle-orm';
+import { strToU8, zipSync } from 'fflate';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { GET as docGetRoute, PUT as docPutRoute } from '@/app/api/admin/doc/route';
+import {
+  DELETE as docDeleteRoute,
+  GET as docGetRoute,
+  POST as docPostRoute,
+  PUT as docPutRoute,
+} from '@/app/api/admin/doc/route';
 import { GET as exportRoute } from '@/app/api/admin/export/route';
+import { POST as importRoute } from '@/app/api/admin/import/route';
 import { POST as createInvitationRoute } from '@/app/api/admin/invitations/route';
 import {
   DELETE as revokeKeyRoute,
+  GET as listKeysRoute,
   POST as issueKeyRoute,
 } from '@/app/api/admin/keys/route';
 import { POST as restoreRevisionRoute } from '@/app/api/admin/revisions/route';
@@ -15,6 +24,7 @@ import {
   POST as addSpaceMemberRoute,
 } from '@/app/api/admin/spaces/[slug]/members/route';
 import {
+  DELETE as deleteSpaceRoute,
   GET as getSpaceRoute,
   PATCH as patchSpaceRoute,
 } from '@/app/api/admin/spaces/[slug]/route';
@@ -22,6 +32,7 @@ import {
   GET as listSpacesRoute,
   POST as createSpaceRoute,
 } from '@/app/api/admin/spaces/route';
+import { PATCH as patchUserRoute } from '@/app/api/admin/users/route';
 import { POST as postInviteRoute } from '@/app/api/auth/invite/route';
 import { POST as postSetupRoute } from '@/app/api/auth/setup/route';
 import { POST as mcpPostRoute } from '@/app/api/mcp/route';
@@ -31,10 +42,11 @@ import { GET as llmsFullRoute } from '@/app/llms-full.txt/route';
 import { GET as llmsMdxRoute } from '@/app/llms.mdx/[...path]/route';
 import { GET as llmsTxtRoute } from '@/app/llms.txt/route';
 import { resetAuthCache } from '@/lib/auth/better-auth';
+import { verifyToken } from '@/lib/auth/keys';
 import { resolvePrincipal } from '@/lib/auth/principal';
 import { resetRateLimitsForTests } from '@/lib/auth/rate-limit';
 import { ANONYMOUS_PRINCIPAL, type Principal } from '@/lib/auth/types';
-import { closeDb, DEFAULT_SPACE_ID, resetDbForTests } from '@/lib/db';
+import { closeDb, DEFAULT_SPACE_ID, getDb, resetDbForTests, schema } from '@/lib/db';
 import { parseDocsRouteSlug } from '@/lib/docs/paths';
 import * as docs from '@/lib/docs/service';
 import { buildSource, clearSearchCacheForTests } from '@/lib/docs/source';
@@ -1012,4 +1024,653 @@ describe('v0.3 identity × outlet space isolation security matrix', () => {
       assertPrivateNoStore(docRes, `${variant.label} admin doc 401`);
     }
   }, 25_000);
+
+  it('synchronizes site admin <-> member role changes across main management routes (PATCH, restore, export, replace import) without altering private space grants', async () => {
+    const env = await seedMatrixEnvironment();
+
+    // Update main index to v2 so restore_revision has a valid target
+    const mainEdit = await docPutRoute(
+      makeReq('/api/admin/doc', {
+        method: 'PUT',
+        cookie: env.ownerCookie,
+        body: {
+          space: 'main',
+          path: 'index.mdx',
+          content: `---\ntitle: Public Welcome\n---\n\n## Public Overview\n\n${PUBLIC_SECRET} v2\n`,
+          expectedVersion: 1,
+        },
+      }),
+    );
+    expect(mainEdit.status).toBe(200);
+
+    // Give nonMemberSiteAdmin explicit space admin role on a separate private space
+    const extraPriv = await createSpaceRoute(
+      makeReq('/api/admin/spaces', {
+        cookie: env.nonMemberSiteAdmin.cookie,
+        body: { slug: 'admin-owned-priv', name: 'Admin Owned Private', visibility: 'private' },
+      }),
+    );
+    expect(extraPriv.status).toBe(201);
+
+    // Baseline: site admin can manage `main` (PATCH visibility & export)
+    const prePatch = await patchSpaceRoute(
+      makeReq('/api/admin/spaces/main', {
+        method: 'PATCH',
+        cookie: env.nonMemberSiteAdmin.cookie,
+        body: { description: 'Updated by site admin' },
+      }),
+      slugCtx('main'),
+    );
+    expect(prePatch.status).toBe(200);
+
+    // 1. Demote site admin -> member
+    const demoteRes = await patchUserRoute(
+      makeReq('/api/admin/users', {
+        method: 'PATCH',
+        cookie: env.ownerCookie,
+        body: { id: env.nonMemberSiteAdmin.user.id, action: 'role', role: 'member' },
+      }),
+    );
+    expect(demoteRes.status).toBe(200);
+
+    // All `main` management operations MUST immediately return 403 for the demoted user
+    const demotedPatchVis = await patchSpaceRoute(
+      makeReq('/api/admin/spaces/main', {
+        method: 'PATCH',
+        cookie: env.nonMemberSiteAdmin.cookie,
+        body: { visibility: 'internal' },
+      }),
+      slugCtx('main'),
+    );
+    expect(demotedPatchVis.status).toBe(403);
+
+    const demotedRestore = await restoreRevisionRoute(
+      makeReq('/api/admin/revisions', {
+        cookie: env.nonMemberSiteAdmin.cookie,
+        body: { space: 'main', path: 'index.mdx', version: 1, expectedVersion: 2 },
+      }),
+    );
+    expect(demotedRestore.status).toBe(403);
+
+    const demotedExport = await exportRoute(
+      makeReq('/api/admin/export?space=main', { cookie: env.nonMemberSiteAdmin.cookie }),
+    );
+    expect(demotedExport.status).toBe(403);
+
+    const replaceZip = zipSync({
+      'index.mdx': strToU8('---\ntitle: Replaced\n---\n\nReplaced body\n'),
+    });
+    const demotedImport = await importRoute(
+      new Request('http://127.0.0.1:3000/api/admin/import?space=main&mode=replace&confirmReplace=true', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+          cookie: env.nonMemberSiteAdmin.cookie,
+          'content-type': 'application/zip',
+        },
+        body: Buffer.from(replaceZip),
+      }),
+    );
+    expect(demotedImport.status).toBe(403);
+
+    // Independent private space ownership is untouched!
+    const privStillManaged = await patchSpaceRoute(
+      makeReq('/api/admin/spaces/admin-owned-priv', {
+        method: 'PATCH',
+        cookie: env.nonMemberSiteAdmin.cookie,
+        body: { description: 'Still space owner' },
+      }),
+      slugCtx('admin-owned-priv'),
+    );
+    expect(privStillManaged.status).toBe(200);
+
+    // 2. Promote site member -> admin restores `main` management rights, leaving other private spaces untouched
+    const promoteRes = await patchUserRoute(
+      makeReq('/api/admin/users', {
+        method: 'PATCH',
+        cookie: env.ownerCookie,
+        body: { id: env.privViewer.user.id, action: 'role', role: 'admin' },
+      }),
+    );
+    expect(promoteRes.status).toBe(200);
+
+    const promotedExport = await exportRoute(
+      makeReq('/api/admin/export?space=main', { cookie: env.privViewer.cookie }),
+    );
+    expect(promotedExport.status).toBe(200);
+
+    const promotedRestore = await restoreRevisionRoute(
+      makeReq('/api/admin/revisions', {
+        cookie: env.privViewer.cookie,
+        body: { space: 'main', path: 'index.mdx', version: 1, expectedVersion: 2 },
+      }),
+    );
+    expect(promotedRestore.status).toBe(200);
+
+    // Still only a viewer in `secret-lab` (cannot export or manage)
+    const promotedSecretExport = await exportRoute(
+      makeReq('/api/admin/export?space=secret-lab', { cookie: env.privViewer.cookie }),
+    );
+    expect(promotedSecretExport.status).toBe(403);
+  }, 30_000);
+
+  it('closes all Wave R1/R2 cross-module invariants: bound prefixes on removal/deletion, no-guess 404 writes, REST+MCP allow_mcp_write=false, admin key filtering, per-space MCP stats, anon redaction & Cache-Control', async () => {
+    const env = await seedMatrixEnvironment();
+
+    // 1. Real issueKey bound to `team` & `squad` spaces + overlapping `main/team/*` & `main/squad/*` docs
+    const teamRes = await createSpaceRoute(
+      makeReq('/api/admin/spaces', {
+        cookie: env.ownerCookie,
+        body: { slug: 'team', name: 'Team Private', visibility: 'private' },
+      }),
+    );
+    expect(teamRes.status).toBe(201);
+    const teamSpace = (await teamRes.json()).space as { id: string; slug: string };
+
+    const squadRes = await createSpaceRoute(
+      makeReq('/api/admin/spaces', {
+        cookie: env.ownerCookie,
+        body: { slug: 'squad', name: 'Squad Private', visibility: 'private' },
+      }),
+    );
+    expect(squadRes.status).toBe(201);
+    const squadSpace = (await squadRes.json()).space as { id: string; slug: string };
+
+    // Add privAdmin to `team` and `squad`, then seed docs in `team`, `squad`, `main/team`, `main/squad`
+    for (const slug of ['team', 'squad']) {
+      const addRes = await addSpaceMemberRoute(
+        makeReq(`/api/admin/spaces/${slug}/members`, {
+          cookie: env.ownerCookie,
+          body: { userId: env.privAdmin.user.id, role: 'admin' },
+        }),
+        slugCtx(slug),
+      );
+      expect(addRes.status).toBe(201);
+    }
+
+    await docs.createDoc(env.ownerPrincipal, {
+      space: 'team',
+      path: 'plan.mdx',
+      title: 'Team Plan',
+      content: 'Private team plan.',
+    });
+    await docs.createDoc(env.ownerPrincipal, {
+      space: 'main',
+      path: 'team/public.mdx',
+      title: 'Main Team Public',
+      content: 'Public doc under main/team.',
+    });
+    await docs.createDoc(env.ownerPrincipal, {
+      space: 'squad',
+      path: 'ops.mdx',
+      title: 'Squad Ops',
+      content: 'Private squad ops.',
+    });
+    await docs.createDoc(env.ownerPrincipal, {
+      space: 'main',
+      path: 'squad/public.mdx',
+      title: 'Main Squad Public',
+      content: 'Public doc under main/squad.',
+    });
+
+    const issuedTeamKey = await issueUserKey(env.privAdmin.cookie, {
+      name: 'Bound Team Key',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['team'],
+      spaceIds: [DEFAULT_SPACE_ID, teamSpace.id],
+    });
+    const issuedSquadKey = await issueUserKey(env.ownerCookie, {
+      name: 'Bound Squad Multi-Space Key',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['squad'],
+      spaceIds: [DEFAULT_SPACE_ID, squadSpace.id],
+    });
+
+    // Remove privAdmin from `team` -> team/* returns 404, main/team/* returns 403 (zero re-interpretation!)
+    const removeFromTeam = await deleteSpaceMemberRoute(
+      makeReq('/api/admin/spaces/team/members', {
+        method: 'DELETE',
+        cookie: env.ownerCookie,
+        body: { userId: env.privAdmin.user.id },
+      }),
+      slugCtx('team'),
+    );
+    expect(removeFromTeam.status).toBe(200);
+
+    const teamKeyPrincipal = await resolvePrincipal(
+      makeReq('/api/mcp', { bearer: issuedTeamKey.token }),
+    );
+    expect(teamKeyPrincipal.kind).toBe('api_key');
+
+    const teamAccessExplicit = await callMcp(teamKeyPrincipal, 'read_doc', {
+      space: 'team',
+      path: 'plan.mdx',
+    });
+    expect(teamAccessExplicit.isError).toBe(true);
+    expect(teamAccessExplicit.data.error).toBe('not_found');
+
+    const teamWriteBare = await callMcp(teamKeyPrincipal, 'create_doc', {
+      path: 'team/escaped.mdx',
+      title: 'Escaped',
+      content: 'Nope',
+    });
+    expect(teamWriteBare.isError).toBe(true);
+    expect(teamWriteBare.data.error).toBe('not_found');
+
+    const mainTeamAccess = await callMcp(teamKeyPrincipal, 'read_doc', {
+      path: 'main/team/public.mdx',
+    });
+    expect(mainTeamAccess.isError).toBe(true);
+    expect(mainTeamAccess.data.error).toBe('forbidden');
+
+    // Delete `squad` space -> multi-space key with only `squad` prefix is IMMEDIATELY REVOKED!
+    const delSquad = await deleteSpaceRoute(
+      makeReq('/api/admin/spaces/squad', {
+        method: 'DELETE',
+        cookie: env.ownerCookie,
+      }),
+      slugCtx('squad'),
+    );
+    expect(delSquad.status).toBe(200);
+    expect(await verifyToken(issuedSquadKey.token)).toBeNull();
+
+    const squadMcpAfterDelete = await mcpPostRoute(
+      makeReq('/api/mcp', {
+        bearer: issuedSquadKey.token,
+        headers: { accept: 'application/json, text/event-stream' },
+        body: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+      }),
+    );
+    expect(squadMcpAfterDelete.status).toBe(401);
+
+    // 2. Main-only key & key that lost `secretproj` permission writing to invisible/nonexistent spaces via MCP & REST -> uniform 404, 0 writes in main
+    const privNotesRes = await createSpaceRoute(
+      makeReq('/api/admin/spaces', {
+        cookie: env.ownerCookie,
+        body: { slug: 'private-notes', name: 'Private Notes', visibility: 'private' },
+      }),
+    );
+    expect(privNotesRes.status).toBe(201);
+    const secretProjRes = await createSpaceRoute(
+      makeReq('/api/admin/spaces', {
+        cookie: env.ownerCookie,
+        body: { slug: 'secretproj', name: 'Secret Project', visibility: 'private' },
+      }),
+    );
+    expect(secretProjRes.status).toBe(201);
+    const secretProj = (await secretProjRes.json()).space as { id: string };
+
+    await addSpaceMemberRoute(
+      makeReq('/api/admin/spaces/secretproj/members', {
+        cookie: env.ownerCookie,
+        body: { userId: env.privEditor.user.id, role: 'editor' },
+      }),
+      slugCtx('secretproj'),
+    );
+    const mainOnlyWriteKey = await issueUserKey(env.ownerCookie, {
+      name: 'Main Only Writer',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['*'],
+      spaceIds: [DEFAULT_SPACE_ID],
+    });
+    const lostSecretProjKey = await issueUserKey(env.privEditor.cookie, {
+      name: 'Lost SecretProj Writer',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['*'],
+      spaceIds: [DEFAULT_SPACE_ID, secretProj.id],
+    });
+    await deleteSpaceMemberRoute(
+      makeReq('/api/admin/spaces/secretproj/members', {
+        method: 'DELETE',
+        cookie: env.ownerCookie,
+        body: { userId: env.privEditor.user.id },
+      }),
+      slugCtx('secretproj'),
+    );
+
+    const db = getDb();
+    const mainDocsBefore = await db
+      .select({ id: schema.documents.id })
+      .from(schema.documents)
+      .where(eq(schema.documents.spaceId, DEFAULT_SPACE_ID));
+
+    for (const token of [mainOnlyWriteKey.token, lostSecretProjKey.token]) {
+      const principal = await resolvePrincipal(makeReq('/api/mcp', { bearer: token }));
+      const targets = [
+        'private-notes/salary.mdx',
+        'secretproj/notes2.mdx',
+        'no-such-space/salary.mdx',
+      ];
+      const mcpBodies: Array<Record<string, unknown>> = [];
+      const restBodies: Array<Record<string, unknown>> = [];
+      for (const target of targets) {
+        const mcpRes = await callMcp(principal, 'create_doc', {
+          path: target,
+          title: 'Leak Attempt',
+          content: 'Should never land in main',
+        });
+        expect(mcpRes.isError).toBe(true);
+        expect(mcpRes.data.error).toBe('not_found');
+        mcpBodies.push(mcpRes.data);
+
+        const restRes = await docPostRoute(
+          makeReq('/api/admin/doc', {
+            method: 'POST',
+            bearer: token,
+            body: { path: target, title: 'Leak Attempt', content: 'Should never land in main' },
+          }),
+        );
+        expect(restRes.status).toBe(404);
+        restBodies.push((await restRes.json()) as Record<string, unknown>);
+      }
+      expect(mcpBodies[0]).toEqual(mcpBodies[2]);
+      expect(mcpBodies[1]).toEqual(mcpBodies[2]);
+      expect(restBodies[0]).toEqual(restBodies[2]);
+      expect(restBodies[1]).toEqual(restBodies[2]);
+    }
+
+    const mainDocsAfter = await db
+      .select({ id: schema.documents.id })
+      .from(schema.documents)
+      .where(eq(schema.documents.spaceId, DEFAULT_SPACE_ID));
+    expect(mainDocsAfter.length).toBe(mainDocsBefore.length);
+
+    // 3. allow_mcp_write = false blocks API key across BOTH MCP and REST (/api/admin/doc POST/PUT/DELETE + /api/admin/revisions POST), while human user succeeds
+    const lockRes = await patchSpaceRoute(
+      makeReq('/api/admin/spaces/secret-lab', {
+        method: 'PATCH',
+        cookie: env.ownerCookie,
+        body: { allowMcpWrite: false },
+      }),
+      slugCtx('secret-lab'),
+    );
+    expect(lockRes.status).toBe(200);
+
+    const restPostBlocked = await docPostRoute(
+      makeReq('/api/admin/doc', {
+        method: 'POST',
+        bearer: env.privOwnerAdminKey.token,
+        body: { space: 'secret-lab', path: 'rest-blocked.mdx', title: 'Blocked', content: 'No' },
+      }),
+    );
+    expect(restPostBlocked.status).toBe(403);
+
+    const restPutBlocked = await docPutRoute(
+      makeReq('/api/admin/doc', {
+        method: 'PUT',
+        bearer: env.privOwnerAdminKey.token,
+        body: {
+          space: 'secret-lab',
+          path: 'vault.mdx',
+          content: '---\ntitle: Blocked\n---\n\nNo',
+          expectedVersion: 2,
+        },
+      }),
+    );
+    expect(restPutBlocked.status).toBe(403);
+
+    const restDeleteBlocked = await docDeleteRoute(
+      makeReq('/api/admin/doc', {
+        method: 'DELETE',
+        bearer: env.privOwnerAdminKey.token,
+        body: { space: 'secret-lab', path: 'vault.mdx', expectedVersion: 2 },
+      }),
+    );
+    expect(restDeleteBlocked.status).toBe(403);
+
+    const restRestoreBlocked = await restoreRevisionRoute(
+      makeReq('/api/admin/revisions', {
+        bearer: env.privOwnerAdminKey.token,
+        body: { space: 'secret-lab', path: 'vault.mdx', version: 1, expectedVersion: 2 },
+      }),
+    );
+    expect(restRestoreBlocked.status).toBe(403);
+
+    const mcpOwnerKey = await resolvePrincipal(
+      makeReq('/api/mcp', { bearer: env.privOwnerAdminKey.token }),
+    );
+    const mcpWriteBlocked = await callMcp(mcpOwnerKey, 'create_doc', {
+      space: 'secret-lab',
+      path: 'mcp-blocked.mdx',
+      title: 'Blocked',
+      content: 'No',
+    });
+    expect(mcpWriteBlocked.isError).toBe(true);
+    expect(mcpWriteBlocked.data.error).toBe('forbidden');
+
+    // Human web user still succeeds on REST POST/PUT/restore/DELETE
+    const humanPost = await docPostRoute(
+      makeReq('/api/admin/doc', {
+        method: 'POST',
+        cookie: env.ownerCookie,
+        body: { space: 'secret-lab', path: 'human-ok.mdx', title: 'Human OK', content: 'Allowed' },
+      }),
+    );
+    expect(humanPost.status).toBe(201);
+    const humanDelete = await docDeleteRoute(
+      makeReq('/api/admin/doc', {
+        method: 'DELETE',
+        cookie: env.ownerCookie,
+        body: { space: 'secret-lab', path: 'human-ok.mdx', expectedVersion: 1 },
+      }),
+    );
+    expect(humanDelete.status).toBe(200);
+
+    // 4. Non-owner site admin calling HTTP GET/DELETE /api/admin/keys sees zero private space keys and cannot revoke them
+    const outsiderKeysRes = await listKeysRoute(
+      makeReq('/api/admin/keys', { cookie: env.nonMemberSiteAdmin.cookie }),
+    );
+    expect(outsiderKeysRes.status).toBe(200);
+    const outsiderKeysText = await outsiderKeysRes.text();
+    expect(outsiderKeysText).not.toContain(env.privWriteKey.key.id);
+    expect(outsiderKeysText).not.toContain('Secret Lab Writer');
+    expect(outsiderKeysText).not.toContain('secret-lab');
+
+    const outsiderRevokePriv = await revokeKeyRoute(
+      makeReq('/api/admin/keys', {
+        method: 'DELETE',
+        cookie: env.nonMemberSiteAdmin.cookie,
+        body: { id: env.privWriteKey.key.id },
+      }),
+    );
+    expect(outsiderRevokePriv.status).toBe(404);
+
+    // 5. Private space MCP calls do NOT increment anonymous /api/stats `calls`
+    const anonStatsBefore = (await (await statsRoute(makeReq('/api/stats?space=main'))).json()) as {
+      calls: number;
+    };
+    const privMcpHttp = await mcpPostRoute(
+      makeReq('/api/mcp', {
+        bearer: env.privWriteKey.token,
+        headers: { accept: 'application/json, text/event-stream' },
+        body: {
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'tools/call',
+          params: { name: 'read_doc', arguments: { space: 'secret-lab', path: 'vault.mdx' } },
+        },
+      }),
+    );
+    expect(privMcpHttp.status).toBe(200);
+    expect(await privMcpHttp.text()).toContain(PRIVATE_SECRET);
+
+    const anonStatsAfter = (await (await statsRoute(makeReq('/api/stats?space=main'))).json()) as {
+      calls: number;
+    };
+    expect(anonStatsAfter.calls).toBe(anonStatsBefore.calls);
+
+    const secretStatsAfter = (
+      await (
+        await statsRoute(makeReq('/api/stats?space=secret-lab', { cookie: env.ownerCookie }))
+      ).json()
+    ) as { calls: number };
+    expect(secretStatsAfter.calls).toBeGreaterThanOrEqual(1);
+
+    // 6. Anonymous GET /api/admin/spaces omits `createdBy` & `memberCount`; invalid Authorization always emits `private, no-store`
+    const anonSpacesRes = await listSpacesRoute(makeReq('/api/admin/spaces'));
+    expect(anonSpacesRes.status).toBe(200);
+    const anonSpacesJson = (await anonSpacesRes.json()) as {
+      spaces: Array<Record<string, unknown>>;
+    };
+    expect(anonSpacesJson.spaces.length).toBeGreaterThan(0);
+    for (const s of anonSpacesJson.spaces) {
+      expect('createdBy' in s).toBe(false);
+      expect('memberCount' in s).toBe(false);
+    }
+
+    for (const badHeaderOpts of [
+      { bearer: 'sk_doc_invalid_header_check_12345' },
+      { bearer: env.revokedOwnerKey.token, cookie: env.ownerCookie },
+      { rawAuth: 'Basic dXNlcjpwYXNz' },
+      { rawAuth: 'Bearer   ', cookie: env.ownerCookie },
+    ]) {
+      assertPrivateNoStore(
+        await listSpacesRoute(makeReq('/api/admin/spaces', badHeaderOpts)),
+        'badAuth /api/admin/spaces',
+      );
+      assertPrivateNoStore(
+        await statsRoute(makeReq('/api/stats?space=main', badHeaderOpts)),
+        'badAuth /api/stats',
+      );
+      assertPrivateNoStore(
+        await searchRoute(makeReq('/api/search?query=Public', badHeaderOpts)),
+        'badAuth /api/search',
+      );
+      assertPrivateNoStore(
+        await llmsTxtRoute(makeReq('/llms.txt', badHeaderOpts)),
+        'badAuth /llms.txt',
+      );
+      assertPrivateNoStore(
+        await llmsFullRoute(makeReq('/llms-full.txt', badHeaderOpts)),
+        'badAuth /llms-full.txt',
+      );
+      assertPrivateNoStore(
+        await llmsMdxRoute(
+          makeReq('/llms.mdx/docs/main.md', badHeaderOpts),
+          mdxCtx(['docs', 'main.md']),
+        ),
+        'badAuth /llms.mdx',
+      );
+    }
+  }, 35_000);
+
+  it('handles concurrent deleteSpace vs createDoc/replaceDoc and concurrent space PATCH + doc writes with zero 500/40P01 errors and strict version monotonicity', async () => {
+    const env = await seedMatrixEnvironment();
+
+    // 1. Concurrent deleteSpace vs same-space createDoc & replaceDoc
+    const doomedRes = await createSpaceRoute(
+      makeReq('/api/admin/spaces', {
+        cookie: env.ownerCookie,
+        body: { slug: 'doomed-space', name: 'Doomed Space', visibility: 'private' },
+      }),
+    );
+    expect(doomedRes.status).toBe(201);
+
+    await docs.createDoc(env.ownerPrincipal, {
+      space: 'doomed-space',
+      path: 'base.mdx',
+      title: 'Base Doc',
+      content: 'Base body.',
+    });
+
+    const raceResponses = await Promise.all([
+      deleteSpaceRoute(
+        makeReq('/api/admin/spaces/doomed-space', { method: 'DELETE', cookie: env.ownerCookie }),
+        slugCtx('doomed-space'),
+      ),
+      docPostRoute(
+        makeReq('/api/admin/doc', {
+          method: 'POST',
+          cookie: env.ownerCookie,
+          body: { space: 'doomed-space', path: 'race-new-1.mdx', title: 'R1', content: 'Body 1' },
+        }),
+      ),
+      docPostRoute(
+        makeReq('/api/admin/doc', {
+          method: 'POST',
+          cookie: env.ownerCookie,
+          body: { space: 'doomed-space', path: 'race-new-2.mdx', title: 'R2', content: 'Body 2' },
+        }),
+      ),
+      docPutRoute(
+        makeReq('/api/admin/doc', {
+          method: 'PUT',
+          cookie: env.ownerCookie,
+          body: {
+            space: 'doomed-space',
+            path: 'base.mdx',
+            content: '---\ntitle: Base Doc\n---\n\nUpdated body.',
+            expectedVersion: 1,
+          },
+        }),
+      ),
+    ]);
+
+    expect(raceResponses[0].status).toBe(200);
+    for (const res of raceResponses.slice(1)) {
+      // Strictly allowed outcomes: 200/201 (ran before delete), 404 (space deleted), or 409 (conflict) — NEVER 500!
+      expect([200, 201, 404, 409]).toContain(res.status);
+    }
+
+    // 2. Concurrent PATCH space visibility + name + same-space doc write -> no lost fields, version strictly increases
+    const liveSpaceRes = await createSpaceRoute(
+      makeReq('/api/admin/spaces', {
+        cookie: env.ownerCookie,
+        body: { slug: 'live-patch-race', name: 'Initial Name', visibility: 'public' },
+      }),
+    );
+    expect(liveSpaceRes.status).toBe(201);
+    const initialVersion = ((await liveSpaceRes.json()).space as { version: number }).version;
+
+    const [visPatch, namePatch, docWrite] = await Promise.all([
+      patchSpaceRoute(
+        makeReq('/api/admin/spaces/live-patch-race', {
+          method: 'PATCH',
+          cookie: env.ownerCookie,
+          body: { visibility: 'private' },
+        }),
+        slugCtx('live-patch-race'),
+      ),
+      patchSpaceRoute(
+        makeReq('/api/admin/spaces/live-patch-race', {
+          method: 'PATCH',
+          cookie: env.ownerCookie,
+          body: { name: 'Renamed Concurrently' },
+        }),
+        slugCtx('live-patch-race'),
+      ),
+      docPostRoute(
+        makeReq('/api/admin/doc', {
+          method: 'POST',
+          cookie: env.ownerCookie,
+          body: {
+            space: 'live-patch-race',
+            path: 'concurrent-doc.mdx',
+            title: 'Concurrent Doc',
+            content: 'Written during space PATCH.',
+          },
+        }),
+      ),
+    ]);
+
+    expect(visPatch.status).toBe(200);
+    expect(namePatch.status).toBe(200);
+    expect(docWrite.status).toBe(201);
+
+    const finalSpace = (
+      await (
+        await getSpaceRoute(
+          makeReq('/api/admin/spaces/live-patch-race', { cookie: env.ownerCookie }),
+          slugCtx('live-patch-race'),
+        )
+      ).json()
+    ).space as { visibility: string; name: string; version: number; docCount: number };
+
+    expect(finalSpace.visibility).toBe('private');
+    expect(finalSpace.name).toBe('Renamed Concurrently');
+    expect(finalSpace.docCount).toBe(1);
+    // Both visibility change (+1) and doc creation (+1) strictly incremented version
+    expect(finalSpace.version).toBe(initialVersion + 2);
+  }, 30_000);
 });

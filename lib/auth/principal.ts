@@ -23,7 +23,7 @@ import {
  */
 const privateAnonymousPrincipals = new WeakSet<Principal>();
 
-function createPrivateAnonymousPrincipal(): AnonymousPrincipal {
+export function createPrivateAnonymousPrincipal(): AnonymousPrincipal {
   const principal: AnonymousPrincipal = {
     kind: 'anonymous',
     actor: { ...ANONYMOUS_PRINCIPAL.actor },
@@ -60,16 +60,16 @@ export async function resolvePrincipal(request?: Request | Headers): Promise<Pri
   const hdrs = await resolveHeaders(request);
 
   // 1. Any explicit Authorization header takes precedence and NEVER falls back to cookies
-  //    (even if the header is blank, malformed, revoked, or non-Bearer).
+  //    (even if the header is blank, malformed, revoked, or non-Bearer), and always emits
+  //    `Cache-Control: private, no-store`.
   const authHeader = hdrs.get('authorization');
   if (authHeader !== null) {
-    const hasNonEmptyAuth = authHeader.trim().length > 0;
     const bearer = extractBearerToken(hdrs);
     if (!bearer) {
-      return hasNonEmptyAuth ? createPrivateAnonymousPrincipal() : ANONYMOUS_PRINCIPAL;
+      return createPrivateAnonymousPrincipal();
     }
     const keyPrincipal = await verifyToken(bearer);
-    return keyPrincipal ?? (hasNonEmptyAuth ? createPrivateAnonymousPrincipal() : ANONYMOUS_PRINCIPAL);
+    return keyPrincipal ?? createPrivateAnonymousPrincipal();
   }
 
   // 2. Better Auth session cookie -> re-fetch live user role from DB.

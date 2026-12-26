@@ -771,37 +771,40 @@ try {
 
     // Scope & prefix enforcement + unsafe MDX rejected
     await writer.denied('read_doc', { path: 'index' }, 'forbidden');
-    await reader.denied('create_doc', { path: 'sandbox/nope', title: 'No', content: 'x' }, 'forbidden');
+    await reader.denied('create_doc', { space: 'main', path: 'sandbox/nope', title: 'No', content: 'x' }, 'forbidden');
     await boss.denied(
       'create_doc',
-      { path: 'sandbox/unsafe', title: 'Bad', content: '<script>alert(1)</script>' },
+      { space: 'main', path: 'sandbox/unsafe', title: 'Bad', content: '<script>alert(1)</script>' },
       'invalid_content',
     );
 
     // Same-stem .md / .mdx conflict rejected
     await boss.ok('create_doc', {
+      space: 'main',
       path: 'sandbox/stem-clash.md',
       title: 'Stem Clash MD',
       content: '## Stem\n\nmarkdown doc',
     });
     await boss.denied(
       'create_doc',
-      { path: 'sandbox/stem-clash.mdx', title: 'Stem Clash MDX', content: 'mdx doc' },
+      { space: 'main', path: 'sandbox/stem-clash.mdx', title: 'Stem Clash MDX', content: 'mdx doc' },
       'already_exists',
     );
     await boss.denied(
       'create_doc',
-      { path: 'sandbox/Stem-Clash.MDX', title: 'Stem Clash Upper', content: 'mdx doc' },
+      { space: 'main', path: 'sandbox/Stem-Clash.MDX', title: 'Stem Clash Upper', content: 'mdx doc' },
       'already_exists',
     );
 
     // 8. create_doc
     const created1 = await boss.ok('create_doc', {
+      space: 'main',
       path: 'sandbox/alpha',
       title: 'Alpha Doc',
       content: '## Section One\n\ninitial alpha body',
     });
     await boss.ok('create_doc', {
+      space: 'main',
       path: 'sandbox/beta',
       title: 'Beta Doc',
       content: '## Section Beta\n\ninitial beta body',
@@ -1021,6 +1024,7 @@ try {
   secretStringsToScan.push(outsiderPassword, spaceAdminPassword);
 
   let outsiderCookie = '';
+  let outsiderUser = null;
   let spaceAdminCookie = '';
   let spaceAdminUser = null;
   let engVaultSpace = null;
@@ -1047,6 +1051,7 @@ try {
       },
     });
     assert.equal(outsiderAcc.status, 201, outsiderAcc.text);
+    outsiderUser = outsiderAcc.body.user;
     outsiderCookie = extractCookies(outsiderAcc.headers);
 
     const saInv = await jsonReq('/api/admin/invitations', {
@@ -1409,7 +1414,143 @@ try {
       assert.equal(comboMcp.status, 401, `combo ${authVal} mcp`);
     }
 
-    // 7. Delete custom spaces & verify cleanup (key bound solely to deleted space is immediately revoked)
+    // 7. Wave R2 E2E production hardening checks:
+    //    (a) Anonymous GET /api/admin/spaces omits `createdBy` & `memberCount`
+    const anonSpaces = await jsonReq('/api/admin/spaces');
+    assert.equal(anonSpaces.status, 200);
+    assert.ok(Array.isArray(anonSpaces.body?.spaces) && anonSpaces.body.spaces.length > 0);
+    for (const sp of anonSpaces.body.spaces) {
+      assert.equal('createdBy' in sp, false, 'anonymous /api/admin/spaces leaked createdBy');
+      assert.equal('memberCount' in sp, false, 'anonymous /api/admin/spaces leaked memberCount');
+    }
+
+    //    (b) Invalid / revoked / malformed Authorization headers emit Cache-Control: private, no-store across all read outlets
+    for (const authVal of [
+      `Bearer ${reader.token}`,
+      'Bearer sk_doc_invalid_cache_control_probe',
+      'Basic dXNlcjpwYXNz',
+    ]) {
+      for (const ep of [
+        '/api/admin/spaces',
+        '/api/stats?space=main',
+        '/api/search?query=MCP',
+        '/llms.txt',
+        '/llms-full.txt',
+      ]) {
+        const res = await fetch(`${base}${ep}`, {
+          headers: { Authorization: authVal, Cookie: ownerCookie },
+        });
+        assert.equal(res.status, 200, `badAuth ${authVal} ${ep} expected 200, got ${res.status}`);
+        const cc = res.headers.get('cache-control') ?? '';
+        assert.match(cc, /private/i, `badAuth ${authVal} ${ep} missing private: ${cc}`);
+        assert.match(cc, /no-store/i, `badAuth ${authVal} ${ep} missing no-store: ${cc}`);
+      }
+    }
+
+    //    (c) Private space MCP call does NOT increment anonymous /api/stats `calls`
+    const anonCallsBefore = (await jsonReq('/api/stats?space=main')).body.calls;
+    await ownerDualClient.ok('read_doc', { space: 'eng-vault', path: 'secret-note.mdx' });
+    const anonCallsAfter = (await jsonReq('/api/stats?space=main')).body.calls;
+    assert.equal(
+      anonCallsAfter,
+      anonCallsBefore,
+      `private MCP call polluted anonymous main stats calls (${anonCallsBefore} -> ${anonCallsAfter})`,
+    );
+
+    //    (d) Under allow_mcp_write = false, the SAME API key is blocked (403) on BOTH MCP and REST /api/admin/doc
+    const relockMcp = await jsonReq('/api/admin/spaces/eng-vault', {
+      method: 'PATCH',
+      cookie: ownerCookie,
+      body: { allowMcpWrite: false },
+    });
+    assert.equal(relockMcp.status, 200);
+    await ownerDualClient.denied(
+      'create_doc',
+      { space: 'eng-vault', path: 'mcp-blocked-r2.mdx', title: 'Blocked', content: 'No' },
+      'forbidden',
+    );
+    const restKeyCreateBlocked = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerDualClient.token}` },
+      body: { space: 'eng-vault', path: 'rest-blocked-r2.mdx', title: 'Blocked', content: 'No' },
+    });
+    assert.equal(restKeyCreateBlocked.status, 403, `REST API key POST should be 403, got ${restKeyCreateBlocked.status}`);
+    const restKeyPutBlocked = await jsonReq('/api/admin/doc', {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${ownerDualClient.token}` },
+      body: {
+        space: 'eng-vault',
+        path: 'secret-note.mdx',
+        content: '---\ntitle: Blocked\n---\n\nNo',
+        expectedVersion: vaultRead.version + 1,
+      },
+    });
+    assert.equal(restKeyPutBlocked.status, 403, `REST API key PUT should be 403, got ${restKeyPutBlocked.status}`);
+    await jsonReq('/api/admin/spaces/eng-vault', {
+      method: 'PATCH',
+      cookie: ownerCookie,
+      body: { allowMcpWrite: true },
+    });
+
+    //    (e) main-only API key writing `private-notes/salary` returns uniform 404 with 0 writes to main
+    const mainDocsBeforeNoGuess = (await jsonReq('/api/stats?space=main')).body.docs.length;
+    const privNotesCreate = await jsonReq('/api/admin/spaces', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { slug: 'private-notes', name: 'Private Notes', visibility: 'private' },
+    });
+    assert.equal(privNotesCreate.status, 201, privNotesCreate.text);
+    const mcpPrivNotesErr = await boss.denied(
+      'create_doc',
+      { path: 'private-notes/salary.mdx', title: 'Salary', content: 'Secret' },
+      'not_found',
+    );
+    const mcpGhostErr = await boss.denied(
+      'create_doc',
+      { path: 'does-not-exist-r2/salary.mdx', title: 'Salary', content: 'Secret' },
+      'not_found',
+    );
+    assert.deepEqual(mcpPrivNotesErr, mcpGhostErr);
+    const restPrivNotesErr = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${boss.token}` },
+      body: { path: 'private-notes/salary.mdx', title: 'Salary', content: 'Secret' },
+    });
+    assert.equal(restPrivNotesErr.status, 404);
+    const mainDocsAfterNoGuess = (await jsonReq('/api/stats?space=main')).body.docs.length;
+    assert.equal(mainDocsAfterNoGuess, mainDocsBeforeNoGuess, 'no-guess 404 write must not write to main');
+
+    //    (f) Site admin -> member demotion immediately loses `main` management rights (PATCH visibility & export -> 403)
+    const preDemoteExport = await fetch(`${base}/api/admin/export?space=main`, {
+      headers: { Cookie: outsiderCookie },
+    });
+    assert.equal(preDemoteExport.status, 200, 'site admin should export main before demotion');
+
+    const demoteOutsider = await jsonReq('/api/admin/users', {
+      method: 'PATCH',
+      cookie: ownerCookie,
+      body: { id: outsiderUser.id, action: 'role', role: 'member' },
+    });
+    assert.equal(demoteOutsider.status, 200, demoteOutsider.text);
+
+    const postDemotePatchMain = await jsonReq('/api/admin/spaces/main', {
+      method: 'PATCH',
+      cookie: outsiderCookie,
+      body: { visibility: 'internal' },
+    });
+    assert.equal(postDemotePatchMain.status, 403, `demoted admin PATCH main expected 403, got ${postDemotePatchMain.status}`);
+    const postDemoteExportMain = await fetch(`${base}/api/admin/export?space=main`, {
+      headers: { Cookie: outsiderCookie },
+    });
+    assert.equal(postDemoteExportMain.status, 403, `demoted admin export main expected 403, got ${postDemoteExportMain.status}`);
+
+    // 8. Delete custom spaces & verify cleanup (key bound solely to deleted space is immediately revoked)
+    const delPrivNotes = await jsonReq('/api/admin/spaces/private-notes', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+    });
+    assert.equal(delPrivNotes.status, 200, delPrivNotes.text);
+
     const delVault = await jsonReq('/api/admin/spaces/eng-vault', {
       method: 'DELETE',
       cookie: ownerCookie,

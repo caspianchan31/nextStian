@@ -517,6 +517,7 @@ describe('migrate-v01 CLI', () => {
       role: 'owner',
     });
     await docsService.createDoc(ownerPrincipal, {
+      space: 'main',
       path: 'mcp/overview.mdx',
       content: '---\ntitle: MCP Overview\ndescription: Updated\n---\n\nVersion 2 body.',
     });

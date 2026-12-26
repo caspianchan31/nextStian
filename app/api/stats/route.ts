@@ -1,8 +1,13 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { errorResponse } from '@/lib/auth/guard';
+import { listKeys } from '@/lib/auth/keys';
 import { assertTrustedRequest } from '@/lib/auth/network';
-import { cacheControlFor, resolvePrincipal } from '@/lib/auth/principal';
-import { ANONYMOUS_PRINCIPAL, isAdminPrincipal, type ActorInfo, type Principal } from '@/lib/auth/types';
+import {
+  cacheControlFor,
+  createPrivateAnonymousPrincipal,
+  resolvePrincipal,
+} from '@/lib/auth/principal';
+import { isAdminPrincipal, isOwnerRole, type ActorInfo, type Principal } from '@/lib/auth/types';
 import { ensureDbReady, schema } from '@/lib/db';
 import { DEFAULT_SPACE_SLUG } from '@/lib/docs/paths';
 import { getSpaceStats } from '@/lib/docs/service';
@@ -19,6 +24,10 @@ function formatActorForStats(principal: Principal, lastActor: ActorInfo): string
 
 async function countVisibleActiveKeys(principal: Principal): Promise<number> {
   if (principal.kind === 'anonymous') return 0;
+  if (principal.kind === 'user' && isAdminPrincipal(principal) && !isOwnerRole(principal.role)) {
+    const visibleKeys = await listKeys(principal);
+    return visibleKeys.filter((k) => !k.revokedAt).length;
+  }
   const db = await ensureDbReady();
   const condition = isAdminPrincipal(principal)
     ? isNull(schema.apiKeys.revokedAt)
@@ -37,7 +46,7 @@ export async function GET(request: Request) {
     const authHeader = request.headers.get('authorization');
     const principal =
       authHeader !== null && !/^Bearer\s+\S+/i.test(authHeader.trim())
-        ? ANONYMOUS_PRINCIPAL
+        ? createPrivateAnonymousPrincipal()
         : await resolvePrincipal(request);
     const spaceParam = new URL(request.url).searchParams.get('space')?.trim() || DEFAULT_SPACE_SLUG;
     const [stats, activeKeys] = await Promise.all([

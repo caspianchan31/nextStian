@@ -35,10 +35,10 @@ export interface SpaceNavItem {
 }
 
 export interface SpaceSummary extends SpaceNavItem {
-  createdBy: string | null;
+  createdBy?: string | null;
   version: number;
   docCount: number;
-  memberCount: number;
+  memberCount?: number;
   createdAt: string;
   updatedAt: string;
 }

@@ -2067,11 +2067,8 @@ describe('v0.3 Wave 2B: live space_members RBAC, allow_mcp_write, multi-space se
       name: 'PrivA Key',
       scopes: ['read'],
       pathPrefixes: ['content/docs/*'],
+      spaceIds: ['space_priv_a'],
     });
-    await db
-      .update(schema.apiKeys)
-      .set({ spaceIds: ['space_priv_a'] })
-      .where(eq(schema.apiKeys.id, issuedPrivA.key.id));
 
     const searchPrivRes = await searchGet(
       new Request('http://127.0.0.1:3000/api/search?query=CommonKeywordPrism', {
