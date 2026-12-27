@@ -3,16 +3,10 @@
 import type { ReactNode } from 'react';
 import { Lock, LogOut, ShieldAlert } from 'lucide-react';
 import { toast } from 'sonner';
-import { isAdminRole, type UserRole } from '@/lib/auth/types';
+import { isAdminRole } from '@/lib/auth/types';
 import { api } from '@/lib/client/api';
 import { refreshSession, useSessionState } from '@/lib/client/session';
 import { SetupOwnerForm, SignInForm } from './auth-forms';
-
-function roleBadgeTone(role: UserRole): 'green' | 'amber' | undefined {
-  if (role === 'owner') return 'green';
-  if (role === 'admin') return 'amber';
-  return undefined;
-}
 
 /**
  * Protects interactive workspace views using Better Auth sessions.
@@ -86,24 +80,5 @@ export function AdminGate({
     );
   }
 
-  return (
-    <div className="flex min-w-0 flex-1 flex-col">
-      <div className="flex min-w-0 flex-1 flex-col">{children}</div>
-      {/* Sheet bottom footer status bar */}
-      <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-[var(--lg-hairline)] px-5 py-3 sm:px-7">
-        <div className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--lg-text-2)]">
-          <span className="lg-status-dot !h-1.5 !w-1.5" />
-          <span className="font-medium text-[var(--lg-text)]">{session.user.name}</span>
-          <span className="lg-mono text-[11.5px] text-[var(--lg-text-3)]">{session.user.email}</span>
-          <span className="lg-chip uppercase" data-tone={roleBadgeTone(session.user.role)}>
-            {session.user.role}
-          </span>
-        </div>
-        <button type="button" className="lg-btn lg-btn-sm" onClick={() => void handleSignOut()}>
-          <LogOut className="h-3.5 w-3.5" />
-          <span>退出登录</span>
-        </button>
-      </div>
-    </div>
-  );
+  return <div className="flex min-w-0 flex-1 flex-col">{children}</div>;
 }

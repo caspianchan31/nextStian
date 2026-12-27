@@ -67,28 +67,28 @@ const DARK_THEME_VARIABLES = {
   fontFamily: FONT_STACK,
   fontSize: '13.5px',
   primaryColor: '#14171F',
-  primaryBorderColor: 'rgba(255,255,255,0.16)',
+  primaryBorderColor: 'rgba(255,255,255,0.22)',
   primaryTextColor: '#F4F4F5',
   secondaryColor: '#0E1117',
-  secondaryBorderColor: 'rgba(255,255,255,0.16)',
+  secondaryBorderColor: 'rgba(255,255,255,0.22)',
   secondaryTextColor: '#F4F4F5',
   tertiaryColor: '#0E1117',
-  tertiaryBorderColor: 'rgba(255,255,255,0.16)',
+  tertiaryBorderColor: 'rgba(255,255,255,0.22)',
   tertiaryTextColor: '#F4F4F5',
-  lineColor: '#71717A',
+  lineColor: '#A1A1AA',
   textColor: '#F4F4F5',
   mainBkg: '#14171F',
-  nodeBorder: 'rgba(255,255,255,0.16)',
+  nodeBorder: 'rgba(255,255,255,0.22)',
   clusterBkg: '#0E1117',
-  clusterBorder: 'rgba(255,255,255,0.16)',
+  clusterBorder: 'rgba(255,255,255,0.22)',
   edgeLabelBackground: '#0A0C10',
   actorBkg: '#14171F',
-  actorBorder: 'rgba(255,255,255,0.16)',
+  actorBorder: 'rgba(255,255,255,0.22)',
   actorTextColor: '#F4F4F5',
-  signalColor: '#71717A',
+  signalColor: '#A1A1AA',
   signalTextColor: '#F4F4F5',
   noteBkgColor: '#0E1117',
-  noteBorderColor: 'rgba(255,255,255,0.16)',
+  noteBorderColor: 'rgba(255,255,255,0.22)',
   noteTextColor: '#F4F4F5',
 } as const;
 
@@ -314,7 +314,7 @@ export function MermaidBlock({ code, className }: MermaidBlockProps): ReactEleme
   return (
     <>
       <div
-        className={`nextstian-mermaid-block${className ? ` ${className}` : ''}`}
+        className={`nextstian-mermaid-block [&_svg_.node_rect]:[rx:10px] [&_svg_.node_rect]:[ry:10px]${className ? ` ${className}` : ''}`}
         data-mermaid-block="true"
       >
         <div className="nextstian-mermaid-header">

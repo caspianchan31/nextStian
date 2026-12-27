@@ -34,6 +34,14 @@ const NOT_FOUND_MESSAGE = 'Document or space not found';
 const PROPOSAL_MEMBER_FORBIDDEN_MESSAGE =
   'Only space members or the site owner can view proposals for this space';
 
+const PROPOSAL_STATUS_PRIORITY = sql<number>`CASE ${schema.proposals.status}
+  WHEN 'pending' THEN 0
+  WHEN 'stale' THEN 1
+  WHEN 'approved' THEN 2
+  WHEN 'rejected' THEN 3
+  ELSE 4
+END`;
+
 const formatOf = (docPath: string): 'md' | 'mdx' => (docPath.endsWith('.md') ? 'md' : 'mdx');
 
 function getPgErrorCode(error: unknown): string | undefined {
@@ -420,7 +428,7 @@ export async function listProposals(
     .select()
     .from(schema.proposals)
     .where(inArray(schema.proposals.spaceId, targetSpaceIds))
-    .orderBy(desc(schema.proposals.createdAt));
+    .orderBy(PROPOSAL_STATUS_PRIORITY, desc(schema.proposals.createdAt));
 
   const counts = computeCounts(rows);
   const filtered = statusFilter === 'all' ? rows : rows.filter((row) => row.status === statusFilter);
@@ -496,7 +504,7 @@ export async function listProposalsForApiKey(
     .select()
     .from(schema.proposals)
     .where(inArray(schema.proposals.spaceId, targetSpaceIds))
-    .orderBy(desc(schema.proposals.createdAt));
+    .orderBy(PROPOSAL_STATUS_PRIORITY, desc(schema.proposals.createdAt));
 
   // Enforce strict per-space and per-prefix isolation before counting or returning.
   const allowedRows = rows.filter((row) => isPathAllowedInSpace(principal, row.spaceId, row.path));

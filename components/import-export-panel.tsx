@@ -373,10 +373,10 @@ export function ImportExportPanel({
       </div>
 
       {/* Main Two-Column Liquid Glass Grid */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 lg:items-start">
         {/* Export Card */}
         <div className="flex flex-col justify-between gap-4 rounded-[16px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] p-5">
-          <div className="flex flex-col gap-2">
+          <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[13.5px] font-semibold text-[var(--lg-text)]">
                 单向导出空间 ZIP
@@ -390,6 +390,28 @@ export function ImportExportPanel({
                 : ''}
               内所有未删除文档和目录排序配置打包为标准 ZIP 文件，可直接备份或重新导入其他实例。
             </p>
+            <div className="flex flex-col gap-1.5 rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] px-3.5 py-3 text-[12px] text-[var(--lg-text-2)]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--lg-text-3)]">归档内容</span>
+                <span className="lg-mono text-[11.5px] font-medium text-[var(--lg-text)]">
+                  全部 <code className="lg-mono">*.mdx</code> / <code className="lg-mono">*.md</code> 文档
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 border-t border-[var(--lg-hairline)] pt-1.5">
+                <span className="text-[var(--lg-text-3)]">目录结构</span>
+                <span className="lg-mono text-[11.5px] font-medium text-[var(--lg-text)]">
+                  含各层级 <code className="lg-mono">meta.json</code> 排序快照
+                </span>
+              </div>
+              {liveStats && (
+                <div className="flex items-center justify-between gap-2 border-t border-[var(--lg-hairline)] pt-1.5">
+                  <span className="text-[var(--lg-text-3)]">当前活跃文档</span>
+                  <span className="lg-mono text-[11.5px] font-semibold text-[var(--lg-text)] tabular-nums">
+                    {liveStats.docs.length} 篇
+                  </span>
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--lg-hairline)] pt-4">
