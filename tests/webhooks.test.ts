@@ -20,11 +20,16 @@ import { POST as createSpaceRoute } from '@/app/api/admin/spaces/route';
 import { POST as postInviteRoute } from '@/app/api/auth/invite/route';
 import { POST as postSetupRoute } from '@/app/api/auth/setup/route';
 import { resetAuthCache } from '@/lib/auth/better-auth';
+import { issueKey, verifyToken } from '@/lib/auth/keys';
 import { resetRateLimitsForTests } from '@/lib/auth/rate-limit';
+import { createUserPrincipal } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, getDb, resetDbForTests, schema } from '@/lib/db';
+import * as docsService from '@/lib/docs/service';
+import { approveProposal, rejectProposal } from '@/lib/proposals/service';
 import {
   deliverWebhook,
   emitSpaceWebhookEvent,
+  flushPendingWebhooksForTests,
   setWebhookTestTransportForTests,
   signWebhookPayload,
   verifyWebhookSignature,
@@ -1083,5 +1088,238 @@ describe('Webhook CRUD, Secret hygiene, 20-cap, RBAC & 404 private-space isolati
       .where(eq(schema.webhookDeliveries.spaceId, secretSpace.id));
     expect(remainingHooks).toHaveLength(0);
     expect(remainingDeliveries).toHaveLength(0);
+  });
+});
+
+describe('Wave 3 post-commit webhook emission across docs, proposals, and atomic batch_write', () => {
+  it('emits HMAC-signed events post-commit for docs, proposals (incl. stale reject), and emits 0 ghost events on batch_write rollback', async () => {
+    setWebhookDnsLookupForTests(async () => [{ address: '93.184.216.34', family: 4 }]);
+    const owner = await setupOwner();
+    const ownerPrincipal = createUserPrincipal({
+      id: owner.user.id,
+      email: owner.user.email,
+      name: owner.user.name,
+      role: 'owner',
+    });
+
+    const received: Array<{
+      eventHeader: string;
+      timestamp: string;
+      signature: string;
+      rawBody: string;
+      body: {
+        event: string;
+        space: { id: string; slug: string };
+        actor: { type: string; name: string };
+        data: Record<string, unknown>;
+      };
+    }> = [];
+
+    setWebhookTestTransportForTests(async (req) => {
+      received.push({
+        eventHeader: req.headers['X-NextStian-Event'] ?? '',
+        timestamp: req.headers['X-NextStian-Timestamp'] ?? '',
+        signature: req.headers['X-NextStian-Signature-256'] ?? '',
+        rawBody: req.body,
+        body: JSON.parse(req.body),
+      });
+      return { statusCode: 200, ok: true, error: null };
+    });
+
+    const hookRes = await createWebhookRoute(
+      makeRequest('/api/admin/spaces/main/webhooks', {
+        cookie: owner.cookie,
+        body: {
+          name: 'Wave 3 Integration Hook',
+          url: 'https://hooks.example.com/integration',
+          events: [
+            'doc.created',
+            'doc.updated',
+            'doc.deleted',
+            'doc.restored',
+            'proposal.created',
+            'proposal.approved',
+            'proposal.rejected',
+          ],
+        },
+      }),
+      slugContext('main'),
+    );
+    expect(hookRes.status).toBe(201);
+    const { signingSecret } = (await hookRes.json()) as { signingSecret: string };
+
+    // 1. Direct document lifecycle: create -> patch -> delete -> restore
+    const createdDoc = await docsService.createDoc(ownerPrincipal, {
+      space: 'main',
+      path: 'wh-lifecycle.mdx',
+      title: 'Webhook Lifecycle',
+      content: '## Overview\n\nSECRET_OVERSIZED_BODY_MUST_NOT_APPEAR_IN_WEBHOOK\n',
+    });
+    await flushPendingWebhooksForTests();
+    expect(received.map((r) => r.eventHeader)).toEqual(['doc.created']);
+    expect(received[0].body.data).toMatchObject({
+      path: 'wh-lifecycle.mdx',
+      title: 'Webhook Lifecycle',
+      version: createdDoc.version,
+    });
+    expect(received[0].rawBody).not.toContain('SECRET_OVERSIZED_BODY_MUST_NOT_APPEAR_IN_WEBHOOK');
+    expect(
+      verifyWebhookSignature(
+        signingSecret,
+        received[0].timestamp,
+        received[0].rawBody,
+        received[0].signature,
+      ),
+    ).toBe(true);
+
+    await docsService.patchSection(ownerPrincipal, {
+      space: 'main',
+      path: 'wh-lifecycle.mdx',
+      heading: 'Overview',
+      content: 'Updated section body.',
+      expectedVersion: 1,
+    });
+    await docsService.deleteDoc(ownerPrincipal, {
+      space: 'main',
+      path: 'wh-lifecycle.mdx',
+      expectedVersion: 2,
+    });
+    await docsService.restoreRevision(ownerPrincipal, {
+      space: 'main',
+      path: 'wh-lifecycle.mdx',
+      version: 2,
+      expectedVersion: 3,
+    });
+    await flushPendingWebhooksForTests();
+    expect(received.map((r) => r.eventHeader)).toEqual([
+      'doc.created',
+      'doc.updated',
+      'doc.deleted',
+      'doc.restored',
+    ]);
+
+    // 2. Propose-mode single doc -> strictly 1 proposal.created (never duplicated!)
+    received.length = 0;
+    const { token: proposeToken } = await issueKey(ownerPrincipal, {
+      name: 'Propose Hook Bot',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['*'],
+      writeMode: 'propose',
+    });
+    const proposeKey = (await verifyToken(proposeToken))!;
+
+    const proposedCreate = await docsService.createDoc(proposeKey, {
+      space: 'main',
+      path: 'wh-proposed.mdx',
+      title: 'Proposed Doc',
+      content: '## Draft\n\nProposed body should never leak.\n',
+    });
+    await flushPendingWebhooksForTests();
+    expect(received.map((r) => r.eventHeader)).toEqual(['proposal.created']);
+    expect(received[0].body.data).toMatchObject({
+      proposalId: proposedCreate.proposalId,
+      path: 'wh-proposed.mdx',
+      action: 'create',
+      status: 'pending',
+    });
+    expect(received[0].rawBody).not.toContain('Proposed body should never leak');
+
+    // Approve proposal -> emits proposal.approved + doc.created
+    received.length = 0;
+    const approved = await approveProposal(ownerPrincipal, proposedCreate.proposalId!);
+    expect(approved.conflict).toBe(false);
+    await flushPendingWebhooksForTests();
+    expect(received.map((r) => r.eventHeader)).toEqual(['proposal.approved', 'doc.created']);
+    expect(received[0].body.data).toMatchObject({
+      proposalId: proposedCreate.proposalId,
+      mergedVersion: 1,
+    });
+    expect(received[1].body.data).toMatchObject({
+      path: 'wh-proposed.mdx',
+      title: 'Proposed Doc',
+      version: 1,
+    });
+
+    // Stale conflict on approve -> emits ZERO events; rejecting the stale proposal -> emits proposal.rejected
+    const staleProp = await docsService.replaceDoc(proposeKey, {
+      space: 'main',
+      path: 'wh-proposed.mdx',
+      content: '---\ntitle: Stale Draft\n---\n\nStale body.\n',
+      expectedVersion: 1,
+    });
+    await docsService.replaceDoc(ownerPrincipal, {
+      space: 'main',
+      path: 'wh-proposed.mdx',
+      content: '---\ntitle: Human v2\n---\n\nHuman won.\n',
+      expectedVersion: 1,
+    });
+    await flushPendingWebhooksForTests();
+    received.length = 0;
+
+    const staleOutcome = await approveProposal(ownerPrincipal, staleProp.proposalId!);
+    expect(staleOutcome.conflict).toBe(true);
+    await flushPendingWebhooksForTests();
+    expect(received).toHaveLength(0);
+
+    await rejectProposal(ownerPrincipal, staleProp.proposalId!, {
+      reviewNote: 'Cleaned up stale proposal',
+    });
+    await flushPendingWebhooksForTests();
+    expect(received.map((r) => r.eventHeader)).toEqual(['proposal.rejected']);
+    expect(received[0].body.data).toMatchObject({
+      proposalId: staleProp.proposalId,
+      status: 'rejected',
+    });
+
+    // 3. batchWriteDocs rollback on step #2 -> ZERO ghost webhooks from step #1!
+    received.length = 0;
+    await expect(
+      docsService.batchWriteDocs(ownerPrincipal, {
+        space: 'main',
+        operations: [
+          {
+            action: 'create',
+            path: 'wh-ghost-rollback.mdx',
+            title: 'Should Rollback',
+            content: '## Safe\n\nValid step 1.',
+          },
+          {
+            action: 'create',
+            path: 'wh-bad-step2.mdx',
+            title: 'Bad MDX',
+            content: 'Unsafe {process.env.SECRET}',
+          },
+        ],
+      }),
+    ).rejects.toThrow();
+    await flushPendingWebhooksForTests();
+    expect(received).toHaveLength(0);
+
+    // Valid 2-step batchWriteDocs -> commits and emits both events in order with valid signatures
+    await docsService.batchWriteDocs(ownerPrincipal, {
+      space: 'main',
+      operations: [
+        {
+          action: 'create',
+          path: 'wh-batch-ok.mdx',
+          title: 'Batch OK',
+          content: '## Section\n\nCreated in batch.',
+        },
+        {
+          action: 'patch_section',
+          path: 'wh-batch-ok.mdx',
+          heading: 'Section',
+          content: 'Patched in same batch.',
+          expectedVersion: 1,
+        },
+      ],
+    });
+    await flushPendingWebhooksForTests();
+    expect(received.map((r) => r.eventHeader)).toEqual(['doc.created', 'doc.updated']);
+    for (const item of received) {
+      expect(
+        verifyWebhookSignature(signingSecret, item.timestamp, item.rawBody, item.signature),
+      ).toBe(true);
+    }
   });
 });

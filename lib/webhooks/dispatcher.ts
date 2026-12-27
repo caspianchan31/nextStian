@@ -5,7 +5,7 @@ import net from 'node:net';
 import { and, desc, eq, notInArray } from 'drizzle-orm';
 import { sanitizeErrorForLog } from '@/lib/auth/guard';
 import type { ActorType, WebhookEvent } from '@/lib/auth/types';
-import { ensureDbReady, schema } from '@/lib/db';
+import { ensureDbReady, getActiveDbIfReady, schema } from '@/lib/db';
 import type { WebhookDeliveryRow } from '@/lib/db/schema';
 import { DocsError } from '@/lib/errors';
 import { createSafeDnsLookup, validateWebhookUrlSyntax } from './ssrf';
@@ -522,41 +522,81 @@ async function runBoundedAllSettled<T>(
   await Promise.allSettled(runners);
 }
 
+const pendingWebhookEmissions = new Set<Promise<void>>();
+
+/**
+ * Waits for all in-flight fire-and-forget `emitSpaceWebhookEvent` dispatches to settle.
+ * Useful in integration tests to assert deterministic post-commit webhook delivery.
+ */
+export async function flushPendingWebhooksForTests(): Promise<void> {
+  while (pendingWebhookEmissions.size > 0) {
+    const batch = [...pendingWebhookEmissions];
+    await Promise.allSettled(batch);
+  }
+}
+
 /**
  * Emits a space-scoped webhook event to all enabled webhooks subscribed to
  * `payload.event`. Designed to be invoked after the originating DB transaction
  * commits (`void emitSpaceWebhookEvent(...)` or `await emitSpaceWebhookEvent(...)`);
  * never throws and never disrupts document or proposal mutations.
  */
-export async function emitSpaceWebhookEvent(payload: SpaceWebhookEventPayload): Promise<void> {
-  try {
-    const db = await ensureDbReady();
-    const candidates = await db
-      .select()
-      .from(schema.webhooks)
-      .where(and(eq(schema.webhooks.spaceId, payload.spaceId), eq(schema.webhooks.enabled, true)));
+export function emitSpaceWebhookEvent(payload: SpaceWebhookEventPayload): Promise<void> {
+  return emitSpaceWebhookEvents([payload]);
+}
 
-    const matching = candidates.filter(
-      (hook) => Array.isArray(hook.events) && hook.events.includes(payload.event),
-    );
-    if (matching.length === 0) return;
+/**
+ * Emits one or more space-scoped webhook events sequentially in order under a single
+ * tracked background task (for atomic multi-event commits like `batchWriteDocs` and
+ * `approveProposal`). Never throws and never disrupts document or proposal mutations.
+ */
+export function emitSpaceWebhookEvents(
+  payloads: readonly SpaceWebhookEventPayload[],
+): Promise<void> {
+  if (payloads.length === 0) return Promise.resolve();
+  const task = (async () => {
+    for (const payload of payloads) {
+      try {
+        const db = getActiveDbIfReady();
+        if (!db) return;
+        const candidates = await db
+          .select()
+          .from(schema.webhooks)
+          .where(
+            and(eq(schema.webhooks.spaceId, payload.spaceId), eq(schema.webhooks.enabled, true)),
+          );
 
-    await runBoundedAllSettled(matching, WEBHOOK_DISPATCH_CONCURRENCY, async (hook) => {
-      await deliverWebhook({
-        webhookId: hook.id,
-        spaceId: payload.spaceId,
-        spaceSlug: payload.spaceSlug,
-        url: hook.url,
-        secret: hook.secret,
-        event: payload.event,
-        actor: {
-          type: payload.actor.type,
-          name: payload.actor.name,
-        },
-        data: payload.data,
-      });
-    });
-  } catch (error) {
-    console.error('Failed to emit space webhook event:', sanitizeErrorForLog(error));
-  }
+        const matching = candidates.filter(
+          (hook) => Array.isArray(hook.events) && hook.events.includes(payload.event),
+        );
+        if (matching.length === 0) continue;
+
+        await runBoundedAllSettled(matching, WEBHOOK_DISPATCH_CONCURRENCY, async (hook) => {
+          await deliverWebhook({
+            webhookId: hook.id,
+            spaceId: payload.spaceId,
+            spaceSlug: payload.spaceSlug,
+            url: hook.url,
+            secret: hook.secret,
+            event: payload.event,
+            actor: {
+              type: payload.actor.type,
+              name: payload.actor.name,
+            },
+            data: payload.data,
+          });
+        });
+      } catch (error) {
+        if (getActiveDbIfReady()) {
+          console.error('Failed to emit space webhook event:', sanitizeErrorForLog(error));
+        }
+      }
+    }
+  })();
+
+  pendingWebhookEmissions.add(task);
+  void task.finally(() => {
+    pendingWebhookEmissions.delete(task);
+  });
+  return task;
 }

@@ -29,6 +29,11 @@ import {
 import type { DocumentRow, FolderMetaRow, SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
 import { createProposal } from '../proposals/service';
+import {
+  emitSpaceWebhookEvent,
+  emitSpaceWebhookEvents,
+  type SpaceWebhookEventPayload,
+} from '../webhooks/dispatcher';
 import { registerStarterDocsBootstrap } from './bootstrap';
 import { sanitizeFolderMeta, validateFolderMeta } from './meta-schema';
 import {
@@ -1059,7 +1064,7 @@ export async function createDoc(
     });
   }
 
-  return runWriteTx(db, space.id, async (tx) => {
+  const created = await runWriteTx(db, space.id, async (tx) => {
     const now = new Date();
     await assertStemFreeTx(tx, space.id, docPath);
 
@@ -1142,6 +1147,20 @@ export async function createDoc(
       docId,
     };
   });
+
+  void emitSpaceWebhookEvent({
+    spaceId: space.id,
+    spaceSlug: space.slug,
+    event: 'doc.created',
+    actor: principal.actor,
+    data: {
+      path: created.path,
+      title: fm.title,
+      version: created.version,
+    },
+  });
+
+  return created;
 }
 
 export interface PatchInput {
@@ -1244,7 +1263,7 @@ export async function patchSection(
     });
   }
 
-  return runWriteTx(db, space.id, async (tx) => {
+  const patched = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
@@ -1334,12 +1353,29 @@ export async function patchSection(
     await bumpSpaceStatsTx(tx, space.id, now);
 
     return {
-      path: row.path,
-      url: spaceDocUrl(row.path, space.slug),
-      version: nextVersion,
-      docId: row.id,
+      result: {
+        path: row.path,
+        url: spaceDocUrl(row.path, space.slug),
+        version: nextVersion,
+        docId: row.id,
+      },
+      title: fm.title,
     };
   });
+
+  void emitSpaceWebhookEvent({
+    spaceId: space.id,
+    spaceSlug: space.slug,
+    event: 'doc.updated',
+    actor: principal.actor,
+    data: {
+      path: patched.result.path,
+      title: patched.title,
+      version: patched.result.version,
+    },
+  });
+
+  return patched.result;
 }
 
 export async function replaceDoc(
@@ -1435,7 +1471,7 @@ export async function replaceDoc(
     });
   }
 
-  return runWriteTx(db, space.id, async (tx) => {
+  const replaced = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
@@ -1511,6 +1547,20 @@ export async function replaceDoc(
       docId: saved.id,
     };
   });
+
+  void emitSpaceWebhookEvent({
+    spaceId: space.id,
+    spaceSlug: space.slug,
+    event: 'doc.updated',
+    actor: principal.actor,
+    data: {
+      path: replaced.path,
+      title: fm.title,
+      version: replaced.version,
+    },
+  });
+
+  return replaced;
 }
 
 export async function updateFrontmatter(
@@ -1604,7 +1654,7 @@ export async function updateFrontmatter(
     });
   }
 
-  return runWriteTx(db, space.id, async (tx) => {
+  const updatedFm = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
@@ -1683,12 +1733,29 @@ export async function updateFrontmatter(
     await bumpSpaceStatsTx(tx, space.id, now);
 
     return {
-      path: row.path,
-      url: spaceDocUrl(row.path, space.slug),
-      version: nextVersion,
-      docId: row.id,
+      result: {
+        path: row.path,
+        url: spaceDocUrl(row.path, space.slug),
+        version: nextVersion,
+        docId: row.id,
+      },
+      title: fm.title,
     };
   });
+
+  void emitSpaceWebhookEvent({
+    spaceId: space.id,
+    spaceSlug: space.slug,
+    event: 'doc.updated',
+    actor: principal.actor,
+    data: {
+      path: updatedFm.result.path,
+      title: updatedFm.title,
+      version: updatedFm.result.version,
+    },
+  });
+
+  return updatedFm.result;
 }
 
 export async function moveDoc(
@@ -1721,7 +1788,7 @@ export async function moveDoc(
 
   options?.onAuthorizedSpace?.(sourceAuth.space.id);
 
-  return runWriteTx(db, sourceAuth.space.id, async (tx) => {
+  const moved = await runWriteTx(db, sourceAuth.space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
@@ -1860,12 +1927,31 @@ export async function moveDoc(
     }
 
     return {
-      path: targetAuth.docPath,
-      url: spaceDocUrl(targetAuth.docPath, targetAuth.space.slug),
-      version: nextVersion,
-      docId: row.id,
+      result: {
+        path: targetAuth.docPath,
+        url: spaceDocUrl(targetAuth.docPath, targetAuth.space.slug),
+        version: nextVersion,
+        docId: row.id,
+      },
+      fromPath: row.path,
+      title: row.title,
     };
   });
+
+  void emitSpaceWebhookEvent({
+    spaceId: targetAuth.space.id,
+    spaceSlug: targetAuth.space.slug,
+    event: 'doc.updated',
+    actor: principal.actor,
+    data: {
+      path: moved.result.path,
+      fromPath: moved.fromPath,
+      title: moved.title,
+      version: moved.result.version,
+    },
+  });
+
+  return moved.result;
 }
 
 /** Sets the `pages` order of a folder's `folder_meta` row with optional optimistic locking. */
@@ -2029,7 +2115,7 @@ export async function deleteDoc(
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
 
-  return runWriteTx(db, space.id, async (tx) => {
+  const deleted = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
@@ -2091,13 +2177,30 @@ export async function deleteDoc(
     await bumpSpaceStatsTx(tx, space.id, now);
 
     return {
-      path: row.path,
-      url: spaceDocUrl(row.path, space.slug),
-      version: nextVersion,
-      docId: row.id,
-      deleted: true,
+      result: {
+        path: row.path,
+        url: spaceDocUrl(row.path, space.slug),
+        version: nextVersion,
+        docId: row.id,
+        deleted: true as const,
+      },
+      title: row.title,
     };
   });
+
+  void emitSpaceWebhookEvent({
+    spaceId: space.id,
+    spaceSlug: space.slug,
+    event: 'doc.deleted',
+    actor: principal.actor,
+    data: {
+      path: deleted.result.path,
+      title: deleted.title,
+      version: deleted.result.version,
+    },
+  });
+
+  return deleted.result;
 }
 
 /** Finds the live document at `(spaceId, docPath)`, or the most recently updated soft-deleted one. */
@@ -2240,7 +2343,7 @@ export async function restoreRevision(
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
 
-  return runWriteTx(db, space.id, async (tx) => {
+  const restored = await runWriteTx(db, space.id, async (tx) => {
     const doc = await locateDoc(tx, space.id, docPath, true);
     if (!doc) {
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
@@ -2329,12 +2432,30 @@ export async function restoreRevision(
     await bumpSpaceStatsTx(tx, space.id, now);
 
     return {
-      path: doc.path,
-      url: spaceDocUrl(doc.path, space.slug),
-      version: nextVersion,
-      docId: doc.id,
+      result: {
+        path: doc.path,
+        url: spaceDocUrl(doc.path, space.slug),
+        version: nextVersion,
+        docId: doc.id,
+      },
+      title: fm.title,
     };
   });
+
+  void emitSpaceWebhookEvent({
+    spaceId: space.id,
+    spaceSlug: space.slug,
+    event: 'doc.restored',
+    actor: principal.actor,
+    data: {
+      path: restored.result.path,
+      title: restored.title,
+      version: restored.result.version,
+      restoredFromVersion: input.version,
+    },
+  });
+
+  return restored.result;
 }
 
 export async function listDeleted(
@@ -2718,9 +2839,11 @@ export async function batchWriteDocs(
   const db = await ensureDbReady();
 
   let authorizedSpaceIds: string[] = [];
+  const postCommitEvents: SpaceWebhookEventPayload[] = [];
 
   try {
     const result = await db.transaction(async (tx): Promise<BatchWriteResult> => {
+      postCommitEvents.length = 0;
       const visibleSpaces = await listVisibleSpaceSlugs(principal, tx);
 
       // 1. Resolve target (spaceSlug, docPath) for every op and look up space IDs.
@@ -3019,6 +3142,19 @@ export async function batchWriteDocs(
             status: 'pending',
             baseVersion: item.baseVersion,
           });
+          postCommitEvents.push({
+            spaceId: item.space.id,
+            spaceSlug: item.space.slug,
+            event: 'proposal.created',
+            actor: principal.actor,
+            data: {
+              proposalId,
+              path: item.path,
+              action: item.action,
+              baseVersion: item.baseVersion,
+              status: 'pending',
+            },
+          });
         }
 
         authorizedSpaceIds = sortedSpaceIds;
@@ -3175,6 +3311,17 @@ export async function batchWriteDocs(
             version: startVersion,
             event: 'doc.created',
           });
+          postCommitEvents.push({
+            spaceId: space.id,
+            spaceSlug: space.slug,
+            event: 'doc.created',
+            actor: principal.actor,
+            data: {
+              path: item.docPath,
+              title: fm.title,
+              version: startVersion,
+            },
+          });
           continue;
         }
 
@@ -3310,6 +3457,17 @@ export async function batchWriteDocs(
           version: nextVersion,
           event: 'doc.updated',
         });
+        postCommitEvents.push({
+          spaceId: space.id,
+          spaceSlug: space.slug,
+          event: 'doc.updated',
+          actor: principal.actor,
+          data: {
+            path: row.path,
+            title: nextFm.title,
+            version: nextVersion,
+          },
+        });
       }
 
       for (const spaceId of sortedSpaceIds) {
@@ -3328,6 +3486,11 @@ export async function batchWriteDocs(
     for (const spaceId of authorizedSpaceIds) {
       options?.onAuthorizedSpace?.(spaceId);
     }
+
+    if (postCommitEvents.length > 0) {
+      void emitSpaceWebhookEvents(postCommitEvents);
+    }
+
     return result;
   } catch (error) {
     if (error instanceof DocsError) throw error;

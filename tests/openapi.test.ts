@@ -1,11 +1,12 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
 
 import { DocsError } from '@/lib/errors';
+import { validateFolderMeta } from '@/lib/docs/meta-schema';
 import {
   MAX_OPENAPI_BLOCK_BYTES,
   MAX_OPENAPI_BLOCKS_PER_DOC,
@@ -15,7 +16,7 @@ import {
   safeParseOpenApiSpec,
 } from '@/lib/docs/openapi';
 import { renderMarkdown } from '@/lib/docs/render';
-import { validateDocument } from '@/lib/docs/validate';
+import { splitFrontmatter, validateDocument } from '@/lib/docs/validate';
 
 const page = (body: string) => `---\ntitle: OpenAPI Test\n---\n\n${body}\n`;
 
@@ -518,5 +519,57 @@ paths: {}
     expect(() =>
       validateDocument(page(['```openapi', tooManyOps, '```'].join('\n')), 'mdx'),
     ).toThrow(/maximum of 100 operations/i);
+  });
+});
+
+describe('Wave 3 official content/docs full corpus validation & rendering', () => {
+  function walkFiles(dir: string): string[] {
+    const out: string[] = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...walkFiles(full));
+      else out.push(full);
+    }
+    return out;
+  }
+
+  it('validates and SSR-renders every official content/docs/*.mdx and validates every meta.json cleanly', async () => {
+    const docsRoot = resolve(process.cwd(), 'content/docs');
+    const files = walkFiles(docsRoot);
+    const mdFiles = files.filter((f) => /\.mdx?$/i.test(f));
+    const metaFiles = files.filter((f) => f.endsWith('meta.json'));
+
+    expect(mdFiles.length).toBeGreaterThanOrEqual(14);
+    expect(metaFiles.length).toBeGreaterThanOrEqual(5);
+
+    for (const metaPath of metaFiles) {
+      const raw = JSON.parse(readFileSync(metaPath, 'utf8'));
+      expect(() => validateFolderMeta(raw), `invalid meta.json: ${metaPath}`).not.toThrow();
+    }
+
+    let openapiCardsRendered = 0;
+    let katexRendered = 0;
+
+    for (const filePath of mdFiles) {
+      const source = readFileSync(filePath, 'utf8');
+      const format = filePath.toLowerCase().endsWith('.md') ? 'md' : 'mdx';
+      expect(() => validateDocument(source, format), `validateDocument failed for ${filePath}`).not.toThrow();
+
+      const { body } = splitFrontmatter(source);
+      const html = await renderHtml(body, format);
+      expect(html.length, `empty render for ${filePath}`).toBeGreaterThan(0);
+      expect(html, `OpenAPI fallback triggered in official doc ${filePath}`).not.toContain(
+        'data-openapi-fallback="true"',
+      );
+      if (html.includes('data-openapi-block="true"') || html.includes('data-openapi-method=')) {
+        openapiCardsRendered += 1;
+      }
+      if (html.includes('class="katex"')) {
+        katexRendered += 1;
+      }
+    }
+
+    expect(openapiCardsRendered).toBeGreaterThanOrEqual(1);
+    expect(katexRendered).toBeGreaterThanOrEqual(1);
   });
 });

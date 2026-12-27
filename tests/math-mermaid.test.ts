@@ -366,9 +366,10 @@ describe('v0.4 Mermaid interception & strict client component hardening', () => 
     expect(source).not.toContain("securityLevel: 'loose'");
     expect(source).not.toContain('htmlLabels: true');
 
-    // Screen D monochrome obsidian dark & light ceramic tokens
+    // Screen D monochrome obsidian dark & light ceramic tokens (P2-1 brightened border & line contrast)
     expect(source).toContain('#14171F');
-    expect(source).toContain('rgba(255,255,255,0.16)');
+    expect(source).toContain('rgba(255,255,255,0.22)');
+    expect(source).toContain('#A1A1AA');
     expect(source).toContain('#F4F4F5');
     expect(source).toContain('#0E1117');
     expect(source).toContain('#FFFFFF');

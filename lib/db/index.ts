@@ -298,6 +298,17 @@ export function getDb(): AppDb {
   return getDbTarget().db;
 }
 
+/**
+ * Returns the active Drizzle database instance ONLY if already initialized and ready,
+ * without lazily creating a new connection or disk PGlite instance (safe for fire-and-forget
+ * post-commit tasks like webhook emission during test/process teardown).
+ */
+export function getActiveDbIfReady(): AppDb | null {
+  if (!state.ready || !state.target) return null;
+  if (state.target.pglite?.closed) return null;
+  return state.target.db;
+}
+
 /** Returns `'postgres'` when `DATABASE_URL` is configured, otherwise `'pglite'`. */
 export function getDbDriver(): DbDriver {
   return getDbTarget().driver;
@@ -499,7 +510,7 @@ async function truncatePgliteMemory(target: DbTarget): Promise<void> {
 export async function resetDbForTests(options: ResetDbForTestsOptions = {}): Promise<AppDb> {
   const testDatabaseUrl = resolveTestDatabaseUrl(options);
   const resolvedMigrationsFolder = options.migrationsFolder
-    ? path.resolve(options.migrationsFolder)
+    ? path.resolve(/*turbopackIgnore: true*/ options.migrationsFolder)
     : undefined;
 
   if (testDatabaseUrl !== null) {

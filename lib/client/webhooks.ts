@@ -92,7 +92,7 @@ export const WEBHOOK_EVENT_META: Record<
 };
 
 export function formatWebhookEventLabel(event: string): string {
-  if (event === 'webhook.test') return '测试 Ping';
+  if (event === 'webhook.test' || event === 'webhook.ping') return '测试 Ping';
   if (Object.hasOwn(WEBHOOK_EVENT_META, event)) {
     return WEBHOOK_EVENT_META[event as WebhookEvent].label;
   }

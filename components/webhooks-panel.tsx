@@ -116,7 +116,7 @@ function formatDeliveryFailureLabel(delivery: WebhookDeliveryItem): string {
 function shortRequestTarget(delivery: WebhookDeliveryItem): string {
   const cleanId = delivery.requestId.replace(/^whr_/, '');
   const shortId = cleanId.slice(0, 8);
-  if (delivery.event === 'webhook.test') {
+  if (delivery.event === 'webhook.test' || delivery.event === 'webhook.ping') {
     return `Ping #${shortId}`;
   }
   return `${formatWebhookEventLabel(delivery.event)} · #${shortId}`;
