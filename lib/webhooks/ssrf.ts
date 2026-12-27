@@ -139,14 +139,14 @@ function isBlockedIpv6BigInt(value: bigint): boolean {
     return isBlockedIpv4Int(Number(value & 0xffffffffn));
   }
 
-  // ::ffff:0:0:0/96 (IPv4-translated IPv6, RFC 2765)
-  if (value >> 32n === 0xffff00000000n) {
-    return isBlockedIpv4Int(Number(value & 0xffffffffn));
+  // ::ffff:0:0:0/96 (IPv4-translated IPv6, RFC 2765 SIIT — non-globally-routable)
+  if (value >> 32n === 0xffff0000n) {
+    return true;
   }
 
-  // ::/96 (deprecated IPv4-compatible IPv6)
+  // ::/96 (deprecated IPv4-compatible IPv6, RFC 4291 — unconditionally blocked)
   if (value >> 32n === 0n) {
-    return isBlockedIpv4Int(Number(value & 0xffffffffn));
+    return true;
   }
 
   // 64:ff9b::/96 (Well-Known NAT64 prefix, RFC 6052)
@@ -169,8 +169,16 @@ function isBlockedIpv6BigInt(value: bigint): boolean {
   // 100::/64 (Discard-Only, RFC 6666)
   if (value >> 64n === 0x0100000000000000n) return true;
 
+  // 2001::/23 (IANA Special-Purpose: Teredo, Benchmarking, ORCHID, etc. — RFC 2928 / RFC 6890)
+  // Top 23 bits: 0x2001 << 7 = 0x100080n (covers 2001:0000:: through 2001:01ff:ffff:...)
+  if (value >> 105n === 0x100080n) return true;
+
   // 2001:db8::/32 (Documentation, RFC 3849)
   if (value >> 96n === 0x20010db8n) return true;
+
+  // 3fff::/20 (Documentation, RFC 9637)
+  // Top 20 bits: 0x3fff << 4 = 0x3fff0n (covers 3fff:0000:: through 3fff:0fff:ffff:...)
+  if (value >> 108n === 0x3fff0n) return true;
 
   // fc00::/7 (Unique Local Address — fc00:: and fd00::)
   if (value >> 121n === 0x7en) return true;

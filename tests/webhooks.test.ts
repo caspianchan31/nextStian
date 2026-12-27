@@ -1,8 +1,9 @@
 import { createHmac } from 'node:crypto';
 import http from 'node:http';
+import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { eq } from 'drizzle-orm';
-import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { POST as createInvitationRoute } from '@/app/api/admin/invitations/route';
 import { POST as issueKeyRoute } from '@/app/api/admin/keys/route';
 import { POST as addSpaceMemberRoute } from '@/app/api/admin/spaces/[slug]/members/route';
@@ -262,11 +263,27 @@ describe('SSRF IP blocklist & URL validation matrix', () => {
       '::ffff:6440:1',
       '0:0:0:0:0:ffff:7f00:0001',
       '[::ffff:127.0.0.1]',
-      // IPv4-compatible & NAT64
+      // IPv4-compatible & NAT64 & RFC 2765 SIIT IPv4-translated
       '::127.0.0.1',
+      '::1.1.1.1',
+      '::8.8.8.8',
+      '::ffff:0:127.0.0.1',
+      '::ffff:0:169.254.169.254',
+      '::ffff:0:7f00:1',
+      '::ffff:0:a9fe:a9fe',
       '64:ff9b::169.254.169.254',
       '64:ff9b::7f00:1',
       '64:ff9b:1::1',
+      // IANA Special-Purpose 2001::/23 (Teredo, Benchmarking, ORCHID, ORCHIDv2) & RFC 9637 3fff::/20
+      '2001::1',
+      '2001:0:4136:e378:8000:63bf:80ff:fffe',
+      '2001:2::1',
+      '2001:10::1',
+      '2001:20::1',
+      '2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff',
+      '3fff::1',
+      '3fff:fff::1',
+      '3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff',
       // Fail-closed malformed / octal / non-IP strings
       '',
       '0177.0.0.1',
@@ -287,6 +304,8 @@ describe('SSRF IP blocklist & URL validation matrix', () => {
       '172.32.0.1',
       '2606:4700:4700::1111',
       '2001:4860:4860::8888',
+      '2001:200::1',
+      '3fff:1000::1',
       '::ffff:93.184.216.34',
     ];
 
@@ -359,6 +378,198 @@ describe('SSRF IP blocklist & URL validation matrix', () => {
     await expect(assertSafeWebhookUrl('http://127.0.0.1/hook')).rejects.toThrow();
     await expect(assertSafeWebhookUrl('http://169.254.169.254/latest/meta-data/')).rejects.toThrow();
     await expect(assertSafeWebhookUrl('http://localhost/hook')).rejects.toThrow();
+  });
+
+  it('blocks RFC 2765 SIIT, deprecated ::/96, IANA 2001::/23, and RFC 9637 3fff::/20 for both literal URLs and DNS AAAA records while allowing public IPv6', async () => {
+    const blockedIpv6Targets = [
+      '::ffff:0:127.0.0.1',
+      '::ffff:0:169.254.169.254',
+      '::1.1.1.1',
+      '2001::1',
+      '2001:0:4136:e378:8000:63bf:80ff:fffe',
+      '2001:2::1',
+      '2001:10::1',
+      '2001:20::1',
+      '2001:db8::1',
+      '3fff::1',
+      '3fff:fff::1',
+    ];
+
+    for (const ip of blockedIpv6Targets) {
+      // Literal IPv6 URL must be rejected
+      await expect(
+        assertSafeWebhookUrl(`https://[${ip}]/hook`),
+        `Expected literal URL https://[${ip}]/hook to be blocked`,
+      ).rejects.toThrow();
+
+      // DNS AAAA resolution returning the blocked IPv6 must also be rejected
+      setWebhookDnsLookupForTests(async () => [{ address: ip, family: 6 }]);
+      await expect(
+        assertSafeWebhookUrl('https://aaaa-blocked.example.com/hook'),
+        `Expected DNS AAAA ${ip} to be blocked`,
+      ).rejects.toThrow();
+    }
+
+    // Normal public IPv6 literals and AAAA resolutions remain allowed
+    const allowedIpv6Targets = ['2606:4700:4700::1111', '2001:4860:4860::8888'];
+    for (const ip of allowedIpv6Targets) {
+      const literalResult = await assertSafeWebhookUrl(`https://[${ip}]/hook`);
+      expect(literalResult.family).toBe(6);
+
+      setWebhookDnsLookupForTests(async () => [{ address: ip, family: 6 }]);
+      const dnsResult = await assertSafeWebhookUrl('https://aaaa-public.example.com/hook');
+      expect(dnsResult.resolvedAddress).toBe(ip);
+      expect(dnsResult.family).toBe(6);
+    }
+  });
+});
+
+describe('Wave F1A hardening — /test rate limit, 64 KiB body cap, TLS SNI trailing-dot & agent:false', () => {
+  it('rate-limits /test pings with 429 + Retry-After and stream-caps oversized chunked /test bodies at 64 KiB with 413', async () => {
+    const owner = await setupOwner();
+    setWebhookDnsLookupForTests(async () => [{ address: '93.184.216.34', family: 4 }]);
+    setWebhookTestTransportForTests(async () => ({
+      statusCode: 200,
+      ok: true,
+      error: null,
+      bytesRead: 0,
+    }));
+
+    const createRes = await createWebhookRoute(
+      makeRequest('/api/admin/spaces/main/webhooks', {
+        cookie: owner.cookie,
+        body: {
+          name: 'Rate Limited Hook',
+          url: 'https://hooks.example.com/ping',
+          events: ['doc.updated'],
+        },
+      }),
+      slugContext('main'),
+    );
+    expect(createRes.status).toBe(201);
+    const { webhook } = await createRes.json();
+
+    // Oversized chunked request (>64 KiB, no Content-Length) is aborted with 413 payload_too_large
+    let chunksSent = 0;
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (chunksSent >= 20) {
+          controller.close();
+          return;
+        }
+        chunksSent += 1;
+        controller.enqueue(new Uint8Array(16 * 1024).fill(0x20));
+      },
+    });
+    const hugeChunkedReq = new Request(
+      `http://127.0.0.1:3000/api/admin/spaces/main/webhooks/${webhook.id}/test`,
+      {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:3000',
+          cookie: owner.cookie,
+          'content-type': 'application/json',
+        },
+        body: oversizedStream,
+        duplex: 'half',
+      } as RequestInit,
+    );
+    const hugeRes = await testWebhookRoute(hugeChunkedReq, webhookIdContext('main', webhook.id));
+    expect(hugeRes.status).toBe(413);
+    expect((await hugeRes.json()).error).toBe('payload_too_large');
+    expect(chunksSent).toBeLessThan(20);
+
+    // Exhaust remaining burst quota (10 total including the 1st request above) then trigger 429
+    for (let i = 1; i < 10; i += 1) {
+      const okRes = await testWebhookRoute(
+        makeRequest(`/api/admin/spaces/main/webhooks/${webhook.id}/test`, {
+          method: 'POST',
+          cookie: owner.cookie,
+        }),
+        webhookIdContext('main', webhook.id),
+      );
+      expect(okRes.status).toBe(200);
+    }
+
+    const throttledRes = await testWebhookRoute(
+      makeRequest(`/api/admin/spaces/main/webhooks/${webhook.id}/test`, {
+        method: 'POST',
+        cookie: owner.cookie,
+      }),
+      webhookIdContext('main', webhook.id),
+    );
+    expect(throttledRes.status).toBe(429);
+    expect(Number(throttledRes.headers.get('retry-after'))).toBeGreaterThanOrEqual(1);
+    expect(throttledRes.headers.get('vary')).toBe('Authorization, Cookie');
+  });
+
+  it('sets agent:false and strips trailing FQDN dot from TLS servername (and omits servername for IP literals)', async () => {
+    const owner = await setupOwner();
+    setWebhookDnsLookupForTests(async () => [{ address: '93.184.216.34', family: 4 }]);
+
+    const createRes = await createWebhookRoute(
+      makeRequest('/api/admin/spaces/main/webhooks', {
+        cookie: owner.cookie,
+        body: {
+          name: 'FQDN Hook',
+          url: 'https://hooks.example.com./notify',
+          events: ['doc.updated'],
+        },
+      }),
+      slugContext('main'),
+    );
+    expect(createRes.status).toBe(201);
+    const { webhook, signingSecret } = await createRes.json();
+
+    const capturedOptions: https.RequestOptions[] = [];
+    const reqSpy = vi
+      .spyOn(https, 'request')
+      .mockImplementation(((options: https.RequestOptions) => {
+        capturedOptions.push(options);
+        const fakeReq = new http.ClientRequest({
+          hostname: '127.0.0.1',
+          port: 1,
+          createConnection: () => {
+            throw new Error('stubbed-socket');
+          },
+        });
+        queueMicrotask(() => {
+          fakeReq.emit('error', new Error('stubbed-transport'));
+        });
+        return fakeReq;
+      }) as typeof https.request);
+
+    try {
+      await deliverWebhook({
+        webhookId: webhook.id,
+        spaceId: DEFAULT_SPACE_ID,
+        spaceSlug: 'main',
+        url: 'https://hooks.example.com./notify',
+        secret: signingSecret,
+        event: 'webhook.ping',
+        actor: { type: 'user', name: 'Owner' },
+        data: { ping: true },
+      });
+
+      await deliverWebhook({
+        webhookId: webhook.id,
+        spaceId: DEFAULT_SPACE_ID,
+        spaceSlug: 'main',
+        url: 'https://93.184.216.34/notify',
+        secret: signingSecret,
+        event: 'webhook.ping',
+        actor: { type: 'user', name: 'Owner' },
+        data: { ping: true },
+      });
+
+      expect(capturedOptions).toHaveLength(2);
+      expect(capturedOptions[0]?.agent).toBe(false);
+      expect(capturedOptions[0]?.servername).toBe('hooks.example.com');
+      expect(capturedOptions[1]?.agent).toBe(false);
+      expect(capturedOptions[1]?.servername).toBeUndefined();
+    } finally {
+      reqSpy.mockRestore();
+    }
   });
 });
 

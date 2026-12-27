@@ -264,6 +264,7 @@ async function sendWebhookHttpRequest(
       resolve(result);
     };
 
+    const sniServername = unbracketedHost.replace(/\.+$/, '');
     const reqOptions: https.RequestOptions = {
       protocol: parsedUrl.protocol,
       hostname: unbracketedHost,
@@ -271,8 +272,11 @@ async function sendWebhookHttpRequest(
       path: `${parsedUrl.pathname}${parsedUrl.search}`,
       method: 'POST',
       headers: outboundHeaders,
+      agent: false,
       ...(bypassSsrf ? {} : { lookup: createSafeDnsLookup() }),
-      ...(isHttps && net.isIP(unbracketedHost) === 0 ? { servername: unbracketedHost } : {}),
+      ...(isHttps && net.isIP(unbracketedHost) === 0 && sniServername.length > 0
+        ? { servername: sniServername }
+        : {}),
     };
 
     const transport = isHttps ? https : http;

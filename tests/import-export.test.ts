@@ -1303,4 +1303,115 @@ describe('Wave R1B hardening — /api/admin/import early auth before body read &
       txSpy.mockRestore();
     }
   });
+
+  it('rejects non-admin member omitting ?space= with 403 BEFORE consuming an oversized multipart stream, and stream-caps chunked >25 MiB uploads with 413', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    await db.insert(schema.user).values([
+      {
+        id: ownerPrincipal.userId,
+        name: ownerPrincipal.name,
+        email: ownerPrincipal.email,
+        emailVerified: true,
+        role: 'owner',
+      },
+      {
+        id: memberPrincipal.userId,
+        name: memberPrincipal.name,
+        email: memberPrincipal.email,
+        emailVerified: true,
+        role: 'member',
+      },
+    ]);
+    await db.insert(schema.spaceMembers).values({
+      spaceId: DEFAULT_SPACE_ID,
+      userId: memberPrincipal.userId,
+      role: 'viewer',
+    });
+
+    const makeOversizedChunkedStream = (totalChunks: number, chunkBytes: number) => {
+      let chunksPulled = 0;
+      const chunk = new Uint8Array(chunkBytes).fill(0x41);
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            if (chunksPulled >= totalChunks) {
+              controller.close();
+              return;
+            }
+            chunksPulled += 1;
+            controller.enqueue(chunk);
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      return { stream, getChunksPulled: () => chunksPulled };
+    };
+
+    const userSpy = vi.spyOn(principalMod, 'requireUser');
+    try {
+      // (a) Regular member with no admin/owner role in any space omits ?space= on oversized multipart stream:
+      // MUST fail fast with 403 BEFORE pulling a single byte from the stream (never buffers to 413).
+      userSpy.mockResolvedValue(memberPrincipal);
+      const memberStream = makeOversizedChunkedStream(35, 1024 * 1024);
+      const memberReq = new Request('http://127.0.0.1:3000/api/admin/import', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'multipart/form-data; boundary=----NextStianF1ATestBoundary',
+        },
+        body: memberStream.stream,
+        duplex: 'half',
+      } as RequestInit);
+
+      const memberRes = await adminImportPost(memberReq);
+      expect(memberRes.status).toBe(403);
+      expect((await memberRes.json()).error).toBe('forbidden');
+      expect(memberReq.bodyUsed).toBe(false);
+      expect(memberStream.getChunksPulled()).toBe(0);
+
+      // (b1) Owner sends chunked multipart/form-data (NO Content-Length header) exceeding 25 MiB + 256 KiB:
+      // MUST abort mid-stream with 413 payload_too_large without consuming all 40 MiB.
+      userSpy.mockResolvedValue(ownerPrincipal);
+      const ownerMultipartStream = makeOversizedChunkedStream(40, 1024 * 1024);
+      const ownerMultipartReq = new Request('http://127.0.0.1:3000/api/admin/import', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'multipart/form-data; boundary=----NextStianF1ATestBoundary',
+        },
+        body: ownerMultipartStream.stream,
+        duplex: 'half',
+      } as RequestInit);
+
+      const ownerMultipartRes = await adminImportPost(ownerMultipartReq);
+      expect(ownerMultipartRes.status).toBe(413);
+      expect((await ownerMultipartRes.json()).error).toBe('payload_too_large');
+      expect(ownerMultipartStream.getChunksPulled()).toBeLessThan(40);
+
+      // (b2) Owner sends chunked raw application/zip (NO Content-Length header) exceeding 25 MiB:
+      // MUST abort mid-stream with 413 payload_too_large without consuming all 40 MiB.
+      const ownerRawZipStream = makeOversizedChunkedStream(40, 1024 * 1024);
+      const ownerRawZipReq = new Request('http://127.0.0.1:3000/api/admin/import?space=main', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/zip',
+        },
+        body: ownerRawZipStream.stream,
+        duplex: 'half',
+      } as RequestInit);
+
+      const ownerRawZipRes = await adminImportPost(ownerRawZipReq);
+      expect(ownerRawZipRes.status).toBe(413);
+      expect((await ownerRawZipRes.json()).error).toBe('payload_too_large');
+      expect(ownerRawZipStream.getChunksPulled()).toBeLessThan(40);
+    } finally {
+      userSpy.mockRestore();
+    }
+  }, 60_000);
 });

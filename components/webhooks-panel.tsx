@@ -430,7 +430,7 @@ function WebhookFormModal({
                   <input
                     type="url"
                     required
-                    maxLength={512}
+                    maxLength={2048}
                     value={url}
                     onChange={(event) => {
                       setUrl(event.target.value);
@@ -448,7 +448,7 @@ function WebhookFormModal({
                   <span>HMAC-SHA256 签名密钥（可选）</span>
                   <input
                     type="text"
-                    maxLength={256}
+                    maxLength={200}
                     value={secret}
                     onChange={(event) => setSecret(event.target.value)}
                     placeholder={
@@ -701,6 +701,7 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
   const [rotatingId, setRotatingId] = useState<string | null>(null);
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const [revealedSecret, setRevealedSecret] = useState<{
+    webhookId: string;
     webhookName: string;
     secret: string;
     reason: 'created' | 'rotated';
@@ -785,7 +786,12 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
     try {
       const updated = await updateSpaceWebhook(spaceSlug, item.id, { secret: nextSecret });
       setWebhooks((prev) => prev.map((w) => (w.id === item.id ? updated : w)));
-      setRevealedSecret({ webhookName: updated.name, secret: nextSecret, reason: 'rotated' });
+      setRevealedSecret({
+        webhookId: updated.id,
+        webhookName: updated.name,
+        secret: nextSecret,
+        reason: 'rotated',
+      });
       setCopiedSecret(false);
       toast.success('签名密钥已轮换', {
         description: `${updated.name} · 请立即复制新密钥并更新接收端`,
@@ -797,16 +803,19 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
     }
   }
 
-  async function handleTestPing(item: WebhookItem, mode: 'ping' | 'retry' = 'ping') {
+  async function handleTestPing(item: WebhookItem, mode: 'ping' | 'connectivity' = 'ping') {
     if (testingId) return;
     setTestingId(item.id);
     try {
       const delivery = await testSpaceWebhook(spaceSlug, item.id);
-      const label = mode === 'retry' ? '重试投递' : '测试 Ping';
+      const label = mode === 'connectivity' ? '连通测试' : '测试 Ping';
       if (delivery.ok) {
-        toast.success(`${label}成功`, {
-          description: `${item.name} · ${delivery.statusCode ?? 200} OK · ${delivery.durationMs} ms`,
-        });
+        toast.success(
+          mode === 'connectivity' ? '连通测试成功（已发送 webhook.ping）' : '测试 Ping 成功',
+          {
+            description: `${item.name} · ${delivery.statusCode ?? 200} OK · ${delivery.durationMs} ms`,
+          },
+        );
       } else {
         toast.warning(`${label}未成功`, {
           description: `${item.name} · ${formatDeliveryFailureLabel(delivery)}`,
@@ -814,7 +823,10 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
       }
       await loadWebhooks();
     } catch (err) {
-      toast.error((err as Error).message || (mode === 'retry' ? '重试投递失败' : '发送测试 Ping 失败'));
+      toast.error(
+        (err as Error).message ||
+          (mode === 'connectivity' ? '连通测试失败' : '发送测试 Ping 失败'),
+      );
     } finally {
       setTestingId(null);
     }
@@ -825,7 +837,7 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
     try {
       await deleteSpaceWebhook(spaceSlug, target.id);
       setDeleteTarget(null);
-      if (revealedSecret?.webhookName === target.name) {
+      if (revealedSecret?.webhookId === target.id) {
         setRevealedSecret(null);
       }
       toast.success('Webhook 已删除', { description: target.name });
@@ -1102,7 +1114,7 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
                             className="py-2.5 first:pt-1 last:pb-0.5"
                           >
                             {/* Desktop >= sm: 5-column aligned row matching Screen E */}
-                            <div className="hidden grid-cols-[minmax(120px,1.1fr)_minmax(120px,1.2fr)_minmax(145px,1.2fr)_minmax(76px,0.75fr)_60px] items-center gap-3 sm:grid">
+                            <div className="hidden grid-cols-[minmax(120px,1.1fr)_minmax(120px,1.2fr)_minmax(145px,1.2fr)_minmax(76px,0.75fr)_76px] items-center gap-3 sm:grid">
                               <span className="lg-mono truncate text-[12.5px] font-medium text-[var(--lg-text)]">
                                 {delivery.event}
                               </span>
@@ -1143,10 +1155,10 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
                                   <button
                                     type="button"
                                     disabled={isTesting}
-                                    onClick={() => void handleTestPing(item, 'retry')}
-                                    className="lg-btn lg-btn-sm !h-[26px] !rounded-[8px] !px-2.5 !text-[11.5px]"
+                                    onClick={() => void handleTestPing(item, 'connectivity')}
+                                    className="lg-btn lg-btn-sm !h-[26px] whitespace-nowrap !rounded-[8px] !px-2.5 !text-[11.5px]"
                                   >
-                                    重试
+                                    测试连通
                                   </button>
                                 ) : null}
                               </div>
@@ -1182,10 +1194,10 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
                                   <button
                                     type="button"
                                     disabled={isTesting}
-                                    onClick={() => void handleTestPing(item, 'retry')}
-                                    className="lg-btn lg-btn-sm !h-[24px] shrink-0 !rounded-[7px] !px-2 !text-[11px]"
+                                    onClick={() => void handleTestPing(item, 'connectivity')}
+                                    className="lg-btn lg-btn-sm !h-[24px] shrink-0 whitespace-nowrap !rounded-[7px] !px-2 !text-[11px]"
                                   >
-                                    重试
+                                    测试连通
                                   </button>
                                 )}
                               </div>
@@ -1214,6 +1226,7 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
         onSaved={async ({ webhook, signingSecret }) => {
           if (signingSecret) {
             setRevealedSecret({
+              webhookId: webhook.id,
               webhookName: webhook.name,
               secret: signingSecret,
               reason: editing ? 'rotated' : 'created',

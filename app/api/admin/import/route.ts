@@ -1,8 +1,19 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
+import {
+  assertContentLengthWithin,
+  MAX_MULTIPART_OVERHEAD_BYTES,
+  payloadTooLargeError,
+  readBoundedRequestBytes,
+} from '@/lib/assets/magic';
 import { errorResponse } from '@/lib/auth/guard';
 import { assertTrustedRequest } from '@/lib/auth/network';
 import { requireUser } from '@/lib/auth/principal';
-import { canManageSpace, canReadSpaceWithRole, type UserPrincipal } from '@/lib/auth/types';
+import {
+  canManageSpace,
+  canReadSpaceWithRole,
+  isOwnerRole,
+  type UserPrincipal,
+} from '@/lib/auth/types';
 import { ensureDbReady, schema } from '@/lib/db';
 import { importFromZip, type ImportMode } from '@/lib/docs/import-export';
 import { DEFAULT_SPACE_SLUG, normalizeSpaceSlug } from '@/lib/docs/paths';
@@ -10,6 +21,7 @@ import { getPrincipalMemberRole, NOT_FOUND_MESSAGE } from '@/lib/docs/service';
 import { DocsError } from '@/lib/errors';
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MiB
+const MAX_MULTIPART_UPLOAD_BYTES = MAX_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES;
 
 function parseMode(raw: string | null | undefined): ImportMode {
   const value = raw?.trim() || 'merge';
@@ -28,6 +40,26 @@ function parseConfirmFlag(raw: unknown): boolean {
     return raw.trim().toLowerCase() === 'true';
   }
   return false;
+}
+
+async function assertCanManageAnySpace(user: UserPrincipal): Promise<void> {
+  if (isOwnerRole(user.role)) return;
+  const db = await ensureDbReady();
+  const [membership] = await db
+    .select({ spaceId: schema.spaceMembers.spaceId })
+    .from(schema.spaceMembers)
+    .where(
+      and(
+        eq(schema.spaceMembers.userId, user.userId),
+        inArray(schema.spaceMembers.role, ['owner', 'admin']),
+      ),
+    )
+    .limit(1);
+  if (!membership) {
+    throw new DocsError('forbidden', 'Space administrator permission required for import', {
+      requiredScope: 'admin',
+    });
+  }
 }
 
 async function authorizeImportSpace(user: UserPrincipal, rawSpace: string) {
@@ -53,8 +85,8 @@ async function authorizeImportSpace(user: UserPrincipal, rawSpace: string) {
 export async function POST(request: Request): Promise<Response> {
   try {
     // Excluded from proxy.ts matcher so >10 MiB ZIP uploads are never truncated;
-    // enforce Host allowlist, same-origin checks, user auth, and target-space admin auth
-    // BEFORE reading potentially large (up to 25 MiB) request bodies.
+    // enforce Host allowlist, same-origin checks, user auth, and space-admin pre-auth
+    // BEFORE reading a single byte of potentially large (up to 25 MiB) request bodies.
     assertTrustedRequest(request.headers);
     const user = await requireUser(request);
 
@@ -62,7 +94,8 @@ export async function POST(request: Request): Promise<Response> {
     const rawQuerySpace = url.searchParams.get('space')?.trim();
     const hasQuerySpace = Boolean(rawQuerySpace);
 
-    const contentType = (request.headers.get('content-type') ?? '').toLowerCase();
+    const rawContentType = request.headers.get('content-type') ?? '';
+    const contentType = rawContentType.toLowerCase();
     const isMultipart = contentType.includes('multipart/form-data');
     const isRawZip =
       contentType.includes('application/zip') ||
@@ -75,9 +108,8 @@ export async function POST(request: Request): Promise<Response> {
         ? await authorizeImportSpace(user, DEFAULT_SPACE_SLUG)
         : null;
 
-    const declaredLength = Number(request.headers.get('content-length') ?? '0');
-    if (Number.isFinite(declaredLength) && declaredLength > MAX_UPLOAD_BYTES) {
-      throw new DocsError('bad_request', 'Upload exceeds the 25 MiB size limit');
+    if (!hasQuerySpace && isMultipart) {
+      await assertCanManageAnySpace(user);
     }
 
     let zipBytes: Uint8Array;
@@ -85,7 +117,25 @@ export async function POST(request: Request): Promise<Response> {
     let confirmReplace = false;
 
     if (isMultipart) {
-      const form = await request.formData();
+      assertContentLengthWithin(request.headers, MAX_MULTIPART_UPLOAD_BYTES, MAX_UPLOAD_BYTES);
+      const rawBytes = await readBoundedRequestBytes(
+        request,
+        MAX_MULTIPART_UPLOAD_BYTES,
+        MAX_UPLOAD_BYTES,
+      );
+
+      let form: FormData;
+      try {
+        const syntheticReq = new Request(request.url, {
+          method: 'POST',
+          headers: { 'content-type': rawContentType },
+          body: Buffer.from(rawBytes),
+        });
+        form = await syntheticReq.formData();
+      } catch {
+        throw new DocsError('bad_request', 'Invalid multipart/form-data payload');
+      }
+
       const rawSpace = form.get('space');
       const trimmedFormSpace =
         typeof rawSpace === 'string' && rawSpace.trim() ? rawSpace.trim() : undefined;
@@ -112,7 +162,7 @@ export async function POST(request: Request): Promise<Response> {
         throw new DocsError('bad_request', 'Uploaded ZIP file is empty');
       }
       if (fileEntry.size > MAX_UPLOAD_BYTES) {
-        throw new DocsError('bad_request', 'Uploaded ZIP file exceeds the 25 MiB size limit');
+        throw payloadTooLargeError(MAX_UPLOAD_BYTES);
       }
 
       const rawMode = form.get('mode');
@@ -123,14 +173,12 @@ export async function POST(request: Request): Promise<Response> {
       mode = parseMode(url.searchParams.get('mode'));
       confirmReplace = parseConfirmFlag(url.searchParams.get('confirmReplace'));
 
-      const buffer = await request.arrayBuffer();
-      if (buffer.byteLength === 0) {
+      assertContentLengthWithin(request.headers, MAX_UPLOAD_BYTES, MAX_UPLOAD_BYTES);
+      const rawBytes = await readBoundedRequestBytes(request, MAX_UPLOAD_BYTES, MAX_UPLOAD_BYTES);
+      if (rawBytes.byteLength === 0) {
         throw new DocsError('bad_request', 'Request body is empty');
       }
-      if (buffer.byteLength > MAX_UPLOAD_BYTES) {
-        throw new DocsError('bad_request', 'Upload exceeds the 25 MiB size limit');
-      }
-      zipBytes = new Uint8Array(buffer);
+      zipBytes = rawBytes;
     } else {
       throw new DocsError(
         'bad_request',
