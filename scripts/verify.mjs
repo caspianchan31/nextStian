@@ -2437,6 +2437,9 @@ try {
       'https://169.254.169.254/latest/meta-data/',
       'https://100.64.0.1/hook',
       'https://[::ffff:127.0.0.1]/hook',
+      'https://[::ffff:0:127.0.0.1]/hook',
+      'https://[2001:0:4136:e378:8000:63bf:80ff:fffe]/hook',
+      'https://[3fff::1]/hook',
       'https://localhost/hook',
     ];
     for (const badUrl of ssrfUrls) {
