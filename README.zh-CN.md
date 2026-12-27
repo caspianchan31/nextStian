@@ -24,7 +24,7 @@
 
 <p>
   <a href="#为什么做-nextstian">为什么做 NextStian</a> ·
-  <a href="#界面实拍">界面实拍</a> ·
+  <a href="#界面实拍导览">界面实拍导览</a> ·
   <a href="#20-个-mcp-工具清单含-resources-与-prompts">20 个 MCP 工具</a> ·
   <a href="#快速启动">快速启动</a> ·
   <a href="#docker-compose-生产部署与运维">Docker Compose 部署</a> ·
@@ -70,31 +70,55 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
 
 ---
 
-## 界面实拍
+## 界面实拍导览
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="./docs/assets/editor-revisions.png" alt="NextStian 在线三栏 Markdown 和 MDX 编辑器，包含源码、实时预览、乐观锁同步状态与区分人类和 AI Agent 的修订时间轴" />
+      <img src="./docs/assets/editor-revisions.png" alt="NextStian 在线分栏 Markdown 和 MDX 编辑器，包含源码、实时预览、乐观锁同步状态与人类和 AI Agent 修订时间轴" />
       <br />
-      <strong>在线 MDX 编辑 &amp; 版本回滚</strong> —— 支持源码 / 分栏 / 预览切换、<code>expectedVersion</code> 乐观锁防冲突，以及写入 PostgreSQL 事务的“人类 + AI Agent”修订时间轴与一键回滚。
+      <strong>在线分栏编辑与版本快照回滚</strong> —— 支持源码 / 分栏 / 预览切换、<code>expectedVersion</code> 乐观锁防冲突，以及写入 PostgreSQL 事务的“人类 + AI Agent”修订时间轴与一键回滚。
     </td>
     <td width="50%" valign="top">
-      <img src="./docs/assets/mcp-playground.png" alt="NextStian 内置 MCP 实时演练台，可在浏览器直接调用 Streamable HTTP 工具并查看 HTTP 状态与毫秒耗时" />
+      <img src="./docs/assets/proposals-diff.png" alt="NextStian AI Proposal 并排 Diff 审批工作台，包含待审队列、版本基线标签与底部批准合并操作栏" />
       <br />
-      <strong>20 工具 MCP 实时演练台</strong> —— 直接在网页向本地 <code>/api/mcp</code> 发起真实 JSON-RPC 调用（含原子批写 <code>batch_write</code>），实时检查权限、参数校验、HTTP 状态与响应耗时。
+      <strong>AI Proposal 并排 Diff 审批工作台</strong> —— 审阅 <code>propose</code> 模式下 AI Agent 提交的文档草稿，支持并排 / 统一 Diff、乐观锁基线核验与一键原子批准合并或驳回清理。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="./docs/assets/api-keys.png" alt="NextStian Scoped API Key 权限与路径前缀管理后台，带原生 iOS 绿色权限开关与 Claude Code 和 Cursor 接入命令" />
+      <img src="./docs/assets/dark-mermaid-katex-assets.png" alt="NextStian 黑曜石深色模式下的 Mermaid 严格沙箱图表、服务端 KaTeX 数学公式与非模态液态玻璃附件库抽屉" />
       <br />
-      <strong>归属到人的 Scoped API Key</strong> —— 按 <code>read</code> / <code>write</code> / <code>tree</code> / <code>delete</code> / <code>admin</code> 与目录前缀签发绑定创建人的最小权限密钥，一键生成 Claude Code / Cursor 接入配置。
+      <strong>黑曜石深色 Mermaid / KaTeX 与非模态液态玻璃附件库</strong> —— 严格沙箱双模 Mermaid 图表、Pandoc 严格模式服务端 KaTeX 数学公式，以及支持本地卷 / S3 / R2 的非模态液态玻璃附件库。
     </td>
     <td width="50%" valign="top">
-      <img src="./docs/assets/ask-ai.png" alt="NextStian Apple Liquid Glass 风格 Ask AI 悬浮玻璃抽屉，支持本地实时全文检索、章节引用直达与一键复制 Prompt" />
+      <img src="./docs/assets/openapi-card.png" alt="NextStian 零 SSRF 原生 OpenAPI 3.1 交互接口卡片，支持参数细线表、JSON 响应示例与一键复制 curl" />
       <br />
-      <strong>Liquid Glass Ask AI &amp; ⌘K 面板</strong> —— 零大模型依赖、不外传任何数据的本地多语言全文检索（Fumadocs zbsearch），命中片段支持章节引用直达与一键复制 Prompt。
+      <strong>零 SSRF 原生 OpenAPI 3.1 交互接口卡片</strong> —— 直接通过 <code>openapi</code> 围栏代码块或 <code>&lt;OpenAPI /&gt;</code> 渲染原生接口参考卡，零远程 <code>$ref</code> 拉取、防 YAML 炸弹并支持一键复制 <code>curl</code>。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="./docs/assets/spaces-webhooks-section.png" alt="NextStian 多空间 RBAC 成员权限矩阵与 Outbound Webhooks 投递治理面板，含 HMAC-SHA256 签名与投递日志" />
+      <br />
+      <strong>多空间 RBAC 矩阵与 Outbound Webhooks 投递治理</strong> —— 统一治理 <code>public</code> / <code>internal</code> / <code>private</code> 多空间角色矩阵与 HMAC-SHA256 签名 Outbound Webhooks（防 SSRF / DNS Rebinding、一键 Ping 与投递日志审计）。
+    </td>
+    <td width="50%" valign="top">
+      <img src="./docs/assets/mcp-playground.png" alt="NextStian 内置 20 工具交互式 MCP 协议演练台，可在浏览器直接调用 Streamable HTTP 工具并查看 HTTP 状态与毫秒耗时" />
+      <br />
+      <strong>20 工具交互式 MCP 协议演练台</strong> —— 直接在网页向本地 <code>/api/mcp</code> 发起真实 JSON-RPC 调用（含原子批写 <code>batch_write</code>），实时检查权限、参数校验、HTTP 状态与响应耗时。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="./docs/assets/api-keys.png" alt="NextStian Scoped API Key 细粒度权限、团队邀请与 ZIP 备份管理后台" />
+      <br />
+      <strong>Scoped API Key 细粒度权限、团队邀请与 ZIP 备份</strong> —— 按能力域（<code>read</code> / <code>write</code> / <code>tree</code> / <code>delete</code> / <code>admin</code>）与路径前缀签发绑定创建人的最小权限密钥，集成邀请制成员管理与 Web ZIP 导入导出。
+    </td>
+    <td width="50%" valign="top">
+      <img src="./docs/assets/ask-ai.png" alt="NextStian Apple Liquid Glass 风格 Ask AI 悬浮抽屉，展示本地全文检索、章节引用直达与 /llms.txt 生态" />
+      <br />
+      <strong>内置 Ask AI 知识问答与 <code>/llms.txt</code> 生态</strong> —— 零大模型依赖、不外传数据的本地多语言全文检索（Fumadocs zbsearch），命中片段支持章节引用直达、一键复制 Prompt 与实时 <code>/llms.txt</code> 协同。
     </td>
   </tr>
 </table>
@@ -110,7 +134,7 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
 - **Outbound Webhooks 签名推送与 SSRF 防护**：在 `/spaces/[slug]` 空间设置页按需订阅 7 类文档与提案事件（`doc.created`、`doc.updated`、`doc.deleted`、`doc.restored`、`proposal.created`、`proposal.approved`、`proposal.rejected`），每次请求附带 `X-NextStian-Signature-256`（`HMAC-SHA256(secret, "${timestamp}.${rawBody}")`）签名。默认强制仅限公网 `https://` 端点，DNS 解析后封禁全部私网 IPv4/IPv6、回环、CGNAT 与云元数据网段，防 DNS Rebinding 并禁止 30x 重定向（`redirect: 'manual'`），提供一键测试 Ping 与投递日志审计。*（可选环境变量 `NEXTSTIAN_WEBHOOK_ALLOW_HTTP=1` 仅用于非生产公网 HTTP 调试，私网 IP SSRF 拦截依然强制生效。）*
 - **本地卷 / S3-R2 附件媒体库与 MCP 短链上传**：严格按文件魔数校验 `PNG / JPEG / WebP / GIF / AVIF ≤ 10MB`（禁止 SVG），支持编辑器抽屉直传与 MCP `create_asset_upload` 签发一次性短链（`PUT /api/assets/upload/[token]`）。默认复用本地持久化卷（`NEXTSTIAN_ASSETS_DIR`，不捆绑 MinIO），配置 `NEXTSTIAN_S3_*` 后自动切换 Node 原生 SigV4 + `fetch` 直连 S3 / Cloudflare R2；下载响应强制带 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`，非公开或鉴权响应恒带 `Cache-Control: private, no-store`。
 - **安全技术排版（Mermaid、KaTeX 与内联 OpenAPI）**：服务端通过 Pandoc 严格模式 `remark-math` + KaTeX（`trust: false`）渲染行内与块级数学公式；客户端以 `securityLevel: 'strict'`、`htmlLabels: false` 安全渲染 Mermaid 架构图（支持双模主题联动与缩放灯箱）；支持使用 ```` ```openapi ```` 围栏代码块内联渲染原生交互式 OpenAPI 3.0/3.1 接口参考卡（零远程 `$ref` 拉取防 SSRF、防 YAML 别名炸弹、一键复制 `curl`）。
-- **高开放度 Streamable HTTP MCP 服务（`/api/mcp`）**：基于 `@modelcontextprotocol/server`，一次性开放 **20 个读写工具**（含单事务原子批写 `batch_write`）、**`nextstian://<space>/<path>` MCP Resources**、**3 个内置协作 Prompts**（`review_doc`、`draft_from_spec`、`sync_changelog`）与加固版 Path Guard。
+- **高开放度 Streamable HTTP MCP 服务（`/api/mcp`）**：基于 `@modelcontextprotocol/server`，一次性开放 **20 个读写工具**（含单事务原子批写 `batch_write`）、**`nextstian://<space>/<path>` MCP Resources**、**3 个内置协作 Prompts**（`review_document`、`draft_section_patch`、`summarize_space_overview`）与加固版 Path Guard。
 - **数据库事务 + 章节级/目录级乐观锁**：每次写入在同一 PostgreSQL 事务内原子更新正文、修订历史与空间计数。`patch_section`、`replace_doc` 与 `reorder_tree` 支持 `expectedVersion` 乐观锁校验，多人或多 Agent 并发修改时返回 `version_conflict` 而不静默覆盖。
 - **归属到人的 SHA-256 Scoped API Key**：API Key（`sk_doc_...`）绑定创建人 `user_id`，服务端仅保存 SHA-256 哈希，实际生效权限严格按 `Key 授权 ∩ 创建人权限` 与路径前缀白名单求交集，吊销或降权即时生效。
 - **零大模型依赖与纯本地多语言检索**：完整提供 `/llms.txt`、`/llms-full.txt`、`/docs/main/<slug>.md` 以及同 URL `Accept: text/markdown` 内容协商；Ask AI 与 `/api/search` 使用基于数据库读取的 Fumadocs **zbsearch** 本地多语言全文检索（按空间版本号自动刷新缓存），无需外部大模型 API Key，也不强依赖 `pgvector`。
@@ -154,7 +178,7 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
 
 **MCP Resources 与内置 Prompts（需 `read` 权限）：**
 - **Resources（`nextstian://<space>/<path>`）**：通过资源模板 `nextstian://{space}/{+path}` 枚举与读取受权限和路径前缀保护的 Markdown/MDX 文档。
-- **内置 Prompts**：`review_doc`（审校文档准确性、断链与 MDX 合规性）、`draft_from_spec`（按白名单与 Mermaid/KaTeX/OpenAPI 规范起草文档）、`sync_changelog`（基于近期修订自动汇总变更日志）。
+- **内置 Prompts**：`review_document`（审校技术准确性、MDX/KaTeX/Mermaid/OpenAPI 合规性与站内链接）、`draft_section_patch`（基于 `expectedVersion` 乐观锁起草单节改稿载荷）、`summarize_space_overview`（汇总授权空间目录树与近期更新动态）。越权或隐藏空间/文档统一返回无侧信道的 `ResourceNotFound`（`Document or space not found`）。
 
 ---
 
@@ -359,7 +383,7 @@ curl -H "Accept: text/markdown" http://127.0.0.1:3000/docs/main/mcp/overview
 
 - **Better Auth + 邀请制 + 防首启抢注**：默认关闭公开注册，成员只能凭管理员发放的限时邀请链接（`/invite/[token]`）加入；首个 Owner 账号只能通过本地 `npm run setup` 或一次性 `NEXTSTIAN_SETUP_TOKEN` 创建；GitHub / Google OAuth 按需通过环境变量开启。
 - **归属到人的 SHA-256 Scoped API Key**：API Key 仅保存 SHA-256 哈希、明文只在签发时显示一次，并与创建人绑定。实际有效权限始终取 `Key 授权 ∩ 创建人权限`，叠加路径前缀白名单限制。
-- **MDX 写入零代码执行沙箱**：无论人类还是 AI 写入的 MDX，渲染时只做 AST 解析并严格限制在白名单组件（`Callout`、`Cards`、`Card`、`Steps`、`Step`、`Tabs`、`Tab`、`Accordions`、`Accordion`）与字符串属性内，绝不执行任意 JS 表达式。
+- **MDX 写入零代码执行沙箱**：无论人类还是 AI 写入的 MDX，渲染时只做 AST 解析并严格限制在白名单组件（`Callout`、`Cards`、`Card`、`Steps`、`Step`、`Tabs`、`Tab`、`Accordions`、`Accordion`、`OpenAPI`）与字符串属性内，绝不执行任意 JS 表达式。
 - **本机默认回环与 Host / Origin 校验**：`dev`、`start` 与 `docker-compose.yml` 默认绑定 `127.0.0.1`。不在本机或 `NEXTSTIAN_ALLOWED_HOSTS` 白名单内的 `Host` 返回 `403`，跨源写请求一律拒绝；登录态响应均带 `Cache-Control: private, no-store`。
 - **路径规范化与多空间隔离底座**：所有读写路径均执行严格规范化（拒绝 `..`、反斜杠与编码穿越），在 PostgreSQL 内按空间忽略大小写唯一约束，并通过强制 `principal` 贯穿页面、搜索、统计、`/llms.txt`、MCP 与导出。
 

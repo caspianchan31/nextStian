@@ -904,6 +904,11 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
               const isSystem = revision.actor.type === 'system';
               const isViewing = preview?.version === revision.version;
               const isConfirming = confirmVersion === revision.version;
+              const actorLabel = isAgent
+                ? `AI Agent · ${revision.actor.name}`
+                : isSystem
+                  ? `系统 · ${revision.actor.name}`
+                  : `成员 · ${revision.actor.name}`;
 
               return (
                 <motion.li
@@ -918,19 +923,18 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
                       : 'border-[var(--lg-border)] bg-[var(--lg-sheet)] hover:border-[var(--lg-border-strong)]'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--lg-text)]">
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+                    <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11.5px] font-medium text-[var(--lg-text)]">
                       {index === 0 && <span className="lg-status-dot !h-1.5 !w-1.5" />}
                       <span className="lg-mono font-semibold">v{revision.version}</span>
                       {index === 0 && <span className="text-[var(--lg-text-2)]">· 当前生效</span>}
                     </span>
 
-                    <span className="lg-chip !rounded-full !text-[10.5px]">
-                      {isAgent
-                        ? `AI Agent · ${revision.actor.name}`
-                        : isSystem
-                          ? `系统 · ${revision.actor.name}`
-                          : `成员 · ${revision.actor.name}`}
+                    <span
+                      className="lg-chip !shrink min-w-0 max-w-full truncate !rounded-full !text-[10.5px]"
+                      title={actorLabel}
+                    >
+                      <span className="truncate">{actorLabel}</span>
                     </span>
                   </div>
 

@@ -77,24 +77,48 @@ NextStian treats **AI agents as first-class co-authors** backed by real relation
     <td width="50%" valign="top">
       <img src="./docs/assets/editor-revisions.png" alt="NextStian three-pane online Markdown and MDX editor with live preview, expectedVersion sync badge, and human vs AI agent revision timeline with one-click rollback" />
       <br />
-      <strong>Online MDX Editor &amp; Revision Rollback</strong> — Source / Split / Preview modes, <code>expectedVersion</code> conflict protection, and a unified Human + AI Agent revision timeline stored atomically in PostgreSQL.
+      <strong>Online Split MDX Editor &amp; Revision Rollback</strong> — Source / Split / Preview editing, <code>expectedVersion</code> conflict protection, and a unified Human + AI Agent revision timeline stored atomically in PostgreSQL.
     </td>
     <td width="50%" valign="top">
-      <img src="./docs/assets/mcp-playground.png" alt="NextStian built-in MCP live playground testing Streamable HTTP JSON-RPC documentation tools with HTTP status, latency, and scoped permissions" />
+      <img src="./docs/assets/proposals-diff.png" alt="NextStian AI Proposal side-by-side Diff review workbench with pending queue, version baseline chips, and atomic approve-and-merge action bar" />
       <br />
-      <strong>Live 20-Tool MCP Playground</strong> — Invoke any Streamable HTTP JSON-RPC tool (including atomic <code>batch_write</code>) directly in the browser with formatted responses, HTTP status, and latency metrics.
+      <strong>AI Proposal Side-by-Side Diff Workbench</strong> — Review sandboxed <code>propose</code>-mode AI drafts with split/unified Diffs, optimistic baseline checks, and one-click atomic merge or rejection.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="./docs/assets/api-keys.png" alt="NextStian Scoped API Key governance dashboard with iOS-style permission toggles for read, write, tree, delete, admin scopes and path prefixes" />
+      <img src="./docs/assets/dark-mermaid-katex-assets.png" alt="NextStian Obsidian Dark technical documentation rendering strict-sandbox Mermaid diagrams, server-side KaTeX math, and the non-modal Liquid Glass Asset Drawer" />
       <br />
-      <strong>User-Bound Scoped API Keys</strong> — Issue least-privilege Bearer tokens (<code>read</code>, <code>write</code>, <code>tree</code>, <code>delete</code>, <code>admin</code>) bound to their creator and restricted to path prefixes, with one-click Claude Code &amp; Cursor snippets.
+      <strong>Obsidian Dark Mermaid / KaTeX &amp; Liquid Glass Asset Drawer</strong> — Strict-sandbox Mermaid diagrams, Pandoc-strict server-side KaTeX math, and a non-modal space media drawer supporting local volume or S3/R2 storage.
     </td>
     <td width="50%" valign="top">
-      <img src="./docs/assets/ask-ai.png" alt="NextStian Liquid Glass Ask AI floating drawer showing local full-text search hits with deep-link section citations and copyable prompt" />
+      <img src="./docs/assets/openapi-card.png" alt="NextStian native inline OpenAPI 3.1 interactive endpoint card rendered from fenced YAML/JSON with parameter tables, JSON examples, and one-click curl copy" />
       <br />
-      <strong>Liquid Glass Ask AI &amp; ⌘K Spotlight</strong> — Zero-LLM, zero-telemetry local multilingual search (Fumadocs zbsearch) with direct section citation chips and one-click prompt copy.
+      <strong>Zero-SSRF Native OpenAPI 3.1 Interactive Cards</strong> — Render interactive OpenAPI 3.0/3.1 endpoint cards directly from fenced <code>openapi</code> blocks or <code>&lt;OpenAPI /&gt;</code> with zero remote <code>$ref</code> fetching and one-click <code>curl</code> copy.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="./docs/assets/spaces-webhooks-section.png" alt="NextStian multi-space RBAC member matrix and Outbound Webhooks governance panel with HMAC-SHA256 signing, SSRF protection, and delivery logs" />
+      <br />
+      <strong>Multi-Space RBAC &amp; Outbound Webhooks Governance</strong> — Manage <code>public</code> / <code>internal</code> / <code>private</code> space roles alongside HMAC-SHA256 signed Outbound Webhooks, SSRF/DNS-rebinding guards, and delivery audit logs.
+    </td>
+    <td width="50%" valign="top">
+      <img src="./docs/assets/mcp-playground.png" alt="NextStian built-in 20-tool MCP live playground testing Streamable HTTP JSON-RPC documentation tools with HTTP status, latency, and scoped permissions" />
+      <br />
+      <strong>20-Tool Interactive MCP Protocol Playground</strong> — Test any Streamable HTTP JSON-RPC tool (including atomic <code>batch_write</code>) live in the browser with formatted payloads, HTTP status, and latency metrics.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="./docs/assets/api-keys.png" alt="NextStian Scoped API Key governance dashboard with permission toggles, path prefixes, team invitations, and ZIP backup import/export" />
+      <br />
+      <strong>Scoped API Keys, Team Invitations &amp; ZIP Backups</strong> — Issue user-bound least-privilege tokens (<code>read</code>, <code>write</code>, <code>tree</code>, <code>delete</code>, <code>admin</code>) with path prefixes, invite-only onboarding, and one-click ZIP import/export.
+    </td>
+    <td width="50%" valign="top">
+      <img src="./docs/assets/ask-ai.png" alt="NextStian Liquid Glass Ask AI floating drawer showing local full-text search hits with deep-link section citations and /llms.txt integration" />
+      <br />
+      <strong>Built-In Ask AI &amp; <code>/llms.txt</code> Ecosystem</strong> — Zero-LLM, zero-telemetry local multilingual search (Fumadocs zbsearch) with deep-link section citation chips, copyable prompts, and live <code>/llms.txt</code> endpoints.
     </td>
   </tr>
 </table>
@@ -110,7 +134,7 @@ NextStian treats **AI agents as first-class co-authors** backed by real relation
 - **Outbound Webhooks with SSRF Defense & HMAC-SHA256 Signing**: Configure per-space webhook subscriptions in `/spaces/[slug]` across 7 lifecycle events (`doc.created`, `doc.updated`, `doc.deleted`, `doc.restored`, `proposal.created`, `proposal.approved`, `proposal.rejected`), signed with `X-NextStian-Signature-256` (`HMAC-SHA256(secret, "${timestamp}.${rawBody}")`). Strictly enforces public `https://` targets by blocking all private IPv4/IPv6, loopback, CGNAT, and cloud-metadata CIDRs after DNS resolution (DNS rebinding mitigation) and disabling 30x redirects (`redirect: 'manual'`), with delivery audit logs and one-click Test Ping. *(For non-production public HTTP debugging only, `NEXTSTIAN_WEBHOOK_ALLOW_HTTP=1` relaxes the scheme requirement while keeping private-IP SSRF blocks intact.)*
 - **Asset Media Library & MCP Short-Lived Upload URLs**: Upload images (`PNG`, `JPEG`, `WebP`, `GIF`, `AVIF` ≤ 10 MiB; strict magic-byte validation, no SVG) via the Editor Asset Drawer or MCP `create_asset_upload` single-use presigned tokens (`PUT /api/assets/upload/[token]`). Stores to a local persistent volume (`NEXTSTIAN_ASSETS_DIR`, zero MinIO) by default with optional S3 / Cloudflare R2 via Node native AWS SigV4 + `fetch`, and serves with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and `Cache-Control: private, no-store` on non-public/authenticated requests.
 - **Safe Technical Rendering (Mermaid, KaTeX & Inline OpenAPI)**: Server-side KaTeX math (`$...$` and `$$...$$`) via Pandoc-strict `remark-math` with `trust: false`, client-side Mermaid architecture diagrams (`securityLevel: 'strict'`, `htmlLabels: false`, Ceramic Light / Obsidian Dark theme sync + zoom lightbox), and native interactive **OpenAPI 3.0/3.1** reference cards rendered from fenced ```` ```openapi ```` YAML/JSON blocks (zero remote `$ref` fetching, YAML alias-bomb protection, parameter tables, JSON examples, and one-click `curl` copy).
-- **High-Openness Streamable HTTP MCP Server (`/api/mcp`)**: Built on `@modelcontextprotocol/server`, exposing **20 granular tools** (including atomic multi-document `batch_write`), **`nextstian://<space>/<path>` MCP Resources**, and **3 built-in collaboration Prompts** (`review_doc`, `draft_from_spec`, `sync_changelog`) with hardened Path Guard validation.
+- **High-Openness Streamable HTTP MCP Server (`/api/mcp`)**: Built on `@modelcontextprotocol/server`, exposing **20 granular tools** (including atomic multi-document `batch_write`), **`nextstian://<space>/<path>` MCP Resources**, and **3 built-in collaboration Prompts** (`review_document`, `draft_section_patch`, `summarize_space_overview`) with hardened Path Guard validation.
 - **Transactional Optimistic Locking (`expectedVersion`) & Atomic Revisions**: Document edits and revision snapshots commit in the same PostgreSQL transaction. `patch_section`, `replace_doc`, and `reorder_tree` support `expectedVersion` checks so concurrent human or AI writes fail cleanly with `version_conflict` instead of overwriting each other.
 - **User-Bound SHA-256 Scoped API Keys**: Keys (`sk_doc_...`) are tied to their creating user, stored only as SHA-256 hashes, scoped by capability (`read`, `write`, `tree`, `delete`, `admin`) and path prefix, and evaluated as `Key scopes ∩ Creator permissions`.
 - **Zero-LLM AI Consumption & Local Multilingual Search**: Serves live `/llms.txt`, `/llms-full.txt`, `/docs/main/<slug>.md`, and HTTP `Accept: text/markdown` negotiation, while web Ask AI and `/api/search` run pure local multilingual search (`fumadocs-core` / zbsearch) backed by DB reads with per-space versioned cache invalidation — no external LLM keys and no `pgvector` required.
@@ -154,7 +178,7 @@ Endpoint: **`POST /api/mcp`** (Streamable HTTP JSON-RPC) · Auth: **`Authorizati
 
 **MCP Resources & Built-In Prompts (`read` scope):**
 - **Resources (`nextstian://<space>/<path>`)**: Lists and reads live Markdown/MDX documents via `nextstian://{space}/{+path}`, strictly filtered to authorized spaces and `pathPrefixes`.
-- **Prompts**: `review_doc` (audit accuracy, links, and MDX safety), `draft_from_spec` (author compliant MDX with Mermaid/KaTeX/OpenAPI), and `sync_changelog` (synthesize release notes from recent revisions).
+- **Prompts**: `review_document` (structured technical, MDX/Math/Mermaid/OpenAPI syntax, and link audit), `draft_section_patch` (optimistic-lock `expectedVersion` section drafting workflow), and `summarize_space_overview` (authorized directory tree and recent updates synthesis). Unauthorized or hidden targets uniformly return side-channel-free `ResourceNotFound` (`Document or space not found`).
 
 ---
 
@@ -361,7 +385,7 @@ Security defaults built in from day one:
 
 - **Better Auth + Invite-Only Access**: Self-registration is closed by default. New team members join only through admin-issued expiring invite links (`/invite/[token]`). Initial Owner setup requires either local CLI (`npm run setup`) or a one-time `NEXTSTIAN_SETUP_TOKEN`. Optional GitHub and Google OAuth activate only when configured.
 - **User-Bound SHA-256 Scoped API Keys**: API keys (`sk_doc_...`) are stored exclusively as SHA-256 hashes, shown in plaintext only once upon creation, and bound to their creator (`user_id`). Effective permissions are always computed as `Key scopes ∩ Creator permissions`, alongside strict path-prefix allowlists.
-- **No Arbitrary Code Execution in MDX**: User- and AI-written MDX is parsed into AST and rendered strictly against a safe component whitelist (`Callout`, `Cards`, `Card`, `Steps`, `Step`, `Tabs`, `Tab`, `Accordions`, `Accordion`) with quoted string props only — untrusted writes cannot execute JavaScript on the server or client.
+- **No Arbitrary Code Execution in MDX**: User- and AI-written MDX is parsed into AST and rendered strictly against a safe component whitelist (`Callout`, `Cards`, `Card`, `Steps`, `Step`, `Tabs`, `Tab`, `Accordions`, `Accordion`, `OpenAPI`) with quoted string props only — untrusted writes cannot execute JavaScript on the server or client.
 - **Host Allowlist & Origin Defense**: `dev`, `start`, and `docker-compose.yml` bind to `127.0.0.1` by default. Unrecognized `Host` headers receive `403` unless listed in `NEXTSTIAN_ALLOWED_HOSTS`, and cross-origin state-changing requests are rejected. Authenticated responses carry `Cache-Control: private, no-store`.
 - **Path Normalization & Space Isolation Readiness**: All paths are canonicalized (rejecting `..`, backslashes, and encoded traversal), deduplicated case-insensitively per space in PostgreSQL, and read through a mandatory `principal` parameter across pages, search, stats, `/llms.txt`, MCP, and exports.
 

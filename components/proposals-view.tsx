@@ -405,14 +405,14 @@ export function ProposalsView({
     : 1;
 
   return (
-    <div className="grid min-h-[600px] min-w-0 flex-1 divide-y divide-[var(--lg-hairline)] lg:h-[calc(100dvh-76px)] lg:min-h-0 lg:grid-cols-[280px_minmax(0,1fr)] lg:divide-x lg:divide-y-0 lg:overflow-hidden">
+    <div className="grid min-h-[600px] min-w-0 flex-1 divide-y divide-[var(--lg-hairline)] lg:h-[calc(100dvh-84px)] lg:max-h-[calc(100dvh-84px)] lg:min-h-0 lg:flex-none lg:grid-cols-[280px_minmax(0,1fr)] lg:divide-x lg:divide-y-0 lg:overflow-hidden">
       {/* Left 280px Queue Column (Screen C) */}
       <aside
         aria-label="Proposal 审批队列"
         className="flex min-h-0 min-w-0 flex-col bg-[var(--lg-sheet)] lg:overflow-hidden"
       >
         {/* Queue Header */}
-        <div className="flex flex-col gap-3 border-b border-[var(--lg-hairline)] px-4 py-3.5">
+        <div className="flex shrink-0 flex-col gap-3 border-b border-[var(--lg-hairline)] px-4 py-3.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <h1 className="truncate text-[14.5px] font-bold tracking-[-0.02em] text-[var(--lg-text)]">
@@ -602,7 +602,7 @@ export function ProposalsView({
         ) : (
           <>
             {/* Top Metadata Bar */}
-            <div className="flex flex-col gap-3 border-b border-[var(--lg-hairline)] px-4 py-4 sm:px-6">
+            <div className="flex shrink-0 flex-col gap-3 border-b border-[var(--lg-hairline)] px-4 py-4 sm:px-6">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -728,7 +728,7 @@ export function ProposalsView({
             {isStaleState && (
               <div
                 role="alert"
-                className="flex flex-wrap items-center gap-2.5 border-b border-amber-500/20 bg-[#FFFBEB] px-4 py-2.5 text-[12.5px] text-[#92400E] sm:px-6 dark:bg-amber-500/10 dark:text-amber-200"
+                className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-amber-500/20 bg-[#FFFBEB] px-4 py-2.5 text-[12.5px] text-[#92400E] sm:px-6 dark:bg-amber-500/10 dark:text-amber-200"
               >
                 <AlertTriangle className="h-4 w-4 shrink-0 text-[#D97706] dark:text-amber-400" strokeWidth={2} />
                 <span className="min-w-0 flex-1 leading-relaxed">
@@ -753,7 +753,7 @@ export function ProposalsView({
 
             {/* Reviewed Audit Status Banner (Approved / Rejected) */}
             {(detail.status === 'approved' || detail.status === 'rejected') && (
-              <div className="flex flex-wrap items-center gap-2.5 border-b border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] px-4 py-2.5 text-[12.5px] text-[var(--lg-text-2)] sm:px-6">
+              <div className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] px-4 py-2.5 text-[12.5px] text-[var(--lg-text-2)] sm:px-6">
                 {detail.status === 'approved' ? (
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-[#15803D] dark:text-[#4ADE80]" strokeWidth={2} />
                 ) : (
@@ -775,7 +775,7 @@ export function ProposalsView({
             )}
 
             {/* Side-by-Side / Unified Diff Viewer */}
-            <div className="flex min-h-[280px] min-w-0 flex-1 flex-col lg:min-h-0 lg:overflow-y-auto">
+            <div className="flex min-h-[280px] min-w-0 flex-1 flex-col lg:min-h-0 lg:overflow-hidden">
               <DiffViewer
                 original={diffOriginal}
                 proposed={detail.proposedContent}
@@ -786,7 +786,7 @@ export function ProposalsView({
             </div>
 
             {/* Bottom Approval Action Bar (Screen C) */}
-            <div className="flex flex-col gap-3 border-t border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)]/65 px-4 py-3.5 sm:px-6">
+            <div className="flex shrink-0 flex-col gap-3 border-t border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)]/65 px-4 py-3.5 sm:px-6">
               <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
                 <input
                   type="text"
