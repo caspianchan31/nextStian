@@ -1,4 +1,5 @@
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { eq } from 'drizzle-orm';
@@ -14,6 +15,71 @@ const DEFAULT_SPACE_ID = 'space_main' as const;
 /** Two fixed signed 32-bit integers used with PostgreSQL `pg_advisory_lock(int, int)`. */
 export const MIGRATION_ADVISORY_LOCK_KEY_1 = 1852142692;
 export const MIGRATION_ADVISORY_LOCK_KEY_2 = 20260201;
+
+const PG_SCHEMA_RE = /^[a-z_][a-z0-9_]{0,62}$/i;
+
+function assertValidPgSchema(schemaName: string): string {
+  if (!PG_SCHEMA_RE.test(schemaName)) {
+    throw new Error(`Invalid PostgreSQL schema identifier: "${schemaName}"`);
+  }
+  return schemaName;
+}
+
+/**
+ * Returns the two signed 32-bit advisory lock keys for migrations.
+ * When `migrationsSchema` is specified (e.g. an isolated Vitest worker schema),
+ * derives a deterministic schema-scoped second key so parallel workers never
+ * contend with `public` or with each other while staying serialized per schema.
+ */
+export function getMigrationAdvisoryLockKeys(migrationsSchema?: string): [number, number] {
+  if (!migrationsSchema) {
+    return [MIGRATION_ADVISORY_LOCK_KEY_1, MIGRATION_ADVISORY_LOCK_KEY_2];
+  }
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < migrationsSchema.length; i += 1) {
+    hash ^= migrationsSchema.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  let key2 = hash | 0;
+  if (key2 === MIGRATION_ADVISORY_LOCK_KEY_2) {
+    key2 = (key2 ^ 0x5a5a5a5a) | 0;
+  }
+  return [MIGRATION_ADVISORY_LOCK_KEY_1, key2];
+}
+
+/**
+ * Prepares a temporary migrations folder whose `"public".` foreign-key references
+ * are rewritten to `"<pgSchema>".` so isolated test schemas never reference `public`.
+ * Never modifies the repository's `drizzle/` directory on disk.
+ */
+function prepareSchemaScopedMigrationsFolder(
+  folder: string,
+  pgSchema: string,
+): { folder: string; cleanup: () => void } {
+  const safeSchema = assertValidPgSchema(pgSchema);
+  const tempRoot = mkdtempSync(path.join(tmpdir(), 'nextstian-mig-'));
+  try {
+    const journalRaw = readFileSync(path.join(folder, 'meta', '_journal.json'), 'utf8');
+    mkdirSync(path.join(tempRoot, 'meta'), { recursive: true });
+    writeFileSync(path.join(tempRoot, 'meta', '_journal.json'), journalRaw, 'utf8');
+
+    const journal = JSON.parse(journalRaw) as { entries?: Array<{ tag: string }> };
+    for (const entry of journal.entries ?? []) {
+      const sqlPath = path.join(folder, `${entry.tag}.sql`);
+      const sqlContent = readFileSync(sqlPath, 'utf8');
+      const rewritten = sqlContent.replace(/"public"\./g, `"${safeSchema}".`);
+      writeFileSync(path.join(tempRoot, `${entry.tag}.sql`), rewritten, 'utf8');
+    }
+
+    return {
+      folder: tempRoot,
+      cleanup: () => rmSync(tempRoot, { recursive: true, force: true }),
+    };
+  } catch (error) {
+    rmSync(tempRoot, { recursive: true, force: true });
+    throw error;
+  }
+}
 
 const inProcessMigrationQueues = new WeakMap<object, Promise<void>>();
 
@@ -232,25 +298,44 @@ async function runMigrationsSerialized(target: DbTarget, folder: string): Promis
 
   // PostgreSQL (node-postgres): borrow one dedicated PoolClient so session-level
   // pg_advisory_lock / pg_advisory_unlock and Drizzle migrate() run on the exact same session.
+  const pgSchema = target.pgSchema ? assertValidPgSchema(target.pgSchema) : undefined;
+  const migrationsSchema = target.migrationsSchema
+    ? assertValidPgSchema(target.migrationsSchema)
+    : undefined;
+  const [lockKey1, lockKey2] = getMigrationAdvisoryLockKeys(migrationsSchema);
+
+  const runPgMigrate = async (pgDb: NodePgDatabase<Schema>) => {
+    const scoped =
+      pgSchema && pgSchema !== 'public'
+        ? prepareSchemaScopedMigrationsFolder(folder, pgSchema)
+        : { folder, cleanup: () => undefined };
+    try {
+      await migratePg(pgDb, {
+        migrationsFolder: scoped.folder,
+        ...(migrationsSchema ? { migrationsSchema } : {}),
+      });
+    } finally {
+      scoped.cleanup();
+    }
+    await migrateLegacyApiKeyPrefixes(pgDb as unknown as Pick<AppDb, 'select' | 'update'>);
+  };
+
   if (target.pool) {
     const client = await target.pool.connect();
     let locked = false;
     try {
-      await client.query('SELECT pg_advisory_lock($1::int, $2::int)', [
-        MIGRATION_ADVISORY_LOCK_KEY_1,
-        MIGRATION_ADVISORY_LOCK_KEY_2,
-      ]);
+      if (pgSchema) {
+        await client.query(`CREATE SCHEMA IF NOT EXISTS "${pgSchema}"`);
+        await client.query(`SET search_path TO "${pgSchema}"`);
+      }
+      await client.query('SELECT pg_advisory_lock($1::int, $2::int)', [lockKey1, lockKey2]);
       locked = true;
       const clientDb = drizzlePg(client, { schema });
-      await migratePg(clientDb, { migrationsFolder: folder });
-      await migrateLegacyApiKeyPrefixes(clientDb);
+      await runPgMigrate(clientDb);
     } finally {
       if (locked) {
         await client
-          .query('SELECT pg_advisory_unlock($1::int, $2::int)', [
-            MIGRATION_ADVISORY_LOCK_KEY_1,
-            MIGRATION_ADVISORY_LOCK_KEY_2,
-          ])
+          .query('SELECT pg_advisory_unlock($1::int, $2::int)', [lockKey1, lockKey2])
           .catch(() => undefined);
       }
       client.release();
@@ -258,10 +343,7 @@ async function runMigrationsSerialized(target: DbTarget, folder: string): Promis
     return;
   }
 
-  await migratePg(target.db as unknown as NodePgDatabase<Schema>, {
-    migrationsFolder: folder,
-  });
-  await migrateLegacyApiKeyPrefixes(target.db);
+  await runPgMigrate(target.db as unknown as NodePgDatabase<Schema>);
 }
 
 /**

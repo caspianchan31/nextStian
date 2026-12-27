@@ -1,7 +1,24 @@
 'use client';
 
+import { Fragment } from 'react';
 import type { TOCItemType } from 'fumadocs-core/toc';
 import { AnchorProvider, TOCItem, useActiveAnchor } from 'fumadocs-core/toc';
+import { useAssetDrawerState } from '@/lib/client/assets';
+
+function formatSoftWrapPath(value: string) {
+  if (!value.includes('/')) return value;
+  const parts = value.split('/');
+  return parts.map((part, index) => (
+    <Fragment key={`${index}-${part}`}>
+      {index > 0 && (
+        <>
+          /<wbr />
+        </>
+      )}
+      {part}
+    </Fragment>
+  ));
+}
 
 function TocLinks({ items }: { items: TOCItemType[] }) {
   const active = useActiveAnchor();
@@ -46,11 +63,13 @@ export function EmbeddedToc({
   toc: TOCItemType[];
   meta: { label: string; value: string }[];
 }) {
+  const { open: assetsOpen } = useAssetDrawerState();
+
   return (
     <AnchorProvider toc={toc}>
       <aside
         aria-label="页面大纲"
-        className="hidden shrink-0 xl:block xl:w-[216px]"
+        className={assetsOpen ? 'hidden' : 'hidden shrink-0 xl:block xl:w-[216px]'}
       >
         <div className="sticky top-[80px] flex flex-col">
           <TocLinks items={toc} />
@@ -59,8 +78,11 @@ export function EmbeddedToc({
               {meta.map(({ label, value }) => (
                 <div key={label} className="flex items-baseline justify-between gap-2">
                   <dt className="shrink-0 text-[var(--lg-text-3)]">{label}</dt>
-                  <dd className="lg-mono break-all text-end text-[11.5px] font-medium text-[var(--lg-text-2)]">
-                    {value}
+                  <dd
+                    title={value}
+                    className="lg-mono min-w-0 break-words text-end text-[11.5px] font-medium text-[var(--lg-text-2)]"
+                  >
+                    {formatSoftWrapPath(value)}
                   </dd>
                 </div>
               ))}

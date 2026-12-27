@@ -4,7 +4,15 @@ import remarkGfm from 'remark-gfm';
 import remarkMdx from 'remark-mdx';
 import { parse as parseYaml } from 'yaml';
 import { DocsError } from '../errors';
-import { MAX_MATH_EXPRESSIONS, remarkStrictMath } from './math-plugin';
+import {
+  MAX_MATH_EXPRESSIONS,
+  assertBalancedDoubleDollarDelimiters,
+  remarkStrictMath,
+} from './math-plugin';
+import {
+  MAX_OPENAPI_BLOCKS_PER_DOC,
+  validateOpenApiBlockInDocument,
+} from './openapi';
 
 export { MAX_MATH_EXPRESSIONS };
 
@@ -40,6 +48,7 @@ export const ALLOWED_COMPONENTS: Record<string, readonly string[]> = {
   Tab: ['value'],
   Accordions: ['type'],
   Accordion: ['title', 'id', 'value'],
+  OpenAPI: ['title', 'defaultExpanded', 'spec'],
 };
 
 const urlAttributes = new Set(['href']);
@@ -142,6 +151,27 @@ export function parseBody(body: string, format: 'md' | 'mdx'): MdNode {
 
 interface CheckState {
   mathCount: number;
+  openapiCount: number;
+}
+
+function checkOpenApiBlock(node: MdNode, raw: string, lineOffset: number): void {
+  try {
+    validateOpenApiBlockInDocument(raw);
+  } catch (error) {
+    if (error instanceof DocsError) throw error;
+    const line = node.position ? node.position.start.line + lineOffset : undefined;
+    const message =
+      error instanceof Error && error.message
+        ? error.message
+        : 'Unexpected OpenAPI validation failure';
+    throw new DocsError(
+      'bad_request',
+      line
+        ? `Line ${line}: OpenAPI block validation failed: ${message}`
+        : `OpenAPI block validation failed: ${message}`,
+      line ? { line } : undefined,
+    );
+  }
 }
 
 /** `parent` is the nearest enclosing component, as some components only render inside another. */
@@ -164,6 +194,21 @@ function checkNode(node: MdNode, depth: number, lineOffset: number, state: Check
             : `Document exceeds maximum of ${MAX_MATH_EXPRESSIONS} math expressions`,
           line ? { line, limit: MAX_MATH_EXPRESSIONS } : { limit: MAX_MATH_EXPRESSIONS },
         );
+      }
+      break;
+    }
+    case 'code': {
+      const lang = node.lang?.trim().toLowerCase();
+      if (lang === 'openapi') {
+        state.openapiCount += 1;
+        if (state.openapiCount > MAX_OPENAPI_BLOCKS_PER_DOC) {
+          reject(
+            node,
+            `document exceeds maximum of ${MAX_OPENAPI_BLOCKS_PER_DOC} OpenAPI blocks`,
+            lineOffset,
+          );
+        }
+        checkOpenApiBlock(node, node.value ?? '', lineOffset);
       }
       break;
     }
@@ -217,6 +262,20 @@ function checkNode(node: MdNode, depth: number, lineOffset: number, state: Check
         if (parent?.name !== 'Accordions') reject(node, '<Accordion> must be inside <Accordions>', lineOffset);
         if (!has(node, 'title')) reject(node, '<Accordion> needs a "title"', lineOffset);
       }
+      if (name === 'OpenAPI') {
+        const specAttr = node.attributes?.find((item) => item.name === 'spec');
+        if (specAttr && typeof specAttr.value === 'string') {
+          state.openapiCount += 1;
+          if (state.openapiCount > MAX_OPENAPI_BLOCKS_PER_DOC) {
+            reject(
+              node,
+              `document exceeds maximum of ${MAX_OPENAPI_BLOCKS_PER_DOC} OpenAPI blocks`,
+              lineOffset,
+            );
+          }
+          checkOpenApiBlock(node, specAttr.value, lineOffset);
+        }
+      }
       enclosing = node;
       break;
     }
@@ -233,6 +292,7 @@ export function validateDocument(source: string, format: 'md' | 'mdx'): { data: 
   const { yaml, body } = splitFrontmatter(source);
   const data = checkFrontmatter(readFrontmatter(yaml));
   const lineOffset = source.slice(0, source.length - body.length).split('\n').length - 1;
-  checkNode(parseBody(body, format), 0, lineOffset, { mathCount: 0 });
+  assertBalancedDoubleDollarDelimiters(body, lineOffset);
+  checkNode(parseBody(body, format), 0, lineOffset, { mathCount: 0, openapiCount: 0 });
   return { data, body };
 }

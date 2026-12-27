@@ -176,9 +176,9 @@ export function DiffViewer({
 
   if (effectiveMode === 'unified') {
     return (
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {/* Unified Column Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] px-4 py-2 text-[12px]">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] px-4 py-2 text-[12px]">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[var(--lg-text-2)]">
             <span className="truncate font-medium text-[var(--lg-text)]">{originalLabel}</span>
             <span className="text-[var(--lg-text-3)]">→</span>
@@ -191,7 +191,7 @@ export function DiffViewer({
         </div>
 
         {/* Unified Diff Rows */}
-        <div className="min-w-0 flex-1 overflow-auto bg-[var(--lg-sheet)]">
+        <div className="min-h-0 min-w-0 flex-1 overflow-auto bg-[var(--lg-sheet)]">
           <div className="lg-mono min-w-full py-1.5 text-[12px] leading-[1.7] tabular-nums">
             {unifiedRows.map((row, idx) => {
               const rowBg =
@@ -232,9 +232,9 @@ export function DiffViewer({
   }
 
   return (
-    <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       {/* Side-by-Side Header matching Screen C */}
-      <div className="grid grid-cols-2 divide-x divide-[var(--lg-hairline)] border-b border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] text-[12px]">
+      <div className="grid shrink-0 grid-cols-2 divide-x divide-[var(--lg-hairline)] border-b border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] text-[12px]">
         <div className="flex min-w-0 items-center justify-between gap-2 px-4 py-2">
           <span className="truncate font-semibold text-[var(--lg-text)]">{originalLabel}</span>
           <span className="lg-mono shrink-0 text-[11px] text-[#DC2626] tabular-nums dark:text-[#F87171]">
@@ -250,7 +250,7 @@ export function DiffViewer({
       </div>
 
       {/* Locked Row-by-Row Side-by-Side Diff */}
-      <div className="min-w-0 flex-1 overflow-auto bg-[var(--lg-sheet)]">
+      <div className="min-h-0 min-w-0 flex-1 overflow-auto bg-[var(--lg-sheet)]">
         <div className="lg-mono min-w-full py-1.5 text-[12px] leading-[1.72] tabular-nums">
           {splitRows.map((row, idx) => {
             const leftBg =

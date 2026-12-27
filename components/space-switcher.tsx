@@ -46,9 +46,18 @@ export function SpaceVisibilityIcon({
   return <Lock className={className} strokeWidth={1.8} />;
 }
 
-export function SpaceVisibilityBadge({ visibility }: { visibility: SpaceVisibility }) {
+export function SpaceVisibilityBadge({
+  visibility,
+  className,
+}: {
+  visibility: SpaceVisibility;
+  className?: string;
+}) {
   return (
-    <span className="lg-vis-badge" data-visibility={visibility}>
+    <span
+      className={`lg-vis-badge${className ? ` ${className}` : ''}`}
+      data-visibility={visibility}
+    >
       {VISIBILITY_META[visibility].label}
     </span>
   );
@@ -422,15 +431,15 @@ export function SpaceSwitcher({
         aria-label={`切换知识空间，当前为 ${currentSpace.slug}`}
         aria-expanded={open}
         aria-haspopup="menu"
-        className="mb-2.5 flex w-full cursor-pointer items-center justify-between gap-2 rounded-[11px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] px-2.5 py-2 text-start shadow-[var(--lg-shadow-xs)] transition-colors hover:border-[var(--lg-border-strong)] dark:bg-[var(--lg-surface-subtle)]"
+        className="mb-2.5 flex w-full cursor-pointer items-center justify-between gap-1.5 rounded-[11px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] px-2 py-2 text-start shadow-[var(--lg-shadow-xs)] transition-colors hover:border-[var(--lg-border-strong)] dark:bg-[var(--lg-surface-subtle)]"
         {...getReferenceProps()}
       >
-        <span className="flex min-w-0 items-center gap-2">
+        <span className="flex min-w-0 items-center gap-1.5">
           <SpaceVisibilityIcon
             visibility={currentSpace.visibility}
             className="h-3.5 w-3.5 shrink-0 text-[var(--lg-text-2)]"
           />
-          <span className="lg-mono truncate !text-[12.5px] font-medium text-[var(--lg-text)]">
+          <span className="lg-mono truncate !text-[12px] font-medium text-[var(--lg-text)]">
             {currentSpace.slug}
           </span>
           <ChevronDown
@@ -440,7 +449,10 @@ export function SpaceSwitcher({
             strokeWidth={1.85}
           />
         </span>
-        <SpaceVisibilityBadge visibility={currentSpace.visibility} />
+        <SpaceVisibilityBadge
+          visibility={currentSpace.visibility}
+          className="!px-[7px] !py-[1.5px] !text-[10.5px]"
+        />
       </button>
 
       <FloatingPortal>

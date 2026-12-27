@@ -1,0 +1,53 @@
+---
+title: MCP Resources 与内置协作 Prompts
+description: 使用 nextstian://<space>/<path> 资源协议按需挂载授权文档，并通过 3 个内置 MCP Prompts 标准化文档评审、章节改稿与空间概览汇总。
+---
+
+## MCP Resources：`nextstian://<space>/<path>`
+
+除主动调用工具外，NextStian v0.5 在 `/api/mcp` 上实现了标准 **MCP Resources** 能力，支持客户端直接列出并订阅文档上下文：
+
+- **URI 协议格式**：`nextstian://<spaceSlug>/<relPath>`，例如：
+  - `nextstian://main/index.mdx`
+  - `nextstian://main/mcp/overview.mdx`
+  - `nextstian://eng/specs/auth.mdx`
+- **资源模板**：`nextstian://{space}/{+path}`，MIME 类型固定为 `text/markdown`。
+
+### 权限与零侧信道隔离
+
+- **`resources/list`**：要求 Key 具备 `read` 权限，仅枚举当前主体可见空间内、且匹配 `isPathAllowedInSpace` 前缀白名单的在发布文档（单次安全上限 500 条，按空间与路径排序），绝不泄露私有空间或越权目录。
+- **`resources/read`**：严格校验 URI 协议头与路径规范，拦截 `..`、控制字符与非法协议；无论目标文档不存在、属于无权访问的隐藏空间，还是超出 Key 的 `pathPrefixes` 白名单范围，均统一返回无侧信道的 **`ResourceNotFound`（`Document or space not found`）**。
+
+## 3 个内置协作 Prompts
+
+具备 `read` 权限的客户端可通过 `prompts/list` 与 `prompts/get` 调起 NextStian 内置的 3 套标准化写作工作流提示词：
+
+| Prompt 名称 | 参数 | 典型用途与联动工具 |
+| --- | --- | --- |
+| `review_document` | `space?`、`path`、`focus?` | 拉取授权文档元数据、标题大纲与完整源码，引导 LLM 核查技术准确性、结构清晰度、MDX/KaTeX/Mermaid/OpenAPI 语法合规性与站内链接完整性，并建议用 `patch_section`（携带 `expectedVersion`）提交定向修订 |
+| `draft_section_patch` | `space?`、`path`、`heading`、`instruction?` | 读取目标章节正文与当前文档版本号，生成严格遵守 `expectedVersion` 乐观锁与 MDX 白名单规范的章节改稿提示词及即用 `patch_section`（或 `batch_write`）载荷模板 |
+| `summarize_space_overview` | `space?` | 汇总目标空间内当前主体可见的目录树（按 `pathPrefixes` 严格过滤）与最近更新动态，快速建立知识库上下文并识别文档缺口 |
+
+<Callout type="info" title="内置 Prompt 同样遵守无侧信道空间与前缀隔离">
+`review_document`、`draft_section_patch` 与 `summarize_space_overview` 在服务端拼装上下文时，完全复用与工具调用一致的 `principal` 鉴权与 `pathPrefixes` 过滤逻辑；对隐藏空间、不存在的文档或越权路径前缀统一返回无侧信道的 `ResourceNotFound`（`Document or space not found`），确保提示词模板绝不成为越权探测的旁路。
+</Callout>
+
+## 推荐的 Agent 协作闭环
+
+<Steps>
+  <Step>
+
+客户端先通过 `resources/list`、`get_tree` 或 `summarize_space_overview` 快速掌握空间结构，并以 `nextstian://<space>/<path>` 挂载核心参考上下文。
+
+  </Step>
+  <Step>
+
+调用 `review_document` 审校全文或调用 `draft_section_patch` 针对指定章节生成严格符合 NextStian 白名单语法与当前版本号的改稿建议。
+
+  </Step>
+  <Step>
+
+使用 `patch_section` 或 `batch_write` 提交变更：在受控空间下搭配 `write_mode = 'propose'` 自动进入 `/proposals` 由人类审阅合并。
+
+  </Step>
+</Steps>

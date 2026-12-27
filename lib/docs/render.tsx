@@ -14,6 +14,7 @@ import type { TOCItemType } from 'fumadocs-core/toc';
 import katex from 'katex';
 import { getMDXComponents } from '@/components/mdx';
 import { MAX_MATH_EXPRESSIONS, remarkStrictMath } from './math-plugin';
+import { MAX_OPENAPI_BLOCKS_PER_DOC } from './openapi';
 import { ALLOWED_COMPONENTS, isSafeUrl } from './validate';
 
 interface AnyNode {
@@ -157,16 +158,29 @@ function extractText(node: AnyNode): string {
   return node.children.map(extractText).join('');
 }
 
-function hasMermaidLanguage(className: unknown): boolean {
+function hasLanguageClass(className: unknown, language: string): boolean {
+  const expected = `language-${language}`;
   if (Array.isArray(className)) {
-    return className.some((item) => typeof item === 'string' && item.toLowerCase() === 'language-mermaid');
+    return className.some((item) => typeof item === 'string' && item.toLowerCase() === expected);
   }
   if (typeof className === 'string') {
     return className
       .split(/\s+/)
-      .some((item) => item.toLowerCase() === 'language-mermaid');
+      .some((item) => item.toLowerCase() === expected);
   }
   return false;
+}
+
+function isFencedCodeElement(node: AnyNode, language: string): boolean {
+  return (
+    node.type === 'element' &&
+    node.tagName === 'pre' &&
+    Array.isArray(node.children) &&
+    node.children.length === 1 &&
+    node.children[0].type === 'element' &&
+    node.children[0].tagName === 'code' &&
+    hasLanguageClass(node.children[0].properties?.className, language)
+  );
 }
 
 /** Intercepts fenced ` ```mermaid ` blocks before Shiki runs and maps them to `<MermaidBlock />`. */
@@ -176,16 +190,8 @@ function rehypeMermaidBlocks() {
       if (!Array.isArray(parent.children)) return;
       for (let i = 0; i < parent.children.length; i += 1) {
         const node = parent.children[i];
-        if (
-          node.type === 'element' &&
-          node.tagName === 'pre' &&
-          Array.isArray(node.children) &&
-          node.children.length === 1 &&
-          node.children[0].type === 'element' &&
-          node.children[0].tagName === 'code' &&
-          hasMermaidLanguage(node.children[0].properties?.className)
-        ) {
-          const code = extractText(node.children[0]).replace(/\r?\n$/, '');
+        if (isFencedCodeElement(node, 'mermaid')) {
+          const code = extractText(node.children![0]).replace(/\r?\n$/, '');
           parent.children[i] = {
             type: 'element',
             tagName: 'MermaidBlock',
@@ -197,6 +203,98 @@ function rehypeMermaidBlocks() {
         visit(node);
       }
     };
+    visit(tree);
+  };
+}
+
+/**
+ * Intercepts fenced ` ```openapi ` blocks and `<OpenAPI>` wrappers before Shiki runs
+ * and maps them to `<OpenAPIBlock />` (capped at `MAX_OPENAPI_BLOCKS_PER_DOC` per document).
+ */
+function rehypeOpenApiBlocks() {
+  return (tree: AnyNode) => {
+    let blockCount = 0;
+
+    const visit = (parent: AnyNode) => {
+      if (!Array.isArray(parent.children)) return;
+      for (let i = 0; i < parent.children.length; i += 1) {
+        const node = parent.children[i];
+
+        if (node.type === 'element' && node.tagName === 'OpenAPI') {
+          const title = typeof node.properties?.title === 'string' ? node.properties.title : undefined;
+          const defaultExpandedAttr =
+            typeof node.properties?.defaultExpanded === 'string'
+              ? node.properties.defaultExpanded
+              : undefined;
+          const defaultExpanded =
+            defaultExpandedAttr === 'true'
+              ? true
+              : defaultExpandedAttr === 'false'
+                ? false
+                : undefined;
+
+          if (typeof node.properties?.spec === 'string') {
+            if (blockCount < MAX_OPENAPI_BLOCKS_PER_DOC) {
+              blockCount += 1;
+              parent.children[i] = {
+                type: 'element',
+                tagName: 'OpenAPIBlock',
+                properties: {
+                  spec: node.properties.spec,
+                  ...(title !== undefined ? { title } : {}),
+                  ...(defaultExpanded !== undefined ? { defaultExpanded } : {}),
+                },
+                children: [],
+              };
+            }
+            continue;
+          }
+
+          const significantChildren = (node.children ?? []).filter(
+            (child) => !(child.type === 'text' && (child.value ?? '').trim() === ''),
+          );
+          if (
+            significantChildren.length === 1 &&
+            isFencedCodeElement(significantChildren[0], 'openapi')
+          ) {
+            if (blockCount < MAX_OPENAPI_BLOCKS_PER_DOC) {
+              blockCount += 1;
+              const spec = extractText(significantChildren[0].children![0]).replace(/\r?\n$/, '');
+              parent.children[i] = {
+                type: 'element',
+                tagName: 'OpenAPIBlock',
+                properties: {
+                  spec,
+                  ...(title !== undefined ? { title } : {}),
+                  ...(defaultExpanded !== undefined ? { defaultExpanded } : {}),
+                },
+                children: [],
+              };
+              continue;
+            }
+          }
+          visit(node);
+          continue;
+        }
+
+        if (isFencedCodeElement(node, 'openapi')) {
+          if (blockCount < MAX_OPENAPI_BLOCKS_PER_DOC) {
+            blockCount += 1;
+            const spec = extractText(node.children![0]).replace(/\r?\n$/, '');
+            parent.children[i] = {
+              type: 'element',
+              tagName: 'OpenAPIBlock',
+              properties: { spec },
+              children: [],
+            };
+            continue;
+          }
+        }
+
+        visit(node);
+      }
+    };
+
     visit(tree);
   };
 }
@@ -266,6 +364,7 @@ export async function renderMarkdown(source: string, format: 'md' | 'mdx'): Prom
     })
     .use(rehypeSafeUrls)
     .use(rehypeMermaidBlocks)
+    .use(rehypeOpenApiBlocks)
     .use(rehypeCode, { fallbackLanguage: 'text' });
 
   const vfile = new VFile({ value: source });

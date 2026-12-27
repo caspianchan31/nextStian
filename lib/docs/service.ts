@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { and, asc, desc, eq, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import { parseDocument, stringify } from 'yaml';
@@ -6,6 +7,7 @@ import {
   canReadSpaceWithRole,
   canWriteSpaceWithRole,
   effectiveSpaceRole,
+  hasScope,
   intersectSpaceKeyScopes,
   isPathAllowedInSpace,
   isValidSpaceRole,
@@ -28,9 +30,15 @@ import {
 import type { DocumentRow, FolderMetaRow, SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
 import { createProposal } from '../proposals/service';
+import {
+  emitSpaceWebhookEvent,
+  emitSpaceWebhookEvents,
+  type SpaceWebhookEventPayload,
+} from '../webhooks/dispatcher';
 import { registerStarterDocsBootstrap } from './bootstrap';
 import { sanitizeFolderMeta, validateFolderMeta } from './meta-schema';
 import {
+  hasRepeatedSpacePrefix,
   normalizeSpaceSlug,
   resolveSpaceDocTarget,
   resolveSpaceFolderTarget,
@@ -334,13 +342,17 @@ function assertWithinSpacePrefixes(
   }
 }
 
-async function isExistingMainTopLevelFolder(db: AppDbOrTx, firstSegment: string): Promise<boolean> {
+async function isExistingTopLevelFolderInSpace(
+  db: AppDbOrTx,
+  spaceId: string,
+  firstSegment: string,
+): Promise<boolean> {
   const [docMatch] = await db
     .select({ id: schema.documents.id })
     .from(schema.documents)
     .where(
       and(
-        eq(schema.documents.spaceId, DEFAULT_SPACE_ID),
+        eq(schema.documents.spaceId, spaceId),
         isNull(schema.documents.deletedAt),
         sql`position('/' in ${schema.documents.path}) > 0`,
         sql`split_part(lower(${schema.documents.path}), '/', 1) = lower(${firstSegment})`,
@@ -354,7 +366,7 @@ async function isExistingMainTopLevelFolder(db: AppDbOrTx, firstSegment: string)
     .from(schema.folderMeta)
     .where(
       and(
-        eq(schema.folderMeta.spaceId, DEFAULT_SPACE_ID),
+        eq(schema.folderMeta.spaceId, spaceId),
         sql`lower(${schema.folderMeta.folder}) = lower(${firstSegment})`,
       ),
     )
@@ -362,12 +374,38 @@ async function isExistingMainTopLevelFolder(db: AppDbOrTx, firstSegment: string)
   return Boolean(metaMatch);
 }
 
+async function isExistingMainTopLevelFolder(db: AppDbOrTx, firstSegment: string): Promise<boolean> {
+  return isExistingTopLevelFolderInSpace(db, DEFAULT_SPACE_ID, firstSegment);
+}
+
+async function assertNoDuplicateSpacePrefix(
+  db: AppDbOrTx,
+  principal: Principal,
+  space: { id: string; slug: string },
+  cleanPath: string,
+  explicitSpaceSlug: string | undefined,
+  viaMcp: boolean | undefined,
+): Promise<void> {
+  if (!explicitSpaceSlug?.trim()) return;
+  if (viaMcp !== true && principal.kind !== 'api_key') return;
+  if (!hasRepeatedSpacePrefix(cleanPath, space.slug)) return;
+  if (await isExistingTopLevelFolderInSpace(db, space.id, space.slug)) return;
+  throw new DocsError(
+    'bad_request',
+    `When "space" ("${space.slug}") is explicitly specified, "path" ("${cleanPath}") must be relative to that space without repeating the "${space.slug}/" prefix`,
+  );
+}
+
 async function authorizeDoc(
   db: AppDbOrTx,
   principal: Principal,
   scope: Scope,
   input: string,
-  options?: WriteOptions & { spaceSlug?: string; requireExistingMainFolder?: boolean },
+  options?: WriteOptions & {
+    spaceSlug?: string;
+    requireExistingMainFolder?: boolean;
+    rejectDuplicateSpacePrefix?: boolean;
+  },
 ) {
   const visibleSpaces = await listVisibleSpaceSlugs(principal, db);
   const parsed = resolveSpaceDocTarget(input, visibleSpaces, options?.spaceSlug);
@@ -388,6 +426,16 @@ async function authorizeDoc(
 
   const space = await resolveAuthorizedSpace(db, principal, parsed.spaceSlug, scope, options);
   assertWithinSpacePrefixes(space, parsed.path, principal);
+  if (options?.rejectDuplicateSpacePrefix) {
+    await assertNoDuplicateSpacePrefix(
+      db,
+      principal,
+      space,
+      parsed.path,
+      options.spaceSlug,
+      options.viaMcp,
+    );
+  }
   options?.onAuthorizedSpace?.(space.id);
   return { space, docPath: parsed.path };
 }
@@ -435,13 +483,17 @@ function buildOutline(source: string, docPath: string): { id: string; title: str
 }
 
 function checkVersion(
+  principal: Principal,
   expected: number | undefined,
   actual: number,
   docPath: string,
   source?: string,
 ) {
   if (expected === undefined || expected === actual) return;
-  const outline = source !== undefined ? buildOutline(source, docPath) : undefined;
+  const outline =
+    source !== undefined && hasScope(principal, 'read')
+      ? buildOutline(source, docPath)
+      : undefined;
   throw new DocsError(
     'version_conflict',
     `Version conflict on ${docPath}: expected v${expected}, current is v${actual}. Read the document again before writing.`,
@@ -985,6 +1037,7 @@ export async function createDoc(
     spaceSlug: input.space,
     viaMcp: options?.viaMcp ?? input.viaMcp,
     requireExistingMainFolder: true,
+    rejectDuplicateSpacePrefix: true,
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
   const source = input.content.startsWith('---')
@@ -1016,7 +1069,7 @@ export async function createDoc(
     });
   }
 
-  return runWriteTx(db, space.id, async (tx) => {
+  const created = await runWriteTx(db, space.id, async (tx) => {
     const now = new Date();
     await assertStemFreeTx(tx, space.id, docPath);
 
@@ -1099,6 +1152,20 @@ export async function createDoc(
       docId,
     };
   });
+
+  void emitSpaceWebhookEvent({
+    spaceId: space.id,
+    spaceSlug: space.slug,
+    event: 'doc.created',
+    actor: principal.actor,
+    data: {
+      path: created.path,
+      title: fm.title,
+      version: created.version,
+    },
+  });
+
+  return created;
 }
 
 export interface PatchInput {
@@ -1157,7 +1224,7 @@ export async function patchSection(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const { body } = splitFrontmatter(row.content);
     const format = formatOf(row.path);
@@ -1201,7 +1268,7 @@ export async function patchSection(
     });
   }
 
-  return runWriteTx(db, space.id, async (tx) => {
+  const patched = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
@@ -1220,7 +1287,7 @@ export async function patchSection(
     }
     assertWithinSpacePrefixes(space, row.path, principal);
 
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const { body } = splitFrontmatter(row.content);
     const format = formatOf(row.path);
@@ -1269,7 +1336,7 @@ export async function patchSection(
       .returning({ id: schema.documents.id });
 
     if (updated.length === 0) {
-      checkVersion(input.expectedVersion, row.version + 1, row.path, row.content);
+      checkVersion(principal, input.expectedVersion, row.version + 1, row.path, row.content);
     }
 
     await insertRevisionTx(tx, {
@@ -1291,12 +1358,29 @@ export async function patchSection(
     await bumpSpaceStatsTx(tx, space.id, now);
 
     return {
-      path: row.path,
-      url: spaceDocUrl(row.path, space.slug),
-      version: nextVersion,
-      docId: row.id,
+      result: {
+        path: row.path,
+        url: spaceDocUrl(row.path, space.slug),
+        version: nextVersion,
+        docId: row.id,
+      },
+      title: fm.title,
     };
   });
+
+  void emitSpaceWebhookEvent({
+    spaceId: space.id,
+    spaceSlug: space.slug,
+    event: 'doc.updated',
+    actor: principal.actor,
+    data: {
+      path: patched.result.path,
+      title: patched.title,
+      version: patched.result.version,
+    },
+  });
+
+  return patched.result;
 }
 
 export async function replaceDoc(
@@ -1369,7 +1453,7 @@ export async function replaceDoc(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const proposal = await createProposal(principal, {
       spaceSlug: space.slug,
@@ -1392,7 +1476,7 @@ export async function replaceDoc(
     });
   }
 
-  return runWriteTx(db, space.id, async (tx) => {
+  const replaced = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
@@ -1410,7 +1494,7 @@ export async function replaceDoc(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const now = new Date();
     const nextVersion = row.version + 1;
@@ -1439,7 +1523,7 @@ export async function replaceDoc(
       .returning();
 
     if (updated.length === 0) {
-      checkVersion(input.expectedVersion, row.version + 1, row.path, row.content);
+      checkVersion(principal, input.expectedVersion, row.version + 1, row.path, row.content);
     }
 
     const saved = updated[0];
@@ -1468,6 +1552,20 @@ export async function replaceDoc(
       docId: saved.id,
     };
   });
+
+  void emitSpaceWebhookEvent({
+    spaceId: space.id,
+    spaceSlug: space.slug,
+    event: 'doc.updated',
+    actor: principal.actor,
+    data: {
+      path: replaced.path,
+      title: fm.title,
+      version: replaced.version,
+    },
+  });
+
+  return replaced;
 }
 
 export async function updateFrontmatter(
@@ -1529,7 +1627,7 @@ export async function updateFrontmatter(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const { yaml, body } = splitFrontmatter(row.content);
     const document = parseDocument(yaml);
@@ -1561,7 +1659,7 @@ export async function updateFrontmatter(
     });
   }
 
-  return runWriteTx(db, space.id, async (tx) => {
+  const updatedFm = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
@@ -1579,7 +1677,7 @@ export async function updateFrontmatter(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const { yaml, body } = splitFrontmatter(row.content);
     const document = parseDocument(yaml);
@@ -1618,7 +1716,7 @@ export async function updateFrontmatter(
       .returning({ id: schema.documents.id });
 
     if (updated.length === 0) {
-      checkVersion(input.expectedVersion ?? row.version, row.version + 1, row.path, row.content);
+      checkVersion(principal, input.expectedVersion ?? row.version, row.version + 1, row.path, row.content);
     }
 
     await insertRevisionTx(tx, {
@@ -1640,12 +1738,29 @@ export async function updateFrontmatter(
     await bumpSpaceStatsTx(tx, space.id, now);
 
     return {
-      path: row.path,
-      url: spaceDocUrl(row.path, space.slug),
-      version: nextVersion,
-      docId: row.id,
+      result: {
+        path: row.path,
+        url: spaceDocUrl(row.path, space.slug),
+        version: nextVersion,
+        docId: row.id,
+      },
+      title: fm.title,
     };
   });
+
+  void emitSpaceWebhookEvent({
+    spaceId: space.id,
+    spaceSlug: space.slug,
+    event: 'doc.updated',
+    actor: principal.actor,
+    data: {
+      path: updatedFm.result.path,
+      title: updatedFm.title,
+      version: updatedFm.result.version,
+    },
+  });
+
+  return updatedFm.result;
 }
 
 export async function moveDoc(
@@ -1665,6 +1780,7 @@ export async function moveDoc(
     spaceSlug: input.space,
     viaMcp,
     requireExistingMainFolder: true,
+    rejectDuplicateSpacePrefix: true,
   });
 
   if (sourceAuth.space.id !== targetAuth.space.id) {
@@ -1677,7 +1793,7 @@ export async function moveDoc(
 
   options?.onAuthorizedSpace?.(sourceAuth.space.id);
 
-  return runWriteTx(db, sourceAuth.space.id, async (tx) => {
+  const moved = await runWriteTx(db, sourceAuth.space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
@@ -1696,7 +1812,7 @@ export async function moveDoc(
     }
     assertWithinSpacePrefixes(sourceAuth.space, row.path, principal);
 
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     if (
       sourceAuth.space.id === targetAuth.space.id &&
@@ -1816,12 +1932,31 @@ export async function moveDoc(
     }
 
     return {
-      path: targetAuth.docPath,
-      url: spaceDocUrl(targetAuth.docPath, targetAuth.space.slug),
-      version: nextVersion,
-      docId: row.id,
+      result: {
+        path: targetAuth.docPath,
+        url: spaceDocUrl(targetAuth.docPath, targetAuth.space.slug),
+        version: nextVersion,
+        docId: row.id,
+      },
+      fromPath: row.path,
+      title: row.title,
     };
   });
+
+  void emitSpaceWebhookEvent({
+    spaceId: targetAuth.space.id,
+    spaceSlug: targetAuth.space.slug,
+    event: 'doc.updated',
+    actor: principal.actor,
+    data: {
+      path: moved.result.path,
+      fromPath: moved.fromPath,
+      title: moved.title,
+      version: moved.result.version,
+    },
+  });
+
+  return moved.result;
 }
 
 /** Sets the `pages` order of a folder's `folder_meta` row with optional optimistic locking. */
@@ -1985,7 +2120,7 @@ export async function deleteDoc(
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
 
-  return runWriteTx(db, space.id, async (tx) => {
+  const deleted = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
@@ -2004,7 +2139,7 @@ export async function deleteDoc(
     }
     assertWithinSpacePrefixes(space, row.path, principal);
 
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const now = new Date();
     const nextVersion = row.version + 1;
@@ -2047,13 +2182,30 @@ export async function deleteDoc(
     await bumpSpaceStatsTx(tx, space.id, now);
 
     return {
-      path: row.path,
-      url: spaceDocUrl(row.path, space.slug),
-      version: nextVersion,
-      docId: row.id,
-      deleted: true,
+      result: {
+        path: row.path,
+        url: spaceDocUrl(row.path, space.slug),
+        version: nextVersion,
+        docId: row.id,
+        deleted: true as const,
+      },
+      title: row.title,
     };
   });
+
+  void emitSpaceWebhookEvent({
+    spaceId: space.id,
+    spaceSlug: space.slug,
+    event: 'doc.deleted',
+    actor: principal.actor,
+    data: {
+      path: deleted.result.path,
+      title: deleted.title,
+      version: deleted.result.version,
+    },
+  });
+
+  return deleted.result;
 }
 
 /** Finds the live document at `(spaceId, docPath)`, or the most recently updated soft-deleted one. */
@@ -2196,7 +2348,7 @@ export async function restoreRevision(
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
 
-  return runWriteTx(db, space.id, async (tx) => {
+  const restored = await runWriteTx(db, space.id, async (tx) => {
     const doc = await locateDoc(tx, space.id, docPath, true);
     if (!doc) {
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
@@ -2204,6 +2356,7 @@ export async function restoreRevision(
     assertWithinSpacePrefixes(space, doc.path, principal);
 
     checkVersion(
+      principal,
       input.expectedVersion,
       doc.version,
       doc.path,
@@ -2285,12 +2438,30 @@ export async function restoreRevision(
     await bumpSpaceStatsTx(tx, space.id, now);
 
     return {
-      path: doc.path,
-      url: spaceDocUrl(doc.path, space.slug),
-      version: nextVersion,
-      docId: doc.id,
+      result: {
+        path: doc.path,
+        url: spaceDocUrl(doc.path, space.slug),
+        version: nextVersion,
+        docId: doc.id,
+      },
+      title: fm.title,
     };
   });
+
+  void emitSpaceWebhookEvent({
+    spaceId: space.id,
+    spaceSlug: space.slug,
+    event: 'doc.restored',
+    actor: principal.actor,
+    data: {
+      path: restored.result.path,
+      title: restored.title,
+      version: restored.result.version,
+      restoredFromVersion: input.version,
+    },
+  });
+
+  return restored.result;
 }
 
 export async function listDeleted(
@@ -2456,4 +2627,895 @@ export async function getTree(
   }
 
   return build(start);
+}
+
+export const MAX_BATCH_WRITE_OPS = 20;
+export const MAX_BATCH_WRITE_BYTES = 2 * 1024 * 1024;
+
+export type BatchWriteNormalizedAction =
+  | 'create'
+  | 'patch_section'
+  | 'replace'
+  | 'update_frontmatter';
+
+export type BatchWriteOperation =
+  | {
+      action: 'create_doc';
+      space?: string;
+      path: string;
+      title?: string;
+      description?: string;
+      content: string;
+      summary?: string;
+    }
+  | {
+      action: 'create';
+      space?: string;
+      path: string;
+      title?: string;
+      description?: string;
+      content: string;
+      summary?: string;
+    }
+  | {
+      action: 'patch_section';
+      space?: string;
+      path: string;
+      heading: string;
+      content: string;
+      mode?: PatchMode;
+      expectedVersion?: number;
+      summary?: string;
+    }
+  | {
+      action: 'replace_doc';
+      space?: string;
+      path: string;
+      content: string;
+      expectedVersion?: number;
+      summary?: string;
+    }
+  | {
+      action: 'replace';
+      space?: string;
+      path: string;
+      content: string;
+      expectedVersion?: number;
+      summary?: string;
+    }
+  | {
+      action: 'update_frontmatter';
+      space?: string;
+      path: string;
+      set?: Record<string, unknown>;
+      unset?: string[];
+      expectedVersion?: number;
+      summary?: string;
+    };
+
+export interface BatchWriteInput {
+  space?: string;
+  atomic?: boolean;
+  summary?: string;
+  operations: BatchWriteOperation[];
+  viaMcp?: boolean;
+}
+
+export interface BatchWriteDirectItem {
+  index: number;
+  action: BatchWriteNormalizedAction;
+  space: string;
+  spaceId: string;
+  path: string;
+  url: string;
+  docId: string;
+  version: number;
+}
+
+export interface BatchWriteProposeItem {
+  index: number;
+  action: BatchWriteNormalizedAction;
+  space: string;
+  spaceId: string;
+  path: string;
+  proposalId: string;
+  status: 'pending';
+  baseVersion: number | null;
+}
+
+export interface BatchWriteChangedDoc {
+  spaceId: string;
+  spaceSlug: string;
+  docId: string;
+  path: string;
+  version: number;
+  event: 'doc.created' | 'doc.updated';
+}
+
+export type BatchWriteResult =
+  | {
+      mode: 'direct';
+      count: number;
+      results: BatchWriteDirectItem[];
+      changedDocs: BatchWriteChangedDoc[];
+    }
+  | {
+      mode: 'propose';
+      count: number;
+      proposalIds: string[];
+      results: BatchWriteProposeItem[];
+    };
+
+function normalizeBatchAction(action: BatchWriteOperation['action']): BatchWriteNormalizedAction {
+  if (action === 'create_doc' || action === 'create') return 'create';
+  if (action === 'replace_doc' || action === 'replace') return 'replace';
+  return action;
+}
+
+function buildCreateSource(op: { title?: string; description?: string; content: string }): string {
+  return op.content.startsWith('---')
+    ? op.content
+    : `---\n${stringify({
+        title: op.title,
+        ...(op.description ? { description: op.description } : {}),
+      })}---\n\n${op.content.trim()}\n`;
+}
+
+function applyFrontmatterChanges(
+  currentContent: string,
+  setMap?: Record<string, unknown>,
+  unsetList?: string[],
+): { next: string; changedKeys: string[] } {
+  const { yaml, body } = splitFrontmatter(currentContent);
+  const document = parseDocument(yaml);
+  const changedKeys: string[] = [];
+
+  if (setMap) {
+    for (const [key, value] of Object.entries(setMap)) {
+      changedKeys.push(key);
+      if (value === null) document.delete(key);
+      else document.set(key, value);
+    }
+  }
+  if (unsetList) {
+    for (const key of unsetList) {
+      changedKeys.push(key);
+      document.delete(key);
+    }
+  }
+
+  const next = `---\n${document.toString()}---\n${body.startsWith('\n') ? '' : '\n'}${body}`;
+  return { next, changedKeys };
+}
+
+/**
+ * Atomically executes 1..20 document content mutations (`create_doc`/`create`, `patch_section`,
+ * `replace_doc`/`replace`, `update_frontmatter`) inside a single PostgreSQL/PGlite database
+ * transaction. Any authorization, path-guard, optimistic-lock, stem-conflict, or MDX validation
+ * error rolls back the entire transaction so zero partial writes or partial proposals are persisted.
+ */
+export async function batchWriteDocs(
+  principal: Principal,
+  input: BatchWriteInput,
+  options?: WriteOptions,
+): Promise<BatchWriteResult> {
+  assertNoNul(input.space, 'Space');
+  assertNoNul(input.summary, 'Summary');
+  assertNoNul(input.operations, 'Batch operations');
+
+  if ((input.atomic as unknown) === false) {
+    throw new DocsError('bad_request', 'batch_write only supports atomic: true');
+  }
+
+  if (!Array.isArray(input.operations) || input.operations.length < 1) {
+    throw new DocsError('bad_request', 'batch_write requires between 1 and 20 operations');
+  }
+  if (input.operations.length > MAX_BATCH_WRITE_OPS) {
+    throw new DocsError(
+      'bad_request',
+      `batch_write supports at most ${MAX_BATCH_WRITE_OPS} operations per call`,
+    );
+  }
+
+  const totalBytes = Buffer.byteLength(JSON.stringify(input.operations), 'utf8');
+  if (totalBytes > MAX_BATCH_WRITE_BYTES) {
+    throw new DocsError('bad_request', 'batch_write payload exceeds 2 MiB limit');
+  }
+
+  for (let i = 0; i < input.operations.length; i++) {
+    const op = input.operations[i];
+    if ('expectedVersion' in op && op.expectedVersion !== undefined) {
+      if (!Number.isSafeInteger(op.expectedVersion) || op.expectedVersion < 1) {
+        throw new DocsError(
+          'bad_request',
+          `Operation #${i}: expectedVersion must be a positive integer`,
+        );
+      }
+    }
+    if (op.action === 'update_frontmatter') {
+      const hasSet = op.set !== undefined && Object.keys(op.set).length > 0;
+      const hasUnset = Array.isArray(op.unset) && op.unset.length > 0;
+      if (!hasSet && !hasUnset) {
+        throw new DocsError(
+          'bad_request',
+          `Operation #${i}: update_frontmatter requires non-empty "set" or "unset"`,
+        );
+      }
+    }
+  }
+
+  const viaMcp = options?.viaMcp ?? input.viaMcp;
+  const batchSummary = input.summary?.trim().slice(0, 240) || undefined;
+  const db = await ensureDbReady();
+
+  let authorizedSpaceIds: string[] = [];
+  const postCommitEvents: SpaceWebhookEventPayload[] = [];
+
+  try {
+    const result = await db.transaction(async (tx): Promise<BatchWriteResult> => {
+      postCommitEvents.length = 0;
+      const visibleSpaces = await listVisibleSpaceSlugs(principal, tx);
+
+      // 1. Resolve target (spaceSlug, docPath) for every op and look up space IDs.
+      const slugCache = new Map<string, string>();
+      const resolvedOps: Array<{
+        index: number;
+        op: BatchWriteOperation;
+        action: BatchWriteNormalizedAction;
+        explicitSpace: string | undefined;
+        spaceId: string;
+        spaceSlug: string;
+        docPath: string;
+      }> = [];
+
+      for (let i = 0; i < input.operations.length; i++) {
+        const op = input.operations[i];
+        const action = normalizeBatchAction(op.action);
+        const explicitSpace = op.space?.trim() || input.space?.trim() || undefined;
+        const parsed = resolveSpaceDocTarget(op.path, visibleSpaces, explicitSpace);
+
+        if (!parsed.matchedSpace) {
+          if (principal.kind === 'api_key' && principal.spaceIds.length > 1) {
+            throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+          }
+          if (action === 'create' && parsed.hasSlash && parsed.firstSegment) {
+            if (!visibleSpaces.includes(DEFAULT_SPACE_SLUG)) {
+              throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+            }
+            if (!(await isExistingMainTopLevelFolder(tx, parsed.firstSegment))) {
+              throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+            }
+          }
+        }
+
+        const slug = normalizeSpaceSlug(parsed.spaceSlug);
+        let spaceId = slugCache.get(slug);
+        if (!spaceId) {
+          const [foundSpace] = await tx
+            .select({ id: schema.spaces.id })
+            .from(schema.spaces)
+            .where(eq(schema.spaces.slug, slug))
+            .limit(1);
+          if (!foundSpace) {
+            throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+          }
+          spaceId = foundSpace.id;
+          slugCache.set(slug, spaceId);
+        }
+
+        resolvedOps.push({
+          index: i,
+          op,
+          action,
+          explicitSpace,
+          spaceId,
+          spaceSlug: slug,
+          docPath: parsed.path,
+        });
+      }
+
+      // 2. Deterministic lock ordering: lock all touched `spaces` rows ascending by `spaceId`.
+      const sortedSpaceIds = [...new Set(resolvedOps.map((r) => r.spaceId))].sort();
+      const lockedSpaces = new Map<string, SpaceRow>();
+      for (const spaceId of sortedSpaceIds) {
+        const [lockedSpace] = await tx
+          .select()
+          .from(schema.spaces)
+          .where(eq(schema.spaces.id, spaceId))
+          .for('no key update')
+          .limit(1);
+        if (!lockedSpace) {
+          throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+        }
+        const memberRole = await getPrincipalMemberRole(tx, principal, lockedSpace.id);
+        if (!isSpaceVisibleToPrincipal(principal, lockedSpace, memberRole)) {
+          throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+        }
+        if (!canWriteSpaceWithRole(principal, lockedSpace, 'write', memberRole, viaMcp === true)) {
+          if (
+            !lockedSpace.allowMcpWrite &&
+            principal.kind === 'api_key' &&
+            intersectSpaceKeyScopes(
+              principal,
+              { ...lockedSpace, allowMcpWrite: true },
+              memberRole,
+              false,
+            ).includes('write')
+          ) {
+            throw new DocsError('forbidden', 'API key write operations are disabled for this space', {
+              requiredScope: 'write',
+              allowMcpWrite: false,
+            });
+          }
+          if (
+            viaMcp === true &&
+            !lockedSpace.allowMcpWrite &&
+            canWriteSpaceWithRole(principal, lockedSpace, 'write', memberRole, false)
+          ) {
+            throw new DocsError('forbidden', 'MCP write operations are disabled for this space', {
+              requiredScope: 'write',
+              allowMcpWrite: false,
+            });
+          }
+          throw new DocsError('forbidden', 'This principal lacks the "write" scope', {
+            requiredScope: 'write',
+          });
+        }
+        lockedSpaces.set(lockedSpace.id, lockedSpace);
+      }
+
+      // 3. Enforce per-space path prefixes and duplicate `<slug>/` prefix guard for every op.
+      for (const item of resolvedOps) {
+        const space = lockedSpaces.get(item.spaceId)!;
+        assertWithinSpacePrefixes(space, item.docPath, principal);
+        if (item.action === 'create') {
+          await assertNoDuplicateSpacePrefix(
+            tx,
+            principal,
+            space,
+            item.docPath,
+            item.explicitSpace,
+            viaMcp,
+          );
+        }
+      }
+
+      const now = new Date();
+
+      // 4A. Propose-only API keys: validate ALL operations in-tx, then atomically insert N pending proposals.
+      if (isProposeOnlyApiKey(principal)) {
+        const [existingKey] = await tx
+          .select({ id: schema.apiKeys.id })
+          .from(schema.apiKeys)
+          .where(eq(schema.apiKeys.id, principal.keyId))
+          .limit(1);
+
+        const createdStemsInBatch = new Set<string>();
+        const targetedDocsInBatch = new Set<string>();
+        const prepared: Array<{
+          index: number;
+          action: BatchWriteNormalizedAction;
+          space: SpaceRow;
+          documentId: string | null;
+          path: string;
+          title: string;
+          targetHeading: string | null;
+          baseVersion: number | null;
+          proposedContent: string;
+          summary: string;
+        }> = [];
+
+        for (const item of resolvedOps) {
+          const space = lockedSpaces.get(item.spaceId)!;
+          const op = item.op;
+          const targetKey = `${space.id}\0${item.docPath.toLowerCase()}`;
+          if (targetedDocsInBatch.has(targetKey)) {
+            throw new DocsError(
+              'bad_request',
+              `Propose-mode batch_write cannot contain multiple operations targeting the same document "${space.slug}/${item.docPath}"`,
+            );
+          }
+          targetedDocsInBatch.add(targetKey);
+
+          if (op.action === 'create_doc' || op.action === 'create') {
+            const source = buildCreateSource(op);
+            const { data: fm } = validateDocument(source, formatOf(item.docPath));
+            await assertStemFreeTx(tx, space.id, item.docPath);
+            const stemKey = `${space.id}\0${item.docPath.replace(/\.mdx?$/i, '').toLowerCase()}`;
+            if (createdStemsInBatch.has(stemKey)) {
+              throw new DocsError('already_exists', `A document already exists at ${item.docPath}`);
+            }
+            createdStemsInBatch.add(stemKey);
+            prepared.push({
+              index: item.index,
+              action: 'create',
+              space,
+              documentId: null,
+              path: item.docPath,
+              title: fm.title,
+              targetHeading: null,
+              baseVersion: null,
+              proposedContent: source,
+              summary: op.summary?.trim().slice(0, 240) || batchSummary || '批量新建文档',
+            });
+            continue;
+          }
+
+          const [row] = await tx
+            .select()
+            .from(schema.documents)
+            .where(
+              and(
+                eq(schema.documents.spaceId, space.id),
+                sql`lower(${schema.documents.path}) = lower(${item.docPath})`,
+                isNull(schema.documents.deletedAt),
+              ),
+            )
+            .limit(1);
+
+          if (!row) {
+            throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+          }
+          assertWithinSpacePrefixes(space, row.path, principal);
+          checkVersion(principal, op.expectedVersion, row.version, row.path, row.content);
+
+          if (op.action === 'patch_section') {
+            const { body } = splitFrontmatter(row.content);
+            const format = formatOf(row.path);
+            const sections = listSections(body, format);
+            const section = findSection(sections, op.heading);
+            const nextBody = patchSectionBody(body, section, op.content, op.mode ?? 'replace');
+            const next = row.content.slice(0, row.content.length - body.length) + nextBody;
+            const { data: fm } = validateDocument(next, format);
+
+            const following = sections
+              .filter((other) => other.start >= section.end)
+              .map((other) => other.title);
+            const remaining = listSections(nextBody, format).map((other) => other.title);
+            const tail = remaining.slice(remaining.length - following.length);
+            if (following.length > 0 && following.some((title, idx) => tail[idx] !== title)) {
+              throw new DocsError(
+                'invalid_content',
+                'The new content would swallow the following sections, check for an unclosed code fence or comment',
+              );
+            }
+
+            prepared.push({
+              index: item.index,
+              action: 'patch_section',
+              space,
+              documentId: row.id,
+              path: row.path,
+              title: fm.title,
+              targetHeading: section.title,
+              baseVersion: row.version,
+              proposedContent: next,
+              summary:
+                op.summary?.trim().slice(0, 240) ||
+                batchSummary ||
+                `章节「${section.title}」· ${op.mode ?? 'replace'}`,
+            });
+          } else if (op.action === 'replace_doc' || op.action === 'replace') {
+            const { data: fm } = validateDocument(op.content, formatOf(row.path));
+            prepared.push({
+              index: item.index,
+              action: 'replace',
+              space,
+              documentId: row.id,
+              path: row.path,
+              title: fm.title,
+              targetHeading: null,
+              baseVersion: row.version,
+              proposedContent: op.content,
+              summary: op.summary?.trim().slice(0, 240) || batchSummary || '批量替换',
+            });
+          } else {
+            const { next, changedKeys } = applyFrontmatterChanges(row.content, op.set, op.unset);
+            const { data: fm } = validateDocument(next, formatOf(row.path));
+            prepared.push({
+              index: item.index,
+              action: 'update_frontmatter',
+              space,
+              documentId: row.id,
+              path: row.path,
+              title: fm.title,
+              targetHeading: null,
+              baseVersion: row.version,
+              proposedContent: next,
+              summary:
+                op.summary?.trim().slice(0, 240) ||
+                batchSummary ||
+                `更新 frontmatter: ${changedKeys.join(', ')}`,
+            });
+          }
+        }
+
+        const proposalIds: string[] = [];
+        const results: BatchWriteProposeItem[] = [];
+        for (const item of prepared) {
+          const proposalId = `prop_${randomBytes(6).toString('hex')}`;
+          await tx.insert(schema.proposals).values({
+            id: proposalId,
+            spaceId: item.space.id,
+            documentId: item.documentId,
+            path: item.path,
+            title: item.title,
+            targetHeading: item.targetHeading,
+            action: item.action,
+            baseVersion: item.baseVersion,
+            proposedContent: item.proposedContent,
+            summary: item.summary,
+            status: 'pending',
+            authorKeyId: existingKey ? existingKey.id : null,
+            authorName: principal.keyName,
+            createdAt: now,
+          });
+          proposalIds.push(proposalId);
+          results.push({
+            index: item.index,
+            action: item.action,
+            space: item.space.slug,
+            spaceId: item.space.id,
+            path: item.path,
+            proposalId,
+            status: 'pending',
+            baseVersion: item.baseVersion,
+          });
+          postCommitEvents.push({
+            spaceId: item.space.id,
+            spaceSlug: item.space.slug,
+            event: 'proposal.created',
+            actor: principal.actor,
+            data: {
+              proposalId,
+              path: item.path,
+              action: item.action,
+              baseVersion: item.baseVersion,
+              status: 'pending',
+            },
+          });
+        }
+
+        authorizedSpaceIds = sortedSpaceIds;
+        return {
+          mode: 'propose',
+          count: results.length,
+          proposalIds,
+          results,
+        };
+      }
+
+      // 4B. Direct mode: pre-lock existing target documents in deterministic `(spaceId, lower(path))`
+      // order and pre-lock ancestor `folder_meta` rows for creates to avoid deadlocks.
+      const existingDocTargets = new Map<string, { spaceId: string; lowerPath: string }>();
+      const folderMetaTargets: Array<{ spaceId: string; folder: string }> = [];
+
+      for (const item of resolvedOps) {
+        if (item.action === 'create') {
+          for (const ancestor of ancestorEntriesForDoc(item.docPath)) {
+            folderMetaTargets.push({ spaceId: item.spaceId, folder: ancestor.folder });
+          }
+        } else {
+          const key = `${item.spaceId}\0${item.docPath.toLowerCase()}`;
+          existingDocTargets.set(key, {
+            spaceId: item.spaceId,
+            lowerPath: item.docPath.toLowerCase(),
+          });
+        }
+      }
+
+      const sortedDocTargets = [...existingDocTargets.values()].sort((a, b) =>
+        `${a.spaceId}\0${a.lowerPath}`.localeCompare(`${b.spaceId}\0${b.lowerPath}`),
+      );
+      for (const target of sortedDocTargets) {
+        await tx
+          .select({ id: schema.documents.id })
+          .from(schema.documents)
+          .where(
+            and(
+              eq(schema.documents.spaceId, target.spaceId),
+              sql`lower(${schema.documents.path}) = ${target.lowerPath}`,
+              isNull(schema.documents.deletedAt),
+            ),
+          )
+          .for('update')
+          .limit(1);
+      }
+
+      const lockedMeta =
+        folderMetaTargets.length > 0
+          ? await lockFolderMetaRowsTx(tx, folderMetaTargets)
+          : new Map<string, FolderMetaRow>();
+
+      const results: BatchWriteDirectItem[] = [];
+      const changedDocs: BatchWriteChangedDoc[] = [];
+
+      for (const item of resolvedOps) {
+        const space = lockedSpaces.get(item.spaceId)!;
+        const op = item.op;
+
+        if (op.action === 'create_doc' || op.action === 'create') {
+          const source = buildCreateSource(op);
+          const { data: fm } = validateDocument(source, formatOf(item.docPath));
+          const description = typeof fm.description === 'string' ? fm.description : '';
+          const contentHash = hashContent(source);
+
+          await assertStemFreeTx(tx, space.id, item.docPath);
+
+          const stem = item.docPath.replace(/\.mdx?$/i, '').toLowerCase();
+          const mdPath = `${stem}.md`;
+          const mdxPath = `${stem}.mdx`;
+
+          const [docMaxRow] = await tx
+            .select({ maxVer: sql<number>`coalesce(max(${schema.documents.version}), 0)::int` })
+            .from(schema.documents)
+            .where(
+              and(
+                eq(schema.documents.spaceId, space.id),
+                sql`lower(${schema.documents.path}) IN (${mdPath}, ${mdxPath})`,
+              ),
+            );
+          const [revMaxRow] = await tx
+            .select({ maxVer: sql<number>`coalesce(max(${schema.revisions.version}), 0)::int` })
+            .from(schema.revisions)
+            .where(
+              and(
+                eq(schema.revisions.spaceId, space.id),
+                sql`lower(${schema.revisions.path}) IN (${mdPath}, ${mdxPath})`,
+              ),
+            );
+
+          const maxHistoricalVersion = Math.max(docMaxRow?.maxVer ?? 0, revMaxRow?.maxVer ?? 0);
+          const startVersion = maxHistoricalVersion > 0 ? maxHistoricalVersion + 1 : 1;
+          const docId = newDocId();
+
+          try {
+            await tx.insert(schema.documents).values({
+              id: docId,
+              spaceId: space.id,
+              path: item.docPath,
+              title: fm.title,
+              description,
+              content: source,
+              frontmatter: fm,
+              contentHash,
+              version: startVersion,
+              updatedByType: principal.actor.type,
+              updatedById: principal.actor.id,
+              updatedByName: principal.actor.name,
+              createdAt: now,
+              updatedAt: now,
+              deletedAt: null,
+            });
+          } catch (error) {
+            if (isUniqueViolation(error)) {
+              throw new DocsError('already_exists', `A document already exists at ${item.docPath}`);
+            }
+            throw error;
+          }
+
+          await insertRevisionTx(tx, {
+            spaceId: space.id,
+            documentId: docId,
+            path: item.docPath,
+            title: fm.title,
+            description,
+            content: source,
+            frontmatter: fm,
+            contentHash,
+            version: startVersion,
+            action: 'create',
+            summary: op.summary?.trim().slice(0, 240) || batchSummary || '批量新建文档',
+            actor: principal.actor,
+            createdAt: now,
+          });
+
+          await ensureListedTx(tx, space.id, item.docPath, now, lockedMeta);
+
+          results.push({
+            index: item.index,
+            action: 'create',
+            space: space.slug,
+            spaceId: space.id,
+            path: item.docPath,
+            url: spaceDocUrl(item.docPath, space.slug),
+            docId,
+            version: startVersion,
+          });
+          changedDocs.push({
+            spaceId: space.id,
+            spaceSlug: space.slug,
+            docId,
+            path: item.docPath,
+            version: startVersion,
+            event: 'doc.created',
+          });
+          postCommitEvents.push({
+            spaceId: space.id,
+            spaceSlug: space.slug,
+            event: 'doc.created',
+            actor: principal.actor,
+            data: {
+              path: item.docPath,
+              title: fm.title,
+              version: startVersion,
+            },
+          });
+          continue;
+        }
+
+        // Existing document updates: `patch_section`, `replace_doc`/`replace`, `update_frontmatter`
+        const [row] = await tx
+          .select()
+          .from(schema.documents)
+          .where(
+            and(
+              eq(schema.documents.spaceId, space.id),
+              sql`lower(${schema.documents.path}) = lower(${item.docPath})`,
+              isNull(schema.documents.deletedAt),
+            ),
+          )
+          .for('update')
+          .limit(1);
+
+        if (!row) {
+          throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+        }
+        assertWithinSpacePrefixes(space, row.path, principal);
+        checkVersion(principal, op.expectedVersion, row.version, row.path, row.content);
+
+        let nextContent: string;
+        let nextFm: ReturnType<typeof validateDocument>['data'];
+        let revAction: 'patch_section' | 'replace' | 'update_frontmatter';
+        let revSummary: string;
+
+        if (op.action === 'patch_section') {
+          const { body } = splitFrontmatter(row.content);
+          const format = formatOf(row.path);
+          const sections = listSections(body, format);
+          const section = findSection(sections, op.heading);
+          const nextBody = patchSectionBody(body, section, op.content, op.mode ?? 'replace');
+          nextContent = row.content.slice(0, row.content.length - body.length) + nextBody;
+          nextFm = validateDocument(nextContent, format).data;
+
+          const following = sections
+            .filter((other) => other.start >= section.end)
+            .map((other) => other.title);
+          const remaining = listSections(nextBody, format).map((other) => other.title);
+          const tail = remaining.slice(remaining.length - following.length);
+          if (following.length > 0 && following.some((title, idx) => tail[idx] !== title)) {
+            throw new DocsError(
+              'invalid_content',
+              'The new content would swallow the following sections, check for an unclosed code fence or comment',
+            );
+          }
+
+          revAction = 'patch_section';
+          revSummary =
+            op.summary?.trim().slice(0, 240) ||
+            batchSummary ||
+            `章节「${section.title}」· ${op.mode ?? 'replace'}`;
+        } else if (op.action === 'replace_doc' || op.action === 'replace') {
+          nextContent = op.content;
+          nextFm = validateDocument(nextContent, formatOf(row.path)).data;
+          revAction = 'replace';
+          revSummary = op.summary?.trim().slice(0, 240) || batchSummary || '批量替换';
+        } else {
+          const { next, changedKeys } = applyFrontmatterChanges(row.content, op.set, op.unset);
+          nextContent = next;
+          nextFm = validateDocument(nextContent, formatOf(row.path)).data;
+          revAction = 'update_frontmatter';
+          revSummary =
+            op.summary?.trim().slice(0, 240) ||
+            batchSummary ||
+            `更新 frontmatter: ${changedKeys.join(', ')}`;
+        }
+
+        const nextVersion = row.version + 1;
+        const description = typeof nextFm.description === 'string' ? nextFm.description : '';
+        const contentHash = hashContent(nextContent);
+
+        const updated = await tx
+          .update(schema.documents)
+          .set({
+            title: nextFm.title,
+            description,
+            content: nextContent,
+            frontmatter: nextFm,
+            contentHash,
+            version: nextVersion,
+            updatedByType: principal.actor.type,
+            updatedById: principal.actor.id,
+            updatedByName: principal.actor.name,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(schema.documents.id, row.id),
+              eq(schema.documents.version, row.version),
+              isNull(schema.documents.deletedAt),
+            ),
+          )
+          .returning({ id: schema.documents.id });
+
+        if (updated.length === 0) {
+          checkVersion(principal, op.expectedVersion ?? row.version, row.version + 1, row.path, row.content);
+        }
+
+        await insertRevisionTx(tx, {
+          spaceId: space.id,
+          documentId: row.id,
+          path: row.path,
+          title: nextFm.title,
+          description,
+          content: nextContent,
+          frontmatter: nextFm,
+          contentHash,
+          version: nextVersion,
+          action: revAction,
+          summary: revSummary,
+          actor: principal.actor,
+          createdAt: now,
+        });
+
+        results.push({
+          index: item.index,
+          action: revAction,
+          space: space.slug,
+          spaceId: space.id,
+          path: row.path,
+          url: spaceDocUrl(row.path, space.slug),
+          docId: row.id,
+          version: nextVersion,
+        });
+        changedDocs.push({
+          spaceId: space.id,
+          spaceSlug: space.slug,
+          docId: row.id,
+          path: row.path,
+          version: nextVersion,
+          event: 'doc.updated',
+        });
+        postCommitEvents.push({
+          spaceId: space.id,
+          spaceSlug: space.slug,
+          event: 'doc.updated',
+          actor: principal.actor,
+          data: {
+            path: row.path,
+            title: nextFm.title,
+            version: nextVersion,
+          },
+        });
+      }
+
+      for (const spaceId of sortedSpaceIds) {
+        await bumpSpaceStatsTx(tx, spaceId, now);
+      }
+
+      authorizedSpaceIds = sortedSpaceIds;
+      return {
+        mode: 'direct',
+        count: results.length,
+        results,
+        changedDocs,
+      };
+    });
+
+    for (const spaceId of authorizedSpaceIds) {
+      options?.onAuthorizedSpace?.(spaceId);
+    }
+
+    if (postCommitEvents.length > 0) {
+      void emitSpaceWebhookEvents(postCommitEvents);
+    }
+
+    return result;
+  } catch (error) {
+    if (error instanceof DocsError) throw error;
+    if (isDeadlockError(error)) {
+      throw new DocsError('version_conflict', 'Concurrent modification conflict; please retry');
+    }
+    throw error;
+  }
 }

@@ -49,6 +49,7 @@ import {
   type SpaceSummary,
 } from '@/lib/client/spaces';
 import { IOSSwitch, PrimaryActionButton } from './ui/liquid-primitives';
+import { WebhooksPanel } from './webhooks-panel';
 
 const MODAL_SPRING = { type: 'spring' as const, stiffness: 420, damping: 32 };
 
@@ -74,7 +75,7 @@ function llmsExposureNotice(visibility: SpaceVisibility, slug: string) {
       <>
         当前为 <strong className="font-semibold text-[var(--lg-text)]">Public</strong> 空间：
         <code className="lg-mono mx-1 text-[var(--lg-text)]">{endpoint}</code>
-        对公网匿名可读，可直接供外部 AI Agent 索引。
+        对公网匿名可读，供外部 AI Agent 索引。
       </>
     );
   }
@@ -83,7 +84,7 @@ function llmsExposureNotice(visibility: SpaceVisibility, slug: string) {
       <>
         当前为 <strong className="font-semibold text-[var(--lg-text)]">Internal</strong> 空间：
         <code className="lg-mono mx-1 text-[var(--lg-text)]">{endpoint}</code>
-        仅对登录团队成员与持有对应空间作用域的 Bearer Key 开放，不向公网暴露。
+        仅对登录成员与授权 Bearer Key 开放，不对外公开。
       </>
     );
   }
@@ -91,7 +92,7 @@ function llmsExposureNotice(visibility: SpaceVisibility, slug: string) {
     <>
       当前为 <strong className="font-semibold text-[var(--lg-text)]">Private</strong> 空间：
       <code className="lg-mono mx-1 text-[var(--lg-text)]">{endpoint}</code>
-      仅对显式空间成员与持有对应空间作用域的 Bearer Key 开放，无权请求统一返回 404。
+      仅对空间成员与授权 Bearer Key 开放，无权返回 404。
     </>
   );
 }
@@ -1083,13 +1084,13 @@ export function SpaceSettingsView({
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
           <div className="lg-mono text-[12px] font-medium text-[var(--lg-text-3)]">
-            v0.3 · 多空间治理 · {space.slug}
+            v0.5 · 多空间治理 · {space.slug}
           </div>
           <h1 className="mt-1.5 text-[1.6rem] font-bold leading-[1.2] tracking-[-0.03em] text-[var(--lg-text)] sm:text-[1.75rem]">
             空间可见性与成员权限矩阵
           </h1>
           <p className="mt-1.5 text-[13.5px] leading-relaxed text-[var(--lg-text-2)]">
-            为每个知识空间独立配置公开范围、成员角色与 /llms.txt 暴露策略。
+            为每个知识空间独立配置公开范围、成员角色、/llms.txt 暴露策略与 Outbound Webhooks 推送。
           </p>
         </div>
 
@@ -1245,7 +1246,7 @@ export function SpaceSettingsView({
 
         {/* Footer Hairline Bar: Dynamic /llms.txt?space=<slug> Policy + Apple Green MCP Write Switch */}
         <div className="flex flex-col gap-3 rounded-b-[16px] border-t border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)]/70 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex min-w-0 flex-1 items-start gap-2 text-[12.5px] leading-relaxed text-[var(--lg-text-2)] sm:items-center">
+          <div className="flex min-w-0 flex-1 items-start gap-2 text-[12px] leading-relaxed text-[var(--lg-text-2)] sm:items-center">
             <Info
               className="mt-0.5 h-4 w-4 shrink-0 text-[var(--lg-text-3)] sm:mt-0"
               strokeWidth={1.8}
@@ -1271,7 +1272,8 @@ export function SpaceSettingsView({
 
       {/* Section 2: Member Role Matrix Table (Screen B lower card) */}
       {space.canManage ? (
-        <section className="overflow-hidden rounded-[16px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] shadow-[var(--lg-shadow-xs)]">
+        <>
+          <section className="overflow-hidden rounded-[16px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] shadow-[var(--lg-shadow-xs)]">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--lg-hairline)] px-5 py-4">
             <h2 className="text-[14px] font-semibold tracking-[-0.015em] text-[var(--lg-text)]">
               成员角色矩阵 · <span className="tabular-nums">{members.length}</span> 名成员
@@ -1350,7 +1352,11 @@ export function SpaceSettingsView({
               </table>
             </div>
           )}
-        </section>
+          </section>
+
+          {/* Section 3: Outbound Webhooks Panel (v0.5) */}
+          <WebhooksPanel spaceSlug={space.slug} canManage={space.canManage} />
+        </>
       ) : (
         <section className="flex items-start gap-3.5 rounded-[16px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] p-5">
           <span className="grid h-9 w-9 shrink-0 place-items-center rounded-[11px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] text-[var(--lg-text-2)]">

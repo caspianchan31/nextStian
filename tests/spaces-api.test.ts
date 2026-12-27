@@ -2340,4 +2340,57 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
     expect(keyAfter?.pathPrefixes).toEqual([]);
     expect(keyAfter?.revokedAt).not.toBeNull();
   }, 20_000);
+
+  it('disambiguates single-space main subdirectory named "main" (space:space_main:main -> "main/main") from whole-space "main"', async () => {
+    const owner = await setupOwner();
+
+    const wholeSpaceRes = await issueKeyRoute(
+      makeRequest('/api/admin/keys', {
+        cookie: owner.cookie,
+        body: {
+          name: 'Whole Main Key',
+          scopes: ['read'],
+          pathPrefixes: ['*'],
+        },
+      }),
+    );
+    expect(wholeSpaceRes.status).toBe(200);
+    const wholeSpaceBody = await wholeSpaceRes.json();
+    expect(wholeSpaceBody.key.pathPrefixes).toEqual(['main']);
+    expect((await verifyToken(wholeSpaceBody.token))?.pathPrefixes).toEqual([
+      `space:${DEFAULT_SPACE_ID}:`,
+    ]);
+
+    const mainSubdirRes = await issueKeyRoute(
+      makeRequest('/api/admin/keys', {
+        cookie: owner.cookie,
+        body: {
+          name: 'Main Subdir Key',
+          scopes: ['read'],
+          pathPrefixes: ['main/main/*', 'main/main/nested/*', 'main/mcp/*'],
+        },
+      }),
+    );
+    expect(mainSubdirRes.status).toBe(200);
+    const mainSubdirBody = await mainSubdirRes.json();
+    expect(mainSubdirBody.key.pathPrefixes).toEqual(['main/main', 'main/main/nested', 'mcp']);
+    expect((await verifyToken(mainSubdirBody.token))?.pathPrefixes).toEqual([
+      `space:${DEFAULT_SPACE_ID}:main`,
+      `space:${DEFAULT_SPACE_ID}:main/nested`,
+      `space:${DEFAULT_SPACE_ID}:mcp`,
+    ]);
+
+    // Verify GET /api/admin/keys formats them identically and unambiguously
+    const listRes = await listKeysRoute(
+      makeRequest('/api/admin/keys', { method: 'GET', cookie: owner.cookie }),
+    );
+    expect(listRes.status).toBe(200);
+    const listed = (await listRes.json()).keys as Array<{ id: string; pathPrefixes: string[] }>;
+    expect(listed.find((k) => k.id === wholeSpaceBody.key.id)?.pathPrefixes).toEqual(['main']);
+    expect(listed.find((k) => k.id === mainSubdirBody.key.id)?.pathPrefixes).toEqual([
+      'main/main',
+      'main/main/nested',
+      'mcp',
+    ]);
+  }, 20_000);
 });

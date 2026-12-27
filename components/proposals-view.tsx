@@ -83,6 +83,23 @@ const STATUS_BADGE_META: Record<
   },
 };
 
+const STATUS_SORT_PRIORITY: Record<ProposalStatus, number> = {
+  pending: 0,
+  stale: 1,
+  approved: 2,
+  rejected: 3,
+};
+
+function sortProposalsByPriority(items: ProposalSummary[]): ProposalSummary[] {
+  return [...items].sort((a, b) => {
+    const priorityDiff = STATUS_SORT_PRIORITY[a.status] - STATUS_SORT_PRIORITY[b.status];
+    if (priorityDiff !== 0) return priorityDiff;
+    const bTime = Date.parse(b.createdAt) || 0;
+    const aTime = Date.parse(a.createdAt) || 0;
+    return bTime - aTime;
+  });
+}
+
 function shortProposalId(id: string): string {
   const clean = id.replace(/^prop_/, '');
   return clean.slice(0, 8);
@@ -227,13 +244,14 @@ export function ProposalsView({
       setListError(null);
       try {
         const res = await fetchProposals({ space: spaceSlug, status: statusFilter });
-        setProposals(res.proposals);
+        const sorted = sortProposalsByPriority(res.proposals);
+        setProposals(sorted);
         setCounts(res.counts);
         setSelectedId((prev) => {
-          if (keepSelection && prev && res.proposals.some((p) => p.id === prev)) {
+          if (keepSelection && prev && sorted.some((p) => p.id === prev)) {
             return prev;
           }
-          return res.proposals[0]?.id ?? null;
+          return sorted[0]?.id ?? null;
         });
       } catch (error) {
         const msg = (error as Error).message || '加载 Proposal 队列失败';
@@ -312,13 +330,18 @@ export function ProposalsView({
 
   async function handleReject() {
     if (!detail || actionBusy) return;
+    const wasStale = detail.status === 'stale';
     setActionBusy('reject');
     try {
       const updated = await rejectProposal(detail.id, reviewNote.trim() || undefined);
       setDetail(updated);
       setReviewNote('');
-      toast.info('已驳回该提案', {
-        description: updated.reviewNote ? `审批意见：${updated.reviewNote}` : 'Agent 可基于最新文档重新提交',
+      toast.info(wasStale ? '已驳回并关闭过期提案' : '已驳回该提案', {
+        description: updated.reviewNote
+          ? `审批意见：${updated.reviewNote}`
+          : wasStale
+            ? '过期提案已归档为已驳回，列表已清理'
+            : 'Agent 可基于最新文档重新提交',
       });
       await Promise.all([loadList(true), refreshStats(spaceSlug)]);
     } catch (error) {
@@ -347,7 +370,7 @@ export function ProposalsView({
     actionBusy === null;
   const canReject =
     Boolean(detail) &&
-    detail?.status === 'pending' &&
+    (detail?.status === 'pending' || detail?.status === 'stale') &&
     canReviewActiveSpace &&
     actionBusy === null;
 
@@ -382,14 +405,14 @@ export function ProposalsView({
     : 1;
 
   return (
-    <div className="grid min-h-[600px] min-w-0 flex-1 divide-y divide-[var(--lg-hairline)] lg:grid-cols-[280px_minmax(0,1fr)] lg:divide-x lg:divide-y-0">
+    <div className="grid min-h-[600px] min-w-0 flex-1 divide-y divide-[var(--lg-hairline)] lg:h-[calc(100dvh-84px)] lg:max-h-[calc(100dvh-84px)] lg:min-h-0 lg:flex-none lg:grid-cols-[280px_minmax(0,1fr)] lg:divide-x lg:divide-y-0 lg:overflow-hidden">
       {/* Left 280px Queue Column (Screen C) */}
       <aside
         aria-label="Proposal 审批队列"
-        className="flex min-w-0 flex-col bg-[var(--lg-sheet)]"
+        className="flex min-h-0 min-w-0 flex-col bg-[var(--lg-sheet)] lg:overflow-hidden"
       >
         {/* Queue Header */}
-        <div className="flex flex-col gap-3 border-b border-[var(--lg-hairline)] px-4 py-3.5">
+        <div className="flex shrink-0 flex-col gap-3 border-b border-[var(--lg-hairline)] px-4 py-3.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <h1 className="truncate text-[14.5px] font-bold tracking-[-0.02em] text-[var(--lg-text)]">
@@ -559,7 +582,7 @@ export function ProposalsView({
       </aside>
 
       {/* Right Diff Review Workspace (Screen C) */}
-      <section className="flex min-w-0 flex-1 flex-col bg-[var(--lg-sheet)]">
+      <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--lg-sheet)] lg:overflow-hidden">
         {!selectedId ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-10 text-center">
             <FileDiff className="h-7 w-7 text-[var(--lg-text-3)]" strokeWidth={1.6} />
@@ -579,7 +602,7 @@ export function ProposalsView({
         ) : (
           <>
             {/* Top Metadata Bar */}
-            <div className="flex flex-col gap-3 border-b border-[var(--lg-hairline)] px-4 py-4 sm:px-6">
+            <div className="flex shrink-0 flex-col gap-3 border-b border-[var(--lg-hairline)] px-4 py-4 sm:px-6">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -676,8 +699,8 @@ export function ProposalsView({
                   )}
                 </div>
 
-                {/* Right: Diff Mode Toggle (Side-by-Side / Unified) */}
-                <div className="flex shrink-0 items-center gap-2">
+                {/* Right: Diff Mode Toggle (Side-by-Side / Unified, desktop only — mobile locks to unified) */}
+                <div className="hidden shrink-0 items-center gap-2 lg:flex">
                   <SegmentedControl
                     value={diffMode}
                     onChange={setDiffMode}
@@ -705,7 +728,7 @@ export function ProposalsView({
             {isStaleState && (
               <div
                 role="alert"
-                className="flex flex-wrap items-center gap-2.5 border-b border-amber-500/20 bg-[#FFFBEB] px-4 py-2.5 text-[12.5px] text-[#92400E] sm:px-6 dark:bg-amber-500/10 dark:text-amber-200"
+                className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-amber-500/20 bg-[#FFFBEB] px-4 py-2.5 text-[12.5px] text-[#92400E] sm:px-6 dark:bg-amber-500/10 dark:text-amber-200"
               >
                 <AlertTriangle className="h-4 w-4 shrink-0 text-[#D97706] dark:text-amber-400" strokeWidth={2} />
                 <span className="min-w-0 flex-1 leading-relaxed">
@@ -730,7 +753,7 @@ export function ProposalsView({
 
             {/* Reviewed Audit Status Banner (Approved / Rejected) */}
             {(detail.status === 'approved' || detail.status === 'rejected') && (
-              <div className="flex flex-wrap items-center gap-2.5 border-b border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] px-4 py-2.5 text-[12.5px] text-[var(--lg-text-2)] sm:px-6">
+              <div className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] px-4 py-2.5 text-[12.5px] text-[var(--lg-text-2)] sm:px-6">
                 {detail.status === 'approved' ? (
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-[#15803D] dark:text-[#4ADE80]" strokeWidth={2} />
                 ) : (
@@ -752,7 +775,7 @@ export function ProposalsView({
             )}
 
             {/* Side-by-Side / Unified Diff Viewer */}
-            <div className="flex min-h-[340px] min-w-0 flex-1 flex-col">
+            <div className="flex min-h-[280px] min-w-0 flex-1 flex-col lg:min-h-0 lg:overflow-hidden">
               <DiffViewer
                 original={diffOriginal}
                 proposed={detail.proposedContent}
@@ -763,7 +786,7 @@ export function ProposalsView({
             </div>
 
             {/* Bottom Approval Action Bar (Screen C) */}
-            <div className="flex flex-col gap-3 border-t border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)]/65 px-4 py-3.5 sm:px-6">
+            <div className="flex shrink-0 flex-col gap-3 border-t border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)]/65 px-4 py-3.5 sm:px-6">
               <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
                 <input
                   type="text"
@@ -771,11 +794,15 @@ export function ProposalsView({
                   value={reviewNote}
                   disabled={
                     !canReviewActiveSpace ||
-                    detail.status !== 'pending' ||
+                    (detail.status !== 'pending' && detail.status !== 'stale') ||
                     actionBusy !== null
                   }
                   onChange={(event) => setReviewNote(event.target.value)}
-                  placeholder="附带审批意见（可选，写入审计快照）..."
+                  placeholder={
+                    detail.status === 'stale'
+                      ? '附带关闭清理备注（可选，写入审计记录）...'
+                      : '附带审批意见（可选，写入审计快照）...'
+                  }
                   className="lg-input !h-9 min-w-0 flex-1"
                   maxLength={400}
                 />
@@ -787,7 +814,11 @@ export function ProposalsView({
                     onClick={() => void handleReject()}
                     className="lg-btn !h-9"
                   >
-                    {actionBusy === 'reject' ? '处理中…' : '驳回 / 要求重提'}
+                    {actionBusy === 'reject'
+                      ? '处理中…'
+                      : detail.status === 'stale'
+                        ? '驳回 / 关闭清理'
+                        : '驳回 / 要求重提'}
                   </button>
 
                   <PrimaryActionButton
@@ -808,7 +839,7 @@ export function ProposalsView({
                     : detail.status === 'pending' && !versionMismatch && !targetDeleted
                       ? `合并后将自动生成 v${nextVersionPreview} 快照并刷新 /llms.txt`
                       : detail.status === 'stale'
-                        ? '该提案因基准版本已过期归档为 Stale，等待 Agent 基于最新文档重提。'
+                        ? '该提案因基准版本已过期归档为 Stale，批准合并已禁用；可点击「驳回 / 关闭清理」将其归档为已驳回。'
                         : staleTargetDeleted
                           ? '目标文档已被删除，批准合并已锁定；可驳回并要求 Agent 重提。'
                           : versionMismatch

@@ -5,6 +5,7 @@ import { Step, Steps } from 'fumadocs-ui/components/steps';
 import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 import { Accordion, Accordions } from 'fumadocs-ui/components/accordion';
 import { MermaidBlock } from './mermaid-block';
+import { OpenAPIBlock } from './openapi-block';
 
 const splitItems = (value: unknown) =>
   typeof value === 'string'
@@ -41,6 +42,29 @@ function MarkdownAccordions({ type, ...props }: { type?: string; children?: Reac
   return <Accordions multiple={type === 'multiple'} {...(props as ComponentProps<typeof Accordions>)} />;
 }
 
+function MarkdownOpenAPI({
+  spec,
+  title,
+  defaultExpanded,
+  children,
+}: {
+  spec?: string;
+  title?: string;
+  defaultExpanded?: string;
+  children?: ReactNode;
+}) {
+  if (typeof spec === 'string') {
+    return (
+      <OpenAPIBlock
+        spec={spec}
+        title={title}
+        defaultExpanded={defaultExpanded === 'true' ? true : defaultExpanded === 'false' ? false : undefined}
+      />
+    );
+  }
+  return <div className="my-5">{children}</div>;
+}
+
 export function getMDXComponents() {
   return {
     ...defaultMdxComponents,
@@ -56,6 +80,8 @@ export function getMDXComponents() {
       />
     ),
     MermaidBlock,
+    OpenAPIBlock,
+    OpenAPI: MarkdownOpenAPI,
     Steps,
     Step,
     Tabs: MarkdownTabs,

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { and, asc, eq, isNull } from 'drizzle-orm';
@@ -94,8 +94,30 @@ async function resetDbOrGet() {
   return getDb();
 }
 
+function countStarterFilesOnDisk(rootDir: string): { docs: number; meta: number } {
+  let docs = 0;
+  let meta = 0;
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile()) {
+        if (entry.name === 'meta.json') {
+          meta += 1;
+        } else if (entry.name.endsWith('.mdx') || entry.name.endsWith('.md')) {
+          docs += 1;
+        }
+      }
+    }
+  };
+  walk(rootDir);
+  return { docs, meta };
+}
+
 describe('import/export engine — directory & ZIP roundtrip', () => {
   it('roundtrips real content/docs through DB -> directory export -> fresh DB re-import identically', async () => {
+    const starterCounts = countStarterFilesOnDisk(docsDir());
     process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
     const db1 = await resetDbForTests({ dataDir: 'memory://' });
 
@@ -106,16 +128,16 @@ describe('import/export engine — directory & ZIP roundtrip', () => {
     });
 
     expect(import1.errors).toEqual([]);
-    expect(import1.importedDocs).toBe(5);
+    expect(import1.importedDocs).toBe(starterCounts.docs);
     expect(import1.skippedDocs).toBe(0);
-    expect(import1.importedMeta).toBe(4);
+    expect(import1.importedMeta).toBe(starterCounts.meta);
 
     // Verify revisions and space_stats were updated atomically.
     const revisions = await db1
       .select()
       .from(schema.revisions)
       .where(eq(schema.revisions.spaceId, DEFAULT_SPACE_ID));
-    expect(revisions).toHaveLength(5);
+    expect(revisions).toHaveLength(starterCounts.docs);
     expect(revisions.every((rev) => rev.action === 'import')).toBe(true);
     expect(revisions.every((rev) => rev.actorName === 'Owner')).toBe(true);
 
@@ -124,8 +146,8 @@ describe('import/export engine — directory & ZIP roundtrip', () => {
       .from(schema.spaceStats)
       .where(eq(schema.spaceStats.spaceId, DEFAULT_SPACE_ID));
     expect(statsRows).toHaveLength(1);
-    expect(statsRows[0].docCount).toBe(5);
-    expect(statsRows[0].revisionCount).toBe(5);
+    expect(statsRows[0].docCount).toBe(starterCounts.docs);
+    expect(statsRows[0].revisionCount).toBe(starterCounts.docs);
     expect(statsRows[0].version).toBe(2);
     expect(statsRows[0].contentSignature).toMatch(/^[0-9a-f]{16}$/);
 
@@ -134,7 +156,10 @@ describe('import/export engine — directory & ZIP roundtrip', () => {
     const tempExportDir = mkdtempSync(path.join(tmpdir(), 'nextstian-export-dir-'));
     try {
       const exported = await exportToDirectory(ownerPrincipal, tempExportDir, DEFAULT_SPACE_SLUG);
-      expect(exported).toEqual({ exportedDocs: 5, exportedMeta: 4 });
+      expect(exported).toEqual({
+        exportedDocs: starterCounts.docs,
+        exportedMeta: starterCounts.meta,
+      });
 
       // Reset DB completely and re-import from the exported directory.
       await resetDbForTests({ dataDir: 'memory://' });
@@ -143,8 +168,8 @@ describe('import/export engine — directory & ZIP roundtrip', () => {
         mode: 'merge',
       });
       expect(import2.errors).toEqual([]);
-      expect(import2.importedDocs).toBe(5);
-      expect(import2.importedMeta).toBe(4);
+      expect(import2.importedDocs).toBe(starterCounts.docs);
+      expect(import2.importedMeta).toBe(starterCounts.meta);
 
       const snapshotAfter = await snapshotSpace();
       expect(snapshotAfter).toEqual(snapshotBefore);
@@ -154,6 +179,7 @@ describe('import/export engine — directory & ZIP roundtrip', () => {
   });
 
   it('roundtrips content/docs identically through exportToZip -> importFromZip', async () => {
+    const starterCounts = countStarterFilesOnDisk(docsDir());
     process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
     await resetDbForTests({ dataDir: 'memory://' });
 
@@ -179,8 +205,8 @@ describe('import/export engine — directory & ZIP roundtrip', () => {
     });
 
     expect(reimported.errors).toEqual([]);
-    expect(reimported.importedDocs).toBe(5);
-    expect(reimported.importedMeta).toBe(4);
+    expect(reimported.importedDocs).toBe(starterCounts.docs);
+    expect(reimported.importedMeta).toBe(starterCounts.meta);
 
     const snapshotAfter = await snapshotSpace();
     expect(snapshotAfter).toEqual(snapshotBefore);
@@ -542,6 +568,10 @@ describe('security — Zip-Slip & MDX whitelist protection', () => {
 
 describe('bootstrap — empty-DB starter docs seeding', () => {
   it('seeds starter docs once on empty DB, is idempotent on repeat calls, and honors NEXTSTIAN_SKIP_STARTER_SEED=1', async () => {
+    const expectedStarterCounts = countStarterFilesOnDisk(docsDir());
+    expect(expectedStarterCounts.docs).toBeGreaterThan(0);
+    expect(expectedStarterCounts.meta).toBeGreaterThan(0);
+
     // 1. Skipped when NEXTSTIAN_SKIP_STARTER_SEED=1
     process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
     const dbSkipped = await resetDbForTests({ dataDir: 'memory://' });
@@ -549,12 +579,12 @@ describe('bootstrap — empty-DB starter docs seeding', () => {
     expect(skippedRes).toBeNull();
     expect(await hasAnyDocuments(dbSkipped, DEFAULT_SPACE_ID)).toBe(false);
 
-    // 2. First call on empty DB seeds all 5 starter docs
+    // 2. First call on empty DB seeds all starter docs from content/docs
     delete process.env.NEXTSTIAN_SKIP_STARTER_SEED;
     const firstSeed = await seedStarterDocsIfEmpty(dbSkipped);
     expect(firstSeed).not.toBeNull();
-    expect(firstSeed?.importedDocs).toBe(5);
-    expect(firstSeed?.importedMeta).toBe(4);
+    expect(firstSeed?.importedDocs).toBe(expectedStarterCounts.docs);
+    expect(firstSeed?.importedMeta).toBe(expectedStarterCounts.meta);
     expect(await hasAnyDocuments(dbSkipped, DEFAULT_SPACE_ID)).toBe(true);
 
     // Modify one doc to confirm subsequent calls never overwrite user content
@@ -609,7 +639,7 @@ describe('bootstrap — empty-DB starter docs seeding', () => {
       .select()
       .from(schema.documents)
       .where(eq(schema.documents.spaceId, DEFAULT_SPACE_ID));
-    expect(autoDocs).toHaveLength(5);
+    expect(autoDocs).toHaveLength(expectedStarterCounts.docs);
   }, 60_000);
 });
 
@@ -1095,7 +1125,7 @@ describe('Wave R1B hardening — /api/admin/import early auth before body read &
       expect(res404.status).toBe(404);
       expect(formDataSpy).not.toHaveBeenCalled();
 
-      // 3. Space admin of `main` sending `?space=main` with multipart body switching `space=priv-imp` -> re-checked & rejected with 404
+      // 3. Space admin of `main` sending `?space=main` with conflicting multipart `space=priv-imp` -> rejected with 400 bad_request
       const mainAdmin = createUserPrincipal({
         id: 'u_main_admin_only',
         email: 'main-admin@example.com',
@@ -1134,8 +1164,122 @@ describe('Wave R1B hardening — /api/admin/import early auth before body read &
         body: switchForm,
       });
       const switchRes = await adminImportPost(switchReq);
-      expect(switchRes.status).toBe(404);
+      expect(switchRes.status).toBe(400);
+      expect((await switchRes.json()).error).toBe('bad_request');
       expect(await hasAnyDocuments(db, 'space_priv_imp')).toBe(false);
+    } finally {
+      userSpy.mockRestore();
+    }
+  }, 60_000);
+
+  it('supports multipart form space without ?space= query param, enforces 403/404 on target space, and rejects query/form space conflicts with 400', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    const engAdmin = createUserPrincipal({
+      id: 'u_eng_admin_only',
+      email: 'eng-admin@example.com',
+      name: 'Eng Space Admin',
+      role: 'member',
+    });
+
+    await db.insert(schema.user).values([
+      { id: ownerPrincipal.userId, name: ownerPrincipal.name, email: ownerPrincipal.email, emailVerified: true, role: 'owner' },
+      { id: engAdmin.userId, name: engAdmin.name, email: engAdmin.email, emailVerified: true, role: 'member' },
+    ]);
+    await db.insert(schema.spaces).values([
+      {
+        id: 'space_eng_imp',
+        slug: 'eng-imp',
+        name: 'Eng Import Space',
+        description: 'Eng',
+        visibility: 'private',
+        version: 1,
+      },
+      {
+        id: 'space_hidden_imp',
+        slug: 'hidden-imp',
+        name: 'Hidden Import Space',
+        description: 'Hidden',
+        visibility: 'private',
+        version: 1,
+      },
+    ]);
+    await db.insert(schema.spaceMembers).values({
+      spaceId: 'space_eng_imp',
+      userId: engAdmin.userId,
+      role: 'admin',
+    });
+
+    const makeMultipartZip = (spaceField?: string, docName = 'guide.mdx') => {
+      const form = new FormData();
+      if (spaceField !== undefined) form.append('space', spaceField);
+      form.append(
+        'file',
+        new Blob(
+          [Buffer.from(zipSync({ [docName]: strToU8('---\ntitle: Imported Guide\n---\n\nHello') }))],
+          { type: 'application/zip' },
+        ),
+        'bundle.zip',
+      );
+      return form;
+    };
+
+    const userSpy = vi.spyOn(principalMod, 'requireUser').mockResolvedValue(engAdmin);
+    try {
+      // 1. No ?space= query param, multipart form sets space=eng-imp -> 200 succeeds even though engAdmin is NOT admin of `main`
+      const okNoQueryRes = await adminImportPost(
+        new Request('http://127.0.0.1:3000/api/admin/import', {
+          method: 'POST',
+          headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' },
+          body: makeMultipartZip('eng-imp', 'from-form.mdx'),
+        }),
+      );
+      expect(okNoQueryRes.status).toBe(200);
+      expect(await hasAnyDocuments(db, 'space_eng_imp')).toBe(true);
+      expect(await hasAnyDocuments(db, DEFAULT_SPACE_ID)).toBe(false);
+
+      // 2. No ?space= query param, multipart form omits space (defaults to main) -> 403 because engAdmin is not admin of main
+      const forbiddenDefaultRes = await adminImportPost(
+        new Request('http://127.0.0.1:3000/api/admin/import', {
+          method: 'POST',
+          headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' },
+          body: makeMultipartZip(undefined, 'nope-main.mdx'),
+        }),
+      );
+      expect(forbiddenDefaultRes.status).toBe(403);
+
+      // 3. No ?space= query param, multipart form targets unreadable private space -> 404
+      const notFoundHiddenRes = await adminImportPost(
+        new Request('http://127.0.0.1:3000/api/admin/import', {
+          method: 'POST',
+          headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' },
+          body: makeMultipartZip('hidden-imp', 'nope-hidden.mdx'),
+        }),
+      );
+      expect(notFoundHiddenRes.status).toBe(404);
+
+      // 4. Matching ?space=eng-imp + multipart form space=eng-imp -> 200 succeeds
+      const matchingRes = await adminImportPost(
+        new Request('http://127.0.0.1:3000/api/admin/import?space=eng-imp', {
+          method: 'POST',
+          headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' },
+          body: makeMultipartZip('eng-imp', 'matched.mdx'),
+        }),
+      );
+      expect(matchingRes.status).toBe(200);
+
+      // 5. Conflicting ?space=eng-imp + multipart form space=main -> 400 bad_request
+      const conflictRes = await adminImportPost(
+        new Request('http://127.0.0.1:3000/api/admin/import?space=eng-imp', {
+          method: 'POST',
+          headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' },
+          body: makeMultipartZip('main', 'conflict.mdx'),
+        }),
+      );
+      expect(conflictRes.status).toBe(400);
+      expect((await conflictRes.json()).error).toBe('bad_request');
+      expect(await hasAnyDocuments(db, DEFAULT_SPACE_ID)).toBe(false);
     } finally {
       userSpy.mockRestore();
     }
@@ -1159,4 +1303,115 @@ describe('Wave R1B hardening — /api/admin/import early auth before body read &
       txSpy.mockRestore();
     }
   });
+
+  it('rejects non-admin member omitting ?space= with 403 BEFORE consuming an oversized multipart stream, and stream-caps chunked >25 MiB uploads with 413', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    await db.insert(schema.user).values([
+      {
+        id: ownerPrincipal.userId,
+        name: ownerPrincipal.name,
+        email: ownerPrincipal.email,
+        emailVerified: true,
+        role: 'owner',
+      },
+      {
+        id: memberPrincipal.userId,
+        name: memberPrincipal.name,
+        email: memberPrincipal.email,
+        emailVerified: true,
+        role: 'member',
+      },
+    ]);
+    await db.insert(schema.spaceMembers).values({
+      spaceId: DEFAULT_SPACE_ID,
+      userId: memberPrincipal.userId,
+      role: 'viewer',
+    });
+
+    const makeOversizedChunkedStream = (totalChunks: number, chunkBytes: number) => {
+      let chunksPulled = 0;
+      const chunk = new Uint8Array(chunkBytes).fill(0x41);
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            if (chunksPulled >= totalChunks) {
+              controller.close();
+              return;
+            }
+            chunksPulled += 1;
+            controller.enqueue(chunk);
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      return { stream, getChunksPulled: () => chunksPulled };
+    };
+
+    const userSpy = vi.spyOn(principalMod, 'requireUser');
+    try {
+      // (a) Regular member with no admin/owner role in any space omits ?space= on oversized multipart stream:
+      // MUST fail fast with 403 BEFORE pulling a single byte from the stream (never buffers to 413).
+      userSpy.mockResolvedValue(memberPrincipal);
+      const memberStream = makeOversizedChunkedStream(35, 1024 * 1024);
+      const memberReq = new Request('http://127.0.0.1:3000/api/admin/import', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'multipart/form-data; boundary=----NextStianF1ATestBoundary',
+        },
+        body: memberStream.stream,
+        duplex: 'half',
+      } as RequestInit);
+
+      const memberRes = await adminImportPost(memberReq);
+      expect(memberRes.status).toBe(403);
+      expect((await memberRes.json()).error).toBe('forbidden');
+      expect(memberReq.bodyUsed).toBe(false);
+      expect(memberStream.getChunksPulled()).toBe(0);
+
+      // (b1) Owner sends chunked multipart/form-data (NO Content-Length header) exceeding 25 MiB + 256 KiB:
+      // MUST abort mid-stream with 413 payload_too_large without consuming all 40 MiB.
+      userSpy.mockResolvedValue(ownerPrincipal);
+      const ownerMultipartStream = makeOversizedChunkedStream(40, 1024 * 1024);
+      const ownerMultipartReq = new Request('http://127.0.0.1:3000/api/admin/import', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'multipart/form-data; boundary=----NextStianF1ATestBoundary',
+        },
+        body: ownerMultipartStream.stream,
+        duplex: 'half',
+      } as RequestInit);
+
+      const ownerMultipartRes = await adminImportPost(ownerMultipartReq);
+      expect(ownerMultipartRes.status).toBe(413);
+      expect((await ownerMultipartRes.json()).error).toBe('payload_too_large');
+      expect(ownerMultipartStream.getChunksPulled()).toBeLessThan(40);
+
+      // (b2) Owner sends chunked raw application/zip (NO Content-Length header) exceeding 25 MiB:
+      // MUST abort mid-stream with 413 payload_too_large without consuming all 40 MiB.
+      const ownerRawZipStream = makeOversizedChunkedStream(40, 1024 * 1024);
+      const ownerRawZipReq = new Request('http://127.0.0.1:3000/api/admin/import?space=main', {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/zip',
+        },
+        body: ownerRawZipStream.stream,
+        duplex: 'half',
+      } as RequestInit);
+
+      const ownerRawZipRes = await adminImportPost(ownerRawZipReq);
+      expect(ownerRawZipRes.status).toBe(413);
+      expect((await ownerRawZipRes.json()).error).toBe('payload_too_large');
+      expect(ownerRawZipStream.getChunksPulled()).toBeLessThan(40);
+    } finally {
+      userSpy.mockRestore();
+    }
+  }, 60_000);
 });

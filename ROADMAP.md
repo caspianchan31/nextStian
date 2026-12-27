@@ -34,14 +34,17 @@ NextStian is an open-source (**AGPL-3.0**) AI-native documentation platform buil
 - Unified `principal` enforcement and **"Identity × Endpoint" security matrix test suite** covering `/docs`, `generateMetadata`, shell sidebar tree, `.md`/content negotiation, `/llms.txt`, `/llms-full.txt`, `/api/search`, `/api/stats`, signatures, and exports.
 - Per-space isolated search indexes and `Cache-Control: private, no-store` on authenticated responses.
 
-### v0.4 — Tiered AI Proposals, Attachments & Technical Rendering *(Delivered — PR #3)*
+### v0.4 — Tiered AI Proposals, Attachments & Technical Rendering *(Released)*
 - **Proposal / Draft Approval Workflow**: Per-Key `write_mode` (`direct` vs `propose`). Propose-only AI agents submit content diffs bound to `baseVersion`; human editors review side-by-side/unified Diffs in `/proposals` (Screen C) and approve or reject (stale proposals persist `status = 'stale'` before returning `409 version_conflict`).
 - **Attachments & MCP Media Tools**: Unified storage abstraction defaulting to local persistent volume (`NEXTSTIAN_ASSETS_DIR`) with optional S3 / Cloudflare R2 backend via Node native AWS SigV4 + `fetch` (zero bundled MinIO or AWS SDK). Auth-gated delivery routes with `nosniff` + `CSP: default-src 'none'; sandbox`, strict magic-byte validation (`PNG / JPEG / WebP / GIF / AVIF ≤ 10MB`, no SVG), Screen D Asset Drawer integrated into the Editor, and single-use short-lived upload URLs via MCP `create_asset_upload` + `list_assets` (19 MCP tools total).
 - **Technical Rendering**: Safe whitelist support for **Mermaid** diagrams (`securityLevel: 'strict'`, `htmlLabels: false`, light/dark theme sync + zoom lightbox) and **KaTeX** server-side math (`remark-math` integrated into both `validate.ts` and `render.tsx` with `trust: false` and sandbox tests).
 
-### v0.5+ — Ecosystem & Scale
-- OpenAPI / Swagger interactive reference rendering
-- Outbound Webhooks on document events (with SSRF private-IP protection)
-- MCP Resources, MCP Prompts, and multi-document transactional batch writes
+### v0.5 — Ecosystem, Interactive OpenAPI, Webhooks & Official Manual *(Current Release)*
+- **Inline OpenAPI 3.0/3.1 Reference Rendering & Math Hardening**: Native React interactive endpoint cards from fenced ```` ```openapi ```` YAML/JSON blocks (parameter tables, JSON response examples, one-click `curl` copy) with zero remote `$ref` fetching (zero SSRF), YAML alias-bomb protection, size/operation caps, and Pandoc KaTeX edge-case hardening.
+- **Outbound Webhooks with SSRF Defense & HMAC-SHA256 Signing**: Per-space subscriptions across 7 document & proposal lifecycle events (`doc.created`, `doc.updated`, `doc.deleted`, `doc.restored`, `proposal.created`, `proposal.approved`, `proposal.rejected`), `X-NextStian-Signature-256` signing, full IPv4/IPv6/CGNAT/cloud-metadata CIDR blocklist, DNS rebinding mitigation, `redirect: 'manual'` enforcement, delivery audit logs, Test Ping, and Screen E management UI inside `/spaces/[slug]`.
+- **20th MCP Tool (`batch_write`), MCP Resources, Prompts & Path Guard**: Atomic multi-document transactions (up to 20 ops / 2 MiB, `propose`-mode compatible), `nextstian://<space>/<path>` MCP Resources with strict space/prefix isolation, 3 built-in collaboration Prompts (`review_document`, `draft_section_patch`, `summarize_space_overview`), and hardened Path Guard validation.
+- **Dual-Engine PG19 Test Suite, Stale Proposal Cleanup & Official Manual**: Real PostgreSQL 19 + PGlite dual-engine Vitest isolation (`test_w*` schemas), `stale` proposal rejection/cleanup UI + viewport-pinned approval workbench, and a comprehensive built-in NextStian v0.5 official manual in `content/docs/`.
+
+### v0.6+ — Scale & Enterprise Interop
 - OIDC SSO (when real team demand arises, restricted to site admins)
 - Database-level CJK bigram `tsvector` full-text search & optional `pgvector` semantic retrieval migration

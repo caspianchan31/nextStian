@@ -30,6 +30,21 @@ export function dataDir(): string {
 
 const segmentPattern = /^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/u;
 const reservedWindowsName = /^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i;
+const unsafeControlOrBidiPattern = /[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/;
+
+export function hasUnsafeControlOrBidiChars(input: string): boolean {
+  return unsafeControlOrBidiPattern.test(input);
+}
+
+/**
+ * Returns true when a normalized relative document path starts with `<spaceSlug>/`
+ * (case-insensitive), indicating a potentially redundant space prefix.
+ */
+export function hasRepeatedSpacePrefix(docPath: string, spaceSlug: string): boolean {
+  const slash = docPath.indexOf('/');
+  if (slash <= 0) return false;
+  return docPath.slice(0, slash).toLowerCase() === spaceSlug.toLowerCase();
+}
 
 export const RESERVED_SPACE_SLUGS: ReadonlySet<string> = new Set([
   'api',
@@ -103,6 +118,9 @@ export function normalizeSpaceSlug(input: string): string {
   if (input.includes('\0')) {
     throw new DocsError('bad_request', 'Space slug must not contain NUL bytes');
   }
+  if (hasUnsafeControlOrBidiChars(input)) {
+    throw new DocsError('bad_request', `Invalid space slug "${input}": contains illegal control characters`);
+  }
   const slug = input.trim().toLowerCase();
   if (!SPACE_SLUG_REGEX.test(slug)) {
     throw new DocsError(
@@ -118,7 +136,13 @@ export function toSegments(input: string): string[] {
   if (typeof input !== 'string' || input.length > 240) {
     throw new DocsError('bad_request', 'Path must be a string of at most 240 characters');
   }
-  if (input.includes('\\') || input.includes('\0') || input.includes('%') || input.includes(':')) {
+  if (
+    input.includes('\\') ||
+    input.includes('\0') ||
+    input.includes('%') ||
+    input.includes(':') ||
+    hasUnsafeControlOrBidiChars(input)
+  ) {
     throw new DocsError('bad_request', `Illegal character in path "${input}"`);
   }
   let value = input.normalize('NFC').replace(/^\/+|\/+$/g, '');

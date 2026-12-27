@@ -23,6 +23,8 @@ import {
 } from '../docs/source';
 import { assertNoNul } from '../docs/validate';
 import * as proposals from '../proposals/service';
+import { registerDocPrompts } from './prompts';
+import { registerDocResources } from './resources';
 
 const ok = (value: unknown): CallToolResult => ({
   content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
@@ -31,13 +33,13 @@ const ok = (value: unknown): CallToolResult => ({
 async function run(
   task: (onSpace: (spaceId: string) => void) => Promise<unknown>,
 ): Promise<CallToolResult> {
-  let targetSpaceId: string | null = null;
+  const targetSpaceIds = new Set<string>();
   try {
     const result = await task((spaceId) => {
-      targetSpaceId = spaceId;
+      targetSpaceIds.add(spaceId);
     });
-    if (targetSpaceId) {
-      await countToolCall(targetSpaceId);
+    for (const spaceId of targetSpaceIds) {
+      await countToolCall(spaceId);
     }
     return ok(result);
   } catch (error) {
@@ -211,14 +213,17 @@ async function resolveGetPageTarget(
 /** A server instance bound to one authenticated principal; built fresh for every request. */
 export function createDocsMcpServer(principal: Principal) {
   const mcp = new McpServer(
-    { name: 'nextstian', version: '0.4.0' },
+    { name: 'nextstian', version: '0.5.0' },
     {
       instructions:
-        'Read with get_tree, get_doc_outline and read_section. Path rules: (1) When "space" is provided, pass a pure space-relative path (e.g. "index.mdx", "mcp/overview.mdx", "guide/intro.mdx") and do NOT repeat the "<space>/" prefix. (2) When "space" is omitted on write operations, bare nested paths do not guess-create new top-level folders in "main"; pass "space" explicitly or prefix with "main/...". Before patch_section, read the current version and pass it as expectedVersion; on version_conflict read again and retry. Content is GFM Markdown plus the Fumadocs components Callout, Cards, Card, Steps, Step, Tabs, Tab, Accordions, Accordion with quoted string attributes only.',
+        'Read with get_tree, get_doc_outline and read_section (or nextstian://<space>/<path> resources). Path rules: (1) When "space" is provided, pass a pure space-relative path (e.g. "index.mdx", "mcp/overview.mdx", "guide/intro.mdx") and do NOT repeat the "<space>/" prefix. (2) When "space" is omitted on write operations, bare nested paths do not guess-create new top-level folders in "main"; pass "space" explicitly or prefix with "main/...". Before patch_section, read the current version and pass it as expectedVersion; on version_conflict read again and retry. Use batch_write for atomic multi-document writes (1-20 operations). Content is GFM Markdown plus the Fumadocs components Callout, Cards, Card, Steps, Step, Tabs, Tab, Accordions, Accordion and <OpenAPI /> (or ```openapi fenced blocks for inline OpenAPI specs) with quoted string attributes only.',
     },
   );
 
   if (hasScope(principal, 'read')) {
+    registerDocResources(mcp, principal);
+    registerDocPrompts(mcp, principal);
+
     mcp.registerTool(
       'list_pages',
       {
@@ -427,6 +432,90 @@ export function createDocsMcpServer(principal: Principal) {
       run((onSpace) =>
         docs.updateFrontmatter(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace }),
       ),
+  );
+  const frontmatterValue = z.union([
+    z.string(),
+    z.number(),
+    z.boolean(),
+    z.null(),
+    z.array(z.string()),
+  ]);
+  const batchCreateFields = {
+    space: optionalSpace,
+    path,
+    title: z.string().optional().describe('Required unless content starts with frontmatter'),
+    description: z.string().optional(),
+    content: z.string(),
+    summary: z.string().max(240).optional(),
+  };
+  const batchReplaceFields = {
+    space: optionalSpace,
+    path,
+    content: z.string(),
+    expectedVersion: optionalVersion,
+    summary: z.string().max(240).optional(),
+  };
+  mcp.registerTool(
+    'batch_write',
+    {
+      description:
+        'Atomically apply 1 to 20 document content writes (create_doc/create, patch_section, replace_doc/replace, update_frontmatter) in a single database transaction. Any validation, permission, prefix, or expectedVersion failure rolls back the entire batch.',
+      inputSchema: z.object({
+        space: optionalSpace,
+        atomic: z.literal(true).optional(),
+        summary: z.string().max(240).optional(),
+        operations: z
+          .array(
+            z.discriminatedUnion('action', [
+              z.object({ action: z.literal('create_doc'), ...batchCreateFields }),
+              z.object({ action: z.literal('create'), ...batchCreateFields }),
+              z.object({
+                action: z.literal('patch_section'),
+                space: optionalSpace,
+                path,
+                heading: z.string().describe('Heading id or exact title'),
+                content: z.string(),
+                mode: z.enum(['replace', 'append', 'prepend']).optional().default('replace'),
+                expectedVersion: optionalVersion,
+                summary: z.string().max(240).optional(),
+              }),
+              z.object({ action: z.literal('replace_doc'), ...batchReplaceFields }),
+              z.object({ action: z.literal('replace'), ...batchReplaceFields }),
+              z.object({
+                action: z.literal('update_frontmatter'),
+                space: optionalSpace,
+                path,
+                set: z.record(z.string(), frontmatterValue).optional(),
+                unset: z.array(z.string()).optional(),
+                expectedVersion: optionalVersion,
+                summary: z.string().max(240).optional(),
+              }),
+            ]),
+          )
+          .min(1)
+          .max(docs.MAX_BATCH_WRITE_OPS),
+      }),
+    },
+    async (args) =>
+      run(async (onSpace) => {
+        const result = await docs.batchWriteDocs(principal, args, {
+          viaMcp: true,
+          onAuthorizedSpace: onSpace,
+        });
+        if (result.mode === 'propose') {
+          return {
+            mode: result.mode,
+            count: result.count,
+            proposalIds: result.proposalIds,
+            results: result.results,
+          };
+        }
+        return {
+          mode: result.mode,
+          count: result.count,
+          results: result.results,
+        };
+      }),
   );
   mcp.registerTool(
     'move_doc',

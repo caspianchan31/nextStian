@@ -1,0 +1,211 @@
+---
+title: Outbound Webhooks 签名验签与 SSRF 防护
+description: 订阅 7 类空间文档与提案事件，在接收端验证 HMAC-SHA256 签名，并了解连接层 SSRF 全网段封禁与防 DNS Rebinding 机制。
+---
+
+## 支持的 7 类事件
+
+空间 `owner` 与 `admin` 可在空间设置页（`/spaces/<slug>`）的 **Outbound Webhooks** 区块配置事件订阅、启停开关、密钥轮换、测试 Ping 与最近投递日志审计：
+
+| 事件名称 | 分组 | 触发时机 |
+| --- | --- | --- |
+| `doc.created` | 文档事件 | 新文档创建并提交事务后 |
+| `doc.updated` | 文档事件 | 文档编辑、章节 Patch、替换、Frontmatter 更新或移动后 |
+| `doc.deleted` | 文档事件 | 文档被软删除后 |
+| `doc.restored` | 文档事件 | 文档从历史修订或软删态恢复后 |
+| `proposal.created` | 提案事件 | AI Agent 提交新 Proposal 后 |
+| `proposal.approved` | 提案事件 | 人类编辑批准并合并 Proposal 后 |
+| `proposal.rejected` | 提案事件 | 人类编辑驳回待审或过期 Proposal 后 |
+
+此外，点击网页端 **测试 Ping** 或调用测试接口会发送事件类型为 `webhook.ping` 的连通性校验载荷。Webhook 投递采用非阻塞异步队列（单次超时 `10s（10000 ms）`），远端故障仅记录至 `webhook_deliveries` 表，**绝不影响文档或提案的正常写入事务**。
+
+<Callout type="info" title="批量导入与 Outbound Webhook">
+ZIP 批量导入（`/api/admin/import` / CLI 导入）不会逐篇触发 Outbound Webhook，外部搜索或下游索引应在批量导入完成后执行一次全量同步。
+</Callout>
+
+## 投递流程与 SSRF 防御架构
+
+```mermaid
+flowchart TD
+  Mut["文档 / Proposal 事务提交"] --> Dispatch["异步筛选匹配事件的启用 Webhook"]
+  Dispatch --> URLCheck["URL 语法与协议校验（仅限公网 https://，禁凭据）"]
+  URLCheck --> DNS["DNS 全记录解析（all: true）"]
+  DNS --> CIDR{"任一解析 IP 命中黑名单？"}
+  CIDR -->|是| Block["立即拦截并记录 SSRF 审计日志"]
+  CIDR -->|否| Connect["固定解析 IP 建连 + redirect: manual 禁 30x + 10s 超时"]
+  Connect --> Record["写入 webhook_deliveries（状态码、耗时、脱敏错误）"]
+```
+
+### 强制封禁的目标与 IP 网段
+
+为防止内部网络探测与云主机元数据泄露，NextStian 在保存配置与每次实际投递前均执行两道 SSRF 校验：
+
+- **协议与主机名**：默认仅允许公网 `https://`（拒绝内嵌 `user:pass@`、NUL 与控制字符），直接封禁 `localhost`、`*.localhost`、`*.local`、`*.internal` 与 `metadata.google.internal`。
+- **IPv4 保留与私网黑名单**：`0.0.0.0/8`、`10.0.0.0/8`、`100.64.0.0/10`（CGNAT）、`127.0.0.0/8`、`169.254.0.0/16`（AWS/GCP/Azure 云元数据）、`172.16.0.0/12`、`192.0.0.0/24`、`192.168.0.0/16`、`198.18.0.0/15`、`224.0.0.0/4`、`240.0.0.0/4`。
+- **IPv6 与映射地址黑名单**：`::`、`::1`、`fc00::/7`（ULA）、`fe80::/10`（Link-Local）、`ff00::/8`，以及全部 **IPv4-mapped IPv6** 地址（如 `::ffff:127.0.0.1`、`::ffff:169.254.169.254` 及其十六进制形式）。
+- **防 DNS Rebinding 与 30x 跳转绕过**：先调用 `dns.lookup(..., { all: true })` 确保所有 A / AAAA 记录均非私网，再向已验证的 IP 发起连接，并强制 `redirect: 'manual'` 禁止跟随任何 HTTP 30x 重定向。
+
+## HMAC-SHA256 签名请求头与验签示例
+
+每次推送都会携带以下标准请求头，签名原文为 `"<timestamp>.<rawBody>"`：
+
+- `X-NextStian-Event`：事件类型（如 `doc.updated`、`webhook.ping`）
+- `X-NextStian-Delivery`：唯一投递请求 ID（可用于幂等去重）
+- `X-NextStian-Timestamp`：Unix 秒级时间戳（建议校验时间窗口如 `<= 300s` 防重放）
+- `X-NextStian-Signature-256`：格式 `sha256=<hex>`，使用你的 Webhook 密钥对 `${timestamp}.${rawBody}` 计算 HMAC-SHA256
+
+<Tabs items="Node.js (TypeScript), Python (FastAPI / Flask)">
+  <Tab value="Node.js (TypeScript)">
+
+```ts
+import crypto from 'node:crypto';
+
+export function verifyNextStianSignature(params: {
+  secret: string;
+  rawBody: string;
+  timestampHeader: string | null;
+  signatureHeader: string | null;
+  maxAgeSeconds?: number;
+}): boolean {
+  const { secret, rawBody, timestampHeader, signatureHeader, maxAgeSeconds = 300 } = params;
+  if (!timestampHeader || !signatureHeader?.startsWith('sha256=')) {
+    return false;
+  }
+
+  const ts = Number(timestampHeader);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > maxAgeSeconds) {
+    return false;
+  }
+
+  const expected = crypto
+    .createHmac('sha256', secret)
+    .update(`${timestampHeader}.${rawBody}`, 'utf8')
+    .digest('hex');
+
+  const actual = signatureHeader.slice('sha256='.length);
+  const a = Buffer.from(expected, 'hex');
+  const b = Buffer.from(actual, 'hex');
+  if (a.length === 0 || a.length !== b.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(a, b);
+}
+```
+
+  </Tab>
+  <Tab value="Python (FastAPI / Flask)">
+
+```python
+import hashlib
+import hmac
+import time
+
+
+def verify_nextstian_signature(
+    secret: str,
+    raw_body: bytes,
+    timestamp_header: str | None,
+    signature_header: str | None,
+    max_age_seconds: int = 300,
+) -> bool:
+    if not timestamp_header or not signature_header or not signature_header.startswith("sha256="):
+        return False
+
+    try:
+        ts = int(timestamp_header)
+    except ValueError:
+        return False
+
+    if abs(int(time.time()) - ts) > max_age_seconds:
+        return False
+
+    signed_payload = f"{timestamp_header}.".encode("utf-8") + raw_body
+    expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+    actual = signature_header.removeprefix("sha256=")
+    return hmac.compare_digest(expected, actual)
+```
+
+  </Tab>
+</Tabs>
+
+## Webhooks 管理接口参考（OpenAPI）
+
+```openapi
+openapi: 3.1.0
+info:
+  title: NextStian Space Webhooks API
+  version: 0.5.0
+paths:
+  /api/admin/spaces/{slug}/webhooks:
+    get:
+      summary: 获取空间 Webhook 订阅列表与最近投递记录
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 返回脱敏后的订阅列表（secretPreview）与投递日志
+          content:
+            application/json:
+              example:
+                webhooks:
+                  - id: wh_a1b2c3d4e5f6
+                    name: CI Sync
+                    url: https://hooks.example.com/nextstian
+                    secretPreview: "whsec_a1b2••••"
+                    events: [doc.updated, proposal.approved]
+                    enabled: true
+                recentDeliveries: []
+    post:
+      summary: 创建新的空间 Outbound Webhook
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, url, events]
+              properties:
+                name:
+                  type: string
+                url:
+                  type: string
+                events:
+                  type: array
+                  items:
+                    type: string
+                secret:
+                  type: string
+                enabled:
+                  type: boolean
+      responses:
+        '201':
+          description: 创建成功（自动生成密钥时一次性返回 signingSecret）
+  /api/admin/spaces/{slug}/webhooks/{id}/test:
+    post:
+      summary: 向指定 Webhook 发送一次性 webhook.ping 测试 Ping
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 返回本次测试投递的完整状态码、耗时与错误原因（如有）
+```

@@ -29,10 +29,19 @@ import {
 } from '../docs/service';
 import { assertNoNul, validateDocument } from '../docs/validate';
 import { DocsError } from '../errors';
+import { emitSpaceWebhookEvent, emitSpaceWebhookEvents } from '../webhooks/dispatcher';
 
 const NOT_FOUND_MESSAGE = 'Document or space not found';
 const PROPOSAL_MEMBER_FORBIDDEN_MESSAGE =
   'Only space members or the site owner can view proposals for this space';
+
+const PROPOSAL_STATUS_PRIORITY = sql<number>`CASE ${schema.proposals.status}
+  WHEN 'pending' THEN 0
+  WHEN 'stale' THEN 1
+  WHEN 'approved' THEN 2
+  WHEN 'rejected' THEN 3
+  ELSE 4
+END`;
 
 const formatOf = (docPath: string): 'md' | 'mdx' => (docPath.endsWith('.md') ? 'md' : 'mdx');
 
@@ -364,6 +373,20 @@ export async function createProposal(
     throw error;
   }
 
+  void emitSpaceWebhookEvent({
+    spaceId: created.row.spaceId,
+    spaceSlug: created.spaceSlug,
+    event: 'proposal.created',
+    actor: principal.actor,
+    data: {
+      proposalId: created.row.id,
+      path: created.row.path,
+      action: created.row.action,
+      baseVersion: created.row.baseVersion,
+      status: 'pending',
+    },
+  });
+
   return toProposalSummary(created.row, created.spaceSlug);
 }
 
@@ -420,7 +443,7 @@ export async function listProposals(
     .select()
     .from(schema.proposals)
     .where(inArray(schema.proposals.spaceId, targetSpaceIds))
-    .orderBy(desc(schema.proposals.createdAt));
+    .orderBy(PROPOSAL_STATUS_PRIORITY, desc(schema.proposals.createdAt));
 
   const counts = computeCounts(rows);
   const filtered = statusFilter === 'all' ? rows : rows.filter((row) => row.status === statusFilter);
@@ -496,7 +519,7 @@ export async function listProposalsForApiKey(
     .select()
     .from(schema.proposals)
     .where(inArray(schema.proposals.spaceId, targetSpaceIds))
-    .orderBy(desc(schema.proposals.createdAt));
+    .orderBy(PROPOSAL_STATUS_PRIORITY, desc(schema.proposals.createdAt));
 
   // Enforce strict per-space and per-prefix isolation before counting or returning.
   const allowedRows = rows.filter((row) => isPathAllowedInSpace(principal, row.spaceId, row.path));
@@ -602,6 +625,7 @@ export async function approveProposal(
         conflict: false;
         proposalRow: ProposalRow;
         spaceSlug: string;
+        mergedTitle: string;
         document: { id: string; spaceSlug: string; path: string; version: number };
       };
 
@@ -782,6 +806,7 @@ export async function approveProposal(
           conflict: false,
           proposalRow: approvedRow,
           spaceSlug: lockedSpace.slug,
+          mergedTitle: fm.title,
           document: {
             id: docId,
             spaceSlug: lockedSpace.slug,
@@ -914,6 +939,7 @@ export async function approveProposal(
         conflict: false,
         proposalRow: approvedRow,
         spaceSlug: lockedSpace.slug,
+        mergedTitle: fm.title,
         document: {
           id: liveDoc.id,
           spaceSlug: lockedSpace.slug,
@@ -955,6 +981,35 @@ export async function approveProposal(
   if (txOutcome.conflict) {
     return { conflict: true, proposal };
   }
+
+  const approvedRow = txOutcome.proposalRow;
+  const docEvent = approvedRow.action === 'create' ? 'doc.created' : 'doc.updated';
+  void emitSpaceWebhookEvents([
+    {
+      spaceId: approvedRow.spaceId,
+      spaceSlug: txOutcome.spaceSlug,
+      event: 'proposal.approved',
+      actor: actor.actor,
+      data: {
+        proposalId: approvedRow.id,
+        path: approvedRow.path,
+        action: approvedRow.action,
+        mergedVersion: txOutcome.document.version,
+      },
+    },
+    {
+      spaceId: approvedRow.spaceId,
+      spaceSlug: txOutcome.spaceSlug,
+      event: docEvent,
+      actor: actor.actor,
+      data: {
+        path: txOutcome.document.path,
+        title: txOutcome.mergedTitle,
+        version: txOutcome.document.version,
+      },
+    },
+  ]);
+
   return {
     conflict: false,
     proposal,
@@ -1034,7 +1089,7 @@ export async function rejectProposal(
         throw new DocsError('not_found', NOT_FOUND_MESSAGE);
       }
 
-      if (lockedProposal.status !== 'pending') {
+      if (lockedProposal.status !== 'pending' && lockedProposal.status !== 'stale') {
         throw new DocsError(
           'version_conflict',
           `Proposal cannot be rejected because its status is already "${lockedProposal.status}"`,
@@ -1068,6 +1123,19 @@ export async function rejectProposal(
     }
     throw error;
   }
+
+  void emitSpaceWebhookEvent({
+    spaceId: updatedRow.spaceId,
+    spaceSlug,
+    event: 'proposal.rejected',
+    actor: actor.actor,
+    data: {
+      proposalId: updatedRow.id,
+      path: updatedRow.path,
+      action: updatedRow.action,
+      status: 'rejected',
+    },
+  });
 
   return buildProposalDetail(db, updatedRow, spaceSlug);
 }

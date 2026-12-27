@@ -1,4 +1,4 @@
 {
-  "title": "NextStian Docs",
-  "pages": ["index", "mcp", "ai", "architecture", "..."]
+  "title": "NextStian 官方手册",
+  "pages": ["index", "guides", "mcp", "ai", "architecture", "..."]
 }

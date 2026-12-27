@@ -27,6 +27,17 @@ export type ProposalAction = (typeof PROPOSAL_ACTIONS)[number];
 export const PROPOSAL_STATUSES = ['pending', 'approved', 'rejected', 'stale'] as const;
 export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number];
 
+export const WEBHOOK_EVENTS = [
+  'doc.created',
+  'doc.updated',
+  'doc.deleted',
+  'doc.restored',
+  'proposal.created',
+  'proposal.approved',
+  'proposal.rejected',
+] as const;
+export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
+
 export interface ActorInfo {
   type: ActorType;
   id: string | null;
@@ -109,6 +120,10 @@ export function isValidProposalAction(value: unknown): value is ProposalAction {
 
 export function isValidProposalStatus(value: unknown): value is ProposalStatus {
   return typeof value === 'string' && (PROPOSAL_STATUSES as readonly string[]).includes(value);
+}
+
+export function isValidWebhookEvent(value: unknown): value is WebhookEvent {
+  return typeof value === 'string' && (WEBHOOK_EVENTS as readonly string[]).includes(value);
 }
 
 export function spaceRoleScopes(role: SpaceRole): Scope[] {

@@ -13,7 +13,7 @@ import {
 } from '@/components/proposals-view';
 import type { ProposalDetail } from '@/lib/client/proposals';
 import { DocsError } from '@/lib/errors';
-import { MAX_MATH_EXPRESSIONS } from '@/lib/docs/math-plugin';
+import { MAX_MATH_EXPRESSIONS, UNCLOSED_OR_CROSS_COMPONENT_MATH_MESSAGE } from '@/lib/docs/math-plugin';
 import { renderMarkdown } from '@/lib/docs/render';
 import { listSections } from '@/lib/docs/sections';
 import { isSafeUrl, validateDocument } from '@/lib/docs/validate';
@@ -62,7 +62,7 @@ describe('v0.4 KaTeX math validation & SSR rendering', () => {
     expect(blockHtml).toContain('class="katex-display"');
   });
 
-  it('validates and renders strict Pandoc inline math including comparisons $a < b$ and $x > 0$', async () => {
+  it('validates and renders strict Pandoc inline math including comparisons $a < b$, $x > 0$, and no-space $i<n$, $a<b$, $0<x<1$', async () => {
     const body = 'Valid: $O(\\log n)$, $x^2$, $P(x) = \\frac{1}{n}$, $a < b$, and $x > 0$.';
     expect(() => validateDocument(page(body), 'mdx')).not.toThrow();
     expect(() => validateDocument(page(body), 'md')).not.toThrow();
@@ -71,6 +71,25 @@ describe('v0.4 KaTeX math validation & SSR rendering', () => {
     const inlineMatches = html.match(/nextstian-math-inline/g) ?? [];
     expect(inlineMatches).toHaveLength(5);
     expect(html).toContain('class="katex"');
+
+    // v0.5 P2: no-space less-than comparisons must work in both .md and .mdx without JSX errors
+    const noSpaceBody = [
+      'Loop invariant $i<n$, ordering $a<b$, bounds $0<x$ and $0<x<1$.',
+      '',
+      '<Callout title="Bounds">Ensure $i<n$ and $0<x<1$ before indexing.</Callout>',
+    ].join('\n');
+
+    expect(() => validateDocument(page(noSpaceBody), 'mdx')).not.toThrow();
+    const mdxHtml = await renderHtml(noSpaceBody, 'mdx');
+    expect((mdxHtml.match(/nextstian-math-inline/g) ?? []).length).toBe(6);
+    expect(mdxHtml).toContain('class="katex"');
+    expect(mdxHtml).not.toContain('&lt;Callout');
+
+    const mdOnlyBody = 'Pure md comparisons: $i<n$, $a<b$, $0<x$, and $0<x<1$.';
+    expect(() => validateDocument(page(mdOnlyBody), 'md')).not.toThrow();
+    const mdHtml = await renderHtml(mdOnlyBody, 'md');
+    expect((mdHtml.match(/nextstian-math-inline/g) ?? []).length).toBe(4);
+    expect(mdHtml).toContain('class="katex"');
   });
 
   it('keeps currency and shell variables as plain text without triggering KaTeX', async () => {
@@ -118,6 +137,62 @@ describe('v0.4 KaTeX math validation & SSR rendering', () => {
       // Callout renders its container rather than failing MDX validation or leaking raw tags
       expect(html).not.toContain('&lt;Callout');
     }
+
+    // Complete HTML tags or comments inside $...$ also back off so raw HTML is still caught by validation
+    expect(() => validateDocument(page('Text $a <b>c$'), 'mdx')).toThrow();
+    expect(() => validateDocument(page('Text $x <br/> y$'), 'mdx')).toThrow();
+  });
+
+  it('rejects unclosed or cross-component bare $$ outside code fences and inline code', () => {
+    const badCases = [
+      'Unclosed block:\n\n$$\nx^2 + 1',
+      'Odd delimiters:\n\n$$\na = 1\n$$\n\n$$\nb = 2',
+      'Unclosed inline $$100 per seat',
+      'Split across blank line $$100\n\nNext paragraph $$200',
+      '$$\na + b\n<Callout title="x">\nc + d\n$$\n</Callout>',
+      '<Callout title="x">\n$$\na + b\n</Callout>\n$$',
+      'From $$a <Callout title="x">to$$b</Callout>',
+    ];
+
+    for (const body of badCases) {
+      let caught: unknown;
+      try {
+        validateDocument(page(body), 'mdx');
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(DocsError);
+      expect((caught as DocsError).code).toBe('bad_request');
+      expect((caught as DocsError).status).toBe(400);
+      expect((caught as DocsError).message).toBe(UNCLOSED_OR_CROSS_COMPONENT_MATH_MESSAGE);
+    }
+
+    // Bare $$ inside fenced code blocks, tilde fences, inline backticks, escaped \$, or cleanly inside <Callout> must pass
+    const validCases = [
+      '```tex\n$$\n\\frac{1}{2}\n```',
+      '~~~\n$$ unclosed in tilde fence\n~~~',
+      'Use `$$` or `` `$$` `` in Markdown docs.',
+      'Escape literal dollars as \\$\\$ or \\$$ safely.',
+      '<Callout title="Formula">\n$$\nE = mc^2\n$$\n</Callout>',
+      '$$\na < b \\text{ and } c > d\n$$',
+    ];
+
+    for (const body of validCases) {
+      expect(() => validateDocument(page(body), 'mdx')).not.toThrow();
+    }
+  });
+
+  it('renders legacy >250 math docs without 500 and allows saving once trimmed to <=250', async () => {
+    const legacy260 = Array.from({ length: 260 }, (_, i) => `$y_{${i}}$`).join(' ');
+    expect(() => validateDocument(page(legacy260), 'mdx')).toThrow(DocsError);
+
+    const html = await renderHtml(legacy260, 'mdx');
+    expect((html.match(/nextstian-math-inline/g) ?? []).length).toBe(250);
+    expect((html.match(/nextstian-math-fallback/g) ?? []).length).toBe(10);
+
+    // Trimming the legacy doc down to 250 expressions saves cleanly with zero lockout
+    const trimmed250 = Array.from({ length: 250 }, (_, i) => `$y_{${i}}$`).join(' ');
+    expect(() => validateDocument(page(trimmed250), 'mdx')).not.toThrow();
   });
 
   it('aligns heading outline text and anchor IDs for headings containing math without collisions', async () => {
@@ -291,9 +366,10 @@ describe('v0.4 Mermaid interception & strict client component hardening', () => 
     expect(source).not.toContain("securityLevel: 'loose'");
     expect(source).not.toContain('htmlLabels: true');
 
-    // Screen D monochrome obsidian dark & light ceramic tokens
+    // Screen D monochrome obsidian dark & light ceramic tokens (P2-1 brightened border & line contrast)
     expect(source).toContain('#14171F');
-    expect(source).toContain('rgba(255,255,255,0.16)');
+    expect(source).toContain('rgba(255,255,255,0.22)');
+    expect(source).toContain('#A1A1AA');
     expect(source).toContain('#F4F4F5');
     expect(source).toContain('#0E1117');
     expect(source).toContain('#FFFFFF');
@@ -365,6 +441,13 @@ describe('v0.4 stylesheet & offline KaTeX bundle', () => {
     expect(css).toContain('max-width: none;');
     expect(css).toContain('--lg-diff-del-bg');
     expect(css).toContain('--lg-diff-add-bg');
+    // v0.5 Screen E & UI audit polish tokens
+    expect(css).toContain('.nextstian-openapi-block');
+    expect(css).toContain('white-space: nowrap;');
+    expect(css).toContain('padding: 1.5px 7px;');
+    expect(css).toContain('font-size: 10.5px;');
+    expect(css).toContain('.nextstian-mermaid-svg svg .node rect');
+    expect(css).toContain('rx: 10px;');
   });
 });
 

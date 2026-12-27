@@ -1203,6 +1203,98 @@ describe('Atomic approval, concurrency, stale persistence, and dual-actor revisi
     await expectDocsError(approveProposal(ownerUser, prop.proposalId!), 'version_conflict');
     await expectDocsError(rejectProposal(ownerUser, prop.proposalId!), 'version_conflict');
   });
+
+  it('allows rejecting stale proposals for cleanup while continuing to return 409 on approved or already rejected proposals', async () => {
+    const { token } = await issueKey(ownerUser, {
+      name: 'Stale Cleanup Agent',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['*'],
+      writeMode: 'propose',
+    });
+    const agentKey = (await verifyToken(token))!;
+
+    await docs.createDoc(ownerUser, {
+      space: 'main',
+      path: 'stale-cleanup.mdx',
+      title: 'Stale Cleanup',
+      content: '## Body\n\nv1 content.',
+    });
+
+    const staleProp = await docs.replaceDoc(agentKey, {
+      space: 'main',
+      path: 'stale-cleanup.mdx',
+      content: '---\ntitle: Stale Cleanup\n---\n\n## Body\n\nAgent v1 proposal.\n',
+      expectedVersion: 1,
+      summary: 'Agent stale update',
+    });
+
+    // Advance live doc to v2 so approving staleProp marks it as 'stale'
+    await docs.replaceDoc(ownerUser, {
+      space: 'main',
+      path: 'stale-cleanup.mdx',
+      content: '---\ntitle: Stale Cleanup\n---\n\n## Body\n\nHuman v2 content.\n',
+      expectedVersion: 1,
+    });
+
+    const conflictOutcome = await approveProposal(editorUser, staleProp.proposalId!);
+    expect(conflictOutcome.conflict).toBe(true);
+    expect(conflictOutcome.proposal.status).toBe('stale');
+
+    // Now reject the stale proposal via HTTP route -> 200, transitions stale -> rejected
+    const principalSpy = vi.spyOn(principalMod, 'resolvePrincipal').mockResolvedValue(editorUser);
+    try {
+      const rejectRes = await adminProposalRejectPost(
+        makeTrustedRequest(
+          `http://127.0.0.1:3000/api/admin/proposals/${staleProp.proposalId!}/reject`,
+          {
+            method: 'POST',
+            body: { reviewNote: 'Superseded by human v2' },
+          },
+        ),
+        { params: Promise.resolve({ id: staleProp.proposalId! }) },
+      );
+      expect(rejectRes.status).toBe(200);
+      const rejectBody = (await rejectRes.json()) as {
+        proposal: { status: string; reviewNote: string | null; reviewerId: string | null; reviewerName: string | null; reviewedAt: string | null };
+      };
+      expect(rejectBody.proposal.status).toBe('rejected');
+      expect(rejectBody.proposal.reviewNote).toBe('Superseded by human v2');
+      expect(rejectBody.proposal.reviewerId).toBe(editorUser.userId);
+      expect(rejectBody.proposal.reviewerName).toBe(editorUser.name);
+      expect(rejectBody.proposal.reviewedAt).not.toBeNull();
+
+      // Re-rejecting an already rejected proposal still returns 409
+      const reRejectRes = await adminProposalRejectPost(
+        makeTrustedRequest(
+          `http://127.0.0.1:3000/api/admin/proposals/${staleProp.proposalId!}/reject`,
+          { method: 'POST', body: { reviewNote: 'Second reject' } },
+        ),
+        { params: Promise.resolve({ id: staleProp.proposalId! }) },
+      );
+      expect(reRejectRes.status).toBe(409);
+
+      // Approved proposal still cannot be rejected (409)
+      const okProp = await docs.createDoc(agentKey, {
+        space: 'main',
+        path: 'approved-doc.mdx',
+        title: 'Approved Doc',
+        content: '## Ok\n\nApproved.',
+      });
+      const approved = await approveProposal(editorUser, okProp.proposalId!);
+      expect(approved.conflict).toBe(false);
+
+      const rejectApprovedRes = await adminProposalRejectPost(
+        makeTrustedRequest(
+          `http://127.0.0.1:3000/api/admin/proposals/${okProp.proposalId!}/reject`,
+          { method: 'POST', body: { reviewNote: 'Too late' } },
+        ),
+        { params: Promise.resolve({ id: okProp.proposalId! }) },
+      );
+      expect(rejectApprovedRes.status).toBe(409);
+    } finally {
+      principalSpy.mockRestore();
+    }
+  });
 });
 
 describe('MCP list_proposals space & prefix isolation and /api/stats pendingProposals', () => {
@@ -1792,5 +1884,67 @@ describe('Wave R1B: member-only proposal visibility, space lock on write, and pr
     expect(detailFallback.currentContent).toBeNull();
     expect(detailFallback.currentVersion).toBeNull();
     expect(detailFallback.baseContent).toContain('Original live v1 body.');
+  });
+
+  it('orders proposals by status priority (pending -> stale -> approved -> rejected) then createdAt DESC in listProposals and listProposalsForApiKey', async () => {
+    const { token } = await issueKey(ownerUser, {
+      name: 'Priority Sort Bot',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['*'],
+      writeMode: 'propose',
+    });
+    const agentKey = (await verifyToken(token))!;
+
+    const seedBase = Date.UTC(2026, 0, 1, 10, 0, 0);
+    const makeProposal = async (
+      id: string,
+      path: string,
+      status: 'pending' | 'stale' | 'approved' | 'rejected',
+      offsetMinutes: number,
+    ) => {
+      await db.insert(schema.proposals).values({
+        id,
+        spaceId: DEFAULT_SPACE_ID,
+        documentId: null,
+        path,
+        title: id,
+        targetHeading: null,
+        action: 'create',
+        baseVersion: null,
+        proposedContent: docContent(id, 'Body'),
+        summary: id,
+        status,
+        authorKeyId: agentKey.keyId,
+        authorName: agentKey.keyName,
+        createdAt: new Date(seedBase + offsetMinutes * 60_000),
+      });
+    };
+
+    // Intentionally insert newer approved/rejected proposals and older pending/stale ones
+    await makeProposal('prop_pending_old', 'sort/pending-old.mdx', 'pending', 1);
+    await makeProposal('prop_pending_new', 'sort/pending-new.mdx', 'pending', 2);
+    await makeProposal('prop_stale_old', 'sort/stale-old.mdx', 'stale', 3);
+    await makeProposal('prop_stale_new', 'sort/stale-new.mdx', 'stale', 4);
+    await makeProposal('prop_approved_old', 'sort/approved-old.mdx', 'approved', 5);
+    await makeProposal('prop_approved_new', 'sort/approved-new.mdx', 'approved', 6);
+    await makeProposal('prop_rejected_old', 'sort/rejected-old.mdx', 'rejected', 7);
+    await makeProposal('prop_rejected_new', 'sort/rejected-new.mdx', 'rejected', 8);
+
+    const expectedOrder = [
+      'prop_pending_new',
+      'prop_pending_old',
+      'prop_stale_new',
+      'prop_stale_old',
+      'prop_approved_new',
+      'prop_approved_old',
+      'prop_rejected_new',
+      'prop_rejected_old',
+    ];
+
+    const userList = await listProposals(editorUser, { spaceSlug: 'main' });
+    expect(userList.proposals.map((p) => p.id)).toEqual(expectedOrder);
+
+    const keyList = await listProposalsForApiKey(agentKey, { spaceSlug: 'main' });
+    expect(keyList.proposals.map((p) => p.id)).toEqual(expectedOrder);
   });
 });

@@ -867,9 +867,10 @@ try {
     }
   });
 
-  await check('MCP exposes and executes all 19 tools, rejects same-stem .md/.mdx conflicts, and locks reorder_tree', async () => {
+  await check('MCP exposes and executes all 20 tools (incl. batch_write), rejects same-stem .md/.mdx conflicts, and locks reorder_tree', async () => {
     const { tools } = await boss.client.listTools();
-    assert.equal(tools.length, 19, `expected 19 tools, got ${tools.length}: ${tools.map((t) => t.name).join(',')}`);
+    assert.equal(tools.length, 20, `expected 20 tools, got ${tools.length}: ${tools.map((t) => t.name).join(',')}`);
+    assert.ok(tools.some((t) => t.name === 'batch_write'), 'expected batch_write in tools/list');
 
     // 1. list_pages & 2. get_page
     const pagesListing = await reader.ok('list_pages');
@@ -2345,7 +2346,341 @@ try {
   });
 
   // -------------------------------------------------------------------------
-  // 17. Zero secret or SQL params leakage in captured server stdout/stderr
+  // 17. v0.5 E2E: OpenAPI + Math $i < n$, Webhooks SSRF/RBAC, MCP Resources/Prompts & atomic batch_write
+  // -------------------------------------------------------------------------
+  await check('v0.5 OpenAPI safe SSR rendering and inline math $i < n$ render cleanly without fallback', async () => {
+    const openapiDocPath = 'v05-verify/openapi-math.mdx';
+    const openapiContent = [
+      '## 复杂度与接口',
+      '',
+      '循环边界 $i < n$ 与归并排序 $O(n \\log n)$ 均可安全渲染。',
+      '',
+      '```openapi',
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Verify Orders API',
+      '  version: 0.5.0',
+      'paths:',
+      '  /api/v05/orders:',
+      '    post:',
+      '      summary: 创建订单',
+      '      requestBody:',
+      '        required: true',
+      '        content:',
+      '          application/json:',
+      '            schema:',
+      '              type: object',
+      '              required: [sku]',
+      '              properties:',
+      '                sku:',
+      '                  type: string',
+      '                  description: 商品编码',
+      '      responses:',
+      '        "200":',
+      '          description: 创建成功',
+      '          content:',
+      '            application/json:',
+      '              example:',
+      '                ok: true',
+      '                orderId: ord_01',
+      '```',
+      '',
+    ].join('\n');
+
+    const created = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: {
+        space: 'main',
+        path: openapiDocPath,
+        title: 'V05 OpenAPI & Math Verify',
+        content: openapiContent,
+      },
+    });
+    assert.equal(created.status, 201, created.text);
+
+    const pageRes = await fetch(`${base}/docs/main/v05-verify/openapi-math`);
+    assert.equal(pageRes.status, 200, `expected 200 on OpenAPI page, got ${pageRes.status}`);
+    const html = await pageRes.text();
+    assert.ok(html.includes('/api/v05/orders'), 'rendered HTML missing OpenAPI endpoint path');
+    assert.ok(html.includes('POST'), 'rendered HTML missing OpenAPI method pill');
+    assert.ok(html.includes('katex'), 'rendered HTML missing KaTeX output for $i < n$');
+    assert.ok(!html.includes('data-openapi-fallback="true"'), 'valid OpenAPI block must not trigger fallback');
+
+    const cleanup = await jsonReq('/api/admin/doc', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+      body: { space: 'main', path: openapiDocPath, expectedVersion: 1 },
+    });
+    assert.equal(cleanup.status, 200, cleanup.text);
+  });
+
+  await check('v0.5 Outbound Webhooks SSRF blocklist (400), private-space 404 isolation, and RBAC (403)', async () => {
+    const privCreate = await jsonReq('/api/admin/spaces', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { slug: 'v05-priv', name: 'V05 Private Lab', visibility: 'private' },
+    });
+    assert.equal(privCreate.status, 201, privCreate.text);
+
+    const addEditor = await jsonReq('/api/admin/spaces/v05-priv/members', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { userId: memberUser.id, role: 'editor' },
+    });
+    assert.equal(addEditor.status, 201, addEditor.text);
+
+    // SSRF-blocked URLs must ALL return 400
+    const ssrfUrls = [
+      'http://example.com/hook',
+      'https://127.0.0.1/hook',
+      'https://169.254.169.254/latest/meta-data/',
+      'https://100.64.0.1/hook',
+      'https://[::ffff:127.0.0.1]/hook',
+      'https://[::ffff:0:127.0.0.1]/hook',
+      'https://[2001:0:4136:e378:8000:63bf:80ff:fffe]/hook',
+      'https://[3fff::1]/hook',
+      'https://localhost/hook',
+    ];
+    for (const badUrl of ssrfUrls) {
+      const res = await jsonReq('/api/admin/spaces/main/webhooks', {
+        method: 'POST',
+        cookie: ownerCookie,
+        body: { name: 'SSRF Probe', url: badUrl, events: ['doc.updated'] },
+      });
+      assert.equal(res.status, 400, `expected 400 for SSRF URL ${badUrl}, got ${res.status}: ${res.text}`);
+    }
+
+    // Non-member accessing private space webhooks -> 404 (zero side-channel)
+    const nonMemberGet = await jsonReq('/api/admin/spaces/v05-priv/webhooks', {
+      cookie: outsiderCookie,
+    });
+    assert.equal(nonMemberGet.status, 404, `non-member GET private webhooks expected 404, got ${nonMemberGet.status}`);
+    const nonMemberPost = await jsonReq('/api/admin/spaces/v05-priv/webhooks', {
+      method: 'POST',
+      cookie: outsiderCookie,
+      body: { name: 'Nope', url: 'https://hooks.example.com/nope', events: ['doc.updated'] },
+    });
+    assert.equal(nonMemberPost.status, 404, `non-member POST private webhooks expected 404, got ${nonMemberPost.status}`);
+
+    // Space editor & API keys -> 403
+    const editorGet = await jsonReq('/api/admin/spaces/v05-priv/webhooks', {
+      cookie: memberCookie,
+    });
+    assert.equal(editorGet.status, 403, `editor GET webhooks expected 403, got ${editorGet.status}`);
+
+    const apiKeyGet = await jsonReq('/api/admin/spaces/main/webhooks', {
+      headers: { Authorization: `Bearer ${boss.token}` },
+    });
+    assert.equal(apiKeyGet.status, 403, `API key GET webhooks expected 403, got ${apiKeyGet.status}`);
+    const apiKeyPost = await jsonReq('/api/admin/spaces/main/webhooks', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${boss.token}` },
+      body: { name: 'Key Hook', url: 'https://hooks.example.com/k', events: ['doc.updated'] },
+    });
+    assert.equal(apiKeyPost.status, 403, `API key POST webhooks expected 403, got ${apiKeyPost.status}`);
+  });
+
+  await check('v0.5 MCP Resources (nextstian://) and Prompts enforce cross-space & prefix isolation', async () => {
+    const v05Reader = await issueMcpClient(ownerCookie, 'v05-verify-reader', ['read'], ['content/docs/*']);
+    const v05ScopedWriter = await issueMcpClient(ownerCookie, 'v05-verify-scoped-writer', ['read', 'write'], ['content/docs/mcp/*']);
+
+    const v05SecretMarker = `V05_PRIV_RES_${randomBytes(6).toString('hex')}`;
+    const seedPrivDoc = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: {
+        space: 'v05-priv',
+        path: 'secret.mdx',
+        title: 'V05 Classified Resource',
+        content: `## Classified\n\n${v05SecretMarker}\n`,
+      },
+    });
+    assert.equal(seedPrivDoc.status, 201, seedPrivDoc.text);
+
+    // 1. resources/list & resources/read
+    const listed = await v05Reader.client.listResources();
+    const uris = listed.resources.map((r) => r.uri);
+    assert.ok(uris.includes('nextstian://main/index.mdx'), `missing main/index.mdx in ${uris.join(', ')}`);
+    assert.ok(!uris.some((u) => u.includes('v05-priv')), 'reader resources/list leaked private space');
+
+    const mainRead = await v05Reader.client.readResource({ uri: 'nextstian://main/index.mdx' });
+    const mainText = mainRead.contents.map((c) => ('text' in c ? c.text : '')).join('\n');
+    assert.ok(mainText.includes('NextStian'), 'resources/read main/index.mdx missing content');
+
+    // Cross-space private read & out-of-prefix read must reject without leaking content
+    let privReadErr = null;
+    try {
+      await v05Reader.client.readResource({ uri: 'nextstian://v05-priv/secret.mdx' });
+    } catch (err) {
+      privReadErr = err;
+    }
+    assert.ok(privReadErr !== null, 'expected error reading private space resource');
+    assert.ok(!String(privReadErr).includes(v05SecretMarker), 'private resource error leaked content');
+
+    let prefixReadErr = null;
+    try {
+      await v05ScopedWriter.client.readResource({ uri: 'nextstian://main/index.mdx' });
+    } catch (err) {
+      prefixReadErr = err;
+    }
+    assert.ok(prefixReadErr !== null, 'expected error reading out-of-prefix resource');
+
+    // 2. prompts/list & prompts/get
+    const { prompts } = await v05Reader.client.listPrompts();
+    const promptNames = prompts.map((p) => p.name);
+    for (const expectedName of ['review_document', 'draft_section_patch', 'summarize_space_overview']) {
+      assert.ok(promptNames.includes(expectedName), `missing prompt "${expectedName}" in ${promptNames.join(', ')}`);
+    }
+
+    const reviewPrompt = await v05Reader.client.getPrompt({
+      name: 'review_document',
+      arguments: { space: 'main', path: 'mcp/overview.mdx' },
+    });
+    const promptText = reviewPrompt.messages
+      .map((m) => (m.content?.type === 'text' ? m.content.text : ''))
+      .join('\n');
+    assert.ok(promptText.includes('MCP'), 'review_document prompt missing document content');
+    assert.ok(/v\d+/i.test(promptText), 'review_document prompt missing version info');
+
+    let privPromptErr = null;
+    try {
+      await v05Reader.client.getPrompt({
+        name: 'review_document',
+        arguments: { space: 'v05-priv', path: 'secret.mdx' },
+      });
+    } catch (err) {
+      privPromptErr = err;
+    }
+    assert.ok(privPromptErr !== null, 'expected error getting prompt for private space doc');
+    assert.ok(!String(privPromptErr).includes(v05SecretMarker), 'private prompt error leaked content');
+
+    // Clean up v05-priv space
+    const delPriv = await jsonReq('/api/admin/spaces/v05-priv', {
+      method: 'DELETE',
+      cookie: ownerCookie,
+    });
+    assert.equal(delPriv.status, 200, delPriv.text);
+  });
+
+  await check('v0.5 batch_write enforces atomic rollback, direct commit, propose batching, and stale proposal reject', async () => {
+    // 1. Atomic rollback: op #1 valid, op #2 unsafe MDX -> error & op #1 does NOT exist (404)
+    await boss.denied(
+      'batch_write',
+      {
+        space: 'main',
+        operations: [
+          {
+            action: 'create',
+            path: 'v05-verify/batch-rollback-probe.mdx',
+            title: 'Rollback Probe',
+            content: '## Safe\n\nShould be rolled back.',
+          },
+          {
+            action: 'create',
+            path: 'v05-verify/batch-bad.mdx',
+            title: 'Bad MDX',
+            content: 'Unsafe {process.env.SECRET}',
+          },
+        ],
+      },
+      'invalid_content',
+    );
+    await boss.denied(
+      'read_doc',
+      { space: 'main', path: 'v05-verify/batch-rollback-probe.mdx' },
+      'not_found',
+    );
+
+    // 2. Direct atomic 2-op commit
+    const directBatch = await boss.ok('batch_write', {
+      space: 'main',
+      operations: [
+        {
+          action: 'create',
+          path: 'v05-verify/batch-ok-1.mdx',
+          title: 'Batch OK 1',
+          content: '## One\n\nFirst atomic doc.',
+        },
+        {
+          action: 'create',
+          path: 'v05-verify/batch-ok-2.mdx',
+          title: 'Batch OK 2',
+          content: '## Two\n\nSecond atomic doc.',
+        },
+      ],
+    });
+    assert.equal(directBatch.mode, 'direct');
+    assert.equal(directBatch.count, 2);
+    const read1 = await boss.ok('read_doc', { space: 'main', path: 'v05-verify/batch-ok-1.mdx' });
+    const read2 = await boss.ok('read_doc', { space: 'main', path: 'v05-verify/batch-ok-2.mdx' });
+    assert.ok(read1.content.includes('First atomic doc'));
+    assert.ok(read2.content.includes('Second atomic doc'));
+
+    // 3. Propose-mode batch_write + stale proposal reject cleanup (HTTP 200)
+    const batchProposeKey = await issueMcpClient(
+      ownerCookie,
+      'v05-batch-propose',
+      ['read', 'write'],
+      ['content/docs/*'],
+      ['space_main'],
+      'propose',
+    );
+    const proposeBatch = await batchProposeKey.ok('batch_write', {
+      space: 'main',
+      operations: [
+        {
+          action: 'create',
+          path: 'v05-verify/batch-prop-new.mdx',
+          title: 'Proposed New Doc',
+          content: '## Proposed\n\nStill pending.',
+        },
+        {
+          action: 'replace',
+          path: 'v05-verify/batch-ok-1.mdx',
+          content: '---\ntitle: Batch OK 1\n---\n\n## One\n\nProposed v2 update.\n',
+          expectedVersion: 1,
+        },
+      ],
+    });
+    assert.equal(proposeBatch.mode, 'propose');
+    assert.equal(proposeBatch.count, 2);
+    assert.equal(proposeBatch.proposalIds.length, 2);
+
+    // Live doc must remain untouched
+    await boss.denied('read_doc', { space: 'main', path: 'v05-verify/batch-prop-new.mdx' }, 'not_found');
+
+    // Advance batch-ok-1.mdx to v2 so the 2nd proposal turns stale on approve (409), then reject stale -> 200!
+    await boss.ok('replace_doc', {
+      space: 'main',
+      path: 'v05-verify/batch-ok-1.mdx',
+      content: '---\ntitle: Batch OK 1\n---\n\n## One\n\nDirect v2 update.\n',
+      expectedVersion: 1,
+    });
+    const staleProposalId = proposeBatch.proposalIds[1];
+    const staleApprove = await jsonReq(`/api/admin/proposals/${encodeURIComponent(staleProposalId)}/approve`, {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: {},
+    });
+    assert.equal(staleApprove.status, 409, staleApprove.text);
+    assert.equal(staleApprove.body.proposal.status, 'stale');
+
+    const staleReject = await jsonReq(`/api/admin/proposals/${encodeURIComponent(staleProposalId)}/reject`, {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { reviewNote: 'Cleanup stale proposal in verify' },
+    });
+    assert.equal(staleReject.status, 200, staleReject.text);
+    assert.equal(staleReject.body.proposal.status, 'rejected');
+
+    // Clean up v05-verify docs
+    await boss.ok('delete_doc', { space: 'main', path: 'v05-verify/batch-ok-1.mdx', expectedVersion: 2 });
+    await boss.ok('delete_doc', { space: 'main', path: 'v05-verify/batch-ok-2.mdx', expectedVersion: 1 });
+  });
+
+  // -------------------------------------------------------------------------
+  // 18. Zero secret or SQL params leakage in captured server stdout/stderr
   // -------------------------------------------------------------------------
   await check('server stdout/stderr contains zero secrets, passwords, tokens, or raw SQL params dumps', async () => {
     for (const secret of secretStringsToScan) {
@@ -2354,7 +2689,7 @@ try {
     assert.ok(!/\bparams:\s*\[/i.test(serverLog), 'Detected raw Drizzle SQL params dump in server logs!');
   });
 
-  console.log(`\nAll ${passed} v0.4 end-to-end checks passed!`);
+  console.log(`\nAll ${passed} v0.5 end-to-end checks passed!`);
 } catch (error) {
   console.error(`\nFAILED after ${passed} checks:`, error);
   console.error('--- SERVER LOG TAIL ---');
