@@ -1040,3 +1040,321 @@ describe('v0.5 20th MCP Tool: atomic batch_write (direct rollback, direct commit
     expect(await readCallCount(DEFAULT_SPACE_ID)).toBe(0);
   });
 });
+
+describe('v0.5 F1B hardening: write-only key least privilege, version_conflict outline guard, and batch_write tightening', () => {
+  it('blocks all 5 MCP Resource & Prompt endpoints for write-only API keys (without read scope) with zero leakage', async () => {
+    const db = await resetDbForTests();
+    await seedBase(db);
+
+    await docs.createDoc(ownerUser, {
+      space: 'eng',
+      path: 'confidential.mdx',
+      title: 'Confidential Spec',
+      content: '## Secret Architecture\n\nWrite-only keys must never read this.',
+    });
+
+    const writeOnlyKey = createApiKeyPrincipal({
+      keyId: 'key_write_only_mcp',
+      keyName: 'Write Only Bot',
+      userId: ownerUser.userId,
+      userRole: 'owner',
+      scopes: ['write'],
+      pathPrefixes: [''],
+      spaceIds: [SPACE_ENG_ID],
+    });
+
+    // 1. In-memory MCP client: server does not advertise resources/prompts capabilities;
+    //    list calls leak nothing and read/get calls reject.
+    await withMcpClient(writeOnlyKey, async (client) => {
+      const caps = client.getServerCapabilities();
+      expect(caps?.resources).toBeUndefined();
+      expect(caps?.prompts).toBeUndefined();
+
+      const resList = await client.listResources();
+      expect(resList.resources).toEqual([]);
+      const tplList = await client.listResourceTemplates();
+      expect(tplList.resourceTemplates).toEqual([]);
+      const promptList = await client.listPrompts();
+      expect(promptList.prompts).toEqual([]);
+
+      await expect(
+        client.readResource({ uri: 'nextstian://eng/confidential.mdx' }),
+      ).rejects.toThrow();
+      await expect(
+        client.getPrompt({
+          name: 'review_document',
+          arguments: { space: 'eng', path: 'confidential.mdx' },
+        }),
+      ).rejects.toThrow();
+    });
+
+    // 2. HTTP /api/mcp JSON-RPC: all 5 endpoints return explicit JSON-RPC error with zero URI/template/prompt leakage
+    const issuedWriteOnly = await issueKey(ownerUser, {
+      name: 'HTTP Write Only Key',
+      scopes: ['write'],
+      pathPrefixes: ['*'],
+      spaceIds: [SPACE_ENG_ID],
+    });
+
+    const rpc = async (id: number, method: string, params: Record<string, unknown> = {}) => {
+      const res = await mcpPost(
+        new Request('http://127.0.0.1:3000/api/mcp', {
+          method: 'POST',
+          headers: {
+            host: '127.0.0.1:3000',
+            authorization: `Bearer ${issuedWriteOnly.token}`,
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+        }),
+      );
+      return { status: res.status, text: await res.text() };
+    };
+
+    const calls = [
+      await rpc(1, 'resources/list'),
+      await rpc(2, 'resources/templates/list'),
+      await rpc(3, 'resources/read', { uri: 'nextstian://eng/confidential.mdx' }),
+      await rpc(4, 'prompts/list'),
+      await rpc(5, 'prompts/get', {
+        name: 'review_document',
+        arguments: { space: 'eng', path: 'confidential.mdx' },
+      }),
+    ];
+
+    for (const res of calls) {
+      expect(res.text).toContain('"error"');
+      expect(res.text).not.toContain('nextstian://');
+      expect(res.text).not.toContain('confidential.mdx');
+      expect(res.text).not.toContain('Secret Architecture');
+      expect(res.text).not.toContain('review_document');
+      expect(res.text).not.toContain('draft_section_patch');
+      expect(res.text).not.toContain('summarize_space_overview');
+    }
+  });
+
+  it('omits document outline from 409 version_conflict errors when caller lacks read scope', async () => {
+    const db = await resetDbForTests();
+    await seedBase(db);
+
+    await docs.createDoc(ownerUser, {
+      space: 'eng',
+      path: 'roadmap.mdx',
+      title: 'Private Roadmap',
+      content: '## Top Secret Milestone\n\nConfidential details.\n\n## Acquisition Target\n\nHidden.',
+    });
+
+    const writeOnlyKey = createApiKeyPrincipal({
+      keyId: 'key_write_only_conflict',
+      keyName: 'Write Only Conflict Bot',
+      userId: ownerUser.userId,
+      userRole: 'owner',
+      scopes: ['write'],
+      pathPrefixes: [''],
+      spaceIds: [SPACE_ENG_ID],
+    });
+
+    // Direct service calls: patchSection, replaceDoc, updateFrontmatter, batchWriteDocs
+    const patchErr = await expectDocsError(
+      docs.patchSection(writeOnlyKey, {
+        space: 'eng',
+        path: 'roadmap.mdx',
+        heading: 'Top Secret Milestone',
+        content: 'Overwrite attempt',
+        expectedVersion: 99,
+      }),
+      'version_conflict',
+    );
+    expect(patchErr.status).toBe(409);
+    expect(patchErr.details?.expectedVersion).toBe(99);
+    expect(patchErr.details?.currentVersion).toBe(1);
+    expect(patchErr.details?.outline).toBeUndefined();
+
+    const replaceErr = await expectDocsError(
+      docs.replaceDoc(writeOnlyKey, {
+        space: 'eng',
+        path: 'roadmap.mdx',
+        content: docMdx('Probe', '## Probe\n\nProbe.'),
+        expectedVersion: 99,
+      }),
+      'version_conflict',
+    );
+    expect(replaceErr.details?.outline).toBeUndefined();
+
+    const batchErr = await expectDocsError(
+      docs.batchWriteDocs(writeOnlyKey, {
+        space: 'eng',
+        operations: [
+          {
+            action: 'replace_doc',
+            path: 'roadmap.mdx',
+            content: docMdx('Probe', '## Probe\n\nProbe.'),
+            expectedVersion: 99,
+          },
+        ],
+      }),
+      'version_conflict',
+    );
+    expect(batchErr.details?.outline).toBeUndefined();
+
+    // MCP tool call also omits outline from JSON error payload
+    await withMcpClient(writeOnlyKey, async (client) => {
+      const mcpRes = await callMcpTool<Record<string, unknown>>(client, 'replace_doc', {
+        space: 'eng',
+        path: 'roadmap.mdx',
+        content: docMdx('Probe', '## Probe\n\nProbe.'),
+        expectedVersion: 99,
+      });
+      expect(mcpRes.isError).toBe(true);
+      expect(mcpRes.data.error).toBe('version_conflict');
+      expect(mcpRes.data.outline).toBeUndefined();
+      expect(JSON.stringify(mcpRes.data)).not.toContain('Top Secret Milestone');
+    });
+
+    // Key WITH read scope still receives outline on version_conflict
+    const readWriteKey = createApiKeyPrincipal({
+      keyId: 'key_rw_conflict',
+      keyName: 'RW Bot',
+      userId: ownerUser.userId,
+      userRole: 'owner',
+      scopes: ['read', 'write'],
+      pathPrefixes: [''],
+      spaceIds: [SPACE_ENG_ID],
+    });
+    const rwErr = await expectDocsError(
+      docs.replaceDoc(readWriteKey, {
+        space: 'eng',
+        path: 'roadmap.mdx',
+        content: docMdx('Probe', '## Probe\n\nProbe.'),
+        expectedVersion: 99,
+      }),
+      'version_conflict',
+    );
+    expect(Array.isArray(rwErr.details?.outline)).toBe(true);
+  });
+
+  it('rejects batch_write atomic: false with 400 and rejects duplicate doc targets in propose-mode batch_write with 400', async () => {
+    const db = await resetDbForTests();
+    await seedBase(db);
+
+    await docs.createDoc(ownerUser, {
+      space: 'eng',
+      path: 'spec.mdx',
+      title: 'API Spec',
+      content: '## Overview\n\nInitial.\n\n## Details\n\nMore info.',
+    });
+
+    const directKey = createApiKeyPrincipal({
+      keyId: 'key_atomic_check',
+      keyName: 'Atomic Check Bot',
+      userId: ownerUser.userId,
+      userRole: 'owner',
+      scopes: ['read', 'write'],
+      pathPrefixes: [''],
+      spaceIds: [SPACE_ENG_ID],
+      writeMode: 'direct',
+    });
+
+    // 1. atomic: false rejected with 400 bad_request in service and MCP
+    const atomicErr = await expectDocsError(
+      docs.batchWriteDocs(directKey, {
+        space: 'eng',
+        atomic: false,
+        operations: [
+          {
+            action: 'create_doc',
+            path: 'should-not-exist.mdx',
+            title: 'Nope',
+            content: 'Body.',
+          },
+        ],
+      }),
+      'bad_request',
+    );
+    expect(atomicErr.status).toBe(400);
+
+    await withMcpClient(directKey, async (client) => {
+      // MCP initialize instructions include <OpenAPI /> and ```openapi
+      const instructions = client.getInstructions() ?? '';
+      expect(instructions).toContain('<OpenAPI />');
+      expect(instructions).toContain('```openapi');
+
+      const res = await callMcpTool(client, 'batch_write', {
+        space: 'eng',
+        atomic: false,
+        operations: [
+          {
+            action: 'create_doc',
+            path: 'should-not-exist.mdx',
+            title: 'Nope',
+            content: 'Body.',
+          },
+        ],
+      });
+      expect(res.isError).toBe(true);
+    });
+
+    // 2. propose-mode batch_write targeting the same document path twice is rejected with 400 bad_request
+    const proposeKey = createApiKeyPrincipal({
+      keyId: 'key_propose_dup_target',
+      keyName: 'Propose Dup Target Bot',
+      userId: ownerUser.userId,
+      userRole: 'owner',
+      scopes: ['read', 'write'],
+      pathPrefixes: [''],
+      spaceIds: [SPACE_ENG_ID],
+      writeMode: 'propose',
+    });
+
+    const dupTargetErr = await expectDocsError(
+      docs.batchWriteDocs(proposeKey, {
+        space: 'eng',
+        operations: [
+          {
+            action: 'patch_section',
+            path: 'spec.mdx',
+            heading: 'Overview',
+            content: 'First edit.',
+            expectedVersion: 1,
+          },
+          {
+            action: 'patch_section',
+            path: 'spec.mdx',
+            heading: 'Details',
+            content: 'Second conflicting edit on same doc.',
+            expectedVersion: 1,
+          },
+        ],
+      }),
+      'bad_request',
+    );
+    expect(dupTargetErr.status).toBe(400);
+
+    await withMcpClient(proposeKey, async (client) => {
+      const mcpDupRes = await callMcpTool<{ error: string }>(client, 'batch_write', {
+        space: 'eng',
+        operations: [
+          {
+            action: 'patch_section',
+            path: 'spec.mdx',
+            heading: 'Overview',
+            content: 'Edit 1',
+            expectedVersion: 1,
+          },
+          {
+            action: 'update_frontmatter',
+            path: 'SPEC.mdx',
+            set: { description: 'Conflict' },
+            expectedVersion: 1,
+          },
+        ],
+      });
+      expect(mcpDupRes.isError).toBe(true);
+      expect(mcpDupRes.data.error).toBe('bad_request');
+    });
+
+    const proposalsInDb = await db.select().from(schema.proposals);
+    expect(proposalsInDb).toHaveLength(0);
+  });
+});

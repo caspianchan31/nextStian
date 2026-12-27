@@ -154,6 +154,26 @@ interface CheckState {
   openapiCount: number;
 }
 
+function checkOpenApiBlock(node: MdNode, raw: string, lineOffset: number): void {
+  try {
+    validateOpenApiBlockInDocument(raw);
+  } catch (error) {
+    if (error instanceof DocsError) throw error;
+    const line = node.position ? node.position.start.line + lineOffset : undefined;
+    const message =
+      error instanceof Error && error.message
+        ? error.message
+        : 'Unexpected OpenAPI validation failure';
+    throw new DocsError(
+      'bad_request',
+      line
+        ? `Line ${line}: OpenAPI block validation failed: ${message}`
+        : `OpenAPI block validation failed: ${message}`,
+      line ? { line } : undefined,
+    );
+  }
+}
+
 /** `parent` is the nearest enclosing component, as some components only render inside another. */
 function checkNode(node: MdNode, depth: number, lineOffset: number, state: CheckState, parent?: MdNode) {
   if (depth > MAX_DEPTH) reject(node, 'content is nested too deeply', lineOffset);
@@ -188,7 +208,7 @@ function checkNode(node: MdNode, depth: number, lineOffset: number, state: Check
             lineOffset,
           );
         }
-        validateOpenApiBlockInDocument(node.value ?? '');
+        checkOpenApiBlock(node, node.value ?? '', lineOffset);
       }
       break;
     }
@@ -253,7 +273,7 @@ function checkNode(node: MdNode, depth: number, lineOffset: number, state: Check
               lineOffset,
             );
           }
-          validateOpenApiBlockInDocument(specAttr.value);
+          checkOpenApiBlock(node, specAttr.value, lineOffset);
         }
       }
       enclosing = node;

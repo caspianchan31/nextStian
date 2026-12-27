@@ -216,14 +216,14 @@ export function createDocsMcpServer(principal: Principal) {
     { name: 'nextstian', version: '0.5.0' },
     {
       instructions:
-        'Read with get_tree, get_doc_outline and read_section (or nextstian://<space>/<path> resources). Path rules: (1) When "space" is provided, pass a pure space-relative path (e.g. "index.mdx", "mcp/overview.mdx", "guide/intro.mdx") and do NOT repeat the "<space>/" prefix. (2) When "space" is omitted on write operations, bare nested paths do not guess-create new top-level folders in "main"; pass "space" explicitly or prefix with "main/...". Before patch_section, read the current version and pass it as expectedVersion; on version_conflict read again and retry. Use batch_write for atomic multi-document writes (1-20 operations). Content is GFM Markdown plus the Fumadocs components Callout, Cards, Card, Steps, Step, Tabs, Tab, Accordions, Accordion with quoted string attributes only.',
+        'Read with get_tree, get_doc_outline and read_section (or nextstian://<space>/<path> resources). Path rules: (1) When "space" is provided, pass a pure space-relative path (e.g. "index.mdx", "mcp/overview.mdx", "guide/intro.mdx") and do NOT repeat the "<space>/" prefix. (2) When "space" is omitted on write operations, bare nested paths do not guess-create new top-level folders in "main"; pass "space" explicitly or prefix with "main/...". Before patch_section, read the current version and pass it as expectedVersion; on version_conflict read again and retry. Use batch_write for atomic multi-document writes (1-20 operations). Content is GFM Markdown plus the Fumadocs components Callout, Cards, Card, Steps, Step, Tabs, Tab, Accordions, Accordion and <OpenAPI /> (or ```openapi fenced blocks for inline OpenAPI specs) with quoted string attributes only.',
     },
   );
 
-  registerDocResources(mcp, principal);
-  registerDocPrompts(mcp, principal);
-
   if (hasScope(principal, 'read')) {
+    registerDocResources(mcp, principal);
+    registerDocPrompts(mcp, principal);
+
     mcp.registerTool(
       'list_pages',
       {
@@ -462,7 +462,7 @@ export function createDocsMcpServer(principal: Principal) {
         'Atomically apply 1 to 20 document content writes (create_doc/create, patch_section, replace_doc/replace, update_frontmatter) in a single database transaction. Any validation, permission, prefix, or expectedVersion failure rolls back the entire batch.',
       inputSchema: z.object({
         space: optionalSpace,
-        atomic: z.boolean().optional().default(true),
+        atomic: z.literal(true).optional(),
         summary: z.string().max(240).optional(),
         operations: z
           .array(
