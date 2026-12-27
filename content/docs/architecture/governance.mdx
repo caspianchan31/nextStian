@@ -7,7 +7,7 @@ description: MDX 白名单 AST 沙箱、Path Guard 路径规范化加固、事�
 
 无论文档来自网页编辑器、ZIP 批量导入还是 AI Agent 的 MCP 写入，落库与渲染前都必须通过 `lib/docs/validate.ts` 的 AST 静态审计：
 
-- **组件白名单**：仅放行 `Callout`、`Cards`、`Card`、`Steps`、`Step`、`Tabs`、`Tab`、`Accordions`、`Accordion`，且属性一律限制为带引号的字符串字面量。
+- **组件白名单**：仅放行 `Callout`、`Cards`、`Card`、`Steps`、`Step`、`Tabs`、`Tab`、`Accordions`、`Accordion` 与 `<OpenAPI />`（与 `openapi` 围栏代码块保持一致），且属性一律限制为带引号的字符串字面量。
 - **彻底禁绝代码执行**：`import`、`export`、`{JS 表达式}`、`{注释}`、原始 HTML 标签与危险链接协议（`javascript:`、`data:`、`//`）均直接拒绝。
 - **体积与嵌套上限**：单篇文档上限 `256 KiB`、AST 最大嵌套深度 `40` 层、数学公式单篇上限 `250` 个，防御异常输入引发的解析 DoS。
 

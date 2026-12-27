@@ -14,6 +14,7 @@ NextStian 在服务端使用自定义白名单 AST 校验器（`lib/docs/validat
 | `Steps` / `Step` | 无属性 | 编号分步操作流 |
 | `Tabs` / `Tab` | `items`、`defaultValue`、`groupId` / `value` | 多语言或双模式切换标签（`items` 用逗号分隔） |
 | `Accordions` / `Accordion` | `type` / `title`、`id`、`value` | 可折叠 FAQ 与深度说明 |
+| `OpenAPI` | `title`、`defaultExpanded`、`spec` | 原生交互式 OpenAPI 3.0 / 3.1 接口卡片（与 `openapi` 围栏代码块等价） |
 
 <Callout type="info" title="书写避坑提示">
 在正文中提到 `<space>`、`{id}` 或 `$NEXTSTIAN_API_KEY` 等符号时，请用反引号包裹为行内代码，避免被 MDX 解析器识别为未声明 JSX 标签、JS 表达式或数学公式边界。
@@ -54,7 +55,7 @@ $$
 
 ## 内联 OpenAPI 交互接口卡片
 
-使用 `openapi` 围栏代码块即可在文档中嵌入原生 **OpenAPI 3.0 / 3.1**（支持 YAML 或 JSON）接口参考卡片，无需引入臃肿的第三方 Swagger UI 包，支持一键复制 `curl`、参数细线表与 JSON 响应示例：
+使用 `openapi` 围栏代码块（或白名单组件 `<OpenAPI />`）即可在文档中嵌入原生 **OpenAPI 3.0 / 3.1**（支持 YAML 或 JSON）接口参考卡片，无需引入臃肿的第三方 Swagger UI 包，支持一键复制 `curl`、参数细线表与 JSON 响应示例：
 
 - **零远程拉取（零 SSRF）**：仅解析内联定义与本地 `#/components/...` 指针，绝不请求远程 `$ref` URL；
 - **防 YAML 炸弹与配额保护**：解析限制别名展开上限、单块最大 `64 KiB`、单篇最多 `10` 个块、最多 `100` 个操作节点；

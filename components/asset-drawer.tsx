@@ -171,7 +171,7 @@ export function AssetDrawer({
           <motion.div
             key="asset-drawer-backdrop"
             aria-hidden
-            className="fixed inset-0 z-30 bg-black/15 backdrop-blur-[4px] dark:bg-black/45 lg:hidden"
+            className="fixed inset-0 z-30 bg-black/15 backdrop-blur-[4px] dark:bg-black/45 xl:hidden"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
