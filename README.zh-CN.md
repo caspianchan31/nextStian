@@ -5,7 +5,7 @@
 <p><strong>面向 AI Agent 的高开放度开源文档与知识库平台（全量读写 MCP）</strong></p>
 
 <p>
-  基于 <strong>Fumadocs</strong> 与 <strong>Next.js</strong> · <strong>PostgreSQL + Drizzle ORM</strong>（本地内置零配置 <strong>PGlite</strong>）· <strong>Better Auth</strong> · 多空间隔离 · 19 个分权读写 <strong>MCP</strong> 工具 · AI 提案审批 · 附件媒体库 · Mermaid &amp; KaTeX
+  基于 <strong>Fumadocs</strong> 与 <strong>Next.js</strong> · <strong>PostgreSQL + Drizzle ORM</strong>（本地内置零配置 <strong>PGlite</strong>）· <strong>Better Auth</strong> · 多空间隔离 · 20 个分权读写 <strong>MCP</strong> 工具 + Resources &amp; Prompts · AI 提案审批 · Outbound Webhooks · 附件媒体库 · Mermaid / KaTeX / OpenAPI
 </p>
 
 <p>
@@ -14,7 +14,7 @@
 
 <p>
   <a href="https://github.com/caspianchan31/nextStian/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-18181b?style=flat-square" alt="AGPL-3.0 开源协议" /></a>
-  <img src="https://img.shields.io/badge/MCP-Streamable%20HTTP%20%C2%B7%2019%20Tools-16a34a?style=flat-square" alt="19 个 Streamable HTTP MCP 工具" />
+  <img src="https://img.shields.io/badge/MCP-Streamable%20HTTP%20%C2%B7%2020%20Tools-16a34a?style=flat-square" alt="20 个 Streamable HTTP MCP 工具与 Resources 及 Prompts" />
   <img src="https://img.shields.io/badge/PostgreSQL%2019-Drizzle%20ORM%20%2B%20PGlite-336791?style=flat-square" alt="PostgreSQL 19 与 Drizzle ORM 及内置 PGlite" />
   <img src="https://img.shields.io/badge/Fumadocs-17-2563eb?style=flat-square" alt="Fumadocs 17" />
   <img src="https://img.shields.io/badge/Next.js-16%20App%20Router-000000?style=flat-square" alt="Next.js 16 App Router" />
@@ -25,7 +25,7 @@
 <p>
   <a href="#为什么做-nextstian">为什么做 NextStian</a> ·
   <a href="#界面实拍">界面实拍</a> ·
-  <a href="#19-个-mcp-工具清单">19 个 MCP 工具</a> ·
+  <a href="#20-个-mcp-工具清单含-resources-与-prompts">20 个 MCP 工具</a> ·
   <a href="#快速启动">快速启动</a> ·
   <a href="#docker-compose-生产部署与运维">Docker Compose 部署</a> ·
   <a href="#接入-claude-code-与-cursor">接入 Claude Code / Cursor</a> ·
@@ -38,7 +38,7 @@
 </div>
 
 > **NextStian 是什么？**
-> **NextStian** 是一个可私有化自托管的开源（**AGPL-3.0**）AI 文档平台与 Markdown/MDX 知识库，基于 **Fumadocs**、**Next.js App Router**、**PostgreSQL + Drizzle ORM** 与 **Better Auth** 构建。不同于只开放只读检索的文档站点或强绑定浏览器 OAuth 的传统 Wiki，NextStian 让**人类**（通过融合 Fumadocs 极简骨架与 Apple Liquid Glass 质感的网页工作台）和 **AI Agent**（**Claude Code**、**Cursor**、**Windsurf**、**Codex**）共同读写**同一套事务级 PostgreSQL 文档库**——开发和试用自动内置零配置 **PGlite**，生产通过 **Docker Compose** 部署 PostgreSQL 19，并开放 16 个 Streamable HTTP MCP 读写工具、归属到人的分权 API Key、章节级乐观锁与 Markdown/MDX + `meta.json` 导入导出。
+> **NextStian** 是一个可私有化自托管的开源（**AGPL-3.0**）AI 文档平台与 Markdown/MDX 知识库，基于 **Fumadocs**、**Next.js App Router**、**PostgreSQL + Drizzle ORM** 与 **Better Auth** 构建。不同于只开放只读检索的文档站点或强绑定浏览器 OAuth 的传统 Wiki，NextStian 让**人类**（通过融合 Fumadocs 极简骨架与 Apple Liquid Glass 质感的网页工作台）和 **AI Agent**（**Claude Code**、**Cursor**、**Windsurf**、**Codex**）共同读写**同一套事务级 PostgreSQL 文档库**——开发和试用自动内置零配置 **PGlite**，生产通过 **Docker Compose** 部署 PostgreSQL 19，并开放 20 个 Streamable HTTP MCP 读写工具（含原子 `batch_write`、Resources 与内置 Prompts）、AI Proposal 审批、Outbound Webhooks、内联 OpenAPI 卡片、归属到人的分权 API Key、章节级乐观锁与 Markdown/MDX + `meta.json` 导入导出。
 
 <div align="center">
   <picture>
@@ -60,7 +60,7 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
 | 对比维度 | NextStian | 传统只读文档站 / RAG 方案 | 浏览器 OAuth 协作型 Wiki |
 | :--- | :--- | :--- | :--- |
 | **存储与可迁移性** | **PostgreSQL + Drizzle ORM** 单一后端（本地内置零配置 **PGlite**），支持 CLI 与 Web ZIP 导入及 Markdown/MDX + `meta.json` 单向导出 | 静态构建产物（改文需重构建） | 数据库富文本黑盒 JSON，难以迁出 |
-| **MCP 开放度** | **19 个完整读/写/提案/媒体/目录/删除/回滚工具**（Streamable HTTP） | 仅只读检索或付费扩展 | 工具粒度粗或仅限读操作 |
+| **MCP 开放度** | **20 个完整读/写/批写/提案/媒体/目录/删除/回滚工具 + Resources & Prompts**（Streamable HTTP） | 仅只读检索或付费扩展 | 工具粒度粗或仅限读操作 |
 | **账号与 Agent 鉴权** | **Better Auth**（邮箱密码 + 邀请制）+ **归属到人的静态 Scoped API Key**（`sk_doc_...`）与路径前缀白名单 | 多为公开免密只读 | 浏览器 OAuth 频繁过期 |
 | **并发防覆盖机制** | **PostgreSQL 事务写入** + 章节级/目录级乐观锁（`expectedVersion`）+ 原子版本快照 | 不涉及 | 后写直接覆盖前写 |
 | **AI 消费与检索** | 实时 `/llms.txt`、`/llms-full.txt`、`*.md`、`Accept: text/markdown`，以及零大模型纯本地多语言检索（zbsearch） | 仅构建期静态生成 | 往往需要额外抓取转换 |
@@ -80,9 +80,9 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
       <strong>在线 MDX 编辑 &amp; 版本回滚</strong> —— 支持源码 / 分栏 / 预览切换、<code>expectedVersion</code> 乐观锁防冲突，以及写入 PostgreSQL 事务的“人类 + AI Agent”修订时间轴与一键回滚。
     </td>
     <td width="50%" valign="top">
-      <img src="./docs/assets/mcp-playground.png" alt="NextStian 内置 MCP 实时演练台，可在浏览器直接调用 16 个 Streamable HTTP 工具并查看 HTTP 状态与毫秒耗时" />
+      <img src="./docs/assets/mcp-playground.png" alt="NextStian 内置 MCP 实时演练台，可在浏览器直接调用 Streamable HTTP 工具并查看 HTTP 状态与毫秒耗时" />
       <br />
-      <strong>16 工具 MCP 实时演练台</strong> —— 直接在网页向本地 <code>/api/mcp</code> 发起真实 JSON-RPC 调用，实时检查权限、参数校验、HTTP 状态与响应耗时。
+      <strong>20 工具 MCP 实时演练台</strong> —— 直接在网页向本地 <code>/api/mcp</code> 发起真实 JSON-RPC 调用（含原子批写 <code>batch_write</code>），实时检查权限、参数校验、HTTP 状态与响应耗时。
     </td>
   </tr>
   <tr>
@@ -106,10 +106,11 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
 - **PostgreSQL + Drizzle ORM 单一后端，开发零配置内置 PGlite**：文档正文、目录树（`folder_meta`）、版本历史、空间、用户、邀请与 API Key 统一由同一套 Drizzle Schema 与 SQL 迁移驱动。不配 `DATABASE_URL` 时，本地开发和试用自动启用内置 **PGlite**（`@electric-sql/pglite@0.6.4`，PostgreSQL 19.0），无需安装外部数据库；生产环境通过 **Docker Compose** 一键部署 PostgreSQL 19。
 - **Markdown/MDX + `meta.json` 导入与单向导出**：空库首次启动自动从 `content/docs/` 导入初始文档（可通过 `NEXTSTIAN_SKIP_STARTER_SEED=1` 关闭），并支持通过 CLI（`npm run docs:import`、`npm run docs:export`）与 Web ZIP（`/api/admin/import`、`/api/admin/export`）批量导入或单向导出标准 Markdown/MDX + `meta.json` 目录结构。
 - **多空间可见性与统一 404 隔离**：支持 `public` / `internal` / `private` 多空间管理（新建默认 `private`）、空间成员角色（`owner` / `admin` / `editor` / `viewer`）与单空间 `allow_mcp_write` 开关，未授权私有空间在页面、搜索、`/llms.txt`、统计、附件与 MCP 全链路统一返回 `404`。
-- **AI 提案分级写入审批流（`write_mode`）**：签发 API Key 时可选择 `direct`（直写）或 `propose`（提案模式）。`write_mode = 'propose'` 的 Key 仅允许经 `/api/mcp` 提交内容提案（`create_doc`、`patch_section`、`replace_doc`、`update_frontmatter` 会落入 `/proposals` 审批队列并保留线上正文不变），破坏性操作（`move_doc` / `reorder_tree` / `delete_doc` / `restore_revision`）以及 REST 写接口（`/api/admin/doc`）与附件上传/删除均返回 `403`；人类编辑可在 `/proposals` 进行并排/统一 Diff 审批或驳回，若基准版本已过期则先将提案状态持久化为 `stale` 再返回 `409 version_conflict`。
+- **AI 提案分级写入审批流（`write_mode`）**：签发 API Key 时可选择 `direct`（直写）或 `propose`（提案模式）。`write_mode = 'propose'` 的 Key 仅允许经 `/api/mcp` 提交内容提案（`create_doc`、`patch_section`、`replace_doc`、`update_frontmatter` 与 `batch_write` 会落入 `/proposals` 审批队列并保留线上正文不变），破坏性操作（`move_doc` / `reorder_tree` / `delete_doc` / `restore_revision`）以及 REST 写接口（`/api/admin/doc`）与附件上传/删除均返回 `403`；人类编辑可在 `/proposals` 进行并排/统一 Diff 审批、驳回或清理过期（`stale`）提案，若基准版本已过期则先将提案状态持久化为 `stale` 再返回 `409 version_conflict`。
+- **Outbound Webhooks 签名推送与 SSRF 防护**：在 `/spaces/[slug]` 空间设置页按需订阅 7 类文档与提案事件（`doc.created`、`doc.updated`、`doc.deleted`、`doc.restored`、`proposal.created`、`proposal.approved`、`proposal.rejected`），每次请求附带 `X-NextStian-Signature-256`（`HMAC-SHA256(secret, "${timestamp}.${rawBody}")`）签名。默认强制仅限公网 `https://` 端点，DNS 解析后封禁全部私网 IPv4/IPv6、回环、CGNAT 与云元数据网段，防 DNS Rebinding 并禁止 30x 重定向（`redirect: 'manual'`），提供一键测试 Ping 与投递日志审计。*（可选环境变量 `NEXTSTIAN_WEBHOOK_ALLOW_HTTP=1` 仅用于非生产公网 HTTP 调试，私网 IP SSRF 拦截依然强制生效。）*
 - **本地卷 / S3-R2 附件媒体库与 MCP 短链上传**：严格按文件魔数校验 `PNG / JPEG / WebP / GIF / AVIF ≤ 10MB`（禁止 SVG），支持编辑器抽屉直传与 MCP `create_asset_upload` 签发一次性短链（`PUT /api/assets/upload/[token]`）。默认复用本地持久化卷（`NEXTSTIAN_ASSETS_DIR`，不捆绑 MinIO），配置 `NEXTSTIAN_S3_*` 后自动切换 Node 原生 SigV4 + `fetch` 直连 S3 / Cloudflare R2；下载响应强制带 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`，非公开或鉴权响应恒带 `Cache-Control: private, no-store`。
-- **安全技术排版（Mermaid & KaTeX）**：服务端通过 `remark-math` + KaTeX（`trust: false`）渲染行内与块级数学公式，客户端以 `securityLevel: 'strict'`、`htmlLabels: false` 安全渲染 Mermaid 架构图，支持浅色/黑曜石深色主题联动与缩放灯箱。
-- **高开放度 Streamable HTTP MCP 服务（`/api/mcp`）**：基于 `@modelcontextprotocol/server`，一次性开放目录树、大纲、单章读写、全文检索、建文、章节 Patch、Frontmatter 修改、移动排序、软删除、历史回滚、提案查询与图片附件上传/列表共 19 个工具。
+- **安全技术排版（Mermaid、KaTeX 与内联 OpenAPI）**：服务端通过 Pandoc 严格模式 `remark-math` + KaTeX（`trust: false`）渲染行内与块级数学公式；客户端以 `securityLevel: 'strict'`、`htmlLabels: false` 安全渲染 Mermaid 架构图（支持双模主题联动与缩放灯箱）；支持使用 ```` ```openapi ```` 围栏代码块内联渲染原生交互式 OpenAPI 3.0/3.1 接口参考卡（零远程 `$ref` 拉取防 SSRF、防 YAML 别名炸弹、一键复制 `curl`）。
+- **高开放度 Streamable HTTP MCP 服务（`/api/mcp`）**：基于 `@modelcontextprotocol/server`，一次性开放 **20 个读写工具**（含单事务原子批写 `batch_write`）、**`nextstian://<space>/<path>` MCP Resources**、**3 个内置协作 Prompts**（`review_doc`、`draft_from_spec`、`sync_changelog`）与加固版 Path Guard。
 - **数据库事务 + 章节级/目录级乐观锁**：每次写入在同一 PostgreSQL 事务内原子更新正文、修订历史与空间计数。`patch_section`、`replace_doc` 与 `reorder_tree` 支持 `expectedVersion` 乐观锁校验，多人或多 Agent 并发修改时返回 `version_conflict` 而不静默覆盖。
 - **归属到人的 SHA-256 Scoped API Key**：API Key（`sk_doc_...`）绑定创建人 `user_id`，服务端仅保存 SHA-256 哈希，实际生效权限严格按 `Key 授权 ∩ 创建人权限` 与路径前缀白名单求交集，吊销或降权即时生效。
 - **零大模型依赖与纯本地多语言检索**：完整提供 `/llms.txt`、`/llms-full.txt`、`/docs/main/<slug>.md` 以及同 URL `Accept: text/markdown` 内容协商；Ask AI 与 `/api/search` 使用基于数据库读取的 Fumadocs **zbsearch** 本地多语言全文检索（按空间版本号自动刷新缓存），无需外部大模型 API Key，也不强依赖 `pgvector`。
@@ -117,14 +118,14 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
 
 ---
 
-## 19 个 MCP 工具清单
+## 20 个 MCP 工具清单（含 Resources 与 Prompts）
 
 端点：**`POST /api/mcp`**（Streamable HTTP JSON-RPC）· 鉴权：**`Authorization: Bearer sk_doc_...`**
 
 **多空间 Key 写入与路径规则：**
 - 每枚 API Key 均显式绑定 `spaceIds`（默认 `['space_main']`）与绑定空间的 `pathPrefixes`，实际权限实时按 `Key 授权 ∩ 创建人空间角色` 计算。
 - 空间开启 `allow_mcp_write = false` 后，API Key 无论通过 MCP 还是 REST 均禁止写入，MCP 只读与人类网页编辑不受影响。
-- Key 设为 `write_mode = 'propose'`（`writeMode: 'propose'`）时，仅允许经 `/api/mcp` 提交内容提案（`create_doc`、`patch_section`、`replace_doc`、`update_frontmatter` 自动转为待审提案进入 `/proposals` 队列而不改动线上正文）；破坏性 MCP 操作（`move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`）、REST 写接口（`/api/admin/doc`）与附件上传/删除均返回 `403`。
+- Key 设为 `write_mode = 'propose'`（`writeMode: 'propose'`）时，仅允许经 `/api/mcp` 提交内容提案（`create_doc`、`patch_section`、`replace_doc`、`update_frontmatter`、`batch_write` 自动转为待审提案进入 `/proposals` 队列而不改动线上正文）；破坏性 MCP 操作（`move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`）、REST 写接口（`/api/admin/doc`）与附件上传/删除均返回 `403`。
 - 当**显式传了 `space` 参数**时，`path`（以及 `folder` / `pathPrefix`）一律按该空间内的纯相对路径原样解析，**不要**重复加 `<space>/` 前缀：例如访问空间 `guide` 根目录的 `intro.mdx` 应传 `{ "space": "guide", "path": "intro.mdx" }`；若传 `{ "space": "guide", "path": "guide/intro.mdx" }`，则指向空间 `guide` 内部的 `guide/intro.mdx` 子目录文档（既不会自动剥离也不会重复拼接空间前缀）。
 - 当**不带 `space` 参数**调用写操作时，裸嵌套路径不再猜测新建 `main` 的顶层目录（防止误向不可见或不存在空间写入时落入 `main`），请显式传 `space` 或使用 `main/...`。
 
@@ -144,11 +145,16 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
 | `write` | `patch_section` | 对指定章节执行替换 / 追加 / 前置插入，**强制校验 `expectedVersion`**（`propose` 模式创建提案）。 |
 | `write` | `replace_doc` | 整篇替换文档（含 Frontmatter），**强制校验 `expectedVersion`**（`propose` 模式创建提案）。 |
 | `write` | `update_frontmatter` | 设置或移除（传 `null`）Frontmatter 字段，支持可选乐观锁校验（`propose` 模式创建提案）。 |
+| `write` | `batch_write` | 单次原子事务批量执行 1–20 项 `create` / `patch_section` / `replace` / `update_frontmatter` 变更（总载荷 ≤ 2 MiB），任一错误整体回滚；`propose` 模式下整批生成待审提案。 |
 | `write` | `create_asset_upload` | 为目标空间签发一次性短链上传地址（`PUT /api/assets/upload/[token]`，`PNG/JPEG/WebP/GIF/AVIF ≤ 10MB`）及 Markdown 引用。 |
 | `tree` | `move_doc` | 在同一空间内原子移动或重命名文档，自动保留其完整修订历史。 |
 | `tree` | `reorder_tree` | 更新指定目录的导航排序（`folder_meta` / `meta.json` 结构），支持可选 `expectedVersion` 校验。 |
 | `delete` | `delete_doc` | 软删除文档，后续仍可通过 `restore_revision` 找回。 |
 | `admin` | `restore_revision` | 将文档（含已软删文档）原子恢复为新的历史版本。 |
+
+**MCP Resources 与内置 Prompts（需 `read` 权限）：**
+- **Resources（`nextstian://<space>/<path>`）**：通过资源模板 `nextstian://{space}/{+path}` 枚举与读取受权限和路径前缀保护的 Markdown/MDX 文档。
+- **内置 Prompts**：`review_doc`（审校文档准确性、断链与 MDX 合规性）、`draft_from_spec`（按白名单与 Mermaid/KaTeX/OpenAPI 规范起草文档）、`sync_changelog`（基于近期修订自动汇总变更日志）。
 
 ---
 
@@ -337,12 +343,13 @@ curl -H "Accept: text/markdown" http://127.0.0.1:3000/docs/main/mcp/overview
         ▼                                          ▼
   ┌────────────────────────────────────────────────────────────────────────────┐
   │  NextStian（Next.js 16 App Router + Fumadocs 17 · 强制 Principal 鉴权）    │
-  │  ├── /docs/main/..., /edit, /keys, /playground  （Liquid Glass 网页工作台）│
+  │  ├── /docs/main/..., /edit, /keys, /proposals, /spaces（Liquid Glass 工作台）│
   │  ├── /api/auth/*, /setup, /login, /invite/*     （Better Auth + 邀请制）   │
-  │  ├── /api/mcp                                   （Streamable HTTP · 16 工具）│
+  │  ├── /api/mcp                                   （20 工具 · Res · Prompts）│
+  │  ├── /api/admin/spaces/*/webhooks               （HMAC-SHA256 + SSRF 防护）│
   │  ├── /llms.txt, /llms-full.txt, *.md            （实时 AI 索引与内容协商） │
   │  ├── /api/search                                （本地 zbsearch · 零大模型）│
-  │  └── MDX 白名单 AST 渲染器                      （禁止执行任意 JS/JSX）    │
+  │  └── MDX 白名单 + Mermaid + KaTeX + OpenAPI     （禁止执行任意 JS/JSX）    │
   └───────────────────┬────────────────────────────────────┬───────────────────┘
                       ▼                                    ▼
        PostgreSQL 19 + Drizzle ORM               Markdown/MDX + meta.json
@@ -372,7 +379,7 @@ npm run build && npm run verify   # 生产构建 + 真实 HTTP / MCP 端到端�
 ## 常见问题 FAQ
 
 ### NextStian 和直接用 Fumadocs 原版有什么区别？
-Fumadocs 原版非常适合做静态只读开发者文档；**NextStian 在保留 Fumadocs 原生渲染体验与 MDX + `meta.json` 内容模型的基础上**，把它升级成了**人与 AI Agent 协同读写的活文档平台**：PostgreSQL + Drizzle ORM 事务型存储（本地自动内置 PGlite）、Better Auth 账号与邀请制、16 个分权读写 MCP 工具、在线 MDX 编辑器与版本回滚、归属到人的 Scoped API Key，以及 Markdown/MDX 导入导出。
+Fumadocs 原版非常适合做静态只读开发者文档；**NextStian 在保留 Fumadocs 原生渲染体验与 MDX + `meta.json` 内容模型的基础上**，把它升级成了**人与 AI Agent 协同读写的活文档平台**：PostgreSQL + Drizzle ORM 事务型存储（本地自动内置 PGlite）、Better Auth 账号与邀请制、多空间 RBAC 隔离、20 个分权读写 MCP 工具（含 `batch_write`、Resources 与 Prompts）、AI Proposal 审批、Outbound Webhooks 防 SSRF、内联 OpenAPI / Mermaid / KaTeX 渲染、在线 MDX 编辑器与版本回滚、归属到人的 Scoped API Key，以及 Markdown/MDX 导入导出。
 
 ### 启动 NextStian 必须先安装 PostgreSQL 或配置大模型 API Key 吗？
 **都不需要。** 不设置 `DATABASE_URL` 时，NextStian 会自动使用内置的 **PGlite**（Node.js 内的 PostgreSQL 19.0），开箱即用；生产部署时直接通过 `docker compose up -d` 切换到 PostgreSQL 19。同时，NextStian **零大模型依赖、不引入 `pgvector`**，Ask AI 与站内检索完全基于 Fumadocs 本地多语言 zbsearch 实现。

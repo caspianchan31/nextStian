@@ -1,0 +1,99 @@
+---
+title: 身份认证、防抢注初始化与团队邀请
+description: Better Auth 会话体系、一次性 24+ 位防抢注 Setup Token、单次哈希邀请链接、可选 OAuth 与登录限流防护。
+---
+
+## 账号与会话架构
+
+NextStian 使用 **Better Auth**（Drizzle PostgreSQL 适配器）管理人类用户身份与会话 Cookie，并与系统级 RBAC 深度集成：
+
+- **默认关闭公开自注册**：任何人无法在登录页自行注册账号，防止内网或公网部署被陌生人闯入。
+- **站点级角色（Site Role）**：分为 `owner`（站点所有者，天然具备所有空间治理权限）、`admin`（站点管理员，可邀请成员与管理成员账号）与 `member`（普通成员，按空间角色矩阵授权）。
+- **防缓存泄露**：所有鉴权接口、登录态页面与非公开资源响应强制附加 `Cache-Control: private, no-store` 与 `Vary: Authorization, Cookie`。
+
+## 防抢注首启初始化（Setup Token）
+
+为杜绝容器刚部署上公网就被他人抢先注册管理员账号，NextStian 在数据库尚无任何用户时提供两种受保护的初始化路径：
+
+<Tabs items="CLI 本地向导（推荐）, Web Setup Token">
+  <Tab value="CLI 本地向导（推荐）">
+
+直接在服务器或容器终端交互创建 Owner，不暴露初始化页面，也不将明文密码留在命令行参数中：
+
+```bash
+# 本地运行
+npm run setup
+
+# Docker Compose 容器内交互执行
+docker compose exec -it nextstian npm run setup
+```
+
+  </Tab>
+  <Tab value="Web Setup Token">
+
+在 `.env` 中配置不少于 24 位的高熵随机令牌：
+
+```bash
+# 生成 48 字符十六进制随机令牌
+openssl rand -hex 24
+```
+
+```dotenv
+NEXTSTIAN_SETUP_TOKEN=你的高熵一次性令牌
+```
+
+启动服务后访问 `/setup`，校验通过并创建首个 Owner 账号后，令牌立即失效。**强烈建议完成后从 `.env` 删除 `NEXTSTIAN_SETUP_TOKEN` 并重启容器。**
+
+  </Tab>
+</Tabs>
+
+<Callout type="warn" title="初始化安全校验">
+若未配置 `NEXTSTIAN_SETUP_TOKEN`（或长度不足安全要求），`/setup` 接口不会放行匿名创建管理员；校验时服务端使用常量时间比对并受限流保护，防止暴力枚举。
+</Callout>
+
+## 一次性哈希团队邀请（`/invite/[token]`）
+
+管理员可在 `/keys` 页面下方的「团队成员与邀请」区块签发受控邀请链接：
+
+<Steps>
+  <Step>
+
+点击 **+ 生成一次性邀请链接**，指定受邀者邮箱与站点角色（`admin` 或 `member`，仅 Owner 可签发 `admin` 邀请）。
+
+  </Step>
+  <Step>
+
+服务端生成高熵随机 Token，数据库**仅存储其 SHA-256 哈希**与 24 小时有效期，明文链接仅展示一次供复制发送。
+
+  </Step>
+  <Step>
+
+受邀者打开 `/invite/[token]` 设置姓名与密码完成激活；激活在同一数据库事务内原子标记邀请已使用，二次点击或过期链接一律失效。
+
+  </Step>
+</Steps>
+
+## 登录限流、Host 白名单与可选 OAuth
+
+<Accordions type="multiple">
+  <Accordion title="限流与反代客户端 IP 信任">
+
+登录、初始化、邀请校验与关键管理接口均内置滑动窗口限流防爆破。公网反代部署时需显式开启 `NEXTSTIAN_TRUST_PROXY=1` 并指定来源头：
+
+- `NEXTSTIAN_TRUST_PROXY_HEADER=x-forwarded-for`（默认）：按 `NEXTSTIAN_TRUST_PROXY_HOPS`（默认 `1`）从右向左提取可信反代追加的真实客户端 IP。
+- `NEXTSTIAN_TRUST_PROXY_HEADER=x-real-ip`：仅信任反代覆写的 `X-Real-IP`，彻底忽略客户端伪造的 `X-Forwarded-For`。
+
+未设置 `NEXTSTIAN_TRUST_PROXY` 时，系统忽略全部代理转发头，防止攻击者伪造 IP 绕过限流。
+
+  </Accordion>
+  <Accordion title="Host 白名单与同源保护">
+
+除本机回环地址（`127.0.0.1`、`localhost`）外，生产公网域名必须在 `NEXTSTIAN_ALLOWED_HOSTS` 中显式列明；所有写操作额外执行 `Origin` / `Referer` 同源校验，拦截跨站请求伪造（CSRF）。
+
+  </Accordion>
+  <Accordion title="按需启用 GitHub / Google OAuth">
+
+OAuth 默认关闭。仅当同时配置对应 `CLIENT_ID` 与 `CLIENT_SECRET` 环境变量（如 `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` 或 `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`）时，登录卡片才会渲染单色描边 OAuth 按钮，且仍受站点邀请制约束。
+
+  </Accordion>
+</Accordions>

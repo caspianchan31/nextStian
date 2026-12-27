@@ -1,41 +1,65 @@
 ---
-title: 快速开始
-description: 基于 Fumadocs 与 PostgreSQL 的 AI 文档平台，人和 Agent 共同读写同一套事务型文档库。
+title: NextStian v0.5 官方手册
+description: 面向 AI Agent 与工程团队的开源文档知识库平台：PostgreSQL 19 事务内核、20 个分权 MCP 工具、AI Proposal 审批与 Outbound Webhooks。
 ---
 
-## 这是什么
+## 为什么选择 NextStian
 
-NextStian 以 **PostgreSQL + Drizzle ORM** 作为单一事实来源（本地开发与试用自动启用零配置内置 **PGlite**，生产通过 Docker Compose 部署 PostgreSQL 19）。网页编辑器与 16 个 MCP 工具在同一数据库事务内原子更新文档正文、目录配置（`folder_meta`）与带操作者标记的修订快照。
+**NextStian** 是基于 **Fumadocs 17**、**Next.js 16 App Router**、**PostgreSQL + Drizzle ORM** 与 **Better Auth** 构建的开源（AGPL-3.0）AI 原生文档与知识库平台。
 
-<Callout type="info" title="实时生效">
-写入提交后，默认空间 `main` 下的阅读页（`/docs/main/...`）、`/llms.txt`、`/llms-full.txt` 和站内检索在下一次请求时即可读到最新内容。
+不同于只开放只读检索的静态文档站或强依赖浏览器 OAuth 的传统 Wiki，NextStian 让**人类成员**与 **AI Coding Agents**（Claude Code、Cursor、Windsurf、Codex）在同一套事务级 PostgreSQL 语料库上安全协作：
+
+- **双运行态单一内核**：未配置 `DATABASE_URL` 时自动启用内置 **PGlite**（PostgreSQL 19.0）实现零配置启动；生产环境通过 Docker Compose 无缝切换至 **PostgreSQL 19**，两套引擎共享同一份 Drizzle Schema 与 SQL 迁移。
+- **20 个分权 MCP 工具 + Resources + Prompts**：经 Streamable HTTP（`/api/mcp`）开放目录树、单章读取、全文检索、原子批量写入 `batch_write`、`nextstian://<space>/<path>` 资源订阅与内置协作提示词。
+- **多空间隔离与分级审批**：支持 `public`、`internal`、`private` 三级可见性与空间 RBAC 角色；API Key 支持 `direct` 直写与 `propose` 提案模式，让 AI 改动进入并排 Diff 审批队列。
+- **安全技术排版与事件联动**：白名单 MDX 渲染、严格沙箱 Mermaid 架构图、服务端 KaTeX 数学公式、内联 OpenAPI 接口参考卡，以及带 HMAC-SHA256 签名与 SSRF 防护的 Outbound Webhooks。
+
+<Callout type="info" title="实时生效 · 零构建等待">
+所有通过网页编辑器、MCP 工具或 ZIP 导入提交的变更，都会在单一 PostgreSQL 事务内同步更新正文、修订快照与空间版本号；阅读页（`/docs/<space>/...`）、`/llms.txt`、本地检索与 Outbound Webhooks 均即时生效。
 </Callout>
 
-## 启动
+## 系统架构全景
 
-```bash
-npm install
-npm run setup
-npm run dev
+```mermaid
+flowchart LR
+  Human["人类团队（浏览器 / Liquid Glass UI）"] -->|Better Auth Session| Core["NextStian App Router + 强制 Principal"]
+  Agent["AI Agent（Claude Code / Cursor / Windsurf）"] -->|Bearer sk_doc_...| Core
+  Core --> MCP["/api/mcp（20 Tools · Resources · Prompts）"]
+  Core --> AI["/llms.txt · *.md · 本地 zbsearch"]
+  Core --> Hooks["Outbound Webhooks（HMAC-SHA256 + SSRF 防护）"]
+  Core --> DB[("PostgreSQL 19 / 内置 PGlite")]
+  Core --> Assets["附件媒体库（本地卷 / S3 · R2）"]
 ```
 
-`npm run setup` 会在 `.env.local` 中生成 `BETTER_AUTH_SECRET` 与一次性初始化令牌 `NEXTSTIAN_SETUP_TOKEN`，并可引导创建首个 Owner 账号。系统采用 Better Auth 账号体系与邀请制（默认关闭公开注册），服务默认仅监听 `127.0.0.1`。
+## 核心设计哲学
 
-## 导入与导出
+<Accordions type="single">
+  <Accordion title="100% 开源，无企业版功能阉割">
 
-你可以随时把本地 Markdown/MDX 与 `meta.json` 目录或 ZIP 归档导入到默认空间 `main`，或将空间内容单向导出用于备份与迁移：
+多空间 RBAC、AI Proposal 审批流、附件媒体库、Outbound Webhooks 与完整 20 个 MCP 工具均以 **GNU AGPL-3.0** 完整开源，不将核心安全与协作能力锁进闭源付费层。
 
-```bash
-npm run docs:import -- ./path/to/docs
-npm run docs:export -- ./export-docs
-```
+  </Accordion>
+  <Accordion title="零内置大模型锁定">
 
-管理员也可在网页端 `/keys` 页面直接通过 ZIP 上传导入或一键下载空间归档。
+网页端 `Ask AI` 与 `/api/search` 基于 Fumadocs 本地多语言引擎 `zbsearch` 运行，不强制绑定外部 LLM API Key，也不依赖 `pgvector`，把推理控制权完整交还给你偏好的 AI Agent。
 
-## 下一步
+  </Accordion>
+  <Accordion title="纵深防御优先">
+
+默认绑定 `127.0.0.1`、禁止未鉴权首启抢注、MDX 白名单 AST 渲染杜绝任意 JS 执行、未授权私有空间全链路统一返回 `404`、Webhooks 连接层拦截全部内网与云元数据 IP。
+
+  </Accordion>
+</Accordions>
+
+## 手册导航
 
 <Cards>
-  <Card title="接入 MCP" href="/docs/main/mcp/overview" description="签发归属到人的 Scoped API Key，让 Claude Code 或 Cursor 读写文档。" />
-  <Card title="llms.txt 与内容协商" href="/docs/main/ai/llms-txt" description="给 AI Agent 的纯 Markdown 入口与实时索引。" />
-  <Card title="读写与安全" href="/docs/main/architecture/governance" description="MDX 白名单、路径权限和事务级版本回滚。" />
+  <Card title="快速开始与双引擎" href="/docs/main/guides/quickstart" description="零配置 PGlite 本地启动、初始化 Owner 与 Markdown/MDX 导入导出。" />
+  <Card title="多空间治理与 RBAC" href="/docs/main/architecture/spaces-rbac" description="三级可见性、角色权限矩阵与 Key ∩ Creator 实时交集模型。" />
+  <Card title="MCP 协议与 20 个工具" href="/docs/main/mcp/overview" description="Streamable HTTP 接入、batch_write 原子事务、Resources 与 Prompts。" />
+  <Card title="AI Proposal 审批流" href="/docs/main/ai/proposals" description="propose 分级写入、乐观锁基准检测与并排 Diff 审阅合并。" />
+  <Card title="技术写作增强" href="/docs/main/guides/rich-authoring" description="白名单 MDX、Mermaid 图表、KaTeX 公式与内联 OpenAPI 接口卡。" />
+  <Card title="Outbound Webhooks" href="/docs/main/architecture/webhooks" description="7 类变更事件、HMAC-SHA256 验签代码与 SSRF 全网段防御。" />
+  <Card title="附件媒体库与短链上传" href="/docs/main/guides/media-assets" description="本地持久卷 / S3 / Cloudflare R2 存储与 MCP 5 分钟一次性上传令牌。" />
+  <Card title="生产部署与升级备份" href="/docs/main/architecture/deployment" description="Docker Compose、PostgreSQL 19、反代 HTTPS 与 v0.1 迁移指南。" />
 </Cards>
