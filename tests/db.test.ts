@@ -26,10 +26,12 @@ import {
   isValidProposalAction,
   isValidProposalStatus,
   isValidSpaceRole,
+  isValidWebhookEvent,
   PROPOSAL_ACTIONS,
   PROPOSAL_STATUSES,
   SPACE_ROLES,
   spaceRoleScopes,
+  WEBHOOK_EVENTS,
 } from '@/lib/auth/types';
 import {
   closeDb,
@@ -40,6 +42,7 @@ import {
   getDbDriver,
   getDbProcessInstanceId,
   getDbTarget,
+  getMigrationAdvisoryLockKeys,
   hasAnyDocuments,
   MIGRATION_ADVISORY_LOCK_KEY_1,
   MIGRATION_ADVISORY_LOCK_KEY_2,
@@ -74,7 +77,7 @@ afterAll(async () => {
 
 describe('database layer (PGlite + Drizzle migrations)', () => {
   it('runs migrations in memory, verifies PostgreSQL version, and seeds main space idempotently', async () => {
-    const db = await resetDbForTests({ dataDir: 'memory://' });
+    const db = await resetDbForTests({ dataDir: 'memory://', forcePglite: true });
     expect(getDbDriver()).toBe('pglite');
 
     const versionResult = await db.execute<{ version: string }>(sql`SELECT version() AS version`);
@@ -545,15 +548,30 @@ describe('Wave R1 database hardening (migration 0001, stem index, directory lock
     ]);
 
     // Verify advisory lock was cleanly released after migrations completed
-    const probe = await target.pglite!.query<{ acquired: boolean }>(
-      'SELECT pg_try_advisory_lock($1::int, $2::int) AS acquired',
-      [MIGRATION_ADVISORY_LOCK_KEY_1, MIGRATION_ADVISORY_LOCK_KEY_2],
-    );
-    expect(probe.rows[0]?.acquired).toBe(true);
-    await target.pglite!.query('SELECT pg_advisory_unlock($1::int, $2::int)', [
-      MIGRATION_ADVISORY_LOCK_KEY_1,
-      MIGRATION_ADVISORY_LOCK_KEY_2,
-    ]);
+    if (target.driver === 'pglite') {
+      const probe = await target.pglite!.query<{ acquired: boolean }>(
+        'SELECT pg_try_advisory_lock($1::int, $2::int) AS acquired',
+        [MIGRATION_ADVISORY_LOCK_KEY_1, MIGRATION_ADVISORY_LOCK_KEY_2],
+      );
+      expect(probe.rows[0]?.acquired).toBe(true);
+      await target.pglite!.query('SELECT pg_advisory_unlock($1::int, $2::int)', [
+        MIGRATION_ADVISORY_LOCK_KEY_1,
+        MIGRATION_ADVISORY_LOCK_KEY_2,
+      ]);
+    } else {
+      const [lockKey1, lockKey2] = getMigrationAdvisoryLockKeys(target.migrationsSchema);
+      const client = await target.pool!.connect();
+      try {
+        const probe = await client.query<{ acquired: boolean }>(
+          'SELECT pg_try_advisory_lock($1::int, $2::int) AS acquired',
+          [lockKey1, lockKey2],
+        );
+        expect(probe.rows[0]?.acquired).toBe(true);
+        await client.query('SELECT pg_advisory_unlock($1::int, $2::int)', [lockKey1, lockKey2]);
+      } finally {
+        client.release();
+      }
+    }
   });
 
   it('attaches an error listener to pg.Pool that prevents uncaught crashes and redacts credentials', async () => {
@@ -1126,5 +1144,167 @@ describe('v0.4 Wave 1: migration 0003, api_keys.write_mode & proposals/assets/as
       writeMode: 'propose',
     });
     expect(proposePrincipal.writeMode).toBe('propose');
+  });
+});
+
+describe('v0.5 Wave 1: migration 0004 (webhooks & webhook_deliveries), WEBHOOK_EVENTS & PG19 dual-engine test isolation', () => {
+  it('smoothly upgrades a v0.4 DB (0000..0003) to v0.5 (0004) and enforces webhooks FK cascades & set-null semantics', async () => {
+    const pglite = new PGlite('memory://');
+    const drizzleDir = path.join(process.cwd(), 'drizzle');
+    const execMigrationFile = async (fileName: string) => {
+      const content = readFileSync(path.join(drizzleDir, fileName), 'utf8');
+      for (const stmt of content.split('--> statement-breakpoint')) {
+        const trimmed = stmt.trim();
+        if (trimmed) await pglite.exec(trimmed);
+      }
+    };
+
+    try {
+      await execMigrationFile('0000_sloppy_domino.sql');
+      await execMigrationFile('0001_graceful_scourge.sql');
+      await execMigrationFile('0002_silly_silver_sable.sql');
+      await execMigrationFile('0003_bitter_sinister_six.sql');
+
+      await pglite.exec(`
+        INSERT INTO "spaces" ("id", "slug", "name", "description", "visibility", "version")
+        VALUES ('space_main', 'main', 'Main', 'Default', 'public', 1),
+               ('space_wh', 'wh-lab', 'Webhook Lab', 'Lab', 'private', 1);
+
+        INSERT INTO "user" ("id", "name", "email", "email_verified", "role")
+        VALUES ('u_wh_owner', 'Webhook Owner', 'wh-owner@example.com', true, 'owner');
+      `);
+
+      await execMigrationFile('0004_legal_nuke.sql');
+
+      await pglite.exec(`
+        INSERT INTO "webhooks" ("id", "space_id", "name", "url", "secret", "created_by")
+        VALUES ('wh_001', 'space_wh', 'Deploy Hook', 'https://hooks.example.com/nextstian', 'whsec_test_secret_1234', 'u_wh_owner');
+
+        INSERT INTO "webhook_deliveries" ("id", "webhook_id", "space_id", "event", "request_id", "status_code", "ok", "duration_ms")
+        VALUES ('whd_001', 'wh_001', 'space_wh', 'doc.updated', 'req_abc123', 200, true, 42);
+      `);
+
+      const whRow = await pglite.query<{ events: string[]; enabled: boolean; created_by: string | null }>(
+        `SELECT "events", "enabled", "created_by" FROM "webhooks" WHERE "id" = 'wh_001'`,
+      );
+      expect(whRow.rows[0]).toEqual({ events: [], enabled: true, created_by: 'u_wh_owner' });
+
+      const delRow = await pglite.query<{ status_code: number; ok: boolean; duration_ms: number; error: string | null }>(
+        `SELECT "status_code", "ok", "duration_ms", "error" FROM "webhook_deliveries" WHERE "id" = 'whd_001'`,
+      );
+      expect(delRow.rows[0]).toEqual({ status_code: 200, ok: true, duration_ms: 42, error: null });
+
+      // Deleting the creator user sets webhooks.created_by to NULL without deleting the webhook
+      await pglite.exec(`DELETE FROM "user" WHERE "id" = 'u_wh_owner'`);
+      const whAfterUserDel = await pglite.query<{ created_by: string | null }>(
+        `SELECT "created_by" FROM "webhooks" WHERE "id" = 'wh_001'`,
+      );
+      expect(whAfterUserDel.rows[0]?.created_by).toBeNull();
+
+      // Deleting the webhook cascades to webhook_deliveries
+      await pglite.exec(`DELETE FROM "webhooks" WHERE "id" = 'wh_001'`);
+      const delAfterWhDel = await pglite.query<{ id: string }>(
+        `SELECT "id" FROM "webhook_deliveries" WHERE "webhook_id" = 'wh_001'`,
+      );
+      expect(delAfterWhDel.rows).toHaveLength(0);
+
+      // Re-insert and verify space deletion cascades to both webhooks and webhook_deliveries
+      await pglite.exec(`
+        INSERT INTO "webhooks" ("id", "space_id", "name", "url", "secret", "events")
+        VALUES ('wh_002', 'space_wh', 'Space Cascade Hook', 'https://hooks.example.com/cascade', 'whsec_test_2', '["doc.created","proposal.approved"]'::jsonb);
+
+        INSERT INTO "webhook_deliveries" ("id", "webhook_id", "space_id", "event", "request_id", "status_code", "ok", "duration_ms", "error")
+        VALUES ('whd_002', 'wh_002', 'space_wh', 'proposal.approved', 'req_def456', null, false, 1500, 'timeout');
+      `);
+      await pglite.exec(`DELETE FROM "spaces" WHERE "id" = 'space_wh'`);
+      expect((await pglite.query(`SELECT "id" FROM "webhooks" WHERE "space_id" = 'space_wh'`)).rows).toHaveLength(0);
+      expect(
+        (await pglite.query(`SELECT "id" FROM "webhook_deliveries" WHERE "space_id" = 'space_wh'`)).rows,
+      ).toHaveLength(0);
+    } finally {
+      await pglite.close();
+    }
+  });
+
+  it('exports WEBHOOK_EVENTS and isValidWebhookEvent type guard', () => {
+    expect(WEBHOOK_EVENTS).toEqual([
+      'doc.created',
+      'doc.updated',
+      'doc.deleted',
+      'doc.restored',
+      'proposal.created',
+      'proposal.approved',
+      'proposal.rejected',
+    ]);
+    for (const evt of WEBHOOK_EVENTS) {
+      expect(isValidWebhookEvent(evt)).toBe(true);
+    }
+    expect(isValidWebhookEvent('space.deleted')).toBe(false);
+    expect(isValidWebhookEvent('')).toBe(false);
+    expect(isValidWebhookEvent(null)).toBe(false);
+    expect(isValidWebhookEvent(42)).toBe(false);
+  });
+
+  it('derives schema-scoped advisory lock keys and respects forcePglite / disk dataDir even when DATABASE_URL is set', async () => {
+    expect(getMigrationAdvisoryLockKeys()).toEqual([
+      MIGRATION_ADVISORY_LOCK_KEY_1,
+      MIGRATION_ADVISORY_LOCK_KEY_2,
+    ]);
+    const kA = getMigrationAdvisoryLockKeys('test_w1_abc123');
+    const kB = getMigrationAdvisoryLockKeys('test_w2_def456');
+    expect(kA[0]).toBe(MIGRATION_ADVISORY_LOCK_KEY_1);
+    expect(kA[1]).not.toBe(MIGRATION_ADVISORY_LOCK_KEY_2);
+    expect(kA[1]).not.toBe(kB[1]);
+    expect(getMigrationAdvisoryLockKeys('test_w1_abc123')).toEqual(kA);
+
+    const prevUrl = process.env.DATABASE_URL;
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'nextstian-force-pglite-'));
+    try {
+      // Even with a bogus DATABASE_URL present, forcePglite and disk dataDir must stay on PGlite without connecting
+      process.env.DATABASE_URL = 'postgresql://invalid:invalid@127.0.0.1:1/unreachable';
+
+      await resetDbForTests({ forcePglite: true });
+      expect(getDbDriver()).toBe('pglite');
+
+      await resetDbForTests({ dataDir: tempDir });
+      expect(getDbDriver()).toBe('pglite');
+      await closeDb();
+    } finally {
+      await closeDb();
+      rmSync(tempDir, { recursive: true, force: true });
+      if (prevUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = prevUrl;
+    }
+
+    // When a real DATABASE_URL is configured (e.g. CI verify-postgres19), verify isolated PG schema reuse & fast reset
+    if (process.env.DATABASE_URL?.trim()) {
+      const db1 = await resetDbForTests();
+      expect(getDbDriver()).toBe('postgres');
+      const t1 = getDbTarget();
+      expect(t1.pgSchema).toMatch(/^test_w/);
+      expect(t1.pgSchema).not.toBe('public');
+      expect(t1.migrationsSchema).toBe(t1.pgSchema);
+
+      const curSchema = await db1.execute<{ current_schema: string }>(sql`SELECT current_schema() AS current_schema`);
+      expect(curSchema.rows[0]?.current_schema).toBe(t1.pgSchema);
+
+      await db1.insert(schema.webhooks).values({
+        id: 'wh_pg_iso_1',
+        spaceId: DEFAULT_SPACE_ID,
+        name: 'PG Isolation Check',
+        url: 'https://hooks.example.com/iso',
+        secret: 'whsec_iso',
+        events: ['doc.created'],
+      });
+      expect(await db1.select().from(schema.webhooks)).toHaveLength(1);
+
+      // Fast-path second reset reuses the exact same isolated schema and truncates all tables cleanly
+      const db2 = await resetDbForTests();
+      expect(getDbTarget().pgSchema).toBe(t1.pgSchema);
+      expect(await db2.select().from(schema.webhooks)).toHaveLength(0);
+      expect(await db2.select().from(schema.spaces)).toHaveLength(1);
+
+      await closeDb();
+    }
   });
 });

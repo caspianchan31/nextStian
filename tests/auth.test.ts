@@ -2021,6 +2021,8 @@ describe('Wave R2A: NUL byte rejection, Cache-Control on errors & zero-leak erro
       expect(allLogged).not.toContain('owner@example.com');
       expect(allLogged).not.toContain(createdOwner.id);
     } finally {
+      await db.execute(sql`DROP TRIGGER IF EXISTS trg_fail_session_insert_for_test ON "session"`).catch(() => undefined);
+      await db.execute(sql`DROP FUNCTION IF EXISTS fail_session_insert_for_test()`).catch(() => undefined);
       errorSpy.mockRestore();
       warnSpy.mockRestore();
     }

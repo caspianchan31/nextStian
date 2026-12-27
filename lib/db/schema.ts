@@ -19,6 +19,7 @@ import type {
   SpaceRole,
   SpaceVisibility,
   UserRole,
+  WebhookEvent,
 } from '../auth/types';
 
 // ---------------------------------------------------------------------------
@@ -336,6 +337,49 @@ export const assetUploadTokens = pgTable(
   ],
 );
 
+export const webhooks = pgTable(
+  'webhooks',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    url: text('url').notNull(),
+    secret: text('secret').notNull(),
+    events: jsonb('events').$type<WebhookEvent[]>().notNull().default([]),
+    enabled: boolean('enabled').notNull().default(true),
+    createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('webhooks_space_created_idx').on(table.spaceId, table.createdAt)],
+);
+
+export const webhookDeliveries = pgTable(
+  'webhook_deliveries',
+  {
+    id: text('id').primaryKey(),
+    webhookId: text('webhook_id')
+      .notNull()
+      .references(() => webhooks.id, { onDelete: 'cascade' }),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    event: text('event').notNull(),
+    requestId: text('request_id').notNull(),
+    statusCode: integer('status_code'),
+    ok: boolean('ok').notNull(),
+    durationMs: integer('duration_ms').notNull(),
+    error: text('error'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('webhook_deliveries_webhook_created_idx').on(table.webhookId, table.createdAt),
+    index('webhook_deliveries_space_created_idx').on(table.spaceId, table.createdAt),
+  ],
+);
+
 export const schema = {
   user,
   session,
@@ -352,6 +396,8 @@ export const schema = {
   proposals,
   assets,
   assetUploadTokens,
+  webhooks,
+  webhookDeliveries,
 };
 
 export type Schema = typeof schema;
@@ -381,3 +427,7 @@ export type AssetRow = typeof assets.$inferSelect;
 export type NewAssetRow = typeof assets.$inferInsert;
 export type AssetUploadTokenRow = typeof assetUploadTokens.$inferSelect;
 export type NewAssetUploadTokenRow = typeof assetUploadTokens.$inferInsert;
+export type WebhookRow = typeof webhooks.$inferSelect;
+export type NewWebhookRow = typeof webhooks.$inferInsert;
+export type WebhookDeliveryRow = typeof webhookDeliveries.$inferSelect;
+export type NewWebhookDeliveryRow = typeof webhookDeliveries.$inferInsert;

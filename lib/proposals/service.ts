@@ -1034,7 +1034,7 @@ export async function rejectProposal(
         throw new DocsError('not_found', NOT_FOUND_MESSAGE);
       }
 
-      if (lockedProposal.status !== 'pending') {
+      if (lockedProposal.status !== 'pending' && lockedProposal.status !== 'stale') {
         throw new DocsError(
           'version_conflict',
           `Proposal cannot be rejected because its status is already "${lockedProposal.status}"`,

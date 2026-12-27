@@ -59,29 +59,49 @@ export async function POST(request: Request): Promise<Response> {
     const user = await requireUser(request);
 
     const url = new URL(request.url);
-    const querySpaceRaw = url.searchParams.get('space')?.trim() || DEFAULT_SPACE_SLUG;
-    let space = await authorizeImportSpace(user, querySpaceRaw);
+    const rawQuerySpace = url.searchParams.get('space')?.trim();
+    const hasQuerySpace = Boolean(rawQuerySpace);
+
+    const contentType = (request.headers.get('content-type') ?? '').toLowerCase();
+    const isMultipart = contentType.includes('multipart/form-data');
+    const isRawZip =
+      contentType.includes('application/zip') ||
+      contentType.includes('application/x-zip-compressed') ||
+      contentType.includes('application/octet-stream');
+
+    let space = hasQuerySpace
+      ? await authorizeImportSpace(user, rawQuerySpace!)
+      : !isMultipart
+        ? await authorizeImportSpace(user, DEFAULT_SPACE_SLUG)
+        : null;
 
     const declaredLength = Number(request.headers.get('content-length') ?? '0');
     if (Number.isFinite(declaredLength) && declaredLength > MAX_UPLOAD_BYTES) {
       throw new DocsError('bad_request', 'Upload exceeds the 25 MiB size limit');
     }
 
-    const contentType = (request.headers.get('content-type') ?? '').toLowerCase();
-
     let zipBytes: Uint8Array;
     let mode: ImportMode;
     let confirmReplace = false;
 
-    if (contentType.includes('multipart/form-data')) {
+    if (isMultipart) {
       const form = await request.formData();
       const rawSpace = form.get('space');
-      const formSpaceSlug =
-        typeof rawSpace === 'string' && rawSpace.trim()
-          ? normalizeSpaceSlug(rawSpace)
-          : space.slug;
-      if (formSpaceSlug !== space.slug) {
-        space = await authorizeImportSpace(user, formSpaceSlug);
+      const trimmedFormSpace =
+        typeof rawSpace === 'string' && rawSpace.trim() ? rawSpace.trim() : undefined;
+
+      if (hasQuerySpace && space) {
+        if (trimmedFormSpace !== undefined) {
+          const formSpaceSlug = normalizeSpaceSlug(trimmedFormSpace);
+          if (formSpaceSlug !== space.slug) {
+            throw new DocsError(
+              'bad_request',
+              `Conflicting target space: query specifies "${space.slug}" while form field specifies "${formSpaceSlug}"`,
+            );
+          }
+        }
+      } else {
+        space = await authorizeImportSpace(user, trimmedFormSpace ?? DEFAULT_SPACE_SLUG);
       }
 
       const fileEntry = form.get('file');
@@ -99,11 +119,7 @@ export async function POST(request: Request): Promise<Response> {
       mode = parseMode(typeof rawMode === 'string' ? rawMode : undefined);
       confirmReplace = parseConfirmFlag(form.get('confirmReplace'));
       zipBytes = new Uint8Array(await fileEntry.arrayBuffer());
-    } else if (
-      contentType.includes('application/zip') ||
-      contentType.includes('application/x-zip-compressed') ||
-      contentType.includes('application/octet-stream')
-    ) {
+    } else if (isRawZip) {
       mode = parseMode(url.searchParams.get('mode'));
       confirmReplace = parseConfirmFlag(url.searchParams.get('confirmReplace'));
 
@@ -120,6 +136,10 @@ export async function POST(request: Request): Promise<Response> {
         'bad_request',
         'Send multipart/form-data with a "file" field or raw application/zip body',
       );
+    }
+
+    if (!space) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
 
     if (mode === 'replace' && !confirmReplace) {

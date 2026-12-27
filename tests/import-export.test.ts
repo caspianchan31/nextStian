@@ -1095,7 +1095,7 @@ describe('Wave R1B hardening — /api/admin/import early auth before body read &
       expect(res404.status).toBe(404);
       expect(formDataSpy).not.toHaveBeenCalled();
 
-      // 3. Space admin of `main` sending `?space=main` with multipart body switching `space=priv-imp` -> re-checked & rejected with 404
+      // 3. Space admin of `main` sending `?space=main` with conflicting multipart `space=priv-imp` -> rejected with 400 bad_request
       const mainAdmin = createUserPrincipal({
         id: 'u_main_admin_only',
         email: 'main-admin@example.com',
@@ -1134,8 +1134,122 @@ describe('Wave R1B hardening — /api/admin/import early auth before body read &
         body: switchForm,
       });
       const switchRes = await adminImportPost(switchReq);
-      expect(switchRes.status).toBe(404);
+      expect(switchRes.status).toBe(400);
+      expect((await switchRes.json()).error).toBe('bad_request');
       expect(await hasAnyDocuments(db, 'space_priv_imp')).toBe(false);
+    } finally {
+      userSpy.mockRestore();
+    }
+  }, 60_000);
+
+  it('supports multipart form space without ?space= query param, enforces 403/404 on target space, and rejects query/form space conflicts with 400', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+
+    const engAdmin = createUserPrincipal({
+      id: 'u_eng_admin_only',
+      email: 'eng-admin@example.com',
+      name: 'Eng Space Admin',
+      role: 'member',
+    });
+
+    await db.insert(schema.user).values([
+      { id: ownerPrincipal.userId, name: ownerPrincipal.name, email: ownerPrincipal.email, emailVerified: true, role: 'owner' },
+      { id: engAdmin.userId, name: engAdmin.name, email: engAdmin.email, emailVerified: true, role: 'member' },
+    ]);
+    await db.insert(schema.spaces).values([
+      {
+        id: 'space_eng_imp',
+        slug: 'eng-imp',
+        name: 'Eng Import Space',
+        description: 'Eng',
+        visibility: 'private',
+        version: 1,
+      },
+      {
+        id: 'space_hidden_imp',
+        slug: 'hidden-imp',
+        name: 'Hidden Import Space',
+        description: 'Hidden',
+        visibility: 'private',
+        version: 1,
+      },
+    ]);
+    await db.insert(schema.spaceMembers).values({
+      spaceId: 'space_eng_imp',
+      userId: engAdmin.userId,
+      role: 'admin',
+    });
+
+    const makeMultipartZip = (spaceField?: string, docName = 'guide.mdx') => {
+      const form = new FormData();
+      if (spaceField !== undefined) form.append('space', spaceField);
+      form.append(
+        'file',
+        new Blob(
+          [Buffer.from(zipSync({ [docName]: strToU8('---\ntitle: Imported Guide\n---\n\nHello') }))],
+          { type: 'application/zip' },
+        ),
+        'bundle.zip',
+      );
+      return form;
+    };
+
+    const userSpy = vi.spyOn(principalMod, 'requireUser').mockResolvedValue(engAdmin);
+    try {
+      // 1. No ?space= query param, multipart form sets space=eng-imp -> 200 succeeds even though engAdmin is NOT admin of `main`
+      const okNoQueryRes = await adminImportPost(
+        new Request('http://127.0.0.1:3000/api/admin/import', {
+          method: 'POST',
+          headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' },
+          body: makeMultipartZip('eng-imp', 'from-form.mdx'),
+        }),
+      );
+      expect(okNoQueryRes.status).toBe(200);
+      expect(await hasAnyDocuments(db, 'space_eng_imp')).toBe(true);
+      expect(await hasAnyDocuments(db, DEFAULT_SPACE_ID)).toBe(false);
+
+      // 2. No ?space= query param, multipart form omits space (defaults to main) -> 403 because engAdmin is not admin of main
+      const forbiddenDefaultRes = await adminImportPost(
+        new Request('http://127.0.0.1:3000/api/admin/import', {
+          method: 'POST',
+          headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' },
+          body: makeMultipartZip(undefined, 'nope-main.mdx'),
+        }),
+      );
+      expect(forbiddenDefaultRes.status).toBe(403);
+
+      // 3. No ?space= query param, multipart form targets unreadable private space -> 404
+      const notFoundHiddenRes = await adminImportPost(
+        new Request('http://127.0.0.1:3000/api/admin/import', {
+          method: 'POST',
+          headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' },
+          body: makeMultipartZip('hidden-imp', 'nope-hidden.mdx'),
+        }),
+      );
+      expect(notFoundHiddenRes.status).toBe(404);
+
+      // 4. Matching ?space=eng-imp + multipart form space=eng-imp -> 200 succeeds
+      const matchingRes = await adminImportPost(
+        new Request('http://127.0.0.1:3000/api/admin/import?space=eng-imp', {
+          method: 'POST',
+          headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' },
+          body: makeMultipartZip('eng-imp', 'matched.mdx'),
+        }),
+      );
+      expect(matchingRes.status).toBe(200);
+
+      // 5. Conflicting ?space=eng-imp + multipart form space=main -> 400 bad_request
+      const conflictRes = await adminImportPost(
+        new Request('http://127.0.0.1:3000/api/admin/import?space=eng-imp', {
+          method: 'POST',
+          headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' },
+          body: makeMultipartZip('main', 'conflict.mdx'),
+        }),
+      );
+      expect(conflictRes.status).toBe(400);
+      expect((await conflictRes.json()).error).toBe('bad_request');
+      expect(await hasAnyDocuments(db, DEFAULT_SPACE_ID)).toBe(false);
     } finally {
       userSpy.mockRestore();
     }

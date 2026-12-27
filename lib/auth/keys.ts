@@ -89,7 +89,12 @@ function formatPublicPathPrefixes(
     const spaceId = rest.slice(0, sep);
     const rel = rest.slice(sep + 1);
     if (isSingleMain && spaceId === DEFAULT_SPACE_ID) {
-      return rel === '' ? 'main' : rel;
+      if (rel === '') return 'main';
+      const lowerRel = rel.toLowerCase();
+      if (lowerRel === 'main' || lowerRel.startsWith('main/')) {
+        return `main/${rel}`;
+      }
+      return rel;
     }
     const slug = spaceSlugById.get(spaceId);
     if (!slug) return entry;

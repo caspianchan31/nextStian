@@ -1203,6 +1203,98 @@ describe('Atomic approval, concurrency, stale persistence, and dual-actor revisi
     await expectDocsError(approveProposal(ownerUser, prop.proposalId!), 'version_conflict');
     await expectDocsError(rejectProposal(ownerUser, prop.proposalId!), 'version_conflict');
   });
+
+  it('allows rejecting stale proposals for cleanup while continuing to return 409 on approved or already rejected proposals', async () => {
+    const { token } = await issueKey(ownerUser, {
+      name: 'Stale Cleanup Agent',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['*'],
+      writeMode: 'propose',
+    });
+    const agentKey = (await verifyToken(token))!;
+
+    await docs.createDoc(ownerUser, {
+      space: 'main',
+      path: 'stale-cleanup.mdx',
+      title: 'Stale Cleanup',
+      content: '## Body\n\nv1 content.',
+    });
+
+    const staleProp = await docs.replaceDoc(agentKey, {
+      space: 'main',
+      path: 'stale-cleanup.mdx',
+      content: '---\ntitle: Stale Cleanup\n---\n\n## Body\n\nAgent v1 proposal.\n',
+      expectedVersion: 1,
+      summary: 'Agent stale update',
+    });
+
+    // Advance live doc to v2 so approving staleProp marks it as 'stale'
+    await docs.replaceDoc(ownerUser, {
+      space: 'main',
+      path: 'stale-cleanup.mdx',
+      content: '---\ntitle: Stale Cleanup\n---\n\n## Body\n\nHuman v2 content.\n',
+      expectedVersion: 1,
+    });
+
+    const conflictOutcome = await approveProposal(editorUser, staleProp.proposalId!);
+    expect(conflictOutcome.conflict).toBe(true);
+    expect(conflictOutcome.proposal.status).toBe('stale');
+
+    // Now reject the stale proposal via HTTP route -> 200, transitions stale -> rejected
+    const principalSpy = vi.spyOn(principalMod, 'resolvePrincipal').mockResolvedValue(editorUser);
+    try {
+      const rejectRes = await adminProposalRejectPost(
+        makeTrustedRequest(
+          `http://127.0.0.1:3000/api/admin/proposals/${staleProp.proposalId!}/reject`,
+          {
+            method: 'POST',
+            body: { reviewNote: 'Superseded by human v2' },
+          },
+        ),
+        { params: Promise.resolve({ id: staleProp.proposalId! }) },
+      );
+      expect(rejectRes.status).toBe(200);
+      const rejectBody = (await rejectRes.json()) as {
+        proposal: { status: string; reviewNote: string | null; reviewerId: string | null; reviewerName: string | null; reviewedAt: string | null };
+      };
+      expect(rejectBody.proposal.status).toBe('rejected');
+      expect(rejectBody.proposal.reviewNote).toBe('Superseded by human v2');
+      expect(rejectBody.proposal.reviewerId).toBe(editorUser.userId);
+      expect(rejectBody.proposal.reviewerName).toBe(editorUser.name);
+      expect(rejectBody.proposal.reviewedAt).not.toBeNull();
+
+      // Re-rejecting an already rejected proposal still returns 409
+      const reRejectRes = await adminProposalRejectPost(
+        makeTrustedRequest(
+          `http://127.0.0.1:3000/api/admin/proposals/${staleProp.proposalId!}/reject`,
+          { method: 'POST', body: { reviewNote: 'Second reject' } },
+        ),
+        { params: Promise.resolve({ id: staleProp.proposalId! }) },
+      );
+      expect(reRejectRes.status).toBe(409);
+
+      // Approved proposal still cannot be rejected (409)
+      const okProp = await docs.createDoc(agentKey, {
+        space: 'main',
+        path: 'approved-doc.mdx',
+        title: 'Approved Doc',
+        content: '## Ok\n\nApproved.',
+      });
+      const approved = await approveProposal(editorUser, okProp.proposalId!);
+      expect(approved.conflict).toBe(false);
+
+      const rejectApprovedRes = await adminProposalRejectPost(
+        makeTrustedRequest(
+          `http://127.0.0.1:3000/api/admin/proposals/${okProp.proposalId!}/reject`,
+          { method: 'POST', body: { reviewNote: 'Too late' } },
+        ),
+        { params: Promise.resolve({ id: okProp.proposalId! }) },
+      );
+      expect(rejectApprovedRes.status).toBe(409);
+    } finally {
+      principalSpy.mockRestore();
+    }
+  });
 });
 
 describe('MCP list_proposals space & prefix isolation and /api/stats pendingProposals', () => {

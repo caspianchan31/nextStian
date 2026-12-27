@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   closeSync,
   mkdirSync,
@@ -10,9 +10,10 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
+import { getTableName } from 'drizzle-orm';
 import { drizzle as drizzlePg } from 'drizzle-orm/node-postgres';
 import { drizzle as drizzlePglite } from 'drizzle-orm/pglite';
-import { Pool } from 'pg';
+import { Pool, type PoolConfig } from 'pg';
 import { runMigrations } from './migrate';
 import { schema, type SpaceRow } from './schema';
 import { ensureDefaultSpace, getPostSeedHookEntries } from './seed';
@@ -30,6 +31,7 @@ interface DbSingletonState {
   instanceId: string;
   heldLockPaths: Set<string>;
   exitCleanupRegistered: boolean;
+  beforeExitPgCleanupRegistered: boolean;
 }
 
 const globalDb = globalThis as typeof globalThis & {
@@ -46,12 +48,14 @@ const state: DbSingletonState = (globalDb.__nextstianDbState ??= {
   instanceId: randomUUID(),
   heldLockPaths: new Set<string>(),
   exitCleanupRegistered: false,
+  beforeExitPgCleanupRegistered: false,
 });
 
 // Ensure fields exist even if globalThis state came from an older HMR snapshot.
 state.instanceId ??= randomUUID();
 state.heldLockPaths ??= new Set<string>();
 state.exitCleanupRegistered ??= false;
+state.beforeExitPgCleanupRegistered ??= false;
 
 export function getDbProcessInstanceId(): string {
   return state.instanceId;
@@ -105,8 +109,11 @@ export function attachPoolErrorHandler(pool: Pool): Pool {
 /**
  * Creates a `pg.Pool` with a safe `error` listener attached immediately.
  */
-export function createPgPool(connectionString: string): Pool {
-  return attachPoolErrorHandler(new Pool({ connectionString }));
+export function createPgPool(
+  connectionString: string,
+  extraConfig?: Omit<PoolConfig, 'connectionString'>,
+): Pool {
+  return attachPoolErrorHandler(new Pool({ ...extraConfig, connectionString }));
 }
 
 export function isPidAlive(pid: number): boolean {
@@ -364,6 +371,11 @@ export async function closeDb(): Promise<void> {
   if (!current) return;
   try {
     if (current.pool) {
+      if (current.pgSchema && current.pgSchema !== 'public') {
+        await current.pool
+          .query(`DROP SCHEMA IF EXISTS "${current.pgSchema}" CASCADE`)
+          .catch(() => undefined);
+      }
       await current.pool.end();
     }
     if (current.pglite && !current.pglite.closed) {
@@ -376,23 +388,216 @@ export async function closeDb(): Promise<void> {
   }
 }
 
-/**
- * Test helper: closes any active DB, initializes a fresh isolated database
- * (defaults to in-memory PGlite), runs migrations, and seeds the default space.
- */
-export async function resetDbForTests(
-  options: { dataDir?: string; databaseUrl?: string; migrationsFolder?: string } = {},
-): Promise<AppDb> {
-  await closeDb();
-  state.target = createTarget({
-    databaseUrl: options.databaseUrl ?? '',
-    pgliteDataDir: options.dataDir ?? 'memory://',
+export interface ResetDbForTestsOptions {
+  /** PGlite data directory (disk path forces PGlite; `'memory://'` / `':memory:'` allows PG19 when `DATABASE_URL` is set). */
+  dataDir?: string;
+  /** Alias for `dataDir`. */
+  pgliteDataDir?: string;
+  /** Explicit PostgreSQL URL (or `''` to force PGlite). Defaults to `process.env.DATABASE_URL`. */
+  databaseUrl?: string;
+  migrationsFolder?: string;
+  /** Always use PGlite even when `process.env.DATABASE_URL` is set. */
+  forcePglite?: boolean;
+}
+
+function resolveTestDatabaseUrl(options: ResetDbForTestsOptions): string | null {
+  if (options.forcePglite) return null;
+  const explicitDir = options.pgliteDataDir?.trim() || options.dataDir?.trim();
+  if (explicitDir && !isMemoryDir(explicitDir)) {
+    return null;
+  }
+  if (options.databaseUrl !== undefined) {
+    const trimmed = options.databaseUrl.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  const envUrl = process.env.DATABASE_URL?.trim();
+  return envUrl && envUrl.length > 0 ? envUrl : null;
+}
+
+function allocateTestPgSchema(): string {
+  const rawPoolId = (
+    process.env.VITEST_POOL_ID ||
+    process.env.VITEST_WORKER_ID ||
+    String(process.pid)
+  ).replace(/[^a-z0-9]/gi, '');
+  const suffix = randomBytes(3).toString('hex');
+  return `test_w${rawPoolId || '0'}_${suffix}`.toLowerCase();
+}
+
+function registerBeforeExitPgCleanup(): void {
+  if (state.beforeExitPgCleanupRegistered) return;
+  state.beforeExitPgCleanupRegistered = true;
+  process.once('beforeExit', () => {
+    if (state.target?.driver === 'postgres' && state.target.pgSchema) {
+      void closeDb().catch(() => undefined);
+    }
   });
-  return ensureDbReady(options.migrationsFolder);
+}
+
+async function truncatePgTestSchema(target: DbTarget): Promise<void> {
+  if (!target.pool || !target.pgSchema) {
+    throw new Error('Expected active PostgreSQL test target with an isolated pgSchema');
+  }
+  const pgSchema = target.pgSchema;
+  const tableNames = Object.values(schema).map((table) => getTableName(table));
+  const qualifiedTables = tableNames.map((name) => `"${pgSchema}"."${name}"`).join(', ');
+
+  const client = await target.pool.connect();
+  try {
+    const triggers = await client.query<{ tgname: string; relname: string }>(
+      `SELECT t.tgname, c.relname
+       FROM pg_trigger t
+       JOIN pg_class c ON c.oid = t.tgrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = $1 AND NOT t.tgisinternal`,
+      [pgSchema],
+    );
+    for (const trig of triggers.rows) {
+      const safeTrig = trig.tgname.replace(/"/g, '""');
+      const safeRel = trig.relname.replace(/"/g, '""');
+      await client.query(`DROP TRIGGER IF EXISTS "${safeTrig}" ON "${pgSchema}"."${safeRel}"`);
+    }
+    await client.query(`TRUNCATE TABLE ${qualifiedTables} RESTART IDENTITY CASCADE`);
+  } finally {
+    client.release();
+  }
+}
+
+async function truncatePgliteMemory(target: DbTarget): Promise<void> {
+  if (!target.pglite || target.pglite.closed) {
+    throw new Error('Expected open PGlite test target');
+  }
+  const tableNames = Object.values(schema).map((table) => getTableName(table));
+  const qualifiedTables = tableNames.map((name) => `"public"."${name}"`).join(', ');
+  const triggers = await target.pglite.query<{ tgname: string; relname: string }>(
+    `SELECT t.tgname, c.relname
+     FROM pg_trigger t
+     JOIN pg_class c ON c.oid = t.tgrelid
+     JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public' AND NOT t.tgisinternal`,
+  );
+  for (const trig of triggers.rows) {
+    const safeTrig = trig.tgname.replace(/"/g, '""');
+    const safeRel = trig.relname.replace(/"/g, '""');
+    await target.pglite.query(`DROP TRIGGER IF EXISTS "${safeTrig}" ON "public"."${safeRel}"`);
+  }
+  await target.pglite.query(`TRUNCATE TABLE ${qualifiedTables} RESTART IDENTITY CASCADE`);
+}
+
+/**
+ * Test helper: initializes a fresh isolated database, runs migrations, and seeds the default space.
+ *
+ * Dual-engine behavior:
+ * - When `process.env.DATABASE_URL` (or `options.databaseUrl`) is non-empty and no PGlite-specific
+ *   option (`forcePglite`, disk `dataDir`/`pgliteDataDir`) is given, connects to real PostgreSQL
+ *   using a per-worker isolated schema (`test_w<pool>_<hex>`, `max: 3` connections) and reuses
+ *   that schema via fast `TRUNCATE ... RESTART IDENTITY CASCADE` across resets without ever
+ *   touching `public`.
+ * - Otherwise uses PGlite (defaults to `memory://`, also reusing the migrated in-memory instance
+ *   via fast `TRUNCATE ... RESTART IDENTITY CASCADE` across resets in the same worker).
+ */
+export async function resetDbForTests(options: ResetDbForTestsOptions = {}): Promise<AppDb> {
+  const testDatabaseUrl = resolveTestDatabaseUrl(options);
+  const resolvedMigrationsFolder = options.migrationsFolder
+    ? path.resolve(options.migrationsFolder)
+    : undefined;
+
+  if (testDatabaseUrl !== null) {
+    const current = state.target;
+    const canReusePgSchema =
+      current?.driver === 'postgres' &&
+      Boolean(current.pgSchema) &&
+      Boolean(current.pool) &&
+      state.ready &&
+      current.connectionString === testDatabaseUrl &&
+      current.migrationsFolder === resolvedMigrationsFolder;
+
+    if (canReusePgSchema && current) {
+      state.readyPromise = null;
+      state.ready = false;
+      state.defaultSpace = null;
+      state.executedHooks.clear();
+      state.pendingHooksPromise = null;
+
+      await truncatePgTestSchema(current);
+      const defaultSpace = await ensureDefaultSpace(current.db);
+      state.defaultSpace = defaultSpace;
+      state.ready = true;
+      await runPendingPostSeedHooks(current.db, defaultSpace);
+      return current.db;
+    }
+
+    await closeDb();
+    const pgSchema = allocateTestPgSchema();
+    const pool = createPgPool(testDatabaseUrl, {
+      max: 3,
+      options: `-c search_path=${pgSchema}`,
+    });
+    try {
+      await pool.query(`CREATE SCHEMA IF NOT EXISTS "${pgSchema}"`);
+    } catch (error) {
+      await pool.end().catch(() => undefined);
+      throw error;
+    }
+    const db = drizzlePg(pool, { schema }) as unknown as AppDb;
+    state.target = {
+      driver: 'postgres',
+      db,
+      pool,
+      pgSchema,
+      migrationsSchema: pgSchema,
+      connectionString: testDatabaseUrl,
+      migrationsFolder: resolvedMigrationsFolder,
+    };
+    registerBeforeExitPgCleanup();
+    try {
+      return await ensureDbReady(resolvedMigrationsFolder);
+    } catch (error) {
+      await closeDb().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  const explicitDir = options.pgliteDataDir ?? options.dataDir ?? 'memory://';
+  if (isMemoryDir(explicitDir)) {
+    const current = state.target;
+    const canReuseMemoryPglite =
+      current?.driver === 'pglite' &&
+      current.dataDir === 'memory://' &&
+      Boolean(current.pglite) &&
+      !current.pglite!.closed &&
+      state.ready &&
+      current.migrationsFolder === resolvedMigrationsFolder;
+
+    if (canReuseMemoryPglite && current) {
+      state.readyPromise = null;
+      state.ready = false;
+      state.defaultSpace = null;
+      state.executedHooks.clear();
+      state.pendingHooksPromise = null;
+
+      await truncatePgliteMemory(current);
+      const defaultSpace = await ensureDefaultSpace(current.db);
+      state.defaultSpace = defaultSpace;
+      state.ready = true;
+      await runPendingPostSeedHooks(current.db, defaultSpace);
+      return current.db;
+    }
+  }
+
+  await closeDb();
+  const created = createTarget({
+    databaseUrl: '',
+    pgliteDataDir: explicitDir,
+  });
+  created.migrationsFolder = resolvedMigrationsFolder;
+  state.target = created;
+  return ensureDbReady(resolvedMigrationsFolder);
 }
 
 export { schema } from './schema';
 export {
+  getMigrationAdvisoryLockKeys,
   MIGRATION_ADVISORY_LOCK_KEY_1,
   MIGRATION_ADVISORY_LOCK_KEY_2,
   resolveMigrationsDir,
