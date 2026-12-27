@@ -125,6 +125,24 @@ export function buildPlaygroundTemplate(
     },
     replace_doc: { space, path, content: '---\ntitle: 新标题\n---\n\n正文', expectedVersion: version },
     update_frontmatter: { space, path, set: { description: '由 MCP 更新的描述' }, expectedVersion: version },
+    batch_write: {
+      space,
+      summary: '来自 MCP 演练台的原子批量写入',
+      operations: [
+        {
+          action: 'create_doc',
+          path: 'sandbox/batch-demo.mdx',
+          title: 'Batch Demo',
+          content: '## 概览\n\n通过 batch_write 原子创建。',
+        },
+        {
+          action: 'update_frontmatter',
+          path,
+          set: { description: '通过 batch_write 原子更新描述' },
+          expectedVersion: version,
+        },
+      ],
+    },
     restore_revision: { space, path, version: Math.max(1, version - 1), expectedVersion: version },
     move_doc: { space, from: path, to: renamedRelativePath(path) },
     reorder_tree: {
