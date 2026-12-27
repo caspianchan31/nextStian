@@ -1885,4 +1885,66 @@ describe('Wave R1B: member-only proposal visibility, space lock on write, and pr
     expect(detailFallback.currentVersion).toBeNull();
     expect(detailFallback.baseContent).toContain('Original live v1 body.');
   });
+
+  it('orders proposals by status priority (pending -> stale -> approved -> rejected) then createdAt DESC in listProposals and listProposalsForApiKey', async () => {
+    const { token } = await issueKey(ownerUser, {
+      name: 'Priority Sort Bot',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['*'],
+      writeMode: 'propose',
+    });
+    const agentKey = (await verifyToken(token))!;
+
+    const seedBase = Date.UTC(2026, 0, 1, 10, 0, 0);
+    const makeProposal = async (
+      id: string,
+      path: string,
+      status: 'pending' | 'stale' | 'approved' | 'rejected',
+      offsetMinutes: number,
+    ) => {
+      await db.insert(schema.proposals).values({
+        id,
+        spaceId: DEFAULT_SPACE_ID,
+        documentId: null,
+        path,
+        title: id,
+        targetHeading: null,
+        action: 'create',
+        baseVersion: null,
+        proposedContent: docContent(id, 'Body'),
+        summary: id,
+        status,
+        authorKeyId: agentKey.keyId,
+        authorName: agentKey.keyName,
+        createdAt: new Date(seedBase + offsetMinutes * 60_000),
+      });
+    };
+
+    // Intentionally insert newer approved/rejected proposals and older pending/stale ones
+    await makeProposal('prop_pending_old', 'sort/pending-old.mdx', 'pending', 1);
+    await makeProposal('prop_pending_new', 'sort/pending-new.mdx', 'pending', 2);
+    await makeProposal('prop_stale_old', 'sort/stale-old.mdx', 'stale', 3);
+    await makeProposal('prop_stale_new', 'sort/stale-new.mdx', 'stale', 4);
+    await makeProposal('prop_approved_old', 'sort/approved-old.mdx', 'approved', 5);
+    await makeProposal('prop_approved_new', 'sort/approved-new.mdx', 'approved', 6);
+    await makeProposal('prop_rejected_old', 'sort/rejected-old.mdx', 'rejected', 7);
+    await makeProposal('prop_rejected_new', 'sort/rejected-new.mdx', 'rejected', 8);
+
+    const expectedOrder = [
+      'prop_pending_new',
+      'prop_pending_old',
+      'prop_stale_new',
+      'prop_stale_old',
+      'prop_approved_new',
+      'prop_approved_old',
+      'prop_rejected_new',
+      'prop_rejected_old',
+    ];
+
+    const userList = await listProposals(editorUser, { spaceSlug: 'main' });
+    expect(userList.proposals.map((p) => p.id)).toEqual(expectedOrder);
+
+    const keyList = await listProposalsForApiKey(agentKey, { spaceSlug: 'main' });
+    expect(keyList.proposals.map((p) => p.id)).toEqual(expectedOrder);
+  });
 });

@@ -3,14 +3,160 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { motion } from 'motion/react';
+import {
+  autoUpdate,
+  flip,
+  FloatingPortal,
+  offset,
+  shift,
+  useClick,
+  useDismiss,
+  useFloating,
+  useInteractions,
+  useRole,
+} from '@floating-ui/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useTheme } from 'fumadocs-ui/provider/base';
-import { Image as ImageIcon, LogIn, LogOut, Moon, PanelLeft, Search, ShieldCheck, Sparkles, Sun } from 'lucide-react';
+import {
+  Image as ImageIcon,
+  KeyRound,
+  LogIn,
+  LogOut,
+  Moon,
+  PanelLeft,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Sun,
+} from 'lucide-react';
 import { toast } from 'sonner';
+import type { UserRole } from '@/lib/auth/types';
 import { api } from '@/lib/client/api';
 import { refreshSession, useSessionState, type SessionUser } from '@/lib/client/session';
 import { DEFAULT_SPACE_SLUG, extractDocSubpath } from '@/lib/client/spaces';
-import { APPLE_SPRING, GlassTooltip } from './ui/liquid-primitives';
+import { APPLE_SPRING } from './ui/liquid-primitives';
+
+function roleBadgeTone(role: UserRole): 'green' | 'amber' | undefined {
+  if (role === 'owner') return 'green';
+  if (role === 'admin') return 'amber';
+  return undefined;
+}
+
+function UserAccountMenu({
+  user,
+  onSignOut,
+}: {
+  user: SessionUser;
+  onSignOut: () => Promise<void>;
+}) {
+  const prefersReducedMotion = useReducedMotion();
+  const [open, setOpen] = useState(false);
+
+  const { refs, floatingStyles, context } = useFloating({
+    open,
+    onOpenChange: setOpen,
+    placement: 'bottom-end',
+    whileElementsMounted: autoUpdate,
+    middleware: [offset(8), flip({ padding: 8 }), shift({ padding: 8 })],
+  });
+
+  const click = useClick(context);
+  const dismiss = useDismiss(context);
+  const role = useRole(context, { role: 'dialog' });
+  const { getReferenceProps, getFloatingProps } = useInteractions([click, dismiss, role]);
+
+  const transition = prefersReducedMotion ? { duration: 0.01 } : APPLE_SPRING;
+
+  return (
+    <>
+      <button
+        ref={refs.setReference}
+        type="button"
+        aria-label={`账号菜单：${user.name}`}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        className="lg-btn lg-btn-pill !h-8 max-w-[140px] !gap-1.5 !px-2.5 max-md:!w-8 max-md:!px-0 max-sm:!h-7 max-sm:!w-7"
+        {...getReferenceProps()}
+      >
+        <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-[var(--lg-ink)] text-[10.5px] font-semibold text-[var(--lg-ink-fg)] max-sm:h-4 max-sm:w-4 max-sm:text-[9.5px]">
+          {user.name.slice(0, 1).toUpperCase()}
+        </span>
+        <span className="truncate text-[12px] max-md:hidden">{user.name}</span>
+      </button>
+
+      <FloatingPortal>
+        <AnimatePresence>
+          {open && (
+            <div
+              ref={refs.setFloating}
+              style={floatingStyles}
+              className="z-[65]"
+              {...getFloatingProps()}
+            >
+              <motion.div
+                initial={{ opacity: 0, y: -4, scale: 0.97 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -3, scale: 0.98 }}
+                transition={transition}
+                className="lg-float w-[248px] !rounded-[16px] p-2.5"
+              >
+                <div className="flex items-start gap-2.5 px-1.5 py-1">
+                  <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[var(--lg-ink)] text-[12px] font-semibold text-[var(--lg-ink-fg)]">
+                    {user.name.slice(0, 1).toUpperCase()}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[13px] font-semibold text-[var(--lg-text)]">
+                        {user.name}
+                      </span>
+                      <span
+                        className="lg-chip !px-1.5 !py-0 !text-[10px] uppercase"
+                        data-tone={roleBadgeTone(user.role)}
+                      >
+                        {user.role}
+                      </span>
+                    </div>
+                    <div
+                      className="lg-mono mt-0.5 truncate text-[11px] text-[var(--lg-text-3)]"
+                      title={user.email}
+                    >
+                      {user.email}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="my-2 border-t border-[var(--lg-hairline)]" />
+
+                <div className="flex flex-col gap-0.5">
+                  <Link
+                    href="/keys"
+                    onClick={() => setOpen(false)}
+                    className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
+                  >
+                    <KeyRound className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                    <span>API Key 与成员管理</span>
+                  </Link>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpen(false);
+                      void onSignOut();
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-red)] transition-colors hover:bg-[var(--lg-red-soft)]"
+                  >
+                    <LogOut className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                    <span>退出登录</span>
+                  </button>
+                </div>
+              </motion.div>
+            </div>
+          )}
+        </AnimatePresence>
+      </FloatingPortal>
+    </>
+  );
+}
 
 export function docSlug(pathname: string) {
   const match = /^\/(?:docs|edit)(\/.*)?$/.exec(pathname);
@@ -32,28 +178,32 @@ export function ThemeSwitch() {
   };
 
   return (
-    <div role="group" aria-label="切换浅色或深色外观" className="lg-theme-pill">
+    <div
+      role="group"
+      aria-label="切换浅色或深色外观"
+      className="lg-theme-pill max-sm:!h-7 max-sm:!p-[2px]"
+    >
       <button
         type="button"
         aria-label="浅色模式"
         aria-pressed={!dark}
-        className="lg-theme-opt"
+        className="lg-theme-opt max-sm:!h-[22px] max-sm:!w-[22px]"
         data-active={!dark}
         onClick={() => toggle('light')}
       >
         {!dark && <motion.span layoutId="lg-theme-lens" className="lg-tab-lens" transition={APPLE_SPRING} />}
-        <Sun className="relative z-10 h-3.5 w-3.5" strokeWidth={1.9} />
+        <Sun className="relative z-10 h-3.5 w-3.5 max-sm:h-3 max-sm:w-3" strokeWidth={1.9} />
       </button>
       <button
         type="button"
         aria-label="深色模式"
         aria-pressed={dark}
-        className="lg-theme-opt"
+        className="lg-theme-opt max-sm:!h-[22px] max-sm:!w-[22px]"
         data-active={dark}
         onClick={() => toggle('dark')}
       >
         {dark && <motion.span layoutId="lg-theme-lens" className="lg-tab-lens" transition={APPLE_SPRING} />}
-        <Moon className="relative z-10 h-3.5 w-3.5" strokeWidth={1.9} />
+        <Moon className="relative z-10 h-3.5 w-3.5 max-sm:h-3 max-sm:w-3" strokeWidth={1.9} />
       </button>
     </div>
   );
@@ -111,7 +261,7 @@ export function TopIsland({
   }
 
   return (
-    <header className="sticky top-0 z-20 rounded-t-[20px] border-b border-[var(--lg-hairline)] bg-[var(--lg-glass)] px-3.5 py-2.5 backdrop-blur-xl sm:px-5">
+    <header className="sticky top-0 z-20 rounded-t-[20px] border-b border-[var(--lg-hairline)] bg-[var(--lg-glass)] px-3 py-2 backdrop-blur-xl sm:px-5 sm:py-2.5">
       <svg aria-hidden width="0" height="0" className="pointer-events-none absolute">
         <filter id="lg-refraction" x="0%" y="0%" width="100%" height="100%" colorInterpolationFilters="sRGB">
           <feTurbulence type="fractalNoise" baseFrequency="0.008 0.025" numOctaves="1" seed="7" result="noise" />
@@ -121,22 +271,24 @@ export function TopIsland({
       </svg>
 
       <div className="flex flex-wrap items-center justify-between gap-2">
-        {/* Left: Sidebar toggle (+ mobile brand identity + active space slug) */}
-        <div className="flex min-w-0 items-center gap-2">
+        {/* Left: Sidebar toggle (+ mobile/collapsed brand identity + active space slug) */}
+        <div className="flex min-w-0 items-center gap-1.5 sm:gap-2 xl:flex-1">
           <button
             type="button"
             onClick={onToggleSidebar}
             aria-label="切换目录侧栏"
-            className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
+            className={`inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)] max-sm:h-7 max-sm:w-7 ${
+              sidebarCollapsed ? '' : 'lg:hidden'
+            }`}
           >
             <PanelLeft className="h-4 w-4" strokeWidth={1.8} />
           </button>
 
           <Link
             href={`/docs/${encodedSpace}`}
-            className={`flex items-center gap-2 ${sidebarCollapsed ? '' : 'lg:hidden'}`}
+            className={`flex items-center gap-1.5 sm:gap-2 ${sidebarCollapsed ? '' : 'lg:hidden'}`}
           >
-            <span className="lg-orb !h-5 !w-5" />
+            <span className="lg-orb !h-[18px] !w-[18px] sm:!h-5 sm:!w-5" />
             <span className="text-[13.5px] font-semibold tracking-[-0.02em] text-[var(--lg-text)]">
               NextStian
             </span>
@@ -144,8 +296,8 @@ export function TopIsland({
           </Link>
 
           <span
-            className={`lg-mono hidden max-w-[140px] truncate text-[12px] text-[var(--lg-text-3)] ${
-              sidebarCollapsed ? '' : 'xl:inline'
+            className={`lg-mono max-w-[140px] truncate text-[12px] text-[var(--lg-text-3)] ${
+              sidebarCollapsed ? 'hidden xl:inline' : 'hidden'
             }`}
           >
             {activeSpace}
@@ -176,13 +328,13 @@ export function TopIsland({
           })}
         </nav>
 
-        {/* Right: Assets frosted pill + Ask AI frosted pill + Session Pill + Sun/Moon switcher */}
-        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+        {/* Right: Assets frosted pill + Ask AI frosted pill + Account Popover + Sun/Moon switcher */}
+        <div className="flex shrink-0 items-center justify-end gap-1 sm:gap-1.5 xl:flex-1">
           <button
             type="button"
             onClick={onSearch}
             aria-label="打开命令面板"
-            className="lg-btn lg-btn-pill lg-btn-icon lg:hidden"
+            className="lg-btn lg-btn-pill lg-btn-icon max-sm:!h-7 max-sm:!w-7 lg:hidden"
           >
             <Search className="h-3.5 w-3.5 text-[var(--lg-text-2)]" strokeWidth={1.9} />
           </button>
@@ -193,7 +345,7 @@ export function TopIsland({
               onClick={onToggleAssets}
               aria-label="打开空间附件与图片库"
               aria-expanded={assetsOpen}
-              className={`lg-btn lg-btn-pill !h-8 !px-3 max-md:!w-8 max-md:!px-0 ${
+              className={`lg-btn lg-btn-pill !h-8 !px-3 max-md:!w-8 max-md:!px-0 max-sm:!h-7 max-sm:!w-7 ${
                 assetsOpen ? '!border-transparent !bg-[var(--lg-ink)] !text-[var(--lg-ink-fg)]' : ''
               }`}
             >
@@ -207,7 +359,7 @@ export function TopIsland({
             onClick={onAskAI}
             aria-label="打开 Ask AI 检索抽屉"
             aria-expanded={aiOpen}
-            className={`lg-btn lg-btn-pill !h-8 !px-3 max-sm:!w-8 max-sm:!px-0 ${
+            className={`lg-btn lg-btn-pill !h-8 !px-3 max-sm:!h-7 max-sm:!w-7 max-sm:!px-0 ${
               aiOpen ? '!border-transparent !bg-[var(--lg-ink)] !text-[var(--lg-ink-fg)]' : ''
             }`}
           >
@@ -216,36 +368,20 @@ export function TopIsland({
           </button>
 
           {activeUser ? (
-            <div className="inline-flex items-center gap-1">
-              <GlassTooltip label={`${activeUser.name} (${activeUser.role.toUpperCase()}) · ${activeUser.email}`}>
-                <Link
-                  href="/keys"
-                  className="lg-btn lg-btn-pill !h-8 max-w-[140px] !gap-1.5 !px-2.5 max-md:!px-2"
-                >
-                  <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-[var(--lg-ink)] text-[10.5px] font-semibold text-[var(--lg-ink-fg)]">
-                    {activeUser.name.slice(0, 1).toUpperCase()}
-                  </span>
-                  <span className="truncate text-[12px] max-md:hidden">{activeUser.name}</span>
-                </Link>
-              </GlassTooltip>
-              <GlassTooltip label="退出登录">
-                <button
-                  type="button"
-                  aria-label="退出登录"
-                  onClick={() => void handleQuickSignOut()}
-                  className="lg-btn lg-btn-pill lg-btn-icon !h-8 !w-8 text-[var(--lg-text-2)] hover:text-[var(--lg-text)]"
-                >
-                  <LogOut className="h-3.5 w-3.5" strokeWidth={1.9} />
-                </button>
-              </GlassTooltip>
-            </div>
+            <UserAccountMenu user={activeUser} onSignOut={handleQuickSignOut} />
           ) : session?.needsSetup ? (
-            <Link href="/setup" className="lg-btn lg-btn-pill !h-8 !px-3 max-sm:!w-8 max-sm:!px-0">
+            <Link
+              href="/setup"
+              className="lg-btn lg-btn-pill !h-8 !px-3 max-sm:!h-7 max-sm:!w-7 max-sm:!px-0"
+            >
               <ShieldCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
               <span className="max-sm:hidden">初始化</span>
             </Link>
           ) : (
-            <Link href="/login" className="lg-btn lg-btn-pill !h-8 !px-3 max-sm:!w-8 max-sm:!px-0">
+            <Link
+              href="/login"
+              className="lg-btn lg-btn-pill !h-8 !px-3 max-sm:!h-7 max-sm:!w-7 max-sm:!px-0"
+            >
               <LogIn className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
               <span className="max-sm:hidden">登录</span>
             </Link>

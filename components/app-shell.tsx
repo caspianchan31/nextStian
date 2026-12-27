@@ -337,10 +337,10 @@ export function AppShell({
       <aside
         aria-label="文档目录"
         className={`hidden shrink-0 transition-[width,opacity] duration-200 lg:block ${
-          collapsed ? 'w-0 overflow-hidden opacity-0' : 'w-[252px] opacity-100'
+          collapsed ? 'w-0 overflow-hidden opacity-0' : 'w-[264px] opacity-100'
         }`}
       >
-        <div className="sticky top-0 h-dvh w-[252px]">
+        <div className="sticky top-0 h-dvh w-[264px]">
           <SidebarBody
             spaces={spaces}
             activeSpace={activeSpace}
@@ -408,7 +408,13 @@ export function AppShell({
             activeSpace={activeSpace}
             knownSpaces={knownSlugs}
           />
-          <main className="flex min-w-0 flex-1 flex-col">{children}</main>
+          <main
+            className={`flex min-w-0 flex-1 flex-col transition-[padding] duration-200 ${
+              assetsOpen ? 'xl:pe-[380px]' : ''
+            }`}
+          >
+            {children}
+          </main>
         </div>
       </div>
 

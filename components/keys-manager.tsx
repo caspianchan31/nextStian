@@ -3,6 +3,18 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
+  autoUpdate,
+  flip,
+  FloatingPortal,
+  offset,
+  shift,
+  useClick,
+  useDismiss,
+  useFloating,
+  useInteractions,
+  useRole,
+} from '@floating-ui/react';
+import {
   createColumnHelper,
   flexRender,
   getCoreRowModel,
@@ -10,7 +22,7 @@ import {
   type SortingState,
   useReactTable,
 } from '@tanstack/react-table';
-import { motion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   ArrowDown,
   ArrowUp,
@@ -19,6 +31,7 @@ import {
   EyeOff,
   KeyRound,
   Link2,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   ShieldBan,
@@ -198,6 +211,154 @@ const INVITE_STATUS_META: Record<
   revoked: { label: '已吊销', tone: 'red' },
   expired: { label: '已过期', tone: 'amber' },
 };
+
+function MemberActionsMenu({
+  member,
+  isBusy,
+  confirmRemove,
+  onResetPassword,
+  onToggleStatus,
+  onRemove,
+  onClearRemoveConfirm,
+}: {
+  member: TeamUser;
+  isBusy: boolean;
+  confirmRemove: boolean;
+  onResetPassword: () => void;
+  onToggleStatus: () => void;
+  onRemove: () => void;
+  onClearRemoveConfirm: () => void;
+}) {
+  const prefersReducedMotion = useReducedMotion();
+  const [open, setOpen] = useState(false);
+  const isDisabled = Boolean(member.disabledAt);
+
+  const handleOpenChange = useCallback(
+    (next: boolean) => {
+      setOpen(next);
+      if (!next) onClearRemoveConfirm();
+    },
+    [onClearRemoveConfirm],
+  );
+
+  const { refs, floatingStyles, context } = useFloating({
+    open,
+    onOpenChange: handleOpenChange,
+    placement: 'bottom-end',
+    whileElementsMounted: autoUpdate,
+    middleware: [offset(6), flip({ padding: 8 }), shift({ padding: 8 })],
+  });
+
+  const click = useClick(context);
+  const dismiss = useDismiss(context);
+  const role = useRole(context, { role: 'menu' });
+  const { getReferenceProps, getFloatingProps } = useInteractions([click, dismiss, role]);
+
+  const transition = prefersReducedMotion ? { duration: 0.01 } : APPLE_SPRING;
+
+  return (
+    <>
+      <button
+        ref={refs.setReference}
+        type="button"
+        disabled={isBusy}
+        aria-label={`更多成员操作：${member.name}`}
+        aria-expanded={open}
+        aria-haspopup="menu"
+        className="lg-btn lg-btn-icon !h-7 !w-7 shrink-0 text-[var(--lg-text-2)] hover:text-[var(--lg-text)]"
+        {...getReferenceProps()}
+      >
+        <MoreHorizontal className="h-4 w-4" strokeWidth={1.9} />
+      </button>
+
+      <FloatingPortal>
+        <AnimatePresence>
+          {open && (
+            <div
+              ref={refs.setFloating}
+              style={floatingStyles}
+              className="z-[65]"
+              {...getFloatingProps()}
+            >
+              <motion.div
+                initial={{ opacity: 0, y: -4, scale: 0.97 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -3, scale: 0.98 }}
+                transition={transition}
+                className="lg-float w-[164px] !rounded-[14px] p-1.5"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={isBusy}
+                  onClick={() => {
+                    handleOpenChange(false);
+                    onResetPassword();
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-[9px] px-2.5 py-2 text-start text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)] disabled:opacity-45"
+                >
+                  <KeyRound className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />
+                  <span className="whitespace-nowrap">重置密码</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={isBusy}
+                  title={
+                    isDisabled
+                      ? '重新启用该成员账号'
+                      : '停用后将立即吊销该成员的全部会话、API Key 与未用邀请'
+                  }
+                  onClick={() => {
+                    handleOpenChange(false);
+                    onToggleStatus();
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-[9px] px-2.5 py-2 text-start text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)] disabled:opacity-45"
+                >
+                  {isDisabled ? (
+                    <>
+                      <ShieldCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />
+                      <span className="whitespace-nowrap">启用成员</span>
+                    </>
+                  ) : (
+                    <>
+                      <ShieldBan className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />
+                      <span className="whitespace-nowrap">停用成员</span>
+                    </>
+                  )}
+                </button>
+
+                <div className="my-1 border-t border-[var(--lg-hairline)]" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={isBusy}
+                  data-confirming={confirmRemove ? 'true' : 'false'}
+                  onClick={() => {
+                    if (confirmRemove) {
+                      onRemove();
+                      setOpen(false);
+                    } else {
+                      onRemove();
+                    }
+                  }}
+                  className={`flex w-full cursor-pointer items-center gap-2 rounded-[9px] px-2.5 py-2 text-start text-[12.5px] font-medium text-[var(--lg-red)] transition-colors hover:bg-[var(--lg-red-soft)] disabled:opacity-45 ${
+                    confirmRemove ? 'bg-[var(--lg-red-soft)] font-semibold' : ''
+                  }`}
+                >
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />
+                  <span className="whitespace-nowrap">{confirmRemove ? '确认移除' : '移除'}</span>
+                </button>
+              </motion.div>
+            </div>
+          )}
+        </AnimatePresence>
+      </FloatingPortal>
+    </>
+  );
+}
 
 function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUserRole: UserRole; currentUserId: string }) {
   const canInviteAdmin = isOwnerRole(currentUserRole);
@@ -524,13 +685,13 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
               <table className="w-full min-w-[420px] border-separate border-spacing-0">
                 <thead>
                   <tr className="bg-[var(--lg-surface-subtle)]">
-                    <th className="border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
+                    <th className="whitespace-nowrap border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
                       受邀邮箱 / 角色
                     </th>
-                    <th className="border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
+                    <th className="whitespace-nowrap border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
                       状态
                     </th>
-                    <th className="border-b border-[var(--lg-border)] px-3.5 py-2.5 text-end text-[11.5px] font-semibold text-[var(--lg-text-3)]">
+                    <th className="whitespace-nowrap border-b border-[var(--lg-border)] px-3.5 py-2.5 text-end text-[11.5px] font-semibold text-[var(--lg-text-3)]">
                       操作
                     </th>
                   </tr>
@@ -557,11 +718,11 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                             {meta.label}
                           </span>
                         </td>
-                        <td className={`px-3.5 py-3 text-end ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
+                        <td className={`whitespace-nowrap px-3.5 py-3 text-end ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
                           {inv.status === 'pending' ? (
                             <button
                               type="button"
-                              className="lg-btn-destructive"
+                              className="lg-btn-destructive shrink-0 whitespace-nowrap"
                               data-confirming={confirmRevokeId === inv.id ? 'true' : 'false'}
                               onClick={() => void handleRevokeInvitation(inv)}
                               onBlur={() => setConfirmRevokeId(null)}
@@ -590,13 +751,13 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
             <table className="w-full min-w-[460px] border-separate border-spacing-0">
               <thead>
                 <tr className="bg-[var(--lg-surface-subtle)]">
-                  <th className="border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
+                  <th className="whitespace-nowrap border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
                     成员
                   </th>
-                  <th className="border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
+                  <th className="whitespace-nowrap border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
                     状态 / 角色
                   </th>
-                  <th className="border-b border-[var(--lg-border)] px-3.5 py-2.5 text-end text-[11.5px] font-semibold text-[var(--lg-text-3)]">
+                  <th className="whitespace-nowrap border-b border-[var(--lg-border)] px-3.5 py-2.5 text-end text-[11.5px] font-semibold text-[var(--lg-text-3)]">
                     管理
                   </th>
                 </tr>
@@ -636,70 +797,36 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                           </span>
                         </div>
                       </td>
-                      <td className={`px-3.5 py-3 text-end ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
+                      <td className={`whitespace-nowrap px-3.5 py-3 text-end ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
                         {manageable ? (
-                          <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          <div className="inline-flex items-center justify-end gap-1.5 whitespace-nowrap">
                             {canChangeRoles && (
                               <button
                                 type="button"
-                                className="lg-btn lg-btn-sm"
+                                className="lg-btn lg-btn-sm shrink-0 whitespace-nowrap"
                                 disabled={isBusy}
                                 onClick={() => void handleToggleUserRole(member)}
                               >
                                 {member.role === 'admin' ? '降为 Member' : '设为 Admin'}
                               </button>
                             )}
-                            {isDisabled ? (
-                              <button
-                                type="button"
-                                className="lg-btn lg-btn-sm"
-                                disabled={isBusy}
-                                onClick={() => void handleToggleUserStatus(member)}
-                              >
-                                <ShieldCheck className="h-3 w-3" />
-                                <span>启用</span>
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                className={
-                                  confirmDisableId === member.id
-                                    ? 'lg-btn-destructive'
-                                    : 'lg-btn lg-btn-sm'
-                                }
-                                disabled={isBusy}
-                                data-confirming={confirmDisableId === member.id ? 'true' : 'false'}
-                                title="停用后将立即吊销该成员的全部会话、API Key 与未用邀请"
-                                onClick={() => void handleToggleUserStatus(member)}
-                              >
-                                <ShieldBan className="h-3 w-3" />
-                                <span>{confirmDisableId === member.id ? '确认停用' : '停用'}</span>
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="lg-btn lg-btn-sm"
-                              disabled={isBusy}
-                              onClick={() => {
+                            <MemberActionsMenu
+                              member={member}
+                              isBusy={isBusy}
+                              confirmRemove={confirmRemoveId === member.id}
+                              onResetPassword={() => {
                                 setResetTarget(member);
                                 setResetPassword(generateTemporaryPassword(16));
                                 setCopiedResetPwd(false);
                               }}
-                            >
-                              <KeyRound className="h-3 w-3" />
-                              <span>重置密码</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="lg-btn-destructive"
-                              disabled={isBusy}
-                              data-confirming={confirmRemoveId === member.id ? 'true' : 'false'}
-                              onClick={() => void handleRemoveUser(member)}
-                              onBlur={() => setConfirmRemoveId(null)}
-                            >
-                              <Trash2 className="h-3 w-3" />
-                              <span>{confirmRemoveId === member.id ? '确认移除' : '移除'}</span>
-                            </button>
+                              onToggleStatus={() => void handleToggleUserStatus(member)}
+                              onRemove={() => void handleRemoveUser(member)}
+                              onClearRemoveConfirm={() => {
+                                setConfirmRemoveId((current) =>
+                                  current === member.id ? null : current,
+                                );
+                              }}
+                            />
                           </div>
                         ) : (
                           <span className="text-[11.5px] text-[var(--lg-text-3)]">—</span>
@@ -740,7 +867,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                 </button>
                 <button
                   type="button"
-                  className="lg-btn-destructive"
+                  className="lg-btn-destructive shrink-0 whitespace-nowrap"
                   data-confirming="true"
                   disabled={memberBusyId === confirmDisableTarget.id}
                   onClick={() => void handleToggleUserStatus(confirmDisableTarget)}
@@ -991,7 +1118,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
       columnHelper.accessor('userName', {
         header: '归属成员',
         cell: (info) => (
-          <span className="text-[12.5px] font-medium text-[var(--lg-text-2)]">
+          <span className="whitespace-nowrap text-[12.5px] font-medium text-[var(--lg-text-2)]">
             {info.getValue() || info.row.original.userId}
           </span>
         ),
@@ -1063,10 +1190,14 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
         cell: (info) => {
           const key = info.row.original;
           return (
-            <div className="flex flex-col text-end">
-              <span className="lg-mono text-[12px] text-[var(--lg-text-2)]">{formatTime(key.createdAt)}</span>
+            <div className="flex flex-col whitespace-nowrap text-end">
+              <span className="lg-mono whitespace-nowrap text-[12px] text-[var(--lg-text-2)]">
+                {formatTime(key.createdAt)}
+              </span>
               {key.lastUsedAt && !key.revokedAt && (
-                <span className="text-[11px] text-[var(--lg-text-3)]">最近 {formatTime(key.lastUsedAt)}</span>
+                <span className="whitespace-nowrap text-[11px] text-[var(--lg-text-3)]">
+                  最近 {formatTime(key.lastUsedAt)}
+                </span>
               )}
             </div>
           );
@@ -1079,18 +1210,18 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
           const key = info.row.original;
           if (key.revokedAt) {
             return (
-              <div className="flex justify-end">
-                <span className="lg-chip" data-tone="red">
+              <div className="flex justify-end whitespace-nowrap">
+                <span className="lg-chip whitespace-nowrap" data-tone="red">
                   已吊销
                 </span>
               </div>
             );
           }
           return (
-            <div className="flex items-center justify-end gap-1.5">
+            <div className="flex items-center justify-end gap-1.5 whitespace-nowrap">
               <button
                 type="button"
-                className={`lg-btn lg-btn-sm ${
+                className={`lg-btn lg-btn-sm shrink-0 whitespace-nowrap ${
                   selected === key.id ? '!border-[var(--lg-ink)] !bg-[var(--lg-accent-soft)]' : ''
                 }`}
                 onClick={() => setSelected(selected === key.id ? null : key.id)}
@@ -1099,7 +1230,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               </button>
               <button
                 type="button"
-                className="lg-btn-destructive"
+                className="lg-btn-destructive shrink-0 whitespace-nowrap"
                 data-confirming={confirming === key.id ? 'true' : 'false'}
                 onClick={() => void revokeKey(key)}
                 onBlur={() => setConfirming(null)}
@@ -1362,7 +1493,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
           </div>
         ) : (
           <div className="overflow-x-auto rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-sheet)]">
-            <table className="w-full min-w-[740px] border-separate border-spacing-0">
+            <table className="w-full min-w-[860px] border-separate border-spacing-0">
               <thead>
                 {table.getHeaderGroups().map((headerGroup) => (
                   <tr key={headerGroup.id} className="bg-[var(--lg-surface-subtle)]">
@@ -1373,7 +1504,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                       return (
                         <th
                           key={header.id}
-                          className={`border-b border-[var(--lg-border)] px-4 py-3 text-[12px] font-semibold ${
+                          className={`whitespace-nowrap border-b border-[var(--lg-border)] px-4 py-3 text-[12px] font-semibold ${
                             isRight ? 'text-end' : 'text-start'
                           } ${sorted ? 'text-[var(--lg-text)]' : 'text-[var(--lg-text-3)]'}`}
                         >
@@ -1381,7 +1512,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                             <button
                               type="button"
                               onClick={header.column.getToggleSortingHandler()}
-                              className={`inline-flex cursor-pointer items-center gap-1 transition-colors hover:text-[var(--lg-text)] ${
+                              className={`inline-flex cursor-pointer items-center gap-1 whitespace-nowrap transition-colors hover:text-[var(--lg-text)] ${
                                 isRight ? 'flex-row-reverse' : ''
                               }`}
                             >
@@ -1408,16 +1539,22 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                         row.original.revokedAt ? 'opacity-50' : ''
                       }`}
                     >
-                      {row.getVisibleCells().map((cell) => (
-                        <td
-                          key={cell.id}
-                          className={`px-4 py-3.5 align-middle text-[13px] ${
-                            isLast ? '' : 'border-b border-[var(--lg-hairline)]'
-                          }`}
-                        >
-                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                        </td>
-                      ))}
+                      {row.getVisibleCells().map((cell) => {
+                        const nowrapCell =
+                          cell.column.id === 'userName' ||
+                          cell.column.id === 'createdAt' ||
+                          cell.column.id === 'actions';
+                        return (
+                          <td
+                            key={cell.id}
+                            className={`px-4 py-3.5 align-middle text-[13px] ${
+                              nowrapCell ? 'whitespace-nowrap' : ''
+                            } ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}
+                          >
+                            {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                          </td>
+                        );
+                      })}
                     </tr>
                   );
                 })}

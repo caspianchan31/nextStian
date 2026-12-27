@@ -171,7 +171,7 @@ export function AssetDrawer({
           <motion.div
             key="asset-drawer-backdrop"
             aria-hidden
-            className="fixed inset-0 z-30 bg-black/15 backdrop-blur-[4px] dark:bg-black/45"
+            className="fixed inset-0 z-30 bg-black/15 backdrop-blur-[4px] dark:bg-black/45 lg:hidden"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
@@ -396,7 +396,7 @@ export function AssetDrawer({
                               onClick={() => void handleDelete(asset)}
                               onBlur={() => setConfirmDeleteId(null)}
                               aria-label={isConfirming ? `确认删除 ${asset.filename}` : `删除 ${asset.filename}`}
-                              className="lg-btn-destructive !h-7 !px-2 !text-[11.5px]"
+                              className="lg-btn-destructive shrink-0 whitespace-nowrap !h-7 !px-2 !text-[11.5px]"
                             >
                               <Trash2 className="h-3 w-3" strokeWidth={1.9} />
                               <span>{isDeleting ? '删除中' : isConfirming ? '确认删除' : '删除'}</span>

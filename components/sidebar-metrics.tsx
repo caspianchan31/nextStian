@@ -15,16 +15,11 @@ export function SidebarMetrics({ spaceSlug = DEFAULT_SPACE_SLUG }: { spaceSlug?:
 
   return (
     <div className="rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] p-3.5 shadow-[var(--lg-shadow-xs)]">
-      <div className="mb-3 flex items-center justify-between gap-2 border-b border-[var(--lg-hairline)] pb-2.5">
-        <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold tracking-tight text-[var(--lg-text)]">
-          <span className="lg-status-dot !h-1.5 !w-1.5" />
+      <div className="mb-3 flex items-center border-b border-[var(--lg-hairline)] pb-2.5">
+        <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11.5px] font-semibold tracking-tight text-[var(--lg-text)]">
+          <span className="lg-status-dot !h-1.5 !w-1.5 shrink-0" />
           MCP 实时状态 · 在线
         </span>
-        {spaceSlug && spaceSlug !== DEFAULT_SPACE_SLUG && (
-          <span className="lg-mono max-w-[74px] truncate text-[10.5px] text-[var(--lg-text-3)]">
-            {spaceSlug}
-          </span>
-        )}
       </div>
 
       <div className="grid grid-cols-2 gap-x-3 gap-y-3">
