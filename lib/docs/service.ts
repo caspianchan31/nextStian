@@ -7,6 +7,7 @@ import {
   canReadSpaceWithRole,
   canWriteSpaceWithRole,
   effectiveSpaceRole,
+  hasScope,
   intersectSpaceKeyScopes,
   isPathAllowedInSpace,
   isValidSpaceRole,
@@ -482,13 +483,17 @@ function buildOutline(source: string, docPath: string): { id: string; title: str
 }
 
 function checkVersion(
+  principal: Principal,
   expected: number | undefined,
   actual: number,
   docPath: string,
   source?: string,
 ) {
   if (expected === undefined || expected === actual) return;
-  const outline = source !== undefined ? buildOutline(source, docPath) : undefined;
+  const outline =
+    source !== undefined && hasScope(principal, 'read')
+      ? buildOutline(source, docPath)
+      : undefined;
   throw new DocsError(
     'version_conflict',
     `Version conflict on ${docPath}: expected v${expected}, current is v${actual}. Read the document again before writing.`,
@@ -1219,7 +1224,7 @@ export async function patchSection(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const { body } = splitFrontmatter(row.content);
     const format = formatOf(row.path);
@@ -1282,7 +1287,7 @@ export async function patchSection(
     }
     assertWithinSpacePrefixes(space, row.path, principal);
 
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const { body } = splitFrontmatter(row.content);
     const format = formatOf(row.path);
@@ -1331,7 +1336,7 @@ export async function patchSection(
       .returning({ id: schema.documents.id });
 
     if (updated.length === 0) {
-      checkVersion(input.expectedVersion, row.version + 1, row.path, row.content);
+      checkVersion(principal, input.expectedVersion, row.version + 1, row.path, row.content);
     }
 
     await insertRevisionTx(tx, {
@@ -1448,7 +1453,7 @@ export async function replaceDoc(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const proposal = await createProposal(principal, {
       spaceSlug: space.slug,
@@ -1489,7 +1494,7 @@ export async function replaceDoc(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const now = new Date();
     const nextVersion = row.version + 1;
@@ -1518,7 +1523,7 @@ export async function replaceDoc(
       .returning();
 
     if (updated.length === 0) {
-      checkVersion(input.expectedVersion, row.version + 1, row.path, row.content);
+      checkVersion(principal, input.expectedVersion, row.version + 1, row.path, row.content);
     }
 
     const saved = updated[0];
@@ -1622,7 +1627,7 @@ export async function updateFrontmatter(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const { yaml, body } = splitFrontmatter(row.content);
     const document = parseDocument(yaml);
@@ -1672,7 +1677,7 @@ export async function updateFrontmatter(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const { yaml, body } = splitFrontmatter(row.content);
     const document = parseDocument(yaml);
@@ -1711,7 +1716,7 @@ export async function updateFrontmatter(
       .returning({ id: schema.documents.id });
 
     if (updated.length === 0) {
-      checkVersion(input.expectedVersion ?? row.version, row.version + 1, row.path, row.content);
+      checkVersion(principal, input.expectedVersion ?? row.version, row.version + 1, row.path, row.content);
     }
 
     await insertRevisionTx(tx, {
@@ -1807,7 +1812,7 @@ export async function moveDoc(
     }
     assertWithinSpacePrefixes(sourceAuth.space, row.path, principal);
 
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     if (
       sourceAuth.space.id === targetAuth.space.id &&
@@ -2134,7 +2139,7 @@ export async function deleteDoc(
     }
     assertWithinSpacePrefixes(space, row.path, principal);
 
-    checkVersion(input.expectedVersion, row.version, row.path, row.content);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const now = new Date();
     const nextVersion = row.version + 1;
@@ -2351,6 +2356,7 @@ export async function restoreRevision(
     assertWithinSpacePrefixes(space, doc.path, principal);
 
     checkVersion(
+      principal,
       input.expectedVersion,
       doc.version,
       doc.path,
@@ -2797,6 +2803,10 @@ export async function batchWriteDocs(
   assertNoNul(input.summary, 'Summary');
   assertNoNul(input.operations, 'Batch operations');
 
+  if ((input.atomic as unknown) === false) {
+    throw new DocsError('bad_request', 'batch_write only supports atomic: true');
+  }
+
   if (!Array.isArray(input.operations) || input.operations.length < 1) {
     throw new DocsError('bad_request', 'batch_write requires between 1 and 20 operations');
   }
@@ -2981,6 +2991,7 @@ export async function batchWriteDocs(
           .limit(1);
 
         const createdStemsInBatch = new Set<string>();
+        const targetedDocsInBatch = new Set<string>();
         const prepared: Array<{
           index: number;
           action: BatchWriteNormalizedAction;
@@ -2997,6 +3008,14 @@ export async function batchWriteDocs(
         for (const item of resolvedOps) {
           const space = lockedSpaces.get(item.spaceId)!;
           const op = item.op;
+          const targetKey = `${space.id}\0${item.docPath.toLowerCase()}`;
+          if (targetedDocsInBatch.has(targetKey)) {
+            throw new DocsError(
+              'bad_request',
+              `Propose-mode batch_write cannot contain multiple operations targeting the same document "${space.slug}/${item.docPath}"`,
+            );
+          }
+          targetedDocsInBatch.add(targetKey);
 
           if (op.action === 'create_doc' || op.action === 'create') {
             const source = buildCreateSource(op);
@@ -3038,7 +3057,7 @@ export async function batchWriteDocs(
             throw new DocsError('not_found', NOT_FOUND_MESSAGE);
           }
           assertWithinSpacePrefixes(space, row.path, principal);
-          checkVersion(op.expectedVersion, row.version, row.path, row.content);
+          checkVersion(principal, op.expectedVersion, row.version, row.path, row.content);
 
           if (op.action === 'patch_section') {
             const { body } = splitFrontmatter(row.content);
@@ -3343,7 +3362,7 @@ export async function batchWriteDocs(
           throw new DocsError('not_found', NOT_FOUND_MESSAGE);
         }
         assertWithinSpacePrefixes(space, row.path, principal);
-        checkVersion(op.expectedVersion, row.version, row.path, row.content);
+        checkVersion(principal, op.expectedVersion, row.version, row.path, row.content);
 
         let nextContent: string;
         let nextFm: ReturnType<typeof validateDocument>['data'];
@@ -3420,7 +3439,7 @@ export async function batchWriteDocs(
           .returning({ id: schema.documents.id });
 
         if (updated.length === 0) {
-          checkVersion(op.expectedVersion ?? row.version, row.version + 1, row.path, row.content);
+          checkVersion(principal, op.expectedVersion ?? row.version, row.version + 1, row.path, row.content);
         }
 
         await insertRevisionTx(tx, {

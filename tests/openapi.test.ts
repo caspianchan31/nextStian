@@ -166,14 +166,15 @@ describe('v0.5 OpenAPI safe parser, local $ref resolver, and curl generator', ()
     expect(postOp.responses[0].exampleJson).toContain('"applied": 3');
     expect(postOp.responses[1].exampleJson).toContain('"version_conflict"');
 
-    expect(postOp.curl).toContain("curl -X POST 'https://docs.example.com/api/mcp/batch'");
+    expect(postOp.curl).toContain("curl -g -X POST 'https://docs.example.com/api/mcp/batch'");
     expect(postOp.curl).toContain("-H 'X-Request-Id: req_01'");
     expect(postOp.curl).toContain("-H 'Content-Type: application/json'");
     expect(postOp.curl).toContain('-d ');
+    expect(postOp.curl).not.toMatch(/[\r\n]/);
 
     const getOp = spec.operations[1];
     expect(getOp.method).toBe('GET');
-    expect(getOp.curl).toContain("curl -X GET 'https://docs.example.com/api/spaces/main/docs?limit=20'");
+    expect(getOp.curl).toContain("curl -g -X GET 'https://docs.example.com/api/spaces/main/docs?limit=20'");
   });
 
   it('parses JSON OpenAPI 3.0 and Swagger 2.0 specs cleanly', () => {
@@ -197,7 +198,7 @@ describe('v0.5 OpenAPI safe parser, local $ref resolver, and curl generator', ()
     const parsedJson = parseOpenApiSpec(jsonSpec);
     expect(parsedJson.operations).toHaveLength(1);
     expect(parsedJson.operations[0].method).toBe('DELETE');
-    expect(parsedJson.operations[0].curl).toContain("curl -X DELETE '/api/v1/users/usr_9'");
+    expect(parsedJson.operations[0].curl).toContain("curl -g -X DELETE '/api/v1/users/usr_9'");
 
     const swagger2 = `
 swagger: '2.0'
@@ -274,24 +275,272 @@ components:
     expect(spec.operations[0].responses[0].exampleJson).toContain('"id"');
   });
 
-  it('shell-escapes single quotes cleanly in generated curl commands', () => {
-    const cmd = buildCurlCommand(
+  it('handles YAML single-anchor self-referential cycles (&loop / *loop) and Swagger 2.0 circular examples without stack overflow or JSON TypeError', () => {
+    const anchorLoopYaml = `
+openapi: 3.1.0
+info:
+  title: Anchor Loop API
+paths:
+  /loop:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: &loop
+              type: object
+              allOf:
+                - *loop
+              properties:
+                id:
+                  type: string
+                self: *loop
+                items:
+                  type: array
+                  items: *loop
+                union:
+                  oneOf:
+                    - *loop
+                    - type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: *loop
+`.trim();
+
+    const spec = parseOpenApiSpec(anchorLoopYaml);
+    expect(spec.operations).toHaveLength(1);
+    expect(spec.operations[0].requestBody?.fields.some((f) => f.name === 'self')).toBe(true);
+    expect(() =>
+      validateDocument(page(['```openapi', anchorLoopYaml, '```'].join('\n')), 'mdx'),
+    ).not.toThrow();
+
+    const swaggerCircularExample = `
+swagger: '2.0'
+info:
+  title: Swagger Circular Example
+paths:
+  /sw-loop:
+    post:
+      parameters:
+        - in: body
+          name: body
+          schema: &sw
+            type: object
+            properties:
+              self: *sw
+      responses:
+        '200':
+          description: OK
+          schema: *sw
+          examples:
+            application/json: &ex
+              next: *ex
+`.trim();
+
+    const swaggerSpec = parseOpenApiSpec(swaggerCircularExample);
+    expect(swaggerSpec.operations).toHaveLength(1);
+    expect(swaggerSpec.operations[0].responses[0].exampleJson).toBeNull();
+    expect(() =>
+      validateDocument(page(['```openapi', swaggerCircularExample, '```'].join('\n')), 'mdx'),
+    ).not.toThrow();
+  });
+
+  it('handles mutually recursive oneOf $refs instantaneously without exponential blowup', () => {
+    const mutualRefYaml = `
+openapi: 3.1.0
+info:
+  title: Mutual Recursive OneOf API
+paths:
+  /mutual:
+    get:
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  node:
+                    $ref: '#/components/schemas/NodeA'
+components:
+  schemas:
+    NodeA:
+      oneOf:
+        - $ref: '#/components/schemas/NodeB'
+        - $ref: '#/components/schemas/NodeB'
+        - $ref: '#/components/schemas/NodeB'
+        - type: string
+    NodeB:
+      oneOf:
+        - $ref: '#/components/schemas/NodeA'
+        - $ref: '#/components/schemas/NodeA'
+        - $ref: '#/components/schemas/NodeA'
+        - type: number
+`.trim();
+
+    const start = performance.now();
+    const spec = parseOpenApiSpec(mutualRefYaml);
+    const elapsedMs = performance.now() - start;
+
+    expect(spec.operations).toHaveLength(1);
+    expect(spec.operations[0].responses[0].fields[0]?.name).toBe('node');
+    expect(elapsedMs).toBeLessThan(200);
+  });
+
+  it('filters __proto__, constructor, and prototype keys during synthesizeExample', () => {
+    const protoYaml = `
+openapi: 3.1.0
+info:
+  title: Proto Filter API
+paths:
+  /proto:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                __proto__:
+                  type: object
+                  properties:
+                    polluted:
+                      type: boolean
+                constructor:
+                  type: string
+                prototype:
+                  type: string
+                safeField:
+                  type: string
+                  example: clean
+      responses:
+        '200':
+          description: OK
+`.trim();
+
+    const spec = parseOpenApiSpec(protoYaml);
+    const exampleRaw = spec.operations[0].requestBody?.exampleJson;
+    expect(exampleRaw).toBeTruthy();
+    const parsed = JSON.parse(exampleRaw!);
+    expect(parsed).toEqual({ safeField: 'clean' });
+    expect(Object.hasOwn(parsed, '__proto__')).toBe(false);
+    expect(Object.hasOwn(parsed, 'constructor')).toBe(false);
+    expect(Object.hasOwn(parsed, 'prototype')).toBe(false);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it('generates cross-shell-safe single-line curl commands without quote escapes or newline injection (H-3)', () => {
+    // Helper: split command into tokens and validate every single-quoted argument
+    const assertCrossShellSafeCurl = (cmd: string) => {
+      expect(cmd.startsWith('curl -g -X ')).toBe(true);
+      // Strictly single-line with zero C0/C1 control chars or Unicode BiDi overrides
+      expect(cmd).not.toMatch(/[\r\n]/);
+      expect(cmd).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\u2028\u2029]/);
+
+      // Parse single-quoted segments: must have balanced quotes and zero bare quotes or trailing `\`
+      let inQuote = false;
+      const quotedSegments: string[] = [];
+      let outside = '';
+      let current = '';
+
+      for (let i = 0; i < cmd.length; i += 1) {
+        const ch = cmd[i];
+        if (ch === "'") {
+          if (inQuote) {
+            quotedSegments.push(current);
+            current = '';
+            inQuote = false;
+          } else {
+            inQuote = true;
+          }
+        } else if (inQuote) {
+          current += ch;
+        } else {
+          outside += ch;
+        }
+      }
+
+      expect(inQuote).toBe(false);
+      expect(quotedSegments.length).toBeGreaterThanOrEqual(2);
+      for (const seg of quotedSegments) {
+        expect(seg).not.toContain("'");
+        expect(seg.endsWith('\\')).toBe(false);
+        expect(seg).not.toContain("\\'");
+        expect(seg).not.toContain('\\\\');
+      }
+
+      // Unquoted portion must contain ONLY curl flags/method tokens, never injected commands
+      expect(outside).not.toMatch(/whoami|calc\.exe|\$\(id\)|[;`$|&<>]/i);
+      return { quotedSegments, outside };
+    };
+
+    // (a) Path with quote + newline injection + (b) Header/Content-Type with CRLF + fish `\'$(id)#` + (c) JSON body
+    const jsonPayload = {
+      text: "it's safe",
+      win: "'; calc.exe #",
+      fish: "\\'$(id)#",
+      multiline: 'line1\r\nline2',
+      bidi: 'safe\u202Eevil',
+    };
+
+    const jsonCmd = buildCurlCommand(
       {
         method: 'POST',
-        path: '/notes',
-        parameters: [{ name: 'X-Note', in: 'header', required: false, type: 'string', example: "o'reilly" }],
+        path: "/v1/test'\nwhoami #",
+        parameters: [
+          {
+            name: "X-Evil'\r\n$(id):bad",
+            in: 'header',
+            required: false,
+            type: 'string',
+            example: "o'reilly\\'\r\n$(id)#",
+          },
+        ],
         requestBody: {
           required: true,
-          contentType: 'application/json',
+          contentType: "application/json; charset='utf-8'\r\n\\'$(id)#",
           fields: [],
-          exampleJson: JSON.stringify({ text: "it's safe" }),
+          exampleJson: JSON.stringify(jsonPayload, null, 2),
         },
       },
       'https://api.example.com',
     );
 
-    expect(cmd).toContain("-H 'X-Note: o'\\''reilly'");
-    expect(cmd).toContain(`-d '{"text":"it'\\''s safe"}'`);
+    const { quotedSegments: jsonQuoted } = assertCrossShellSafeCurl(jsonCmd);
+    // URL encodes `'` and space, strips `\n`
+    expect(jsonQuoted[0]).toBe('https://api.example.com/v1/test%27whoami%20#');
+    // Header & Content-Type have zero `'` and zero `\`
+    expect(jsonCmd).toContain("-H 'X-Evilidbad: o%27reilly%5C%27$(id)#'");
+    expect(jsonCmd).toContain("-H 'Content-Type: application/json; charset=%27utf-8%27%5C%27$(id)#'");
+
+    // Extract `-d '...'` payload and confirm JSON.parse restores exact original object
+    const dMatch = / -d '([^']*)'$/.exec(jsonCmd);
+    expect(dMatch).not.toBeNull();
+    expect(JSON.parse(dMatch![1])).toEqual(jsonPayload);
+
+    // (c2) Non-JSON plain text body with `'; calc.exe #` and `\'$(id)#` and CRLF
+    const plainCmd = buildCurlCommand(
+      {
+        method: 'POST',
+        path: '/v1/plain',
+        parameters: [],
+        requestBody: {
+          required: true,
+          contentType: 'text/plain',
+          fields: [],
+          exampleJson: "'; calc.exe #\r\n\\'$(id)#\\",
+        },
+      },
+      'https://api.example.com',
+    );
+
+    const { quotedSegments: plainQuoted } = assertCrossShellSafeCurl(plainCmd);
+    expect(plainQuoted[plainQuoted.length - 1]).toBe('%27; calc.exe #%5C%27$(id)#%5C');
   });
 });
 
