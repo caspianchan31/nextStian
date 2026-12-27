@@ -13,6 +13,7 @@ export const TOOL_CATALOG = [
   { name: 'patch_section', scope: 'write' },
   { name: 'replace_doc', scope: 'write' },
   { name: 'update_frontmatter', scope: 'write' },
+  { name: 'batch_write', scope: 'write' },
   { name: 'create_asset_upload', scope: 'write' },
   { name: 'restore_revision', scope: 'admin' },
   { name: 'move_doc', scope: 'tree' },

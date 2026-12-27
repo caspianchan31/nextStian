@@ -8,7 +8,8 @@ import { createDocsMcpServer } from '@/lib/mcp/server';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const MAX_BODY_BYTES = 1024 * 1024;
+// Allow up to 2 MiB batch_write payloads plus JSON-RPC envelope overhead (strict 2 MiB check runs in batchWriteDocs).
+const MAX_BODY_BYTES = 2 * 1024 * 1024 + 256 * 1024;
 
 const handler = createMcpHandler(
   (context) => createDocsMcpServer(context.authInfo!.extra!.principal as Principal),
@@ -62,8 +63,9 @@ async function handle(request: Request) {
     );
   }
 
-  // Tool call counting happens inside `lib/mcp/server.ts` per authorized target `spaceId`
-  // so private space calls never increment `space_main` and failed/enumerating calls are not miscounted.
+  // Tool, resource, and prompt call counting happens inside `lib/mcp/{server,resources,prompts}.ts`
+  // per authorized target `spaceId` (including `batch_write`, `resources/*`, and `prompts/*`)
+  // so private space calls never increment `space_main` and failed/multi-space calls are not miscounted.
   const clientId =
     principal.actor.type === 'api_key'
       ? principal.actor.keyId
