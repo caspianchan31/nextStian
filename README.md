@@ -5,7 +5,7 @@
 <p><strong>AI-Native Open-Source Documentation Platform &amp; Knowledge Base with Full Read/Write MCP</strong></p>
 
 <p>
-  Built on <strong>Fumadocs</strong> &amp; <strong>Next.js</strong> · <strong>PostgreSQL + Drizzle ORM</strong> (Zero-Config <strong>PGlite</strong> for Local Dev) · <strong>Better Auth</strong> · Multi-Space RBAC · 19 Scoped Read/Write <strong>MCP</strong> Tools · AI Proposal Review · Asset Media Library · Mermaid &amp; KaTeX
+  Built on <strong>Fumadocs</strong> &amp; <strong>Next.js</strong> · <strong>PostgreSQL + Drizzle ORM</strong> (Zero-Config <strong>PGlite</strong> for Local Dev) · <strong>Better Auth</strong> · Multi-Space RBAC · 20 Scoped Read/Write <strong>MCP</strong> Tools + Resources &amp; Prompts · AI Proposal Review · Outbound Webhooks · Asset Media Library · Mermaid, KaTeX &amp; OpenAPI
 </p>
 
 <p>
@@ -14,7 +14,7 @@
 
 <p>
   <a href="https://github.com/caspianchan31/nextStian/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-18181b?style=flat-square" alt="License: AGPL-3.0" /></a>
-  <img src="https://img.shields.io/badge/MCP-Streamable%20HTTP%20%C2%B7%2019%20Tools-16a34a?style=flat-square" alt="Streamable HTTP MCP Server with 19 Tools" />
+  <img src="https://img.shields.io/badge/MCP-Streamable%20HTTP%20%C2%B7%2020%20Tools-16a34a?style=flat-square" alt="Streamable HTTP MCP Server with 20 Tools, Resources, and Prompts" />
   <img src="https://img.shields.io/badge/PostgreSQL%2019-Drizzle%20ORM%20%2B%20PGlite-336791?style=flat-square" alt="PostgreSQL 19 with Drizzle ORM and embedded PGlite" />
   <img src="https://img.shields.io/badge/Fumadocs-17-2563eb?style=flat-square" alt="Fumadocs 17" />
   <img src="https://img.shields.io/badge/Next.js-16%20App%20Router-000000?style=flat-square" alt="Next.js 16 App Router" />
@@ -25,7 +25,7 @@
 <p>
   <a href="#why-nextstian">Why NextStian</a> ·
   <a href="#visual-tour">Screenshots</a> ·
-  <a href="#mcp-tool-catalog-19-tools">19 MCP Tools</a> ·
+  <a href="#mcp-tool-catalog-20-tools-resources--prompts">20 MCP Tools</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#self-hosting-with-docker-compose">Docker Compose</a> ·
   <a href="#connect-claude-code--cursor">Connect Claude Code &amp; Cursor</a> ·
@@ -60,7 +60,7 @@ NextStian treats **AI agents as first-class co-authors** backed by real relation
 | Capability | NextStian | Typical Read-Only Docs / RAG Sites | Traditional Browser-OAuth Wikis |
 | :--- | :--- | :--- | :--- |
 | **Storage & Portability** | **PostgreSQL + Drizzle ORM** (embedded **PGlite** for zero-config local dev) + CLI & Web ZIP Markdown/MDX + `meta.json` import & one-way export | Static build files (requires rebuild to update) | Proprietary rich-text JSON lock-in |
-| **MCP Openness** | **19 full read/write/proposal/media/tree/delete/rollback tools** via Streamable HTTP | Read-only search or paid add-on | Coarse endpoints or limited read tools |
+| **MCP Openness** | **20 full read/write/batch/proposal/media/tree/delete/rollback tools + Resources & Prompts** via Streamable HTTP | Read-only search or paid add-on | Coarse endpoints or limited read tools |
 | **Auth & Agent Keys** | **Better Auth** (email/password + invite-only) + **user-bound SHA-256 Scoped API Keys** (`sk_doc_...`) with path prefixes | Often unauthenticated public read only | Browser OAuth sessions with frequent expiry |
 | **Concurrent Write Safety** | **Transactional PostgreSQL writes** + section-level optimistic locking (`expectedVersion`) + atomic revisions | Not applicable | Last-write-wins overwrites |
 | **AI Consumption & Search** | Live `/llms.txt`, `/llms-full.txt`, `*.md`, `Accept: text/markdown`, plus zero-LLM local multilingual search (zbsearch) | Static build-time `llms.txt` (if supported) | Usually requires custom API scraping |
@@ -80,9 +80,9 @@ NextStian treats **AI agents as first-class co-authors** backed by real relation
       <strong>Online MDX Editor &amp; Revision Rollback</strong> — Source / Split / Preview modes, <code>expectedVersion</code> conflict protection, and a unified Human + AI Agent revision timeline stored atomically in PostgreSQL.
     </td>
     <td width="50%" valign="top">
-      <img src="./docs/assets/mcp-playground.png" alt="NextStian built-in MCP live playground testing 16 Streamable HTTP JSON-RPC documentation tools with HTTP status, latency, and scoped permissions" />
+      <img src="./docs/assets/mcp-playground.png" alt="NextStian built-in MCP live playground testing Streamable HTTP JSON-RPC documentation tools with HTTP status, latency, and scoped permissions" />
       <br />
-      <strong>Live 16-Tool MCP Playground</strong> — Invoke any Streamable HTTP JSON-RPC tool directly in the browser with formatted responses, HTTP status, and latency metrics.
+      <strong>Live 20-Tool MCP Playground</strong> — Invoke any Streamable HTTP JSON-RPC tool (including atomic <code>batch_write</code>) directly in the browser with formatted responses, HTTP status, and latency metrics.
     </td>
   </tr>
   <tr>
@@ -106,10 +106,11 @@ NextStian treats **AI agents as first-class co-authors** backed by real relation
 - **Single-Backend PostgreSQL + Drizzle ORM (Zero-Config PGlite Locally)**: Documents, `folder_meta` navigation trees, revision history, spaces, users, invitations, and API keys live in one PostgreSQL schema. Leave `DATABASE_URL` unset for local development or trials and NextStian automatically boots embedded **PGlite** (`@electric-sql/pglite@0.6.4`, PostgreSQL 19.0) using the exact same Drizzle migrations; deploy to production with **PostgreSQL 19** via Docker Compose.
 - **Markdown/MDX + `meta.json` Import & One-Way Export**: Seed starter docs automatically from `content/docs/` on an empty database, bulk-import existing Markdown/MDX + `meta.json` folders or ZIP archives, and export clean Markdown/MDX + `meta.json` bundles at any time via CLI (`npm run docs:import`, `npm run docs:export`) or Web ZIP.
 - **Multi-Spaces & Strict 404 Isolation**: Organize docs into `public`, `internal`, and `private` spaces (defaulting to `private`), with space-level roles (`owner`, `admin`, `editor`, `viewer`), per-space `allow_mcp_write` kill switches, and unified `404` isolation for unauthorized private spaces across every page, search, `/llms.txt`, stats, asset, and MCP endpoint.
-- **Tiered AI Proposal Approval Workflow (`write_mode`)**: Issue API keys in `direct` mode (immediate live write) or `propose` mode (sandboxed draft proposals via `/api/mcp` for `create_doc`, `patch_section`, `replace_doc`, and `update_frontmatter`, while blocking destructive tree/delete/restore operations as well as REST write endpoints `/api/admin/doc` and asset upload/delete with `403`). Human editors inspect side-by-side/unified Diffs in `/proposals` and approve or reject; stale proposals persist `status = 'stale'` and return `409 version_conflict` without overwriting live edits.
+- **Tiered AI Proposal Approval Workflow (`write_mode`)**: Issue API keys in `direct` mode (immediate live write) or `propose` mode (sandboxed draft proposals via `/api/mcp` for `create_doc`, `patch_section`, `replace_doc`, `update_frontmatter`, and `batch_write`, while blocking destructive tree/delete/restore operations as well as REST write endpoints `/api/admin/doc` and asset upload/delete with `403`). Human editors inspect side-by-side/unified Diffs in `/proposals`, approve or reject pending proposals, and cleanly dismiss `stale` proposals (`409 version_conflict` never overwrites live edits).
+- **Outbound Webhooks with SSRF Defense & HMAC-SHA256 Signing**: Configure per-space webhook subscriptions in `/spaces/[slug]` across 7 lifecycle events (`doc.created`, `doc.updated`, `doc.deleted`, `doc.restored`, `proposal.created`, `proposal.approved`, `proposal.rejected`), signed with `X-NextStian-Signature-256` (`HMAC-SHA256(secret, "${timestamp}.${rawBody}")`). Strictly enforces public `https://` targets by blocking all private IPv4/IPv6, loopback, CGNAT, and cloud-metadata CIDRs after DNS resolution (DNS rebinding mitigation) and disabling 30x redirects (`redirect: 'manual'`), with delivery audit logs and one-click Test Ping. *(For non-production public HTTP debugging only, `NEXTSTIAN_WEBHOOK_ALLOW_HTTP=1` relaxes the scheme requirement while keeping private-IP SSRF blocks intact.)*
 - **Asset Media Library & MCP Short-Lived Upload URLs**: Upload images (`PNG`, `JPEG`, `WebP`, `GIF`, `AVIF` ≤ 10 MiB; strict magic-byte validation, no SVG) via the Editor Asset Drawer or MCP `create_asset_upload` single-use presigned tokens (`PUT /api/assets/upload/[token]`). Stores to a local persistent volume (`NEXTSTIAN_ASSETS_DIR`, zero MinIO) by default with optional S3 / Cloudflare R2 via Node native AWS SigV4 + `fetch`, and serves with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and `Cache-Control: private, no-store` on non-public/authenticated requests.
-- **Safe Technical Rendering (Mermaid & KaTeX)**: Server-side KaTeX math (`$...$` and `$$...$$`) via `remark-math` with `trust: false`, plus client-side Mermaid architecture diagrams initialized with `securityLevel: 'strict'` and `htmlLabels: false` (with Ceramic Light / Obsidian Dark theme sync and zoom lightbox).
-- **High-Openness Streamable HTTP MCP Server (`/api/mcp`)**: Built on `@modelcontextprotocol/server`, exposing 19 granular tools for tree discovery, outline inspection, section reading, full-text search, document creation, section-level patching, frontmatter updates, navigation tree reordering, soft deletion, revision restoration, proposal listing, and image asset workflows.
+- **Safe Technical Rendering (Mermaid, KaTeX & Inline OpenAPI)**: Server-side KaTeX math (`$...$` and `$$...$$`) via Pandoc-strict `remark-math` with `trust: false`, client-side Mermaid architecture diagrams (`securityLevel: 'strict'`, `htmlLabels: false`, Ceramic Light / Obsidian Dark theme sync + zoom lightbox), and native interactive **OpenAPI 3.0/3.1** reference cards rendered from fenced ```` ```openapi ```` YAML/JSON blocks (zero remote `$ref` fetching, YAML alias-bomb protection, parameter tables, JSON examples, and one-click `curl` copy).
+- **High-Openness Streamable HTTP MCP Server (`/api/mcp`)**: Built on `@modelcontextprotocol/server`, exposing **20 granular tools** (including atomic multi-document `batch_write`), **`nextstian://<space>/<path>` MCP Resources**, and **3 built-in collaboration Prompts** (`review_doc`, `draft_from_spec`, `sync_changelog`) with hardened Path Guard validation.
 - **Transactional Optimistic Locking (`expectedVersion`) & Atomic Revisions**: Document edits and revision snapshots commit in the same PostgreSQL transaction. `patch_section`, `replace_doc`, and `reorder_tree` support `expectedVersion` checks so concurrent human or AI writes fail cleanly with `version_conflict` instead of overwriting each other.
 - **User-Bound SHA-256 Scoped API Keys**: Keys (`sk_doc_...`) are tied to their creating user, stored only as SHA-256 hashes, scoped by capability (`read`, `write`, `tree`, `delete`, `admin`) and path prefix, and evaluated as `Key scopes ∩ Creator permissions`.
 - **Zero-LLM AI Consumption & Local Multilingual Search**: Serves live `/llms.txt`, `/llms-full.txt`, `/docs/main/<slug>.md`, and HTTP `Accept: text/markdown` negotiation, while web Ask AI and `/api/search` run pure local multilingual search (`fumadocs-core` / zbsearch) backed by DB reads with per-space versioned cache invalidation — no external LLM keys and no `pgvector` required.
@@ -117,14 +118,14 @@ NextStian treats **AI agents as first-class co-authors** backed by real relation
 
 ---
 
-## MCP Tool Catalog (19 Tools)
+## MCP Tool Catalog (20 Tools, Resources & Prompts)
 
 Endpoint: **`POST /api/mcp`** (Streamable HTTP JSON-RPC) · Auth: **`Authorization: Bearer sk_doc_...`**
 
 **Path & Multi-Space Write Rules:**
 - Every API key is bound to explicit `spaceIds` (default `['space_main']`) and space-bound `pathPrefixes`, evaluated in real time as `Key grants ∩ Creator space role`.
 - Setting `allow_mcp_write = false` on a space blocks API key writes across both MCP and REST while keeping MCP reads and human Web edits working.
-- Setting `write_mode = 'propose'` (`writeMode: 'propose'`) on an API key allows submitting content proposals **only via `/api/mcp`** (`create_doc`, `patch_section`, `replace_doc`, and `update_frontmatter` are routed into the `/proposals` approval queue without mutating live docs); destructive MCP tools (`move_doc`, `reorder_tree`, `delete_doc`, `restore_revision`), REST write endpoints (`/api/admin/doc`), and asset upload/delete endpoints all return `403`.
+- Setting `write_mode = 'propose'` (`writeMode: 'propose'`) on an API key allows submitting content proposals **only via `/api/mcp`** (`create_doc`, `patch_section`, `replace_doc`, `update_frontmatter`, and `batch_write` are routed into the `/proposals` approval queue without mutating live docs); destructive MCP tools (`move_doc`, `reorder_tree`, `delete_doc`, `restore_revision`), REST write endpoints (`/api/admin/doc`), and asset upload/delete endpoints all return `403`.
 - When `space` is **explicitly provided**, `path` (as well as `folder` and `pathPrefix`) is always resolved verbatim as a pure space-relative path inside that space — **do not** repeat the `<space>/` prefix. For example, `{ "space": "guide", "path": "intro.mdx" }` targets `intro.mdx` at the root of space `guide`, whereas `{ "space": "guide", "path": "guide/intro.mdx" }` targets a nested `guide/intro.mdx` document inside space `guide` (the space prefix is never stripped or duplicated).
 - When `space` is **omitted** on write tools, bare nested paths no longer guess-create new top-level directories in `main` (to avoid accidentally writing into `main` when targeting an invisible or missing space) — pass `space` explicitly or prefix with `main/...`.
 
@@ -144,11 +145,16 @@ Endpoint: **`POST /api/mcp`** (Streamable HTTP JSON-RPC) · Auth: **`Authorizati
 | `write` | `patch_section` | Replaces, appends to, or prepends under a specific heading. **Enforces `expectedVersion`.** (Creates a proposal when `writeMode = 'propose'`.) |
 | `write` | `replace_doc` | Replaces an entire document including frontmatter. **Enforces `expectedVersion`.** (Creates a proposal when `writeMode = 'propose'`.) |
 | `write` | `update_frontmatter` | Sets or removes (`null`) YAML frontmatter fields with optional optimistic version check. (Creates a proposal when `writeMode = 'propose'`.) |
+| `write` | `batch_write` | Atomically applies 1–20 `create`, `patch_section`, `replace`, or `update_frontmatter` operations (≤ 2 MiB total) in a single transaction; rolls back completely on any error, and creates proposals when `writeMode = 'propose'`. |
 | `write` | `create_asset_upload` | Issues a short-lived, single-use upload URL (`PUT /api/assets/upload/[token]`, ≤ 10 MiB, `PNG/JPEG/WebP/GIF/AVIF`) and Markdown reference for the target space. |
 | `tree` | `move_doc` | Moves or renames a document transactionally within the same space while preserving its revision history. |
 | `tree` | `reorder_tree` | Updates folder ordering in `folder_meta` (`meta.json` structure) with optional `expectedVersion` check. |
 | `delete` | `delete_doc` | Soft-deletes a document so it can be recovered later via `restore_revision`. |
 | `admin` | `restore_revision` | Restores any prior revision (or soft-deleted document) atomically as a new version. |
+
+**MCP Resources & Built-In Prompts (`read` scope):**
+- **Resources (`nextstian://<space>/<path>`)**: Lists and reads live Markdown/MDX documents via `nextstian://{space}/{+path}`, strictly filtered to authorized spaces and `pathPrefixes`.
+- **Prompts**: `review_doc` (audit accuracy, links, and MDX safety), `draft_from_spec` (author compliant MDX with Mermaid/KaTeX/OpenAPI), and `sync_changelog` (synthesize release notes from recent revisions).
 
 ---
 
@@ -337,12 +343,13 @@ curl -H "Accept: text/markdown" http://127.0.0.1:3000/docs/main/mcp/overview
         ▼                                          ▼
   ┌────────────────────────────────────────────────────────────────────────────┐
   │  NextStian (Next.js 16 App Router + Fumadocs 17 · Mandatory Principal)     │
-  │  ├── /docs/main/..., /edit, /keys, /playground  (Liquid Glass Web UI)      │
+  │  ├── /docs/main/..., /edit, /keys, /proposals, /spaces (Liquid Glass UI)   │
   │  ├── /api/auth/*, /setup, /login, /invite/*     (Better Auth + Invites)    │
-  │  ├── /api/mcp                                   (Streamable HTTP · 16 Tools)│
+  │  ├── /api/mcp                                   (20 Tools · Res · Prompts) │
+  │  ├── /api/admin/spaces/*/webhooks               (HMAC-SHA256 + SSRF Guard) │
   │  ├── /llms.txt, /llms-full.txt, *.md            (Live AI Index & Negotiate)│
   │  ├── /api/search                                (Local zbsearch · No LLM)  │
-  │  └── MDX Whitelist AST Renderer                 (No arbitrary JS execution)│
+  │  └── MDX Whitelist + Mermaid + KaTeX + OpenAPI  (No arbitrary JS execution)│
   └───────────────────┬────────────────────────────────────┬───────────────────┘
                       ▼                                    ▼
        PostgreSQL 19 + Drizzle ORM               Markdown/MDX + meta.json
@@ -378,7 +385,7 @@ npm run build && npm run verify
 ## FAQ
 
 ### How is NextStian different from standard Fumadocs?
-Standard Fumadocs excels at static/read-only developer documentation sites. **NextStian keeps the native Fumadocs engine and MDX + `meta.json` content model**, then turns it into a **live human + AI collaborative documentation platform**: transactional PostgreSQL storage (with embedded PGlite for zero-config local dev), Better Auth accounts and invitations, a full 16-tool read/write Streamable HTTP MCP server, an online MDX editor with revision rollback, user-bound scoped API keys, and Markdown/MDX import/export.
+Standard Fumadocs excels at static/read-only developer documentation sites. **NextStian keeps the native Fumadocs engine and MDX + `meta.json` content model**, then turns it into a **live human + AI collaborative documentation platform**: transactional PostgreSQL storage (with embedded PGlite for zero-config local dev), Better Auth accounts and invitations, multi-space RBAC, a full 20-tool read/write Streamable HTTP MCP server (with Resources & Prompts), AI Proposal Diff approval, Outbound Webhooks with SSRF defense, inline OpenAPI / Mermaid / KaTeX rendering, user-bound scoped API keys, and Markdown/MDX import/export.
 
 ### Does NextStian require an external database or LLM API keys to get started?
 **No.** When `DATABASE_URL` is unset, NextStian automatically runs on embedded **PGlite** (PostgreSQL 19.0 inside Node.js) with zero external setup. When you are ready for team or production hosting, switch to PostgreSQL 19 via `docker compose up -d`. NextStian also has **zero built-in LLM dependencies** and does not require `pgvector` — Ask AI and search run locally via Fumadocs' multilingual zbsearch engine.

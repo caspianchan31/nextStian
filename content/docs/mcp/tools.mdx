@@ -1,27 +1,78 @@
 ---
-title: MCP 工具清单
-description: 每个工具需要的权限和用途。
+title: 20 个 MCP 工具全解（含 batch_write）
+description: 完整列出 NextStian v0.5 开放的 20 个 Streamable HTTP MCP 工具、所需权限域、propose 模式行为与 batch_write 原子事务规范。
 ---
 
-## 读取
+## 只读工具（`read` 权限域 · 10 个）
 
-| 工具 | 权限 | 用途 |
+以下工具仅需 `read` 权限，所有返回结果均严格受当前 Key 的授权空间与 `pathPrefixes` 过滤，对无权私有空间统一返回 `not_found`：
+
+| 工具名 | 权限 | 用途说明 |
 | --- | --- | --- |
-| `get_tree` | read | 目录树、标题与版本号 |
-| `get_doc_outline` | read | 单篇大纲 |
-| `read_doc` / `read_section` | read | 整篇或单个章节 |
-| `search_docs` | read | 全文检索 |
-| `list_pages` / `get_page` | read | `fumadocs-core/mcp` 自带工具 |
-| `list_revisions` | read | 版本历史 |
+| `get_tree` | `read` | 获取目标空间的目录树结构、文档标题与当前版本号 |
+| `get_doc_outline` | `read` | 提取单篇文档的标题大纲、锚点 ID 与当前版本号 |
+| `read_doc` | `read` | 读取完整 Markdown/MDX 源码（含 YAML Frontmatter）与版本号 |
+| `read_section` | `read` | 按标题锚点 ID 或精确标题名读取单个章节（含子章节） |
+| `search_docs` | `read` | 在授权范围内执行本地多语言全文检索（支持 `pathPrefix` 过滤） |
+| `list_pages` | `read` | `fumadocs-core/mcp` 原生页面列表，按当前主体权限裁剪 |
+| `get_page` | `read` | `fumadocs-core/mcp` 原生面向 LLM 的单页结构化读取 |
+| `list_revisions` | `read` | 按时间倒序返回文档历史修订（版本号、操作者、摘要、时间） |
+| `list_proposals` | `read` | 查看授权空间与路径前缀内的 AI Proposal 列表与各状态计数 |
+| `list_assets` | `read` | 列出目标空间内已上传的光栅图片附件元数据与引用链接 |
 
-## 写入
+## 写入、目录、删除与回滚工具（10 个）
 
-| 工具 | 权限 | 用途 |
-| --- | --- | --- |
-| `create_doc` | write | 新建文档 |
-| `patch_section` | write | 改写一个章节，强制 `expectedVersion` |
-| `replace_doc` | write | 整篇替换，强制 `expectedVersion` |
-| `update_frontmatter` | write | 修改标题、描述等字段 |
-| `move_doc` / `reorder_tree` | tree | 移动和排序 |
-| `delete_doc` | delete | 软删除，可恢复 |
-| `restore_revision` | admin | 回滚到历史版本 |
+| 工具名 | 权限 | `propose` 模式行为 | 用途说明 |
+| --- | --- | --- | --- |
+| `create_doc` | `write` | 生成待审 Proposal | 创建新 `.mdx` / `.md` 文档并写入初始版本快照 |
+| `patch_section` | `write` | 生成待审 Proposal | 替换、追加或前置插入指定章节，强制校验 `expectedVersion` |
+| `replace_doc` | `write` | 生成待审 Proposal | 整篇替换文档（含 Frontmatter），强制校验 `expectedVersion` |
+| `update_frontmatter` | `write` | 生成待审 Proposal | 设置或删除（`null`）YAML Frontmatter 字段，支持可选 `expectedVersion` |
+| `batch_write` | `write` | 整批生成待审 Proposals | 在单次原子事务内批量执行最多 20 项文档变更（v0.5 新增） |
+| `create_asset_upload` | `write` | 返回 `403` | 签发 5 分钟有效、单次防重放的图片短链上传地址 |
+| `move_doc` | `tree` | 返回 `403` | 同空间内事务移动或重命名文档，完整保留历史修订 |
+| `reorder_tree` | `tree` | 返回 `403` | 调整目录 `folder_meta` 导航顺序，支持可选 `expectedVersion` |
+| `delete_doc` | `delete` | 返回 `403` | 软删除文档，历史快照完整保留以便后续恢复 |
+| `restore_revision` | `admin` | 返回 `403` | 将任意历史版本（含已软删文档）原子恢复为新版本 |
+
+<Callout type="warn" title="单空间 allow_mcp_write 熔断开关">
+当管理员在空间设置页关闭「允许 MCP 写入」（`allow_mcp_write = false`）时，所有非 `read` 权限的 API Key 操作均会被即时拦截（无论通过 MCP 还是 REST 写入接口），但只读工具与人类网页编辑不受影响。
+</Callout>
+
+## 第 20 个工具：`batch_write` 原子批量写入
+
+当 AI Agent 需要一次重构多个关联页面（例如新增功能手册并同步更新首页导航与索引页）时，使用 `batch_write` 可避免半途失败导致文档不一致。
+
+### 核心约束与事务语义
+
+- **操作上限**：单次调用 `operations` 为 `1` 至 `20` 条，支持 `create`、`patch_section`、`replace`、`update_frontmatter` 四种动作。
+- **体积上限**：整批合并载荷不超过 `2 MiB`。
+- **全前置校验**：提交前对每一条操作预检 NUL 字节、Path Guard、空间写权限、`allow_mcp_write`、`pathPrefixes` 与 MDX 白名单校验。
+- **原子回滚（`atomic: true`，默认开启）**：任一条操作触发 `400`、`403`、`404` 或 `409 version_conflict`，整个数据库事务完整回滚——**零部分写入、零半成品提案**。
+- **分级写入兼容**：当调用 Key 处于 `write_mode = 'propose'` 时，`batch_write` 同样遵循原子校验并批量创建待审 Proposals，不改动线上正文。
+
+### 调用示例
+
+```json
+{
+  "space": "main",
+  "atomic": true,
+  "summary": "同步 v0.5 发布说明与导航索引",
+  "operations": [
+    {
+      "action": "create",
+      "path": "guides/v05-notes.mdx",
+      "title": "v0.5 发布说明",
+      "content": "---\ntitle: v0.5 发布说明\n---\n\n## 核心变更\n\n新增 batch_write 与 Webhooks。"
+    },
+    {
+      "action": "patch_section",
+      "path": "index.mdx",
+      "heading": "手册导航",
+      "mode": "append",
+      "expectedVersion": 3,
+      "content": "\n- 查看 [v0.5 发布说明](/docs/main/guides/v05-notes)。"
+    }
+  ]
+}
+```

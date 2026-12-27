@@ -1,0 +1,53 @@
+---
+title: MCP Resources 与内置协作 Prompts
+description: 使用 nextstian://<space>/<path> 资源协议按需挂载授权文档，并通过 3 个内置 MCP Prompts 标准化文档评审、起草与变更日志同步。
+---
+
+## MCP Resources：`nextstian://<space>/<path>`
+
+除主动调用工具外，NextStian v0.5 在 `/api/mcp` 上实现了标准 **MCP Resources** 能力，支持客户端直接列出并订阅文档上下文：
+
+- **URI 协议格式**：`nextstian://<spaceSlug>/<relPath>`，例如：
+  - `nextstian://main/index.mdx`
+  - `nextstian://main/mcp/overview.mdx`
+  - `nextstian://eng/specs/auth.mdx`
+- **资源模板**：`nextstian://{space}/{+path}`，MIME 类型固定为 `text/markdown`。
+
+### 权限与零侧信道隔离
+
+- **`resources/list`**：要求 Key 具备 `read` 权限，仅枚举当前主体可见空间内、且匹配 `isPathAllowedInSpace` 前缀白名单的在发布文档（单次安全上限 500 条，按空间与路径排序），绝不泄露私有空间或越权目录。
+- **`resources/read`**：严格校验 URI 协议头与路径规范，拦截 `..`、控制字符与非法协议；无权访问的空间统一返回 `not_found`，越权路径前缀返回 `forbidden`。
+
+## 3 个内置协作 Prompts
+
+具备 `read` 权限的客户端可通过 `prompts/list` 与 `prompts/get` 调起 NextStian 内置的 3 套标准化写作工作流提示词：
+
+| Prompt 名称 | 参数 | 典型用途与联动工具 |
+| --- | --- | --- |
+| `review_doc` | `space?`、`path`、`focus?` | 拉取授权文档内容，引导 LLM 核查事实准确性、断链、MDX 白名单合规性与清晰度，并建议用 `patch_section` 提交修订 |
+| `draft_from_spec` | `space?`、`path`、`topic`、`outline?` | 注入 NextStian MDX 白名单组件、Mermaid、KaTeX 与 OpenAPI 规范，指导 LLM 起草合规文档并调用 `create_doc` 或 `batch_write` 写入 |
+| `sync_changelog` | `space?`、`since?`、`targetPath?` | 汇总授权空间及路径前缀内的近期修订记录，引导 LLM 自动提炼发布变更日志 |
+
+<Callout type="info" title="内置 Prompt 同样遵守空间与前缀隔离">
+`review_doc` 与 `sync_changelog` 在服务端拼装上下文时，会复用与工具调用完全一致的 `principal` 鉴权与 `pathPrefixes` 过滤逻辑，确保提示词模板绝不成为越权读取的旁路。
+</Callout>
+
+## 推荐的 Agent 协作闭环
+
+<Steps>
+  <Step>
+
+客户端先通过 `resources/list` 或 `get_tree` 发现目标文档，并以 `nextstian://<space>/<path>` 挂载核心参考上下文。
+
+  </Step>
+  <Step>
+
+调用 `review_doc` 或 `draft_from_spec` 生成严格符合 NextStian 白名单语法的改稿建议。
+
+  </Step>
+  <Step>
+
+使用 `patch_section` 或 `batch_write` 提交变更：在受控空间下搭配 `write_mode = 'propose'` 自动进入 `/proposals` 由人类审阅合并。
+
+  </Step>
+</Steps>

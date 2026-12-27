@@ -1,0 +1,114 @@
+---
+title: 快速开始与双运行态引擎
+description: 在 3 分钟内通过零配置 PGlite 启动 NextStian，或切换到 PostgreSQL 19 生产引擎并导入现有 Markdown/MDX 文档。
+---
+
+## 双运行态数据库引擎
+
+NextStian 通过同一套 **Drizzle ORM Schema** 与 SQL 迁移脚本（`drizzle/0000` 至 `drizzle/0004`）透明支持两种运行态，零代码差异：
+
+| 运行态 | 触发条件 | 适用场景 | 并发与部署特性 |
+| --- | --- | --- | --- |
+| **嵌入式 PGlite（PG 19.0）** | 未设置 `DATABASE_URL` | 本地开发、个人知识库、快速试用 | 零外部依赖，数据保存在 `.nextstian/pglite`，带进程排他锁保护 |
+| **外部 PostgreSQL 19** | 已设置 `DATABASE_URL` | 团队协作、CI 自动化、生产自托管 | 多进程并发、标准连接池、`pg_dump` / `pg_restore` 完整运维能力 |
+
+<Callout type="warn" title="嵌入式 PGlite 进程排他锁">
+PGlite 运行时会在 `.nextstian/pglite/.nextstian-pglite.lock` 写入当前进程 PID。执行 `npm run docs:import`、`npm run docs:export` 或 `npm run db:migrate` 前，请先停止正在使用同一 PGlite 目录的开发服务；如需多进程并发访问，请配置 `DATABASE_URL` 切换至 PostgreSQL 19。
+</Callout>
+
+## 本地零配置启动
+
+**前置要求**：Node.js `22+`（无需安装本地 PostgreSQL）。
+
+<Steps>
+  <Step>
+
+克隆仓库并安装依赖：
+
+```bash
+git clone https://github.com/caspianchan31/nextStian.git
+cd nextStian
+npm install
+```
+
+  </Step>
+  <Step>
+
+运行初始化向导，自动生成高熵 `BETTER_AUTH_SECRET`（写入 `.env.local`）并创建首个站点 **Owner** 账号：
+
+```bash
+npm run setup
+```
+
+  </Step>
+  <Step>
+
+启动开发服务器（首次空库自动导入 `content/docs/` 官方起步手册至默认空间 `main`）：
+
+```bash
+npm run dev
+```
+
+  </Step>
+  <Step>
+
+访问 `http://127.0.0.1:3000/docs`（自动跳转 `/docs/main`）浏览文档，随后前往 `/login` 登录并在 `/keys` 签发首枚 Scoped API Key。
+
+  </Step>
+</Steps>
+
+## 不同系统的命令差异
+
+<Tabs items="macOS / Linux, Windows PowerShell">
+  <Tab value="macOS / Linux">
+
+```bash
+npm install
+npm run setup
+npm run dev
+
+# 本地生产构建与启动
+npm run db:migrate
+npm run build
+npm run start
+```
+
+  </Tab>
+  <Tab value="Windows PowerShell">
+
+若 PowerShell 执行策略拦截 `npm.ps1`，请统一使用 `npm.cmd` 与 `npx.cmd`：
+
+```powershell
+npm.cmd install
+npm.cmd run setup
+npm.cmd run dev
+
+# 本地生产构建与启动
+npm.cmd run db:migrate
+npm.cmd run build
+npm.cmd run start
+```
+
+  </Tab>
+</Tabs>
+
+## Markdown/MDX 导入与单向导出
+
+NextStian 以 PostgreSQL 为单一事务真相源，同时把标准 **Markdown/MDX + `meta.json`** 作为一等导入与单向导出格式，方便与既有文档仓或 Git 归档衔接。
+
+```bash
+# 将本地目录导入默认空间 main（merge 模式，不删除未提及的既有文档）
+npm run docs:import -- ./path/to/docs
+
+# 整库替换指定空间（必须显式追加 --confirm-replace 防误删）
+npm run docs:import -- ./path/to/docs --space eng --mode replace --confirm-replace
+
+# 单向导出空间为干净的 Markdown/MDX + meta.json 目录
+npm run docs:export -- ./export-docs --space main
+```
+
+站点管理员也可以在网页端 `/keys` 下方的「知识库迁移」卡片中直接上传或导出 ZIP 归档（对应接口 `POST /api/admin/import` 与 `GET /api/admin/export`），支持指定目标空间 `space` 并在冲突时严格校验安全边界。
+
+<Callout type="info" title="幂等起步种子标记">
+空库首次导入官方起步手册后，系统会在 `spaces.seeded_at` 写入时间戳。此后即便你删除了 `main` 空间的全部文档，系统也绝不会重复覆盖或重新灌入示例文档；在自动化测试或空白部署中可设置 `NEXTSTIAN_SKIP_STARTER_SEED=1` 跳过起步导入。
+</Callout>

@@ -1,23 +1,44 @@
 ---
-title: MCP 协议接入
-description: /api/mcp 使用 Streamable HTTP 和静态 Scoped API Key，开放读、写、章节 Patch 与回滚。
+title: MCP 协议接入总览
+description: 通过 /api/mcp Streamable HTTP 与静态归属 Scoped API Key，让 Claude Code、Cursor 与 Windsurf 安全读写多空间文档库。
 ---
 
-## 为什么不做只读 MCP
+## 为什么开放全量读写 MCP
 
-只读的检索接口让 Agent 能引用文档，却无法沉淀知识。NextStian 在 Route Handler 里开放文件与目录级的读写工具。
+只读的文档检索接口只能让 AI Agent 引用既有页面，却无法将排查结论、架构决策或接口变更实时沉淀回知识库。NextStian 在 `/api/mcp` 提供基于 `@modelcontextprotocol/server` 的 **Streamable HTTP MCP 服务端**，一次性开放 **20 个读写工具**、**MCP Resources** 与 **3 个内置协作 Prompts**。
 
-## 静态 Scoped API Key 鉴权
+```mermaid
+flowchart LR
+  Client["Claude Code / Cursor / Windsurf"] -->|"POST /api/mcp (Bearer sk_doc_...)"| Auth["Key 哈希校验 + Key ∩ Creator 交集"]
+  Auth --> Guard["Path Guard + Space 可见性 + allow_mcp_write"]
+  Guard -->|read| Read["Tools / Resources / Prompts 只读"]
+  Guard -->|"write_mode = direct"| Direct["PostgreSQL 事务直写 + 版本快照"]
+  Guard -->|"write_mode = propose"| Propose["落入 /proposals 并排 Diff 审批队列"]
+```
 
-每个请求带 `Authorization: Bearer sk_doc_...`。Key 按权限（`read`、`write`、`tree`、`delete`、`admin`）和路径前缀放行，不走浏览器 OAuth，吊销后立即失效。
+## 归属到人的静态 Scoped API Key 鉴权
+
+所有 MCP 请求在 HTTP 请求头携带 `Authorization: Bearer sk_doc_...`，不依赖易过期的浏览器 OAuth 会话：
+
+- **只存 SHA-256 哈希**：明文 Key 仅在 `/keys` 签发时展示一次，吊销立即生效。
+- **实时权限交集**：有效能力按 `Key 授权 ∩ 创建人空间角色` 实时计算；创建人降权或被移除空间后，其签发的 Key 自动降权或失效。
+- **细粒度五维控制**：可同时限制能力域（`read` / `write` / `tree` / `delete` / `admin`）、授权空间（`spaceIds`）、空间绑定路径前缀（`space:<spaceId>:<relPrefix>`）、单空间 `allow_mcp_write` 熔断开关，以及写入模式（`direct` vs `propose`）。
+
+## 显式 `space` 与路径解析规则
+
+为防止跨空间误写，NextStian 对多空间路径实施严格规则：
+
+1. **显式传入 `space` 时**：`path`、`folder` 与 `pathPrefix` 一律按该空间内的**纯相对路径**原样解析，**不要重复拼接 `<space>/` 前缀**。例如读写 `guide` 空间根目录的 `intro.mdx` 时传 `space: "guide"` 与 `path: "intro.mdx"`；若传 `path: "guide/intro.mdx"` 则表示该空间下名为 `guide/intro.mdx` 的子目录文档。
+2. **省略 `space` 调用写工具时**：系统默认面向 `main` 空间，但拒绝裸嵌套路径自动猜测创建新的顶层目录（防止误把本应写入私有空间的文档落入 `main`）；跨空间写入请始终显式传入 `space`。
+3. **路径守卫（Path Guard）**：自动拒绝 `..` 目录穿越、Windows 盘符与反斜杠、NUL 字节、Unicode 双向控制符以及原始百分号编码穿越。
 
 ## 章节级乐观锁 Patch
 
-调用 `patch_section` 必须携带 `expectedVersion`。版本不一致时写入被拒绝，返回当前版本号和最新大纲，避免人和 Agent 互相覆盖。
+调用 `patch_section`、`replace_doc` 或 `batch_write` 修改已有文档时，可携带 `expectedVersion`（`patch_section` 与 `replace_doc` 强制校验）。若期间已被人类或其他 Agent 更新，服务端会在事务内拒绝覆盖并返回 `version_conflict` 及最新版本号。
 
-## 接入示例
+## 主流客户端接入配置
 
-<Tabs items="Claude Code, Cursor">
+<Tabs items="Claude Code, Cursor, Windsurf / .mcp.json">
   <Tab value="Claude Code">
 
 ```bash
@@ -28,12 +49,35 @@ claude mcp add --transport http nextstian http://127.0.0.1:3000/api/mcp \
   </Tab>
   <Tab value="Cursor">
 
+在项目根目录创建 `.cursor/mcp.json`：
+
 ```json
 {
   "mcpServers": {
     "nextstian": {
       "url": "http://127.0.0.1:3000/api/mcp",
-      "headers": { "Authorization": "Bearer ${env:NEXTSTIAN_API_KEY}" }
+      "headers": {
+        "Authorization": "Bearer ${env:NEXTSTIAN_API_KEY}"
+      }
+    }
+  }
+}
+```
+
+  </Tab>
+  <Tab value="Windsurf / .mcp.json">
+
+通用 Streamable HTTP 客户端（如 Windsurf、Claude Code 项目级 `.mcp.json`）：
+
+```json
+{
+  "mcpServers": {
+    "nextstian": {
+      "type": "http",
+      "url": "http://127.0.0.1:3000/api/mcp",
+      "headers": {
+        "Authorization": "Bearer ${NEXTSTIAN_API_KEY}"
+      }
     }
   }
 }
@@ -41,3 +85,10 @@ claude mcp add --transport http nextstian http://127.0.0.1:3000/api/mcp \
 
   </Tab>
 </Tabs>
+
+## 下一步阅读
+
+<Cards>
+  <Card title="20 个 MCP 工具全解" href="/docs/main/mcp/tools" description="查看全部读写工具参数、batch_write 原子事务与 propose 模式行为。" />
+  <Card title="MCP Resources 与 Prompts" href="/docs/main/mcp/resources-prompts" description="通过 nextstian:// URI 挂载文档资源并调用 3 个内置协作提示词。" />
+</Cards>
