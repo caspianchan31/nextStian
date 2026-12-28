@@ -30,6 +30,7 @@ import {
   importFromZip,
 } from '@/lib/docs/import-export';
 import { docsDir } from '@/lib/docs/paths';
+import { updatePageAccess } from '@/lib/docs/page-permissions';
 import * as docsService from '@/lib/docs/service';
 import { DocsError } from '@/lib/errors';
 import { parseImportArgs, runDocsImportCli } from '@/scripts/docs-import';
@@ -644,6 +645,51 @@ describe('bootstrap — empty-DB starter docs seeding', () => {
 });
 
 describe('permissions — space visibility & prefix filtering on export', () => {
+  it('excludes descendants hidden by a restricted parent from export', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    const zip = zipSync({
+      'parent.mdx': strToU8('---\ntitle: Parent\n---\n\nParent'),
+      'parent/child.mdx': strToU8('---\ntitle: Child\n---\n\nChild'),
+    });
+    await importFromZip(zip, { spaceSlug: DEFAULT_SPACE_SLUG });
+
+    const [parent] = await db
+      .select()
+      .from(schema.documents)
+      .where(and(eq(schema.documents.spaceId, DEFAULT_SPACE_ID), eq(schema.documents.path, 'parent.mdx')))
+      .limit(1);
+    const [space] = await db
+      .select()
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, DEFAULT_SPACE_ID))
+      .limit(1);
+    expect(parent).toBeTruthy();
+    expect(space).toBeTruthy();
+
+    await updatePageAccess(
+      db,
+      ownerPrincipal,
+      space!,
+      'owner',
+      {
+        id: parent!.id,
+        spaceId: DEFAULT_SPACE_ID,
+        accessMode: 'inherit',
+        path: parent!.path,
+      },
+      { accessMode: 'restricted', grants: [] },
+    );
+
+    const memberEntries = unzipSync(await exportToZip(memberPrincipal, DEFAULT_SPACE_SLUG));
+    expect(Object.keys(memberEntries)).not.toContain('parent.mdx');
+    expect(Object.keys(memberEntries)).not.toContain('parent/child.mdx');
+
+    const ownerEntries = unzipSync(await exportToZip(ownerPrincipal, DEFAULT_SPACE_SLUG));
+    expect(Object.keys(ownerEntries)).toContain('parent.mdx');
+    expect(Object.keys(ownerEntries)).toContain('parent/child.mdx');
+  }, 60_000);
+
   it('denies anonymous and non-admin member export of private space, while allowing owner/admin and scoped prefixes', async () => {
     process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
     const db = await resetDbForTests({ dataDir: 'memory://' });

@@ -29,6 +29,7 @@ import {
   normalizeFolderPath,
   normalizeSpaceSlug,
 } from './paths';
+import { canReadPageChain, listPagePermissionsForSpace } from './page-permissions';
 
 const NOT_FOUND_MESSAGE = 'Document or space not found';
 
@@ -1616,12 +1617,51 @@ async function collectSpaceExportFiles(
 
   const liveDocs = await db
     .select({
+      id: schema.documents.id,
+      parentId: schema.documents.parentId,
+      accessMode: schema.documents.accessMode,
       path: schema.documents.path,
       content: schema.documents.content,
     })
     .from(schema.documents)
     .where(and(eq(schema.documents.spaceId, space.id), isNull(schema.documents.deletedAt)))
     .orderBy(asc(schema.documents.path));
+
+  const permissionMap = await listPagePermissionsForSpace(db, space.id);
+  const documentsById = new Map(
+    liveDocs.map((doc) => [
+      doc.id,
+      {
+        id: doc.id,
+        spaceId: space.id,
+        parentId: doc.parentId,
+        accessMode: doc.accessMode,
+        path: doc.path,
+      },
+    ] as const),
+  );
+  const visibleDocs = liveDocs.filter((doc) => {
+    const safePath = normalizeDocPath(doc.path);
+    return (
+      isPathAllowedInSpace(principal, space.id, safePath) &&
+      canReadPageChain(
+        principal,
+        space,
+        memberRole,
+        documentsById.get(doc.id)!,
+        permissionMap,
+        documentsById,
+        safePath,
+      )
+    );
+  });
+  const visibleFolders = new Set<string>(['']);
+  for (const doc of visibleDocs) {
+    const parts = normalizeDocPath(doc.path).split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      visibleFolders.add(parts.slice(0, i).join('/'));
+    }
+  }
 
   const metaRows = await db
     .select({
@@ -1636,17 +1676,15 @@ async function collectSpaceExportFiles(
   let exportedDocs = 0;
   let exportedMeta = 0;
 
-  for (const doc of liveDocs) {
+  for (const doc of visibleDocs) {
     const safePath = normalizeDocPath(doc.path);
-    if (!isPathAllowedInSpace(principal, space.id, safePath)) {
-      continue;
-    }
     files.push({ relPath: safePath, content: doc.content, kind: 'doc' });
     exportedDocs += 1;
   }
 
   for (const row of metaRows) {
     const safeFolder = normalizeFolderPath(row.folder);
+    if (!visibleFolders.has(safeFolder)) continue;
     const probePath = safeFolder ? `${safeFolder}/index.mdx` : 'index.mdx';
     if (!isPathAllowedInSpace(principal, space.id, probePath)) {
       continue;
