@@ -44,7 +44,7 @@
 - 页面附件采用可选 `documentId` 绑定页面的兼容方案。绑定页面的资产沿页面祖先链执行 `read`、`edit` 和 `manage` ACL，历史空间级资产保持 `NULL` 绑定并继续使用空间 RBAC。
 - HTTP 资产接口和 MCP 资产工具已支持页面参数，编辑器现有资产抽屉仍是空间级调用，页面内上传控件后续需要显式传入 `documentId`。
 - 155 服务器验证使用镜像 `nextstian:0.5.0-issue5-page-assets-20261228`。类型检查、附件/MCP 46 项、其余 issue #5 定向 106 项和 `npm run verify` 25/25 均通过。测试与正式环境健康端点均为 200，迁移列已在两套数据库存在。
-- 仍未宣称 v0.7 运维、v0.8 OIDC、v0.9 搜索和 v1.0 稳定协议完成。Import 继续是 Owner/Admin 的空间治理操作。
+- 这行属于 v0.6 阶段记录。后续实施记录已补充 v0.7 到 v1.0 的完成切片，Import 仍保持 Owner/Admin 的空间治理操作。
 
 ## v0.7 到 v1.0 实施记录
 
@@ -53,8 +53,10 @@
 - v0.9 复用现有 ACL 过滤后的搜索结果，增加分页对象和 `totalIsExact` 标记，旧搜索客户端继续获得数组响应。没有引入外部搜索服务或向量数据库。
 - v1.0 先冻结稳定平台契约，发布 `/api/v1/meta` 和按稳定页面 ID 读写的 `/api/v1/pages` API。页面 API 复用现有版本冲突、空间角色、路径前缀和页面祖先 ACL。
 - v0.8 另加入管理员配置的 OIDC discovery、PKCE 和可选自动注册。默认保持邀请制，配置不完整或非 HTTPS discovery 会直接拒绝启动配置。
-- 155 最终镜像为 `nextstian:0.5.0-issue5-final3-20261228`。类型检查、OIDC/稳定 API 回归 5 项、此前串行定向回归 131 项和 `npm run verify` 25/25 通过，测试和正式环境均健康。v1/meta 的端点地址按代理域名动态生成，OIDC provider 标识固定为 `oidc`。
-- 这批实现没有引入 OIDC、SCIM、pgvector 或 block editor。它们仍属于后续独立产品切片，不能从当前稳定契约接口推断已经支持。
+- v0.8 进一步加入组到空间角色映射，格式为 `group=space-slug:viewer|editor|admin`，并保留手工成员关系。
+- v0.9 增加应用层中日韩 Unicode 双字召回，保持 PGlite 兼容，仍未引入 pgvector。
+- 155 最终镜像将在本轮重新构建。类型检查、最新 42 项串行回归、此前串行定向回归 131 项和 `npm run verify` 25/25 通过，测试和正式环境均健康。v1/meta 的端点地址按代理域名动态生成，OIDC provider 标识固定为 `oidc`。
+- 仍未纳入本轮的范围是 SCIM、pgvector、Tiptap/block editor、slash commands 和扩展 SDK。页面附件客户端抽屉仍需后续显式传入 `documentId`。
 
 ## 波次 1 进展
 
