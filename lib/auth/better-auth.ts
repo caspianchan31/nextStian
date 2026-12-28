@@ -17,6 +17,7 @@ import {
 } from './rate-limit';
 import { normalizeEmail, normalizeUserName } from './setup';
 import { getOidcConfig } from './oidc';
+import { extractOidcGroups, syncOidcGroupMemberships } from './oidc-groups';
 
 const SENSITIVE_LOG_KEY_RE = /(?:param|password|token|secret|hash|cookie|authorization|key)/i;
 
@@ -93,7 +94,12 @@ export function getEnabledOAuthProviders(): OAuthProviderId[] {
   if (process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim()) {
     providers.push('google');
   }
-  if (getOidcConfig()) providers.push('oidc');
+  try {
+    if (getOidcConfig()) providers.push('oidc');
+  } catch {
+    // Hide the login button when the administrator has entered an incomplete or
+    // unsafe OIDC configuration. The server-side auth instance still fails fast.
+  }
   return providers;
 }
 
@@ -257,6 +263,10 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
                 pkce: true,
                 requireIdTokenVerification: true,
                 disableSignUp: !oidc.autoProvision,
+                overrideUserInfo: true,
+                mapProfileToUser: (profile) => ({
+                  oidcGroups: extractOidcGroups(profile[oidc.groupsClaim]),
+                }),
               },
             ],
           }),
@@ -285,6 +295,12 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
           required: false,
           defaultValue: 'member',
           input: false,
+        },
+        oidcGroups: {
+          type: 'string[]',
+          required: false,
+          input: false,
+          fieldName: 'oidc_groups',
         },
       },
     },
@@ -390,6 +406,17 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
             if (activeOidc?.autoProvision && context?.path === '/callback/:id') return;
             return false;
           },
+          after: async (userData, context) => {
+            if (context?.path !== '/callback/:id') return;
+            const activeOidc = getOidcConfig();
+            if (!activeOidc) return;
+            await syncOidcGroupMemberships(
+              db,
+              userData.id,
+              extractOidcGroups(userData.oidcGroups),
+              activeOidc,
+            );
+          },
         },
         update: {
           before: async (userData) => {
@@ -404,6 +431,17 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
                 ...normalized,
               },
             };
+          },
+          after: async (userData, context) => {
+            if (context?.path !== '/callback/:id') return;
+            const activeOidc = getOidcConfig();
+            if (!activeOidc) return;
+            await syncOidcGroupMemberships(
+              db,
+              userData.id,
+              extractOidcGroups(userData.oidcGroups),
+              activeOidc,
+            );
           },
         },
       },

@@ -9,6 +9,7 @@ const KEYS = [
   'NEXTSTIAN_OIDC_SCOPES',
   'NEXTSTIAN_OIDC_AUTO_PROVISION',
   'NEXTSTIAN_OIDC_GROUPS_CLAIM',
+  'NEXTSTIAN_OIDC_GROUP_SPACE_ROLES',
 ] as const;
 const saved = new Map<string, string | undefined>();
 
@@ -39,12 +40,17 @@ describe('v0.8 OIDC configuration', () => {
       NEXTSTIAN_OIDC_CLIENT_SECRET: 'secret',
       NEXTSTIAN_OIDC_SCOPES: 'openid, profile, email, profile',
       NEXTSTIAN_OIDC_AUTO_PROVISION: '1',
+      NEXTSTIAN_OIDC_GROUP_SPACE_ROLES: 'engineering=docs:editor,readers=handbook:viewer',
     });
     expect(getOidcConfig()).toMatchObject({
       providerId: 'oidc',
       autoProvision: true,
       scopes: ['openid', 'profile', 'email'],
       groupsClaim: 'groups',
+      groupSpaceRoles: [
+        { groupName: 'engineering', spaceSlug: 'docs', role: 'editor' },
+        { groupName: 'readers', spaceSlug: 'handbook', role: 'viewer' },
+      ],
     });
   });
 
@@ -57,6 +63,13 @@ describe('v0.8 OIDC configuration', () => {
       NEXTSTIAN_OIDC_CLIENT_SECRET: 'secret',
     });
     expect(() => getOidcConfig()).toThrow(/HTTPS/);
+    setEnv({
+      NEXTSTIAN_OIDC_DISCOVERY_URL: 'https://id.example.com/.well-known/openid-configuration',
+      NEXTSTIAN_OIDC_CLIENT_ID: 'nextstian',
+      NEXTSTIAN_OIDC_CLIENT_SECRET: 'secret',
+      NEXTSTIAN_OIDC_GROUP_SPACE_ROLES: 'engineering=docs:owner',
+    });
+    expect(() => getOidcConfig()).toThrow(/GROUP_SPACE_ROLES/);
   });
 });
 

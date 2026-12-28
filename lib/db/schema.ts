@@ -38,6 +38,7 @@ export const user = pgTable('user', {
   image: text('image'),
   role: text('role').$type<UserRole>().notNull().default('member'),
   disabledAt: timestamp('disabled_at', { withTimezone: true }),
+  oidcGroups: jsonb('oidc_groups').$type<string[]>().notNull().default([]),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
@@ -128,6 +129,27 @@ export const spaceMembers = pgTable(
   (table) => [
     primaryKey({ columns: [table.spaceId, table.userId] }),
     index('space_members_user_idx').on(table.userId),
+  ],
+);
+
+/** Memberships managed by the OIDC group synchronizer. Manual grants are kept separate. */
+export const oidcGroupMemberships = pgTable(
+  'oidc_group_memberships',
+  {
+    userId: text('user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    groupName: text('group_name').notNull(),
+    role: text('role').$type<SpaceRole>().notNull(),
+    createdMember: boolean('created_member').notNull().default(false),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.spaceId, table.groupName] }),
+    index('oidc_group_memberships_user_idx').on(table.userId),
   ],
 );
 
@@ -446,6 +468,7 @@ export const schema = {
   verification,
   spaces,
   spaceMembers,
+  oidcGroupMemberships,
   documents,
   documentPermissions,
   revisions,
@@ -472,6 +495,7 @@ export type SpaceRow = typeof spaces.$inferSelect;
 export type NewSpaceRow = typeof spaces.$inferInsert;
 export type SpaceMemberRow = typeof spaceMembers.$inferSelect;
 export type NewSpaceMemberRow = typeof spaceMembers.$inferInsert;
+export type OidcGroupMembershipRow = typeof oidcGroupMemberships.$inferSelect;
 export type DocumentRow = typeof documents.$inferSelect;
 export type NewDocumentRow = typeof documents.$inferInsert;
 export type DocumentPermissionRow = typeof documentPermissions.$inferSelect;

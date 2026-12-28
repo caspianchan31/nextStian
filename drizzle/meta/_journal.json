@@ -64,6 +64,13 @@
       "when": 1798441800000,
       "tag": "0008_audit_events",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1798445400000,
+      "tag": "0009_oidc_group_memberships",
+      "breakpoints": true
     }
   ]
 }

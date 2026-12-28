@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import { platformContractPayload } from '@/lib/platform/contract';
+import { assertTrustedRequest } from '@/lib/auth/network';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request) {
+  assertTrustedRequest(request.headers);
   const forwardedHost = request.headers.get('x-forwarded-host')?.trim() || request.headers.get('host')?.trim();
   const forwardedProto = request.headers.get('x-forwarded-proto')?.trim().split(',')[0]?.trim();
   const requestUrl = new URL(request.url);

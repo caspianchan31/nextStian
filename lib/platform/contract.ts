@@ -33,6 +33,7 @@ export const PLATFORM_MIGRATIONS = [
   '0006_page_hierarchy',
   '0007_asset_page_links',
   '0008_audit_events',
+  '0009_oidc_group_memberships',
 ] as const;
 
 export function platformContractPayload(origin: string) {

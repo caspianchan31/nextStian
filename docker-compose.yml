@@ -16,6 +16,9 @@
 #   Plain SQL alternative:
 #     docker compose exec -T postgres pg_dump -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" > nextstian-backup.sql
 #     docker compose exec -T postgres psql -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" < nextstian-backup.sql
+#   Scripted helpers:
+#     ./scripts/backup-postgres.sh backups/nextstian.dump
+#     ./scripts/restore-postgres.sh backups/nextstian.dump --confirm
 
 services:
   postgres:
@@ -83,6 +86,14 @@ services:
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      NEXTSTIAN_OIDC_DISCOVERY_URL: ${NEXTSTIAN_OIDC_DISCOVERY_URL:-}
+      NEXTSTIAN_OIDC_CLIENT_ID: ${NEXTSTIAN_OIDC_CLIENT_ID:-}
+      NEXTSTIAN_OIDC_CLIENT_SECRET: ${NEXTSTIAN_OIDC_CLIENT_SECRET:-}
+      NEXTSTIAN_OIDC_NAME: ${NEXTSTIAN_OIDC_NAME:-}
+      NEXTSTIAN_OIDC_SCOPES: ${NEXTSTIAN_OIDC_SCOPES:-openid,profile,email}
+      NEXTSTIAN_OIDC_AUTO_PROVISION: ${NEXTSTIAN_OIDC_AUTO_PROVISION:-}
+      NEXTSTIAN_OIDC_GROUPS_CLAIM: ${NEXTSTIAN_OIDC_GROUPS_CLAIM:-groups}
+      NEXTSTIAN_OIDC_GROUP_SPACE_ROLES: ${NEXTSTIAN_OIDC_GROUP_SPACE_ROLES:-}
     healthcheck:
       test:
         [
