@@ -83,3 +83,10 @@
 - `36ad350` 增加 buildSource、search、llms 的受限祖先回归。
 - 155 组合定向测试 105 项通过，完整 verify 25/25 通过，最终双环境镜像为 `nextstian:0.5.0-issue5-export-source-acl2-20261228`。
 - 附件仍是空间级模型，Import 仍是空间治理入口，这两项没有伪装成页面 ACL 已完成。
+
+## v0.6 页面层级最终收口
+
+- `29b7d19` 完成子树移动，保持稳定 ID/parentId、版本和 move revision。
+- `f2d6742` 重定位深层 `folder_meta` 并合并目标目录排序。
+- 155 页面层级 4/4、组合定向 106 项和 `npm run verify` 25/25 均通过，最终镜像 `nextstian:0.5.0-issue5-subtree-meta-20261228`。
+- v0.6 核心工作区可交付。附件页面 ACL 仍受当前空间级资产模型限制，Import 继续保持 Owner/Admin 整包治理语义。
