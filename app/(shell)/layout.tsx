@@ -19,7 +19,7 @@ import { DocsError } from '@/lib/errors';
 
 function serializeTree(
   nodes: PageTree.Node[],
-  pageByUrl: ReadonlyMap<string, { id: string; path: string; version: number }>,
+  pageByUrl: ReadonlyMap<string, { id: string; parentId?: string | null; path: string; version: number }>,
 ): NavNode[] {
   const result: NavNode[] = [];
   for (const node of nodes) {
@@ -27,6 +27,7 @@ function serializeTree(
       result.push({
         type: 'page',
         id: pageByUrl.get(node.url)?.id,
+        parentId: pageByUrl.get(node.url)?.parentId,
         name: typeof node.name === 'string' ? node.name : node.url,
         url: node.url,
         path: pageByUrl.get(node.url)?.path ?? (node.url.split('/').slice(3).join('/') || 'index.mdx'),
@@ -123,7 +124,12 @@ export default async function Layout({ children }: { children: ReactNode }) {
         const pageByUrl = new Map(
           source.getPages().map((page) => [
             page.data.summary.url,
-            { id: page.data.summary.docId, path: page.data.summary.path, version: page.data.summary.version },
+            {
+              id: page.data.summary.docId,
+              parentId: page.data.summary.parentId,
+              path: page.data.summary.path,
+              version: page.data.summary.version,
+            },
           ]),
         );
         treesBySpace[space.slug] = serializeTree(source.getPageTree().children, pageByUrl);

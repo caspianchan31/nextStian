@@ -565,7 +565,15 @@ export function buildEditorDocQuery(
   return params.toString();
 }
 
-export function Editor({ initialUrl, startCreate = false }: { initialUrl: string; startCreate?: boolean }) {
+export function Editor({
+  initialUrl,
+  startCreate = false,
+  parentId,
+}: {
+  initialUrl: string;
+  startCreate?: boolean;
+  parentId?: string;
+}) {
   const router = useRouter();
   const spaceSlug = useMemo(
     () => extractSpaceFromPathname(initialUrl) ?? DEFAULT_SPACE_SLUG,
@@ -748,6 +756,7 @@ export function Editor({ initialUrl, startCreate = false }: { initialUrl: string
       const result = await api<{ path: string; version: number }>('/api/admin/doc', 'POST', {
         space: spaceSlug,
         path: relPath,
+        ...(parentId ? { parentId } : {}),
         title,
         ...(createDescription.trim() ? { description: createDescription.trim() } : {}),
         content: createContent,
@@ -826,10 +835,10 @@ export function Editor({ initialUrl, startCreate = false }: { initialUrl: string
         <div className="mx-auto flex w-full max-w-4xl flex-col gap-4">
           <div>
             <h2 className="text-[15px] font-semibold text-[var(--lg-text)]">
-              {docs.length === 0 ? '创建空间的第一篇文档' : '新建文档'}
+              {parentId ? '新建子页面' : docs.length === 0 ? '创建空间的第一篇文档' : '新建文档'}
             </h2>
             <p className="mt-1 text-[12.5px] text-[var(--lg-text-2)]">
-              路径相对当前空间，支持 <code className="lg-mono">.md</code> 和{' '}
+              {parentId ? '创建后会继承当前父页面的层级和可见性。' : null} 路径相对当前空间，支持 <code className="lg-mono">.md</code> 和{' '}
               <code className="lg-mono">.mdx</code>，不填写扩展名时会自动按 MDX 创建。
             </p>
           </div>

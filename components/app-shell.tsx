@@ -47,7 +47,7 @@ import { TopIsland } from './top-island';
 import { APPLE_SPRING, GlassTooltip, PrimaryActionButton } from './ui/liquid-primitives';
 
 export type NavNode =
-  | { type: 'page'; id?: string; name: string; url: string; path: string; version?: number }
+  | { type: 'page'; id?: string; parentId?: string | null; name: string; url: string; path: string; version?: number }
   | { type: 'folder'; name: string; indexUrl?: string; children: NavNode[] };
 
 export type PageActionKind = 'permissions' | 'rename' | 'move' | 'delete';
@@ -96,6 +96,7 @@ function SidebarTree({
   folderPath = '',
   canWrite,
   onPageAction,
+  onCreateChild,
   depth = 0,
 }: {
   nodes: NavNode[];
@@ -110,6 +111,7 @@ function SidebarTree({
   folderPath?: string;
   canWrite: boolean;
   onPageAction: (action: PageActionKind, node: PageActionNode) => void;
+  onCreateChild: (node: PageActionNode) => void;
   depth?: number;
 }) {
   return (
@@ -165,6 +167,13 @@ function SidebarTree({
                         onClick={() => onPageAction('permissions', node)}
                       >
                         分享与权限
+                      </button>
+                      <button
+                        type="button"
+                        className="rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)]"
+                        onClick={() => onCreateChild(node)}
+                      >
+                        新建子页面
                       </button>
                       <button
                         type="button"
@@ -228,6 +237,7 @@ function SidebarTree({
                   folderPath={nextFolderPath}
                   canWrite={canWrite}
                   onPageAction={onPageAction}
+                  onCreateChild={onCreateChild}
                   depth={depth + 1}
                 />
               </div>
@@ -260,6 +270,7 @@ function SidebarBody({
   breadcrumbs,
   canWrite,
   onPageAction,
+  onCreateChild,
   isMobile = false,
 }: {
   spaces: SpaceNavItem[];
@@ -282,6 +293,7 @@ function SidebarBody({
   breadcrumbs: string[];
   canWrite: boolean;
   onPageAction: (action: PageActionKind, node: PageActionNode) => void;
+  onCreateChild: (node: PageActionNode) => void;
   isMobile?: boolean;
 }) {
   return (
@@ -431,6 +443,7 @@ function SidebarBody({
             onToggleFolder={onToggleFolder}
             canWrite={canWrite}
             onPageAction={onPageAction}
+            onCreateChild={onCreateChild}
           />
         ) : (
           <div className="px-2.5 py-2 text-[12px] text-[var(--lg-text-3)]">
@@ -840,6 +853,20 @@ export function AppShell({
     router.push(`/edit/${encodeURIComponent(activeSpace)}?new=1`);
   }, [activeSpace, router]);
 
+  const handleCreateChild = useCallback(
+    (node: PageActionNode) => {
+      if (!node.id) {
+        toast.error('当前页面缺少稳定 ID，请刷新后重试');
+        return;
+      }
+      setMobileOpen(false);
+      router.push(
+        `/edit/${encodeURIComponent(activeSpace)}?new=1&parentId=${encodeURIComponent(node.id)}`,
+      );
+    },
+    [activeSpace, router],
+  );
+
   const isFavorite = useCallback(
     (node: PageLinkNode) => pagePreferences.favorites.includes(pagePreferenceKey(activeSpace, node.path)),
     [activeSpace, pagePreferences.favorites],
@@ -974,6 +1001,7 @@ export function AppShell({
             breadcrumbs={breadcrumbs}
             canWrite={canWriteActiveSpace}
             onPageAction={handlePageAction}
+            onCreateChild={handleCreateChild}
           />
         </div>
       </aside>
@@ -1020,6 +1048,7 @@ export function AppShell({
                 breadcrumbs={breadcrumbs}
                 canWrite={canWriteActiveSpace}
                 onPageAction={handlePageAction}
+                onCreateChild={handleCreateChild}
                 isMobile
               />
             </motion.aside>
