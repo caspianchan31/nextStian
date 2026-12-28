@@ -47,10 +47,10 @@ import { TopIsland } from './top-island';
 import { APPLE_SPRING, GlassTooltip, PrimaryActionButton } from './ui/liquid-primitives';
 
 export type NavNode =
-  | { type: 'page'; name: string; url: string; path: string; version?: number }
+  | { type: 'page'; id?: string; name: string; url: string; path: string; version?: number }
   | { type: 'folder'; name: string; indexUrl?: string; children: NavNode[] };
 
-export type PageActionKind = 'rename' | 'move' | 'delete';
+export type PageActionKind = 'permissions' | 'rename' | 'move' | 'delete';
 export type PageActionNode = Extract<NavNode, { type: 'page' }>;
 type PageLinkNode = Pick<PageActionNode, 'name' | 'url' | 'path'>;
 
@@ -159,6 +159,13 @@ function SidebarTree({
                       <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={2} />
                     </summary>
                     <div className="absolute end-0 top-8 flex min-w-[132px] flex-col gap-0.5 rounded-[10px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] p-1 shadow-[var(--lg-shadow-float)]">
+                      <button
+                        type="button"
+                        className="rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)]"
+                        onClick={() => onPageAction('permissions', node)}
+                      >
+                        分享与权限
+                      </button>
                       <button
                         type="button"
                         className="rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)]"
@@ -540,6 +547,184 @@ function PageActionDialog({
   );
 }
 
+type PageAccessMode = 'inherit' | 'restricted';
+type PagePermissionRole = 'viewer' | 'editor' | 'manager';
+type PagePermissionSubjectType = 'user' | 'api_key';
+type PagePermissionGrantState = {
+  subjectType: PagePermissionSubjectType;
+  subjectId: string;
+  role: PagePermissionRole;
+};
+
+function PagePermissionDialog({
+  space,
+  node,
+  onClose,
+}: {
+  space: string;
+  node: PageActionNode;
+  onClose: () => void;
+}) {
+  const [accessMode, setAccessMode] = useState<PageAccessMode>('inherit');
+  const [grants, setGrants] = useState<PagePermissionGrantState[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!node.id) {
+      setLoading(false);
+      setError('当前页面缺少稳定 ID，请刷新后重试');
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    void api<{ accessMode: PageAccessMode; grants: PagePermissionGrantState[] }>(
+      `/api/admin/doc/permissions?space=${encodeURIComponent(space)}&documentId=${encodeURIComponent(node.id)}`,
+    )
+      .then((result) => {
+        if (cancelled) return;
+        setAccessMode(result.accessMode);
+        setGrants(result.grants ?? []);
+        setError(null);
+      })
+      .catch((err) => {
+        if (!cancelled) setError((err as Error).message || '读取页面权限失败');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [node.id, space]);
+
+  function updateGrant(index: number, patch: Partial<PagePermissionGrantState>) {
+    setGrants((current) => current.map((grant, position) => (position === index ? { ...grant, ...patch } : grant)));
+  }
+
+  async function save() {
+    if (!node.id) return;
+    const normalized = grants
+      .map((grant) => ({ ...grant, subjectId: grant.subjectId.trim() }))
+      .filter((grant) => grant.subjectId.length > 0);
+    setBusy(true);
+    setError(null);
+    try {
+      await api(`/api/admin/doc/permissions?space=${encodeURIComponent(space)}&documentId=${encodeURIComponent(node.id)}`, 'PUT', {
+        accessMode,
+        grants: normalized,
+      });
+      toast.success('页面权限已保存');
+      onClose();
+    } catch (err) {
+      setError((err as Error).message || '保存页面权限失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/25 p-4 backdrop-blur-[6px] dark:bg-black/60">
+      <div role="dialog" aria-modal="true" aria-labelledby="page-permission-title" className="lg-float max-h-[calc(100dvh-2rem)] w-full max-w-[520px] overflow-y-auto p-5 sm:p-6">
+        <div className="mb-5">
+          <div className="lg-mono text-[11px] text-[var(--lg-text-3)]">分享与权限 · {space}</div>
+          <h2 id="page-permission-title" className="mt-1 text-[17px] font-semibold text-[var(--lg-text)]">
+            {node.name}
+          </h2>
+          <p className="mt-1 break-all text-[12.5px] text-[var(--lg-text-2)]">{node.path}</p>
+        </div>
+
+        {loading ? (
+          <p className="rounded-[10px] bg-[var(--lg-accent-soft)] px-3 py-3 text-[12.5px] text-[var(--lg-text-2)]">正在读取当前权限…</p>
+        ) : (
+          <>
+            <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
+              访问模式
+              <select
+                aria-label="页面访问模式"
+                className="lg-input"
+                value={accessMode}
+                onChange={(event) => setAccessMode(event.target.value as PageAccessMode)}
+              >
+                <option value="inherit">继承空间权限</option>
+                <option value="restricted">仅限下方授权对象</option>
+              </select>
+            </label>
+
+            <div className="mt-4 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[12px] font-medium text-[var(--lg-text)]">页面授权</div>
+                <p className="mt-0.5 text-[11.5px] text-[var(--lg-text-3)]">用户或 API Key 的权限不能超过其空间和路径范围。</p>
+              </div>
+              <button
+                type="button"
+                className="lg-btn lg-btn-sm shrink-0"
+                onClick={() => setGrants((current) => [...current, { subjectType: 'user', subjectId: '', role: 'viewer' }])}
+              >
+                添加授权
+              </button>
+            </div>
+
+            <div className="mt-3 space-y-2">
+              {grants.length === 0 ? (
+                <p className="rounded-[10px] border border-dashed border-[var(--lg-border)] px-3 py-3 text-[12px] text-[var(--lg-text-3)]">暂无单独授权对象</p>
+              ) : (
+                grants.map((grant, index) => (
+                  <div key={`${grant.subjectType}-${index}`} className="grid gap-2 rounded-[10px] border border-[var(--lg-border)] p-2.5 sm:grid-cols-[120px_minmax(0,1fr)_112px_auto] sm:items-center">
+                    <select
+                      aria-label={`授权对象类型 ${index + 1}`}
+                      className="lg-input !py-1.5 text-[12px]"
+                      value={grant.subjectType}
+                      onChange={(event) => updateGrant(index, { subjectType: event.target.value as PagePermissionSubjectType })}
+                    >
+                      <option value="user">用户 ID</option>
+                      <option value="api_key">API Key ID</option>
+                    </select>
+                    <input
+                      aria-label={`授权对象 ${index + 1}`}
+                      className="lg-input !py-1.5 text-[12px]"
+                      value={grant.subjectId}
+                      onChange={(event) => updateGrant(index, { subjectId: event.target.value })}
+                      placeholder={grant.subjectType === 'user' ? 'user_xxx' : 'key_xxx'}
+                    />
+                    <select
+                      aria-label={`授权角色 ${index + 1}`}
+                      className="lg-input !py-1.5 text-[12px]"
+                      value={grant.role}
+                      onChange={(event) => updateGrant(index, { role: event.target.value as PagePermissionRole })}
+                    >
+                      <option value="viewer">viewer · 阅读</option>
+                      <option value="editor">editor · 编辑</option>
+                      <option value="manager">manager · 管理</option>
+                    </select>
+                    <button
+                      type="button"
+                      aria-label={`移除授权 ${index + 1}`}
+                      className="lg-btn lg-btn-sm !text-[var(--lg-red)]"
+                      onClick={() => setGrants((current) => current.filter((_, position) => position !== index))}
+                    >
+                      移除
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </>
+        )}
+
+        {error && <p className="mt-3 text-[12px] text-[var(--lg-red)]">{error}</p>}
+        <div className="mt-5 flex justify-end gap-2.5">
+          <button type="button" className="lg-btn" onClick={onClose} disabled={busy}>取消</button>
+          <PrimaryActionButton loading={busy} disabled={loading || Boolean(error && !node.id)} onClick={() => void save()}>
+            保存权限
+          </PrimaryActionButton>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** Two-Zone Fumadocs Architectural Shell: borderless warm-snow/obsidian sidebar + unified workspace sheet. */
 export function AppShell({
   tree,
@@ -868,44 +1053,52 @@ export function AppShell({
       </div>
 
       {pageAction && (
-        <PageActionDialog
-          space={activeSpace}
-          action={pageAction.action}
-          node={pageAction.node}
-          onClose={() => setPageAction(null)}
-          onCompleted={(nextPath) => {
-            const currentPage = pageAction.node;
-            updatePagePreferences((previous) => {
-              const fromKey = pagePreferenceKey(activeSpace, currentPage.path);
-              if (nextPath) {
-                const toKey = pagePreferenceKey(activeSpace, nextPath);
+        pageAction.action === 'permissions' ? (
+          <PagePermissionDialog
+            space={activeSpace}
+            node={pageAction.node}
+            onClose={() => setPageAction(null)}
+          />
+        ) : (
+          <PageActionDialog
+            space={activeSpace}
+            action={pageAction.action}
+            node={pageAction.node}
+            onClose={() => setPageAction(null)}
+            onCompleted={(nextPath) => {
+              const currentPage = pageAction.node;
+              updatePagePreferences((previous) => {
+                const fromKey = pagePreferenceKey(activeSpace, currentPage.path);
+                if (nextPath) {
+                  const toKey = pagePreferenceKey(activeSpace, nextPath);
+                  return {
+                    ...previous,
+                    favorites: previous.favorites.map((item) => (item === fromKey ? toKey : item)),
+                    recent: previous.recent.map((item) =>
+                      pagePreferenceKey(item.space, item.path) === fromKey
+                        ? { ...item, path: nextPath, url: docsPathForDocument(activeSpace, nextPath) }
+                        : item,
+                    ),
+                  };
+                }
                 return {
                   ...previous,
-                  favorites: previous.favorites.map((item) => (item === fromKey ? toKey : item)),
-                  recent: previous.recent.map((item) =>
-                    pagePreferenceKey(item.space, item.path) === fromKey
-                      ? { ...item, path: nextPath, url: docsPathForDocument(activeSpace, nextPath) }
-                      : item,
-                  ),
+                  favorites: previous.favorites.filter((item) => item !== fromKey),
+                  recent: previous.recent.filter((item) => pagePreferenceKey(item.space, item.path) !== fromKey),
                 };
+              });
+              const editedPath = `/edit${pageAction.node.url.replace(/^\/docs/, '')}`;
+              setPageAction(null);
+              if (nextPath) {
+                router.push(editorPathForDocument(activeSpace, nextPath));
+              } else if (pathname === editedPath) {
+                router.push(`/edit/${encodeURIComponent(activeSpace)}`);
+              } else {
+                router.refresh();
               }
-              return {
-                ...previous,
-                favorites: previous.favorites.filter((item) => item !== fromKey),
-                recent: previous.recent.filter((item) => pagePreferenceKey(item.space, item.path) !== fromKey),
-              };
-            });
-            const editedPath = `/edit${pageAction.node.url.replace(/^\/docs/, '')}`;
-            setPageAction(null);
-            if (nextPath) {
-              router.push(editorPathForDocument(activeSpace, nextPath));
-            } else if (pathname === editedPath) {
-              router.push(`/edit/${encodeURIComponent(activeSpace)}`);
-            } else {
-              router.refresh();
-            }
-          }}
-        />
+            }}
+          />
+        )
       )}
 
       <AssetDrawer
