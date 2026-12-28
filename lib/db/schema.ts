@@ -415,6 +415,30 @@ export const webhookDeliveries = pgTable(
   ],
 );
 
+/** Structured, space-scoped operational and security events. */
+export const auditEvents = pgTable(
+  'audit_events',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    actorType: text('actor_type').$type<ActorType>().notNull(),
+    actorId: text('actor_id'),
+    actorName: text('actor_name').notNull().default('system'),
+    eventType: text('event_type').notNull(),
+    targetType: text('target_type').notNull(),
+    targetId: text('target_id'),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('audit_events_space_created_idx').on(table.spaceId, table.createdAt),
+    index('audit_events_space_event_idx').on(table.spaceId, table.eventType, table.createdAt),
+    index('audit_events_target_idx').on(table.targetType, table.targetId),
+  ],
+);
+
 export const schema = {
   user,
   session,
@@ -434,6 +458,7 @@ export const schema = {
   assetUploadTokens,
   webhooks,
   webhookDeliveries,
+  auditEvents,
 };
 
 export type Schema = typeof schema;
@@ -469,3 +494,5 @@ export type WebhookRow = typeof webhooks.$inferSelect;
 export type NewWebhookRow = typeof webhooks.$inferInsert;
 export type WebhookDeliveryRow = typeof webhookDeliveries.$inferSelect;
 export type NewWebhookDeliveryRow = typeof webhookDeliveries.$inferInsert;
+export type AuditEventRow = typeof auditEvents.$inferSelect;
+export type NewAuditEventRow = typeof auditEvents.$inferInsert;

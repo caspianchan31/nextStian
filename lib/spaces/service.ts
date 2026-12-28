@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { getAssetStorageDriver } from '@/lib/assets/storage';
+import { principalAuditActor, recordAuditEventSafe } from '@/lib/audit/service';
 import { sanitizeErrorForLog } from '@/lib/auth/guard';
 import { normalizeEmail } from '@/lib/auth/setup';
 import {
@@ -597,6 +598,14 @@ export async function createSpace(
       return created;
     });
 
+    await recordAuditEventSafe(db, {
+      spaceId: inserted.id,
+      ...principalAuditActor(actor),
+      eventType: 'space.created',
+      targetType: 'space',
+      targetId: inserted.id,
+      metadata: { slug: inserted.slug, visibility: inserted.visibility },
+    });
     return buildSpaceSummary(inserted, actor, 'owner', { docCount: 0, memberCount: 1 });
   } catch (error) {
     if (isUniqueViolation(error)) {
@@ -687,6 +696,19 @@ export async function updateSpace(
       return { updated: row, liveActor: lockedActor, memberRole: currentRole, counts: latestCounts };
     });
 
+    await recordAuditEventSafe(db, {
+      spaceId: updated.id,
+      ...principalAuditActor(liveActor),
+      eventType: 'space.updated',
+      targetType: 'space',
+      targetId: updated.id,
+      metadata: {
+        name: nextName !== undefined,
+        description: nextDescription !== undefined,
+        visibility: nextVisibility ?? null,
+        allowMcpWrite: nextAllowMcpWrite ?? null,
+      },
+    });
     return buildSpaceSummary(updated, liveActor, memberRole, counts);
   } catch (error) {
     mapSpaceDbError(error);
@@ -1003,6 +1025,15 @@ export async function addSpaceMember(
         })
         .where(eq(schema.spaces.id, space.id));
 
+      await recordAuditEventSafe(tx, {
+        spaceId: space.id,
+        ...principalAuditActor(liveActor),
+        eventType: 'member.added',
+        targetType: 'user',
+        targetId: targetUser.id,
+        metadata: { role: inserted.role, email: targetUser.email },
+      });
+
       const siteRole: UserRole = isValidUserRole(targetUser.role) ? targetUser.role : 'member';
       return {
         userId: targetUser.id,
@@ -1117,6 +1148,15 @@ export async function updateSpaceMemberRole(
         })
         .where(eq(schema.spaces.id, space.id));
 
+      await recordAuditEventSafe(tx, {
+        spaceId: space.id,
+        ...principalAuditActor(liveActor),
+        eventType: 'member.role_changed',
+        targetType: 'user',
+        targetId: target.userId,
+        metadata: { from: target.role, to: updated.role },
+      });
+
       const siteRole: UserRole = isValidUserRole(target.siteRole) ? target.siteRole : 'member';
       return {
         userId: target.userId,
@@ -1209,6 +1249,15 @@ export async function removeSpaceMember(
           updatedAt: now,
         })
         .where(eq(schema.spaces.id, space.id));
+
+      await recordAuditEventSafe(tx, {
+        spaceId: space.id,
+        ...principalAuditActor(liveActor),
+        eventType: 'member.removed',
+        targetType: 'user',
+        targetId: target.userId,
+        metadata: { role: target.role },
+      });
 
       return { removed: true as const, userId: targetUserId };
     });
