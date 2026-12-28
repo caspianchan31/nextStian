@@ -122,8 +122,8 @@ Exit criteria require a recorded search-quality and latency baseline, no cross-s
 This release follows the completion of the previous milestones and establishes a stable upgrade contract.
 
 - Document and test the compatibility contract for the 20 MCP tools, Resources, Prompts, REST endpoints, import/export format, and database migrations.
-- Publish a small typed client or SDK for the stable MCP and REST surfaces where repeated integrations justify it.
-- Provide extension points for webhooks, search providers, and UI actions without requiring a fork for ordinary integrations.
+- Keep the typed client or SDK decision deferred to v1.3 until repeated integrations justify a generated surface.
+- Keep extension points deferred to v1.3 so ordinary integrations continue through the stable REST, MCP, and webhook contracts without a second plugin runtime.
 - Revisit block editing and slash commands only after the MDX workflow, search, and permission model have stable telemetry.
 - Complete an upgrade guide, security review, disaster-recovery rehearsal, and release checklist.
 
