@@ -117,6 +117,8 @@ Exit criteria require a recorded search-quality and latency baseline, no cross-s
 
 ### v1.0 — Stable Platform and Extension Surface
 
+**状态：已完成（2026-12-28，发布号 `1.0.0`）**。稳定平台契约、页面 ID API、升级与灾备说明、安全复核、PGlite/PostgreSQL 19 双引擎验证、Docker smoke、真实浏览器回归和 155 正式部署均已收口。发布证据见 [`docs/releases/2026-12-28-v1.0.0-release.md`](docs/releases/2026-12-28-v1.0.0-release.md) 与 [`docs/security/2026-12-28-v1.0-review.md`](docs/security/2026-12-28-v1.0-review.md)。
+
 This release follows the completion of the previous milestones and establishes a stable upgrade contract.
 
 - Document and test the compatibility contract for the 20 MCP tools, Resources, Prompts, REST endpoints, import/export format, and database migrations.
@@ -124,6 +126,76 @@ This release follows the completion of the previous milestones and establishes a
 - Provide extension points for webhooks, search providers, and UI actions without requiring a fork for ordinary integrations.
 - Revisit block editing and slash commands only after the MDX workflow, search, and permission model have stable telemetry.
 - Complete an upgrade guide, security review, disaster-recovery rehearsal, and release checklist.
+
+### v1.1 — Collaboration and Review
+
+This release improves human collaboration around pages while keeping the current MDX and revision model as the source of truth.
+
+- Add page-scoped comments, mentions, reviewer assignment, and review threads with the existing page ancestor ACL.
+- Add a personal notification inbox for mentions, review requests, proposal changes, and webhook failures. Delivery must be idempotent and revocable.
+- Add review bundles that group related page edits and proposals without changing the stable page ID or revision contract.
+- Add conflict explanations that show the competing revision and the safe next action instead of exposing raw `409` details.
+- Add retention and export controls for comments and review events, with the same space and page isolation as documents.
+
+The release does not introduce real-time collaborative text editing, a second comment database, or a new authorization model. Comments and review events remain attached to stable page IDs and inherit the current page ACL.
+
+Exit criteria require comment, mention, review, notification, export, and deletion tests across owner, manager, editor, viewer, API Key, restricted ancestor, and cross-space cases. A retry must not duplicate a notification or review event. Browser coverage must include the page review flow on desktop and mobile.
+
+### v1.2 — Search and Knowledge Retrieval
+
+This release makes the local search experience predictable on multilingual knowledge bases.
+
+- Finish PostgreSQL CJK bigram indexing with incremental updates, resumable rebuilds, and an explicit index health view.
+- Add search facets for space, page ancestry, author, update time, and content type while preserving page ACL filtering.
+- Add query highlighting, path-aware ranking, and citation links that resolve to stable page IDs and revisions.
+- Add a hybrid retrieval adapter with native PostgreSQL full-text search as the default and optional `pgvector` behind a feature flag.
+- Add evaluation fixtures for Chinese, English, mixed-language, duplicate titles, restricted ancestors, and stale revisions.
+
+The default installation remains local and does not upload document content or require an embedding provider. `pgvector` is an optional adapter, not a required storage layer.
+
+Exit criteria require a recorded quality and latency baseline, no cross-space or cross-prefix leakage, a resumable rebuild that survives restart, and a documented fallback when the optional vector extension is unavailable.
+
+### v1.3 — SDK and Extension Surface
+
+This release makes stable integration easier without turning the server into a plugin marketplace.
+
+- Publish generated TypeScript types and a small typed client for the versioned REST and MCP contracts.
+- Version webhook event envelopes and publish a replay-safe signature and delivery contract.
+- Add extension points for search providers, webhook sinks, and page actions through narrow server interfaces.
+- Add OpenTelemetry-compatible traces and metrics at request, database, search, MCP, and webhook boundaries.
+- Add a compatibility test matrix for Node 22, PostgreSQL 19, PGlite, Docker Compose, and the supported client packages.
+
+The release does not permit arbitrary server-side plugins or bypass principal, space, page, or path-prefix checks. Extensions receive a constrained context and cannot replace the authorization service.
+
+Exit criteria require generated clients to pass contract tests against the running server, webhook replay to be idempotent, trace fields to exclude secrets and document bodies, and an upgrade guide to cover every versioned surface.
+
+### v1.4 — Identity and Governance
+
+This release completes the organization lifecycle after the local and OIDC paths have proven stable.
+
+- Harden OIDC group synchronization with dry-run previews, revocation reports, and explicit ownership of manually assigned memberships.
+- Add optional SCIM provisioning only when the identity threat model and operational demand justify it.
+- Add access reviews, expiring grants, service-account ownership, and auditable role changes for spaces and pages.
+- Add audit export with redaction, retention policy, and page-ancestor filtering.
+- Add administrator runbooks for account recovery, session revocation, key rotation, and emergency access.
+
+SCIM remains optional and cannot create a second role model. Local invite-based login and scoped API Keys remain supported fallback paths.
+
+Exit criteria require tests for group removal, manual-grant preservation, expired grants, SCIM duplicate events, access-review approval, audit export isolation, and emergency key rotation.
+
+### v2.0 — Structured Collaborative Editor
+
+This release is the first point at which a structured editor may become a storage projection rather than a replacement for the existing MDX workflow.
+
+- Evaluate Tiptap and ProseMirror as a block editing surface while keeping stable page IDs, revisions, ACL, and Markdown/MDX import/export.
+- Use a loss-aware document intermediate representation with explicit unsupported-block handling. Never silently discard MDX.
+- Evaluate Yjs and Hocuspocus for optional real-time collaboration after the single-user structured editor passes round-trip and permission tests.
+- Add block-level comments and presence only after page-level comments and review events are stable.
+- Provide a reversible migration path between MDX source and structured page content, with revision snapshots before every conversion.
+
+The release does not force existing workspaces into block storage, remove Markdown/MDX, or require a hosted collaboration service.
+
+Exit criteria require round-trip fixtures, revision recovery after conversion failure, page ACL enforcement during live sessions, offline conflict tests, and a workspace-level opt-in migration with a rollback command.
 
 ## Cross-release commitments
 
@@ -143,5 +215,6 @@ New infrastructure should start with a short reuse review. The review records th
 - A future block editor should evaluate [Tiptap](https://github.com/ueberdosis/tiptap) and its Markdown/ProseMirror integrations before any editor rewrite.
 - Search should benchmark [PGroonga](https://github.com/pgroonga/pgroonga), [pg_bigm](https://github.com/pgbigm/pg_bigm), and native PostgreSQL options. Extensions with unclear licensing or unavailable PGlite support cannot become default dependencies without an explicit compatibility decision.
 - A typed client should evaluate [openapi-typescript](https://github.com/openapi-ts/openapi-typescript) and the existing MCP client packages before generating a hand-maintained SDK.
+- Collaboration should evaluate [Yjs](https://github.com/yjs/yjs), [Tiptap](https://github.com/ueberdosis/tiptap), and [Hocuspocus](https://github.com/ueberdosis/hocuspocus) only after page comments and review workflows are stable. Their synchronization model must not replace the PostgreSQL revision history.
 
 Candidate projects are references for evaluation, not commitments to add dependencies. Every adoption must pass license review, dependency scanning, security tests, and the dual-engine validation before it enters a release milestone.

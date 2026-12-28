@@ -25,6 +25,7 @@ import { assertNoNul } from '../docs/validate';
 import * as proposals from '../proposals/service';
 import { registerDocPrompts } from './prompts';
 import { registerDocResources } from './resources';
+import { PLATFORM_RELEASE } from '../platform/contract';
 
 const ok = (value: unknown): CallToolResult => ({
   content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
@@ -213,7 +214,7 @@ async function resolveGetPageTarget(
 /** A server instance bound to one authenticated principal; built fresh for every request. */
 export function createDocsMcpServer(principal: Principal) {
   const mcp = new McpServer(
-    { name: 'nextstian', version: '0.5.0' },
+    { name: 'nextstian', version: PLATFORM_RELEASE },
     {
       instructions:
         'Read with get_tree, get_doc_outline and read_section (or nextstian://<space>/<path> resources). Path rules: (1) When "space" is provided, pass a pure space-relative path (e.g. "index.mdx", "mcp/overview.mdx", "guide/intro.mdx") and do NOT repeat the "<space>/" prefix. (2) When "space" is omitted on write operations, bare nested paths do not guess-create new top-level folders in "main"; pass "space" explicitly or prefix with "main/...". Before patch_section, read the current version and pass it as expectedVersion; on version_conflict read again and retry. Use batch_write for atomic multi-document writes (1-20 operations). Content is GFM Markdown plus the Fumadocs components Callout, Cards, Card, Steps, Step, Tabs, Tab, Accordions, Accordion and <OpenAPI /> (or ```openapi fenced blocks for inline OpenAPI specs) with quoted string attributes only.',
