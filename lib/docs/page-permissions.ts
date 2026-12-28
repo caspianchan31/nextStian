@@ -203,12 +203,15 @@ export async function assertPageAccess(
 ): Promise<void> {
   const rows = await db.select({
     id: schema.documents.id,
+    spaceId: schema.documents.spaceId,
     parentId: schema.documents.parentId,
     path: schema.documents.path,
     accessMode: schema.documents.accessMode,
   }).from(schema.documents)
     .where(and(eq(schema.documents.spaceId, document.spaceId), isNull(schema.documents.deletedAt)));
-  const documentsById = new Map<string, PagePermissionDocument>(rows);
+  const documentsById = new Map<string, PagePermissionDocument>(
+    rows.map((row) => [row.id, row] as const),
+  );
   const current = documentsById.get(document.id) ?? document;
   const grantsByDocument = await listPagePermissionsForSpace(db, document.spaceId);
   if (!canReadPageChain(principal, space, memberRole, current, grantsByDocument, documentsById, path, action)) throw new DocsError('not_found', 'Document or space not found');
