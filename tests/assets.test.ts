@@ -1472,7 +1472,7 @@ describe('page-bound asset ACL', () => {
     const memberList = await listAssets(member.principal, 'main');
     expect(memberList.some((item) => item.id === uploaded.asset.id)).toBe(false);
     await expect(getAssetContent(member.principal, 'main', uploaded.asset.id)).rejects.toMatchObject({ code: 'not_found' });
-    await expect(deleteAsset(member.principal, 'main', uploaded.asset.id)).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(deleteAsset(member.principal, 'main', uploaded.asset.id)).rejects.toMatchObject({ code: 'not_found' });
 
     const ownerList = await listAssets(owner.principal, 'main');
     expect(ownerList.some((item) => item.id === uploaded.asset.id && item.documentId === child.docId)).toBe(true);
