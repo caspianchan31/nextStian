@@ -10,11 +10,6 @@ if [[ -z "$input" || "$input" == -* || "$confirmation" != "--confirm" || ! -f "$
 fi
 
 echo "即将把 $input 恢复到当前 Compose PostgreSQL"
-docker compose exec -T postgres pg_restore \
-  -U "${POSTGRES_USER:-nextstian}" \
-  -d "${POSTGRES_DB:-nextstian}" \
-  --clean \
-  --if-exists \
-  --no-owner \
-  --no-privileges < "$input"
+docker compose exec -T postgres sh -c \
+  'pg_restore -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" --clean --if-exists --no-owner --no-privileges' < "$input"
 echo "恢复完成。请重新执行 docker compose up -d，并检查 /api/health/ready。"

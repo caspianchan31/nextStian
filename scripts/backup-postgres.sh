@@ -9,12 +9,8 @@ fi
 
 mkdir -p "$(dirname "$output")"
 echo "正在导出 PostgreSQL 到 $output"
-docker compose exec -T postgres pg_dump \
-  -U "${POSTGRES_USER:-nextstian}" \
-  -d "${POSTGRES_DB:-nextstian}" \
-  --format=custom \
-  --no-owner \
-  --no-privileges > "$output"
+docker compose exec -T postgres sh -c \
+  'pg_dump -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" --format=custom --no-owner --no-privileges' > "$output"
 
 test -s "$output"
 echo "备份完成 $(wc -c < "$output" | tr -d ' ') bytes"
