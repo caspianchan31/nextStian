@@ -2172,6 +2172,27 @@ export async function reorderTree(
       .from(schema.documents)
       .where(and(eq(schema.documents.spaceId, space.id), isNull(schema.documents.deletedAt)));
 
+    const pageRows = await tx
+      .select({
+        id: schema.documents.id,
+        spaceId: schema.documents.spaceId,
+        parentId: schema.documents.parentId,
+        accessMode: schema.documents.accessMode,
+        path: schema.documents.path,
+      })
+      .from(schema.documents)
+      .where(and(eq(schema.documents.spaceId, space.id), isNull(schema.documents.deletedAt)));
+    const pageMemberRole = await getPrincipalMemberRole(tx, principal, space.id);
+    const folderPrefix = folder ? `${folder}/` : '';
+    for (const page of pageRows) {
+      if (folderPrefix && !page.path.startsWith(folderPrefix)) continue;
+      const rest = folderPrefix ? page.path.slice(folderPrefix.length) : page.path;
+      const slash = rest.indexOf('/');
+      const directName = slash === -1 ? rest.replace(/\.mdx?$/i, '') : rest.slice(0, slash);
+      if (!directName) continue;
+      await assertPageAccess(tx, principal, space, pageMemberRole, page, 'manage', page.path);
+    }
+
     const prefix = folder ? `${folder}/` : '';
     const children = new Set<string>();
     for (const { path: docPath } of docPaths) {
@@ -2429,6 +2450,15 @@ export async function listRevisions(
     throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
   assertWithinSpacePrefixes(space, doc.path, principal);
+  await assertPageAccess(
+    db,
+    principal,
+    space,
+    await getPrincipalMemberRole(db, principal, space.id),
+    doc,
+    'read',
+    doc.path,
+  );
 
   const rows = await db
     .select({
@@ -2481,6 +2511,15 @@ export async function getRevision(
     throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
   assertWithinSpacePrefixes(space, doc.path, principal);
+  await assertPageAccess(
+    db,
+    principal,
+    space,
+    await getPrincipalMemberRole(db, principal, space.id),
+    doc,
+    'read',
+    doc.path,
+  );
 
   const [rev] = await db
     .select()
@@ -2531,6 +2570,15 @@ export async function restoreRevision(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, doc.path, principal);
+    await assertPageAccess(
+      tx,
+      principal,
+      space,
+      await getPrincipalMemberRole(tx, principal, space.id),
+      doc,
+      'manage',
+      doc.path,
+    );
 
     checkVersion(
       principal,
@@ -3369,6 +3417,15 @@ export async function batchWriteDocs(
             throw new DocsError('not_found', NOT_FOUND_MESSAGE);
           }
           assertWithinSpacePrefixes(space, row.path, principal);
+          await assertPageAccess(
+            tx,
+            principal,
+            space,
+            await getPrincipalMemberRole(tx, principal, space.id),
+            row,
+            'edit',
+            row.path,
+          );
           checkVersion(principal, op.expectedVersion, row.version, row.path, row.content);
 
           if (op.action === 'patch_section') {
@@ -3674,6 +3731,15 @@ export async function batchWriteDocs(
           throw new DocsError('not_found', NOT_FOUND_MESSAGE);
         }
         assertWithinSpacePrefixes(space, row.path, principal);
+        await assertPageAccess(
+          tx,
+          principal,
+          space,
+          await getPrincipalMemberRole(tx, principal, space.id),
+          row,
+          'edit',
+          row.path,
+        );
         checkVersion(principal, op.expectedVersion, row.version, row.path, row.content);
 
         let nextContent: string;
