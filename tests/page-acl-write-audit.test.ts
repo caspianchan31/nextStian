@@ -168,4 +168,25 @@ describe('page ACL write audit', () => {
     await expectNotFound(docs.listRevisions(editor, page.path, 'main'));
     await expectNotFound(docs.getRevision(viewer, page.path, 1, 'main'));
   });
+
+  it('allows a tree-scoped API key to move an inherited page', async () => {
+    const page = await createPage(owner, 'acl-tree-key.mdx', 'ACL tree key');
+    const key = createApiKeyPrincipal({
+      keyId: 'key-acl-tree',
+      keyName: 'ACL tree key',
+      userId: editor.userId,
+      userRole: 'member',
+      scopes: ['read', 'tree'],
+      pathPrefixes: [''],
+      spaceIds: [DEFAULT_SPACE_ID],
+    });
+
+    await expect(docs.moveDoc(key, {
+      space: 'main',
+      from: page.path,
+      to: 'acl-tree-key-moved.mdx',
+      expectedVersion: page.version,
+      viaMcp: true,
+    })).resolves.toMatchObject({ path: 'acl-tree-key-moved.mdx' });
+  });
 });
