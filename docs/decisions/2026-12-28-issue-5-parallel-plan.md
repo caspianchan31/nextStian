@@ -76,3 +76,10 @@
 - `0be76b6` 覆盖提案列表、详情、审批、驳回和 pending 计数的页面 ACL。
 - 155 上 77 项定向测试和 `npm run verify` 25/25 通过，双环境部署镜像 `nextstian:0.5.0-issue5-acl-hierarchy-ui-20261228`。
 - 组合部署期间发现并处理 155 磁盘 ENOSPC。仅清理 Docker 缓存、未使用镜像和停止容器，数据卷未动。恢复后双环境健康检查和移动端回归通过。
+
+## 波次 3 最终收口：导出与 source 回归
+
+- `90cac01` 接入导出文档和 `folder_meta` 的祖先 ACL 过滤，`f9d4b12` 修正子页面回归测试使用真实 `parentId`。
+- `36ad350` 增加 buildSource、search、llms 的受限祖先回归。
+- 155 组合定向测试 105 项通过，完整 verify 25/25 通过，最终双环境镜像为 `nextstian:0.5.0-issue5-export-source-acl2-20261228`。
+- 附件仍是空间级模型，Import 仍是空间治理入口，这两项没有伪装成页面 ACL 已完成。
