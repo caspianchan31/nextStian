@@ -218,3 +218,19 @@ New infrastructure should start with a short reuse review. The review records th
 - Collaboration should evaluate [Yjs](https://github.com/yjs/yjs), [Tiptap](https://github.com/ueberdosis/tiptap), and [Hocuspocus](https://github.com/ueberdosis/hocuspocus) only after page comments and review workflows are stable. Their synchronization model must not replace the PostgreSQL revision history.
 
 Candidate projects are references for evaluation, not commitments to add dependencies. Every adoption must pass license review, dependency scanning, security tests, and the dual-engine validation before it enters a release milestone.
+
+### Reuse review matrix
+
+| Candidate | Current decision | License / review note | Adapter boundary |
+| --- | --- | --- | --- |
+| [Better Auth](https://github.com/better-auth/better-auth) | Keep as the local auth foundation | MIT metadata; review the exact version before upgrades | Provider callbacks must still use the existing principal and session revocation service |
+| [panva/openid-client](https://github.com/panva/openid-client) | Fallback for OIDC protocol gaps | MIT metadata; add only when Better Auth cannot expose a safe flow | Never create a second account or role model outside the existing OIDC membership sync |
+| [graphile/worker](https://github.com/graphile/worker) | Evaluate before scaling the custom outbox worker | MIT metadata; verify PostgreSQL 19 compatibility and queue security | Jobs receive a constrained webhook context and must preserve idempotency, lease, retry and dead-letter semantics |
+| [OpenTelemetry JS](https://github.com/open-telemetry/opentelemetry-js) | Evaluate for request, DB, search, MCP and webhook traces | Apache-2.0 metadata; keep instrumentation optional | Span attributes must exclude secrets, tokens and document bodies |
+| [Tiptap](https://github.com/ueberdosis/tiptap) + ProseMirror | Evaluate for v2.0 structured editing | Tiptap repository metadata is MIT. Review any paid or separate extensions independently | Editor output must round-trip through a loss-aware IR and keep stable page IDs, revisions and ACL |
+| [Yjs](https://github.com/yjs/yjs) + [Hocuspocus](https://github.com/ueberdosis/hocuspocus) | Evaluate only after page review workflows | GitHub metadata does not provide a single SPDX result for Yjs in this review. Confirm repository and transitive licenses before adoption | Synchronization cannot replace PostgreSQL revisions or bypass ancestor ACL |
+| [pgvector](https://github.com/pgvector/pgvector) | Optional search adapter, never a default dependency | GitHub metadata does not provide a single SPDX result in this review. Confirm the upstream license and image contents | Embeddings stay local and behind a feature flag, with native search as the fallback |
+| [PGroonga](https://github.com/pgroonga/pgroonga) / [pg_bigm](https://github.com/pgbigm/pg_bigm) | Benchmark only | GitHub metadata does not provide a single SPDX result in this review. Both also need PostgreSQL image and PGlite compatibility checks | Extensions cannot become required until licensing, operations and dual-engine support are documented |
+| [openapi-typescript](https://github.com/openapi-ts/openapi-typescript) | Evaluate for a generated typed client in v1.3 | MIT metadata; generated output must pass the stable REST contract tests | Generated clients use versioned endpoints and the same auth scopes, never a privileged shortcut |
+
+The matrix is an evaluation record, not a dependency list. A future pull request that adopts one of these projects must attach the exact repository commit, license files, dependency scan, runtime compatibility result and a rollback plan.
