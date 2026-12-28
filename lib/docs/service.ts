@@ -1991,6 +1991,68 @@ export async function moveDoc(
       throw error;
     }
 
+    // Keep folder metadata aligned with the page subtree's new path. This is
+    // separate from the root page listing handled below because child folders
+    // can have their own meta.json rows.
+    const folderMetaRows = await tx
+      .select()
+      .from(schema.folderMeta)
+      .where(eq(schema.folderMeta.spaceId, sourceAuth.space.id))
+      .for('update');
+    const movingFolderRows = folderMetaRows.filter(
+      (metaRow) =>
+        metaRow.folder === sourceRootStem || metaRow.folder.startsWith(`${sourceRootStem}/`),
+    );
+    const movingFolderNames = new Set(movingFolderRows.map((metaRow) => metaRow.folder));
+    for (const metaRow of movingFolderRows) {
+      const nextFolder = `${targetRootStem}${metaRow.folder.slice(sourceRootStem.length)}`;
+      if (nextFolder === metaRow.folder) continue;
+      const destination = folderMetaRows.find(
+        (candidate) => candidate.folder === nextFolder && !movingFolderNames.has(candidate.folder),
+      );
+      if (destination) {
+        const sourceMeta = sanitizeFolderMeta(metaRow.meta);
+        const destinationMeta = sanitizeFolderMeta(destination.meta);
+        const sourcePages = Array.isArray(sourceMeta.pages) ? sourceMeta.pages : [];
+        const destinationPages = Array.isArray(destinationMeta.pages) ? destinationMeta.pages : [];
+        const mergedPages = [
+          ...destinationPages,
+          ...sourcePages.filter((pageName) => !destinationPages.includes(pageName)),
+        ];
+        await tx
+          .update(schema.folderMeta)
+          .set({
+            meta: validateFolderMeta({ ...destinationMeta, pages: mergedPages }),
+            version: destination.version + 1,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(schema.folderMeta.spaceId, destination.spaceId),
+              eq(schema.folderMeta.folder, destination.folder),
+            ),
+          );
+        await tx
+          .delete(schema.folderMeta)
+          .where(
+            and(
+              eq(schema.folderMeta.spaceId, metaRow.spaceId),
+              eq(schema.folderMeta.folder, metaRow.folder),
+            ),
+          );
+      } else {
+        await tx
+          .update(schema.folderMeta)
+          .set({ folder: nextFolder, updatedAt: now })
+          .where(
+            and(
+              eq(schema.folderMeta.spaceId, metaRow.spaceId),
+              eq(schema.folderMeta.folder, metaRow.folder),
+            ),
+          );
+      }
+    }
+
     if (sourceAuth.space.id === targetAuth.space.id && fromFolder === toFolder) {
       const key = folderLockKey(sourceAuth.space.id, fromFolder);
       const metaRow = lockedMeta.get(key);

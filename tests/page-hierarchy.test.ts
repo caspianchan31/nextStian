@@ -91,6 +91,14 @@ describe('page hierarchy contract', () => {
       content: 'Child body',
       parentId: parent.docId,
     });
+    const db = await ensureDbReady();
+    await db.insert(schema.folderMeta).values({
+      spaceId: 'space_main',
+      folder: 'hierarchy-move-parent',
+      meta: { pages: ['child'] },
+      version: 1,
+      updatedAt: new Date(),
+    });
 
     const moved = await moveDoc(owner, {
       space: 'main',
@@ -101,7 +109,6 @@ describe('page hierarchy contract', () => {
     expect(moved.docId).toBe(parent.docId);
     expect(moved.path).toBe('hierarchy-move-new.mdx');
 
-    const db = await ensureDbReady();
     const rows = await db
       .select({ id: schema.documents.id, path: schema.documents.path, version: schema.documents.version })
       .from(schema.documents)
@@ -114,6 +121,11 @@ describe('page hierarchy contract', () => {
       path: 'hierarchy-move-new/child.mdx',
       version: 2,
     });
+    const [movedMeta] = await db
+      .select({ folder: schema.folderMeta.folder, meta: schema.folderMeta.meta })
+      .from(schema.folderMeta)
+      .where(eq(schema.folderMeta.folder, 'hierarchy-move-new'));
+    expect(movedMeta?.meta).toMatchObject({ pages: ['child'] });
 
     const breadcrumbs = await getPageBreadcrumbs(owner, child.docId, 'main');
     expect(breadcrumbs.map((item) => item.path)).toEqual([
