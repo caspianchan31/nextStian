@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import type { AppDbOrTx } from '@/lib/db/types';
 import { schema } from '@/lib/db';
 import { DocsError } from '@/lib/errors';
@@ -22,6 +22,7 @@ export interface PagePermissionDocument {
   id: string;
   spaceId: string;
   accessMode: PageAccessMode;
+  parentId?: string | null;
   path?: string;
 }
 
@@ -101,6 +102,31 @@ export const canReadPage = (
   path?: string,
 ) => canAccessPage(principal, space, memberRole, document, grants, 'read', path);
 
+/** Evaluates the requested page and all ancestors. Ancestors only gate visibility. */
+export function canReadPageChain(
+  principal: Principal,
+  space: { id: string; visibility: SpaceVisibility; allowMcpWrite?: boolean },
+  memberRole: SpaceRole | null,
+  document: PagePermissionDocument,
+  grantsByDocument: ReadonlyMap<string, readonly PagePermissionGrant[]>,
+  documentsById: ReadonlyMap<string, PagePermissionDocument>,
+  path?: string,
+  action: PagePermissionAction = 'read',
+): boolean {
+  let current: PagePermissionDocument | undefined = document;
+  const seen = new Set<string>();
+  while (current) {
+    if (seen.has(current.id)) return false;
+    seen.add(current.id);
+    const currentPath = current.id === document.id ? path ?? current.path : current.path;
+    const currentAction = current.id === document.id ? action : 'read';
+    if (!canAccessPage(principal, space, memberRole, current, grantsByDocument.get(current.id) ?? [], currentAction, currentPath)) return false;
+    if (!current.parentId) return true;
+    current = documentsById.get(current.parentId);
+  }
+  return false;
+}
+
 export const canEditPage = (
   principal: Principal,
   space: { id: string; visibility: SpaceVisibility; allowMcpWrite?: boolean },
@@ -175,10 +201,17 @@ export async function assertPageAccess(
   action: PagePermissionAction,
   path?: string,
 ): Promise<void> {
-  const grants = await listPagePermissions(db, document.spaceId, document.id);
-  if (!canAccessPage(principal, space, memberRole, document, grants, action, path)) {
-    throw new DocsError('not_found', 'Document or space not found');
-  }
+  const rows = await db.select({
+    id: schema.documents.id,
+    parentId: schema.documents.parentId,
+    path: schema.documents.path,
+    accessMode: schema.documents.accessMode,
+  }).from(schema.documents)
+    .where(and(eq(schema.documents.spaceId, document.spaceId), isNull(schema.documents.deletedAt)));
+  const documentsById = new Map<string, PagePermissionDocument>(rows);
+  const current = documentsById.get(document.id) ?? document;
+  const grantsByDocument = await listPagePermissionsForSpace(db, document.spaceId);
+  if (!canReadPageChain(principal, space, memberRole, current, grantsByDocument, documentsById, path, action)) throw new DocsError('not_found', 'Document or space not found');
 }
 
 export interface SetPageAccessInput {

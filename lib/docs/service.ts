@@ -62,6 +62,7 @@ import { assertNoNul, splitFrontmatter, validateDocument } from './validate';
 import {
   assertPageAccess,
   canReadPage,
+  canReadPageChain,
   listPagePermissionsForSpace,
 } from './page-permissions';
 
@@ -878,17 +879,19 @@ export async function summaries(
 
   const permissionMap = await listPagePermissionsForSpace(db, space.id);
   const memberRole = await getPrincipalMemberRole(db, principal, space.id);
+  const documentsById = new Map(rows.map((row) => [row.id, { id: row.id, spaceId: space.id, parentId: row.parentId, accessMode: row.accessMode, path: row.path }]));
   return rows
     .filter(
       (row) =>
         isPathAllowedInSpace(principal, space.id, row.path) &&
         (!wanted || row.path.startsWith(`${wanted}/`)) &&
-        canReadPage(
+        canReadPageChain(
           principal,
           space,
           memberRole,
-          { id: row.id, spaceId: space.id, accessMode: row.accessMode },
-          permissionMap.get(row.id) ?? [],
+          documentsById.get(row.id)!,
+          permissionMap,
+          documentsById,
           row.path,
         ),
     )
@@ -2631,16 +2634,18 @@ export async function getTree(
 
   const permissionMap = await listPagePermissionsForSpace(db, space.id);
   const memberRole = await getPrincipalMemberRole(db, principal, space.id);
+  const documentsById = new Map(docRows.map((row) => [row.id, { id: row.id, spaceId: space.id, parentId: row.parentId, accessMode: row.accessMode, path: row.path }]));
   const visiblePages = docRows.filter(
     (row) =>
       isPathAllowedInSpace(principal, space.id, row.path) &&
       (!start || row.path.startsWith(`${start}/`)) &&
-      canReadPage(
+      canReadPageChain(
         principal,
         space,
         memberRole,
-        { id: row.id, spaceId: space.id, accessMode: row.accessMode },
-        permissionMap.get(row.id) ?? [],
+        documentsById.get(row.id)!,
+        permissionMap,
+        documentsById,
         row.path,
       ),
   );
@@ -2733,7 +2738,7 @@ export async function listPageChildren(
   }
   const [parent] = parentId
     ? await db
-        .select({ id: schema.documents.id, accessMode: schema.documents.accessMode, path: schema.documents.path })
+        .select({ id: schema.documents.id, parentId: schema.documents.parentId, accessMode: schema.documents.accessMode, path: schema.documents.path })
         .from(schema.documents)
         .where(and(eq(schema.documents.id, parentId), eq(schema.documents.spaceId, space.id), isNull(schema.documents.deletedAt)))
         .limit(1)
@@ -2751,18 +2756,15 @@ export async function listPageChildren(
       version: schema.documents.version,
     })
     .from(schema.documents)
-    .where(
-      and(
-        eq(schema.documents.spaceId, space.id),
-        parentId ? eq(schema.documents.parentId, parentId) : isNull(schema.documents.parentId),
-        isNull(schema.documents.deletedAt),
-      ),
-    )
+    .where(and(eq(schema.documents.spaceId, space.id), isNull(schema.documents.deletedAt)))
     .orderBy(asc(schema.documents.path));
+  const documentsById = new Map(rows.map((row) => [row.id, { id: row.id, spaceId: space.id, parentId: row.parentId, accessMode: row.accessMode, path: row.path }]));
+  if (parentId && (!parent || !canReadPageChain(principal, space, memberRole, documentsById.get(parentId)!, permissionMap, documentsById, parent.path))) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   return rows
     .filter((row) =>
+      (parentId ? row.parentId === parentId : row.parentId === null) &&
       isPathAllowedInSpace(principal, space.id, row.path) &&
-      canReadPage(principal, space, memberRole, { id: row.id, spaceId: space.id, accessMode: row.accessMode }, permissionMap.get(row.id) ?? [], row.path),
+      canReadPageChain(principal, space, memberRole, documentsById.get(row.id)!, permissionMap, documentsById, row.path),
     )
     .map((row) => ({
       id: row.id,

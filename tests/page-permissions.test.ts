@@ -6,6 +6,7 @@ import {
   canEditPage,
   canManagePage,
   canReadPage,
+  canReadPageChain,
   type PagePermissionDocument,
   type PagePermissionGrant,
 } from '@/lib/docs/page-permissions';
@@ -90,6 +91,17 @@ describe('page ACL evaluation', () => {
     expect(canEditPage(member, publicSpace, null, page, grants, 'private/page')).toBe(false);
     expect(canManagePage(member, publicSpace, null, page, grants, 'private/page')).toBe(false);
     expect(canReadPage(user('u_other'), publicSpace, null, page, grants, 'private/page')).toBe(false);
+  });
+
+  it('hides a child when a restricted ancestor is unreadable', () => {
+    const member = user('u_member');
+    const parent: PagePermissionDocument = { id: 'doc_parent', spaceId: DEFAULT_SPACE_ID, accessMode: 'restricted', parentId: null, path: 'parent.mdx' };
+    const child: PagePermissionDocument = { id: 'doc_child', spaceId: DEFAULT_SPACE_ID, accessMode: 'inherit', parentId: parent.id, path: 'parent/child.mdx' };
+    const documents = new Map([[parent.id, parent], [child.id, child]]);
+    const childGrant: PagePermissionGrant[] = [{ subjectType: 'user', subjectId: member.userId, role: 'viewer' }];
+    expect(canReadPageChain(member, publicSpace, null, child, new Map([[child.id, childGrant]]), documents, child.path)).toBe(false);
+    const parentGrant: PagePermissionGrant[] = [{ subjectType: 'user', subjectId: member.userId, role: 'viewer' }];
+    expect(canReadPageChain(member, publicSpace, null, child, new Map([[parent.id, parentGrant], [child.id, childGrant]]), documents, child.path)).toBe(true);
   });
 
   it('maps editor and manager grants to the expected capabilities', () => {
