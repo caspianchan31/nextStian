@@ -56,7 +56,7 @@
 - v0.7 追加持久化 Webhook outbox，失败投递按退避重试，worker 使用短租约避免重复处理，达到上限后保留 dead-letter 状态。
 - v0.8 进一步加入组到空间角色映射，格式为 `group=space-slug:viewer|editor|admin`，并保留手工成员关系。
 - v0.9 增加应用层中日韩 Unicode 双字召回，保持 PGlite 兼容，仍未引入 pgvector。
-- 155 最终镜像为 `nextstian:0.5.0-issue5-final5-20261228`。类型检查、最新 42 项串行回归、Webhook/outbox 14 项、此前串行定向回归 131 项和 `npm run verify` 25/25 通过，测试和正式环境均健康。v1/meta 的端点地址按代理域名动态生成，OIDC provider 标识固定为 `oidc`。
+- 155 最终镜像为 `nextstian:0.5.0-issue5-final5-20261228`。类型检查、最新 42 项串行回归、Webhook/outbox 新增 11 项、此前串行定向回归 131 项和 `npm run verify` 25/25 通过，测试和正式环境均健康。v1/meta 的端点地址按代理域名动态生成，OIDC provider 标识固定为 `oidc`。
 - 仍未纳入本轮的范围是 SCIM、pgvector、Tiptap/block editor、slash commands 和扩展 SDK。页面附件客户端抽屉仍需后续显式传入 `documentId`。
 
 ## 波次 1 进展
