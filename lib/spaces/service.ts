@@ -1063,7 +1063,7 @@ export async function updateSpaceMemberRole(
   const now = new Date();
 
   try {
-    return await db.transaction(async (tx) => {
+    const outcome = await db.transaction(async (tx) => {
       const { space, liveActor, memberRole } = await loadLockedSpaceAndActorRoleTx(
         tx,
         actor,
@@ -1139,27 +1139,30 @@ export async function updateSpaceMemberRole(
         })
         .where(eq(schema.spaces.id, space.id));
 
-      await recordAuditEventSafe(tx, {
-        spaceId: space.id,
-        ...principalAuditActor(liveActor),
-        eventType: 'member.role_changed',
-        targetType: 'user',
-        targetId: target.userId,
-        metadata: { from: target.role, to: updated.role },
-      });
-
       const siteRole: UserRole = isValidUserRole(target.siteRole) ? target.siteRole : 'member';
       return {
-        userId: target.userId,
-        name: target.name,
-        email: target.email,
-        siteRole,
-        role: updated.role,
-        isSiteOwner: siteRole === 'owner',
-        createdAt: target.createdAt.toISOString(),
-        updatedAt: updated.updatedAt.toISOString(),
+        item: {
+          userId: target.userId,
+          name: target.name,
+          email: target.email,
+          siteRole,
+          role: updated.role,
+          isSiteOwner: siteRole === 'owner',
+          createdAt: target.createdAt.toISOString(),
+          updatedAt: updated.updatedAt.toISOString(),
+        },
+        audit: {
+          spaceId: space.id,
+          ...principalAuditActor(liveActor),
+          eventType: 'member.role_changed',
+          targetType: 'user',
+          targetId: target.userId,
+          metadata: { from: target.role, to: updated.role },
+        },
       };
     });
+    await recordAuditEventSafe(db, outcome.audit);
+    return outcome.item;
   } catch (error) {
     mapSpaceDbError(error);
   }
@@ -1181,7 +1184,7 @@ export async function removeSpaceMember(
   const now = new Date();
 
   try {
-    return await db.transaction(async (tx) => {
+    const outcome = await db.transaction(async (tx) => {
       const { space, liveActor, memberRole } = await loadLockedSpaceAndActorRoleTx(
         tx,
         actor,
@@ -1241,17 +1244,20 @@ export async function removeSpaceMember(
         })
         .where(eq(schema.spaces.id, space.id));
 
-      await recordAuditEventSafe(tx, {
-        spaceId: space.id,
-        ...principalAuditActor(liveActor),
-        eventType: 'member.removed',
-        targetType: 'user',
-        targetId: target.userId,
-        metadata: { role: target.role },
-      });
-
-      return { removed: true as const, userId: targetUserId };
+      return {
+        result: { removed: true as const, userId: targetUserId },
+        audit: {
+          spaceId: space.id,
+          ...principalAuditActor(liveActor),
+          eventType: 'member.removed',
+          targetType: 'user',
+          targetId: target.userId,
+          metadata: { role: target.role },
+        },
+      };
     });
+    await recordAuditEventSafe(db, outcome.audit);
+    return outcome.result;
   } catch (error) {
     mapSpaceDbError(error);
   }
