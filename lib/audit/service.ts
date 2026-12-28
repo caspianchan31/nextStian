@@ -42,6 +42,15 @@ export interface ListAuditOptions {
   limit?: number;
 }
 
+function decodeAuditCursor(value: string): { date: Date; id: string | null } {
+  const separator = value.indexOf('|');
+  const rawDate = separator >= 0 ? value.slice(0, separator) : value;
+  const id = separator >= 0 ? value.slice(separator + 1).trim() || null : null;
+  const date = new Date(rawDate);
+  if (Number.isNaN(date.getTime())) throw new DocsError('bad_request', 'Invalid audit cursor');
+  return { date, id };
+}
+
 function normalizeText(value: string | null | undefined, max: number): string | undefined {
   if (value === undefined || value === null) return undefined;
   const normalized = value.trim();
@@ -148,9 +157,15 @@ export async function listAuditEvents(
     );
   }
   if (before) {
-    const date = new Date(before);
-    if (Number.isNaN(date.getTime())) throw new DocsError('bad_request', 'Invalid audit cursor');
-    predicates.push(lt(schema.auditEvents.createdAt, date));
+    const cursor = decodeAuditCursor(before);
+    predicates.push(
+      cursor.id
+        ? or(
+            lt(schema.auditEvents.createdAt, cursor.date),
+            and(eq(schema.auditEvents.createdAt, cursor.date), lt(schema.auditEvents.id, cursor.id)),
+          )!
+        : lt(schema.auditEvents.createdAt, cursor.date),
+    );
   }
   const rows = await db
     .select()
@@ -162,7 +177,11 @@ export async function listAuditEvents(
   const page = rows.slice(0, limit);
   return {
     events: page.map(serialize),
-    nextBefore: hasMore ? page.at(-1)?.createdAt ?? null : null,
+    nextBefore: hasMore
+      ? page.at(-1)
+        ? `${page.at(-1)!.createdAt}|${page.at(-1)!.id}`
+        : null
+      : null,
   };
 }
 

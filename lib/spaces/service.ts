@@ -1025,15 +1025,6 @@ export async function addSpaceMember(
         })
         .where(eq(schema.spaces.id, space.id));
 
-      await recordAuditEventSafe(tx, {
-        spaceId: space.id,
-        ...principalAuditActor(liveActor),
-        eventType: 'member.added',
-        targetType: 'user',
-        targetId: targetUser.id,
-        metadata: { role: inserted.role, email: targetUser.email },
-      });
-
       const siteRole: UserRole = isValidUserRole(targetUser.role) ? targetUser.role : 'member';
       return {
         userId: targetUser.id,
