@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { assertTrustedRequest } from '@/lib/auth/network';
 import { cacheControlFor, requireAuthenticated } from '@/lib/auth/principal';
 import { errorResponse, readBody, str } from '@/lib/auth/guard';
@@ -27,7 +27,13 @@ async function loadPage(request: Request) {
   const [document] = await db
     .select({ id: schema.documents.id, spaceId: schema.documents.spaceId, accessMode: schema.documents.accessMode, path: schema.documents.path })
     .from(schema.documents)
-    .where(and(eq(schema.documents.id, documentId), eq(schema.documents.spaceId, space.id)))
+    .where(
+      and(
+        eq(schema.documents.id, documentId),
+        eq(schema.documents.spaceId, space.id),
+        isNull(schema.documents.deletedAt),
+      ),
+    )
     .limit(1);
   if (!document) throw new DocsError('not_found', 'Document or space not found');
   await assertPageAccess(db, principal, space, memberRole, document, 'read', document.path);
