@@ -10,7 +10,7 @@ import {
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { AnimatePresence, motion } from 'motion/react';
-import { ChevronDown, FileText, Folder, MoreHorizontal, PanelLeft, Plus, Search, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, FileText, Folder, History, MoreHorizontal, PanelLeft, Plus, Search, Star, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { isAdminRole } from '@/lib/auth/types';
 import { api } from '@/lib/client/api';
@@ -28,6 +28,16 @@ import {
   type SpaceNavItem,
   type SpaceSummary,
 } from '@/lib/client/spaces';
+import {
+  emptyPagePreferences,
+  pagePreferenceKey,
+  readPagePreferences,
+  rememberRecentPage,
+  toggleFavorite,
+  writePagePreferences,
+  type PagePreferences,
+  type RecentPagePreference,
+} from '@/lib/client/page-preferences';
 import { AssetDrawer } from './asset-drawer';
 import { LiveSync } from './live-sync';
 import { useShell } from './providers';
@@ -42,6 +52,7 @@ export type NavNode =
 
 export type PageActionKind = 'rename' | 'move' | 'delete';
 export type PageActionNode = Extract<NavNode, { type: 'page' }>;
+type PageLinkNode = Pick<PageActionNode, 'name' | 'url' | 'path'>;
 
 function editorPathForDocument(space: string, path: string) {
   const withoutExtension = path.replace(/\.(?:md|mdx)$/i, '');
@@ -49,23 +60,58 @@ function editorPathForDocument(space: string, path: string) {
   return `/edit/${encodeURIComponent(space)}${segments.length > 0 ? `/${segments.join('/')}` : ''}`;
 }
 
+function docsPathForDocument(space: string, path: string) {
+  const withoutExtension = path.replace(/\.(?:md|mdx)$/i, '');
+  const segments = withoutExtension.split('/').filter(Boolean).map(encodeURIComponent);
+  return `/docs/${encodeURIComponent(space)}${segments.length > 0 ? `/${segments.join('/')}` : ''}`;
+}
+
+function collectPageNodes(nodes: NavNode[]): PageActionNode[] {
+  return nodes.flatMap((node) => (node.type === 'page' ? [node] : collectPageNodes(node.children)));
+}
+
+function findPageBreadcrumbs(nodes: NavNode[], pathname: string, trail: string[] = []): string[] {
+  for (const node of nodes) {
+    if (node.type === 'page') {
+      const editUrl = `/edit${node.url.replace(/^\/docs/, '')}`;
+      if (pathname === node.url || pathname === editUrl) return [...trail, node.name];
+      continue;
+    }
+    const found = findPageBreadcrumbs(node.children, pathname, [...trail, node.name]);
+    if (found.length > 0) return found;
+  }
+  return [];
+}
+
 function SidebarTree({
   nodes,
   pathname,
+  space,
   onNavigate,
+  onPageOpen,
+  isFavorite,
+  onToggleFavorite,
+  expandedFolders,
+  onToggleFolder,
+  folderPath = '',
   canWrite,
   onPageAction,
   depth = 0,
 }: {
   nodes: NavNode[];
   pathname: string;
+  space: string;
   onNavigate?: () => void;
+  onPageOpen: (node: PageLinkNode) => void;
+  isFavorite: (node: PageLinkNode) => boolean;
+  onToggleFavorite: (node: PageLinkNode) => void;
+  expandedFolders: Record<string, boolean>;
+  onToggleFolder: (key: string, open: boolean) => void;
+  folderPath?: string;
   canWrite: boolean;
   onPageAction: (action: PageActionKind, node: PageActionNode) => void;
   depth?: number;
 }) {
-  const [openFolders, setOpenFolders] = useState<Record<string, boolean>>({});
-
   return (
     <ul className={`flex flex-col gap-0.5 ${depth > 0 ? 'ms-3 border-l border-[var(--lg-hairline)] ps-2.5' : ''}`}>
       {nodes.map((node) => {
@@ -77,7 +123,10 @@ function SidebarTree({
                 <Link
                   href={node.url}
                   data-active={active ? 'true' : 'false'}
-                  onClick={onNavigate}
+                  onClick={() => {
+                    onPageOpen(node);
+                    onNavigate?.();
+                  }}
                   className="lg-nav-item pe-9"
                 >
                   {depth === 0 && (
@@ -88,6 +137,19 @@ function SidebarTree({
                   )}
                   <span className="truncate">{node.name}</span>
                 </Link>
+                <button
+                  type="button"
+                  aria-label={isFavorite(node) ? `取消收藏：${node.name}` : `收藏：${node.name}`}
+                  title={isFavorite(node) ? '取消收藏' : '收藏页面'}
+                  onClick={() => onToggleFavorite(node)}
+                  className="absolute end-7 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-[var(--lg-text-3)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-amber)]"
+                >
+                  <Star
+                    className={isFavorite(node) ? 'fill-[var(--lg-amber)] text-[var(--lg-amber)]' : ''}
+                    size={13}
+                    strokeWidth={1.8}
+                  />
+                </button>
                 {canWrite && (
                   <details className="absolute end-1 top-1/2 z-20 -translate-y-1/2">
                     <summary
@@ -126,12 +188,14 @@ function SidebarTree({
           );
         }
 
-        const isOpen = openFolders[node.name] ?? true;
+        const nextFolderPath = folderPath ? `${folderPath}/${node.name}` : node.name;
+        const folderKey = `${space}:${nextFolderPath}`;
+        const isOpen = expandedFolders[folderKey] ?? true;
         return (
           <li key={node.name} className="mt-2.5 first:mt-0">
             <button
               type="button"
-              onClick={() => setOpenFolders((prev) => ({ ...prev, [node.name]: !isOpen }))}
+              onClick={() => onToggleFolder(folderKey, !isOpen)}
               className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--lg-text)] transition-colors hover:bg-[var(--lg-accent-soft)]"
             >
               <span className="truncate">{node.name}</span>
@@ -147,7 +211,14 @@ function SidebarTree({
                 <SidebarTree
                   nodes={node.children}
                   pathname={pathname}
+                  space={space}
                   onNavigate={onNavigate}
+                  onPageOpen={onPageOpen}
+                  isFavorite={isFavorite}
+                  onToggleFavorite={onToggleFavorite}
+                  expandedFolders={expandedFolders}
+                  onToggleFolder={onToggleFolder}
+                  folderPath={nextFolderPath}
                   canWrite={canWrite}
                   onPageAction={onPageAction}
                   depth={depth + 1}
@@ -172,6 +243,14 @@ function SidebarBody({
   onSpacesSync,
   onSpaceCreated,
   onQuickCreate,
+  onPageOpen,
+  onToggleFavorite,
+  isFavorite,
+  expandedFolders,
+  onToggleFolder,
+  recentPages,
+  favoritePages,
+  breadcrumbs,
   canWrite,
   onPageAction,
   isMobile = false,
@@ -186,6 +265,14 @@ function SidebarBody({
   onSpacesSync: (next: SpaceNavItem[]) => void;
   onSpaceCreated: (created: SpaceSummary) => void;
   onQuickCreate: () => void;
+  onPageOpen: (node: PageLinkNode) => void;
+  onToggleFavorite: (node: PageLinkNode) => void;
+  isFavorite: (node: PageLinkNode) => boolean;
+  expandedFolders: Record<string, boolean>;
+  onToggleFolder: (key: string, open: boolean) => void;
+  recentPages: RecentPagePreference[];
+  favoritePages: PageActionNode[];
+  breadcrumbs: string[];
   canWrite: boolean;
   onPageAction: (action: PageActionKind, node: PageActionNode) => void;
   isMobile?: boolean;
@@ -244,6 +331,59 @@ function SidebarBody({
         <span className="lg-kbd">⌘K</span>
       </button>
 
+      {(favoritePages.length > 0 || recentPages.length > 0) && (
+        <div className="mb-4 space-y-3">
+          {favoritePages.length > 0 && (
+            <section aria-label="收藏页面">
+              <div className="mb-1.5 flex items-center gap-1.5 px-2.5 text-[11px] font-medium text-[var(--lg-text-3)]">
+                <Star className="h-3 w-3 text-[var(--lg-amber)]" strokeWidth={1.8} />
+                <span>收藏</span>
+              </div>
+              <div className="flex flex-col gap-0.5">
+                {favoritePages.slice(0, 6).map((page) => (
+                  <Link
+                    key={page.url}
+                    href={page.url}
+                    onClick={() => {
+                      onPageOpen(page);
+                      onClose();
+                    }}
+                    className="lg-nav-item"
+                  >
+                    <Star className="h-3.5 w-3.5 shrink-0 fill-[var(--lg-amber)] text-[var(--lg-amber)]" strokeWidth={1.8} />
+                    <span className="truncate">{page.name}</span>
+                  </Link>
+                ))}
+              </div>
+            </section>
+          )}
+          {recentPages.length > 0 && (
+            <section aria-label="最近页面">
+              <div className="mb-1.5 flex items-center gap-1.5 px-2.5 text-[11px] font-medium text-[var(--lg-text-3)]">
+                <History className="h-3 w-3" strokeWidth={1.8} />
+                <span>最近打开</span>
+              </div>
+              <div className="flex flex-col gap-0.5">
+                {recentPages.slice(0, 6).map((page) => (
+                  <Link
+                    key={pagePreferenceKey(page.space, page.path)}
+                    href={page.url}
+                    onClick={() => {
+                      onPageOpen(page);
+                      onClose();
+                    }}
+                    className="lg-nav-item"
+                  >
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--lg-text-3)]" strokeWidth={1.8} />
+                    <span className="truncate">{page.name}</span>
+                  </Link>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+      )}
+
       {/* Quiet Directory Tree */}
       <div className="min-h-0 flex-1 overflow-y-auto pe-0.5">
         <div className="mb-2 flex items-center gap-1.5 px-2.5 text-[12px] font-medium text-[var(--lg-text-3)]">
@@ -261,11 +401,27 @@ function SidebarBody({
             </button>
           )}
         </div>
+        {breadcrumbs.length > 0 && (
+          <div className="mb-2 flex items-center gap-1 overflow-hidden px-2.5 text-[10.5px] text-[var(--lg-text-3)]" aria-label="面包屑">
+            {breadcrumbs.map((crumb, index) => (
+              <span key={`${crumb}-${index}`} className="inline-flex min-w-0 items-center gap-1">
+                {index > 0 && <ChevronRight className="h-3 w-3 shrink-0" strokeWidth={1.8} />}
+                <span className={index === breadcrumbs.length - 1 ? 'truncate text-[var(--lg-text-2)]' : 'truncate'}>{crumb}</span>
+              </span>
+            ))}
+          </div>
+        )}
         {tree.length > 0 ? (
           <SidebarTree
             nodes={tree}
             pathname={pathname}
+            space={activeSpace}
             onNavigate={isMobile ? onClose : undefined}
+            onPageOpen={onPageOpen}
+            isFavorite={isFavorite}
+            onToggleFavorite={onToggleFavorite}
+            expandedFolders={expandedFolders}
+            onToggleFolder={onToggleFolder}
             canWrite={canWrite}
             onPageAction={onPageAction}
           />
@@ -413,7 +569,20 @@ export function AppShell({
   const [mobileOpen, setMobileOpen] = useState(false);
   const { open: assetsOpen, insertHandler } = useAssetDrawerState();
   const [spaces, setSpaces] = useState<SpaceNavItem[]>(initialSpaces);
+  const [pagePreferences, setPagePreferences] = useState<PagePreferences>(() => emptyPagePreferences());
   const rememberedSpace = useRememberedSpace();
+
+  useEffect(() => {
+    setPagePreferences(readPagePreferences());
+  }, []);
+
+  const updatePagePreferences = useCallback((update: (previous: PagePreferences) => PagePreferences) => {
+    setPagePreferences((previous) => {
+      const next = update(previous);
+      writePagePreferences(next);
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     if (aiOpen) closeAssetDrawer();
@@ -460,6 +629,19 @@ export function AppShell({
   const activeTree = treesBySpace[activeSpace] ?? (activeSpace === DEFAULT_SPACE_SLUG ? tree : []);
   const activeSignature =
     signaturesBySpace[activeSpace] ?? (activeSpace === DEFAULT_SPACE_SLUG ? rendered : '');
+  const activePages = useMemo(() => collectPageNodes(activeTree), [activeTree]);
+  const recentPages = useMemo(
+    () => pagePreferences.recent.filter((item) => item.space === activeSpace),
+    [activeSpace, pagePreferences.recent],
+  );
+  const favoritePages = useMemo(
+    () => activePages.filter((page) => pagePreferences.favorites.includes(pagePreferenceKey(activeSpace, page.path))),
+    [activePages, activeSpace, pagePreferences.favorites],
+  );
+  const breadcrumbs = useMemo(
+    () => findPageBreadcrumbs(activeTree, pathname),
+    [activeTree, pathname],
+  );
 
   const canWriteActiveSpace = useMemo(() => {
     if (!activeUser) return false;
@@ -472,6 +654,42 @@ export function AppShell({
   const handleQuickCreate = useCallback(() => {
     router.push(`/edit/${encodeURIComponent(activeSpace)}?new=1`);
   }, [activeSpace, router]);
+
+  const isFavorite = useCallback(
+    (node: PageLinkNode) => pagePreferences.favorites.includes(pagePreferenceKey(activeSpace, node.path)),
+    [activeSpace, pagePreferences.favorites],
+  );
+
+  const handleToggleFavorite = useCallback(
+    (node: PageLinkNode) => {
+      updatePagePreferences((previous) => toggleFavorite(previous, activeSpace, node.path));
+    },
+    [activeSpace, updatePagePreferences],
+  );
+
+  const handlePageOpen = useCallback(
+    (node: PageLinkNode) => {
+      updatePagePreferences((previous) =>
+        rememberRecentPage(previous, {
+          space: activeSpace,
+          path: node.path,
+          name: node.name,
+          url: node.url,
+        }),
+      );
+    },
+    [activeSpace, updatePagePreferences],
+  );
+
+  const handleToggleFolder = useCallback(
+    (key: string, open: boolean) => {
+      updatePagePreferences((previous) => ({
+        ...previous,
+        folders: { ...previous.folders, [key]: open },
+      }));
+    },
+    [updatePagePreferences],
+  );
 
   const [pageAction, setPageAction] = useState<{
     action: PageActionKind;
@@ -542,6 +760,14 @@ export function AppShell({
             onSpacesSync={setSpaces}
             onSpaceCreated={handleSpaceCreated}
             onQuickCreate={handleQuickCreate}
+            onPageOpen={handlePageOpen}
+            onToggleFavorite={handleToggleFavorite}
+            isFavorite={isFavorite}
+            expandedFolders={pagePreferences.folders}
+            onToggleFolder={handleToggleFolder}
+            recentPages={recentPages}
+            favoritePages={favoritePages}
+            breadcrumbs={breadcrumbs}
             canWrite={canWriteActiveSpace}
             onPageAction={handlePageAction}
           />
@@ -580,6 +806,14 @@ export function AppShell({
                 onSpacesSync={setSpaces}
                 onSpaceCreated={handleSpaceCreated}
                 onQuickCreate={handleQuickCreate}
+                onPageOpen={handlePageOpen}
+                onToggleFavorite={handleToggleFavorite}
+                isFavorite={isFavorite}
+                expandedFolders={pagePreferences.folders}
+                onToggleFolder={handleToggleFolder}
+                recentPages={recentPages}
+                favoritePages={favoritePages}
+                breadcrumbs={breadcrumbs}
                 canWrite={canWriteActiveSpace}
                 onPageAction={handlePageAction}
                 isMobile
@@ -621,6 +855,27 @@ export function AppShell({
           node={pageAction.node}
           onClose={() => setPageAction(null)}
           onCompleted={(nextPath) => {
+            const currentPage = pageAction.node;
+            updatePagePreferences((previous) => {
+              const fromKey = pagePreferenceKey(activeSpace, currentPage.path);
+              if (nextPath) {
+                const toKey = pagePreferenceKey(activeSpace, nextPath);
+                return {
+                  ...previous,
+                  favorites: previous.favorites.map((item) => (item === fromKey ? toKey : item)),
+                  recent: previous.recent.map((item) =>
+                    pagePreferenceKey(item.space, item.path) === fromKey
+                      ? { ...item, path: nextPath, url: docsPathForDocument(activeSpace, nextPath) }
+                      : item,
+                  ),
+                };
+              }
+              return {
+                ...previous,
+                favorites: previous.favorites.filter((item) => item !== fromKey),
+                recent: previous.recent.filter((item) => pagePreferenceKey(item.space, item.path) !== fromKey),
+              };
+            });
             const editedPath = `/edit${pageAction.node.url.replace(/^\/docs/, '')}`;
             setPageAction(null);
             if (nextPath) {
