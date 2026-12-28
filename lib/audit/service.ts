@@ -179,7 +179,7 @@ export async function listAuditEvents(
     events: page.map(serialize),
     nextBefore: hasMore
       ? page.at(-1)
-        ? `${page.at(-1)!.createdAt}|${page.at(-1)!.id}`
+        ? `${page.at(-1)!.createdAt.toISOString()}|${page.at(-1)!.id}`
         : null
       : null,
   };

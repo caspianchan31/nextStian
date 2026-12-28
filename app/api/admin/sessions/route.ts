@@ -6,24 +6,10 @@ import { requireUser } from '@/lib/auth/principal';
 import { ensureDbReady, schema } from '@/lib/db';
 import { DocsError } from '@/lib/errors';
 
-const SESSION_COOKIE_NAMES = ['better-auth.session_token', '__Secure-better-auth.session_token'];
-
-function currentSessionToken(request: Request): string | null {
-  const cookieHeader = request.headers.get('cookie') ?? '';
-  for (const part of cookieHeader.split(';')) {
-    const separator = part.indexOf('=');
-    if (separator < 1) continue;
-    const name = part.slice(0, separator).trim();
-    if (!SESSION_COOKIE_NAMES.includes(name)) continue;
-    const raw = part.slice(separator + 1).trim();
-    if (!raw) return null;
-    try {
-      return decodeURIComponent(raw);
-    } catch {
-      return raw;
-    }
-  }
-  return null;
+async function currentSessionId(request: Request): Promise<string | null> {
+  const auth = await getAuth(request);
+  const result = await auth.api.getSession({ headers: request.headers });
+  return result?.session?.id ?? null;
 }
 
 function sessionView(row: {
@@ -33,8 +19,7 @@ function sessionView(row: {
   expiresAt: Date;
   ipAddress: string | null;
   userAgent: string | null;
-  token: string;
-}, currentToken: string | null) {
+}, currentId: string | null) {
   return {
     id: row.id,
     createdAt: row.createdAt.toISOString(),
@@ -42,7 +27,7 @@ function sessionView(row: {
     expiresAt: row.expiresAt.toISOString(),
     ipAddress: row.ipAddress || null,
     userAgent: row.userAgent || null,
-    current: currentToken !== null && row.token === currentToken,
+    current: currentId !== null && row.id === currentId,
   };
 }
 
@@ -50,6 +35,7 @@ export async function GET(request: Request) {
   try {
     assertTrustedRequest(request.headers);
     const user = await requireUser(request);
+    const currentId = await currentSessionId(request);
     const db = await ensureDbReady();
     const now = new Date();
     const rows = await db
@@ -68,7 +54,7 @@ export async function GET(request: Request) {
 
     return Response.json(
       {
-        sessions: rows.map((row) => sessionView(row, currentSessionToken(request))),
+        sessions: rows.map((row) => sessionView(row, currentId)),
       },
       { headers: { 'Cache-Control': 'private, no-store' } },
     );
@@ -81,6 +67,7 @@ export async function DELETE(request: Request) {
   try {
     assertTrustedRequest(request.headers);
     const user = await requireUser(request);
+    const currentId = await currentSessionId(request);
     const body = await readBody(request);
     const sessionId = str(body, 'sessionId');
     if (sessionId.length < 1 || sessionId.length > 200) {
@@ -95,7 +82,7 @@ export async function DELETE(request: Request) {
       .limit(1);
     if (!target) throw new DocsError('not_found', 'Session not found');
 
-    const isCurrent = target.token === currentSessionToken(request);
+    const isCurrent = target.id === currentId;
     if (isCurrent) {
       const auth = await getAuth(request);
       const signOutResponse = await auth.api.signOut({
