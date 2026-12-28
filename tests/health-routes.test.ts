@@ -43,6 +43,7 @@ describe('health probes', () => {
 
   it('returns 503 with a safe error when the database is unavailable', async () => {
     mocks.ensureDbReady.mockRejectedValue(new Error('password=super-secret connection failed'));
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
     const response = await readyGET(new Request('https://nextstian.test/api/health/ready'));
 
@@ -53,5 +54,8 @@ describe('health probes', () => {
       check: 'ready',
       error: 'database_unavailable',
     });
+    expect(errorSpy).toHaveBeenCalledWith('[health] readiness_check_failed', 'database_unavailable');
+    expect(errorSpy.mock.calls.flat().join(' ')).not.toContain('super-secret');
+    errorSpy.mockRestore();
   });
 });
