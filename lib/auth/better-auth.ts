@@ -299,7 +299,8 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
         oidcGroups: {
           type: 'string[]',
           required: false,
-          input: false,
+          input: true,
+          returned: false,
           fieldName: 'oidc_groups',
         },
       },
@@ -419,15 +420,19 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
           },
         },
         update: {
-          before: async (userData) => {
+          before: async (userData, context) => {
             const normalized = validateUserUpdateInput({
               name: userData.name,
               email: userData.email,
               image: userData.image,
             });
+            const safeUserData =
+              context?.path === '/callback/:id'
+                ? userData
+                : Object.fromEntries(Object.entries(userData).filter(([key]) => key !== 'oidcGroups'));
             return {
               data: {
-                ...userData,
+                ...safeUserData,
                 ...normalized,
               },
             };
