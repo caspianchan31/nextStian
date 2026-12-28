@@ -28,7 +28,7 @@ export async function GET(request: Request) {
       { status: 200, headers: healthHeaders },
     );
   } catch (error) {
-    console.error('[health] readiness check failed', error instanceof Error ? error.message : error);
+    console.error('[health] readiness check failed', error instanceof Error ? error.name : 'unknown_error');
     return Response.json(
       { status: 'error', service: 'nextstian', check: 'ready', error: 'database_unavailable' },
       { status: 503, headers: healthHeaders },

@@ -1,0 +1,40 @@
+> 历史参考，不是规则。记录于 2026-12-28，模型：未知。
+
+# issue #5 并行开发批次
+
+## issue 来源
+
+- 仓库：`https://github.com/caspianchan31/nextStian.git`
+- 开放 issue：[#5 Roadmap v0.6–v1.0 后续版本规划](https://github.com/caspianchan31/nextStian/issues/5)
+- Plane 工作区 `yushen` 中没有对应的 nextStian 项目，因此使用 GitHub 开放 issue 数据。
+- issue 没有声明 `blocked_by` 或 `depends_on` 关系，依赖计划脚本生成单一 wave 0。
+
+## 本批次拆分
+
+1. `codex/issue-5-human-pages`
+   负责 v0.6 的最近页面、收藏、面包屑和目录折叠状态持久化。实现文件独占 `components/app-shell.tsx` 和新的页面偏好模块，不改测试目录。
+2. `codex/issue-5-mobile-tests`
+   负责 v0.6 页面动作、移动端新建、标题描述保存、路径同步、版本冲突和权限门禁测试。只改 `tests/`。
+3. `codex/issue-5-ops-audit`
+   负责 v0.7 的第一批生产运维能力，新增独立 liveness 和 readiness 路由。避免修改页面编辑器和目录文件。
+
+## 收口条件
+
+- 每个 agent 使用独立 worktree，完成后回报分支、commit、测试和风险。
+- 主代理逐支检查 diff，确认无共享文件冲突后再合并。
+- 合并后在 155 服务器重跑类型检查、受影响测试、`npm run verify` 和双域名健康检查。
+- issue 本身保持开放，不评论、关闭或推送远端。
+
+## 后续规划补充
+
+- 用户要求优先复用 GitHub 上已有的开源代码，后续计划已加入 Better Auth、panva/openid-client、graphile/worker、OpenTelemetry JS、Tiptap、PGroonga、pg_bigm 和 openapi-typescript 的评估入口。
+- 采用任何候选项目之前，需要核对许可证、维护活跃度、安全公告、Node 22/Next 16 兼容性、PGlite/PostgreSQL 19 兼容性和迁移成本。
+- 当前本地批次包含 `1d80372` 的 v0.6 页面基础和 `ebe8bd4` 的 v0.7 健康检查。它们尚未推送到远端，后续偏好数据、最近页面、收藏、面包屑和目录状态持久化应在此基线上继续，不重复实现已有页面动作。
+- 健康检查和编辑器专项测试共 9 项通过，类型检查通过。全量测试仍有 3 个 Webhook 集成测试受当前沙箱 `listen EPERM` 环境限制，需在 CI 或真实部署环境复跑。
+
+## 当前批次收口
+
+- 已合并页面动作 REST 合同测试，覆盖扩展名保留、旧版本冲突、只读 Key 拒绝和软删除。
+- 已合并最近页面、收藏、面包屑和目录折叠状态持久化。偏好保存在浏览器本地，不改变数据库或 MCP 契约。
+- 已合并 liveness 和 readiness 路由。readiness 执行数据库初始化与 `SELECT 1`，失败返回 503 安全错误码。
+- 收口阶段修正了重命名或移动后的完整路径同步，并移除了 readiness 日志中的底层错误内容。

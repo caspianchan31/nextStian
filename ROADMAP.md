@@ -45,6 +45,95 @@ NextStian is an open-source (**AGPL-3.0**) AI-native documentation platform buil
 - **20th MCP Tool (`batch_write`), MCP Resources, Prompts & Path Guard**: Atomic multi-document transactions (up to 20 ops / 2 MiB, `propose`-mode compatible), `nextstian://<space>/<path>` MCP Resources with strict space/prefix isolation, 3 built-in collaboration Prompts (`review_document`, `draft_section_patch`, `summarize_space_overview`), and hardened Path Guard validation.
 - **Dual-Engine PG19 Test Suite, Stale Proposal Cleanup & Official Manual**: Real PostgreSQL 19 + PGlite dual-engine Vitest isolation (`test_w*` schemas), `stale` proposal rejection/cleanup UI + viewport-pinned approval workbench, and a comprehensive built-in NextStian v0.5 official manual in `content/docs/`.
 
-### v0.6+ — Scale & Enterprise Interop
-- OIDC SSO (when real team demand arises, restricted to site admins)
-- Database-level CJK bigram `tsvector` full-text search & optional `pgvector` semantic retrieval migration
+## Forward Roadmap
+
+The next release sequence follows the product decision to improve the human knowledge-base workflow while keeping AI and MCP as first-class collaboration paths. Dates are intentionally omitted until each release has a testable scope and a deployment target.
+
+### v0.6 — Human Workspace *(Next)*
+
+This release completes the first Notion-oriented workflow on top of the existing MDX storage model.
+
+- Finish the current quick-create flow for empty and populated spaces.
+- Keep page title, description, and source content as distinct editing areas while preserving Markdown and MDX compatibility.
+- Add permission-aware page actions for rename, move, delete, restore, and conflict-safe saves.
+- Add recent pages, favorites, breadcrumbs, and persisted folder expansion state.
+- Keep the current revision history, optimistic locking, AI drawer, MCP write tools, and proposal workflow unchanged.
+- Add mobile coverage for the page action menu and new-page flow.
+
+The release does not include a block editor, a slash-command system, or a rewrite of the document storage layer.
+
+Exit criteria require the empty-space and populated-space creation paths to work after refresh and space switching. Viewer and read-only principals must not see write controls. Rename, move, delete, restore, and version-conflict cases must be covered by the permission matrix. The existing MCP, REST, import/export, and revision tests must remain green.
+
+### v0.7 — Production Operations
+
+This release makes self-hosted deployments easier to operate and recover.
+
+- Add separate liveness and readiness checks with database and migration status.
+- Add structured application and security events with a searchable audit view for space administrators.
+- Move webhook delivery to a durable outbox and worker model with exponential backoff, idempotency, retry limits, and a dead-letter state.
+- Add backup and restore commands with a documented restore drill for PGlite and PostgreSQL 19.
+- Add migration preflight, failure handling, and rollback guidance without silently deleting user data.
+- Expose basic request, webhook, and database timing metrics while preserving the existing privacy model.
+
+The release does not promise managed hosting, Kubernetes operators, or a new observability vendor integration.
+
+Exit criteria require a successful backup and restore drill on both supported database engines. A process restart must not lose a queued webhook. Readiness must fail when the database cannot serve requests. The Docker smoke job, dual-engine tests, security matrix, and `npm run verify` must cover the new operational surfaces.
+
+### v0.8 — Identity and Team Interop
+
+This release adds organization identity without weakening the existing invite and password paths.
+
+- Add administrator-configured OIDC Authorization Code flow with PKCE, state, nonce, issuer, and audience validation.
+- Map verified domains and group claims to spaces and existing `owner`, `admin`, `editor`, and `viewer` roles.
+- Support account deactivation, session revocation, and clear handling when a group mapping is removed.
+- Keep OIDC configuration restricted to site administrators and retain invite-only onboarding as a local fallback.
+- Publish an identity migration guide and threat model before enabling the feature by default.
+
+SCIM provisioning stays in evaluation until a real team workflow requires it. This release does not add a second authorization model or change the meaning of the current API key intersection rules.
+
+Exit criteria require tests for login, callback failures, group-to-role mapping, revoked users, and cross-space isolation. Existing local authentication, API keys, MCP permissions, and proposal approval must behave the same for users who do not enable OIDC.
+
+### v0.9 — Search and Retrieval
+
+This release improves search quality while keeping local, privacy-preserving operation as the default.
+
+- Introduce PostgreSQL CJK bigram `tsvector` indexing with incremental updates and a rebuild command.
+- Preserve a working search fallback for PGlite and for deployments that have not completed the index migration.
+- Benchmark Chinese, English, mixed-language, path-prefix, permission-filtered, and recently updated document searches.
+- Add an optional `pgvector` path behind an explicit feature flag and a documented embedding provider boundary.
+- Keep embeddings disabled by default and never upload document content without an explicit deployment choice.
+
+The release does not make a hosted LLM or a vector database a prerequisite for core search.
+
+Exit criteria require a recorded search-quality and latency baseline, no cross-space or cross-prefix leakage, a resumable index rebuild, and a tested fallback path. The default install must continue to work without `pgvector` or an external model API.
+
+### v1.0 — Stable Platform and Extension Surface
+
+This release follows the completion of the previous milestones and establishes a stable upgrade contract.
+
+- Document and test the compatibility contract for the 20 MCP tools, Resources, Prompts, REST endpoints, import/export format, and database migrations.
+- Publish a small typed client or SDK for the stable MCP and REST surfaces where repeated integrations justify it.
+- Provide extension points for webhooks, search providers, and UI actions without requiring a fork for ordinary integrations.
+- Revisit block editing and slash commands only after the MDX workflow, search, and permission model have stable telemetry.
+- Complete an upgrade guide, security review, disaster-recovery rehearsal, and release checklist.
+
+## Cross-release commitments
+
+- Existing MCP tool names and required parameters remain compatible. Breaking changes require a versioned endpoint and a migration note.
+- Database migrations are additive where possible, with a preflight check and a documented recovery path for every destructive step.
+- Every new read or write surface receives a principal and space isolation test.
+- PGlite, PostgreSQL 19, and Docker Compose remain supported validation targets until a replacement is announced.
+- A release is ready only after type checks, unit tests, endpoint verification, and the relevant browser or deployment smoke checks pass.
+
+## Open-source reuse policy
+
+New infrastructure should start with a short reuse review. The review records the candidate repository, license, maintenance activity, security posture, runtime compatibility, migration cost, and the reason for accepting or rejecting it. A small adapter around a maintained project is preferred when it preserves the existing permission and storage contracts.
+
+- OIDC should first use the existing [Better Auth](https://github.com/better-auth/better-auth) extension surface. [panva/openid-client](https://github.com/panva/openid-client) is the fallback for protocol pieces that Better Auth does not expose safely.
+- Durable Webhook delivery should evaluate [graphile/worker](https://github.com/graphile/worker) before building a custom worker. The selected queue must support PostgreSQL 19, PGlite development or a documented local fallback, retries, idempotency, and dead-letter handling.
+- Tracing and metrics should evaluate [OpenTelemetry JS](https://github.com/open-telemetry/opentelemetry-js) before adding a bespoke telemetry layer.
+- A future block editor should evaluate [Tiptap](https://github.com/ueberdosis/tiptap) and its Markdown/ProseMirror integrations before any editor rewrite.
+- Search should benchmark [PGroonga](https://github.com/pgroonga/pgroonga), [pg_bigm](https://github.com/pgbigm/pg_bigm), and native PostgreSQL options. Extensions with unclear licensing or unavailable PGlite support cannot become default dependencies without an explicit compatibility decision.
+- A typed client should evaluate [openapi-typescript](https://github.com/openapi-ts/openapi-typescript) and the existing MCP client packages before generating a hand-maintained SDK.
+
+Candidate projects are references for evaluation, not commitments to add dependencies. Every adoption must pass license review, dependency scanning, security tests, and the dual-engine validation before it enters a release milestone.

@@ -346,7 +346,7 @@ function SidebarBody({
                     href={page.url}
                     onClick={() => {
                       onPageOpen(page);
-                      onClose();
+                      if (isMobile) onClose();
                     }}
                     className="lg-nav-item"
                   >
@@ -370,7 +370,7 @@ function SidebarBody({
                     href={page.url}
                     onClick={() => {
                       onPageOpen(page);
-                      onClose();
+                      if (isMobile) onClose();
                     }}
                     className="lg-nav-item"
                   >
@@ -474,13 +474,13 @@ function PageActionDialog({
       } else {
         const cleanTarget = targetPath.trim().replace(/^\/+|\/+$/g, '');
         if (!cleanTarget) throw new Error('请输入目标路径');
-        nextPath = cleanTarget;
-        await api('/api/admin/doc', 'PATCH', {
+        const result = await api<{ path?: string }>('/api/admin/doc', 'PATCH', {
           space,
           from: node.path,
           to: cleanTarget,
           ...(expectedVersion === undefined ? {} : { expectedVersion }),
         });
+        nextPath = result.path ?? cleanTarget;
       }
       toast.success(action === 'rename' ? '页面已重命名' : action === 'move' ? '页面已移动' : '页面已删除');
       onCompleted(nextPath);
@@ -680,6 +680,15 @@ export function AppShell({
     },
     [activeSpace, updatePagePreferences],
   );
+
+  useEffect(() => {
+    const currentPage = activePages.find((page) => {
+      const editUrl = `/edit${page.url.replace(/^\/docs/, '')}`;
+      return pathname === page.url || pathname === editUrl;
+    });
+    if (!currentPage) return;
+    handlePageOpen(currentPage);
+  }, [activePages, handlePageOpen, pathname]);
 
   const handleToggleFolder = useCallback(
     (key: string, open: boolean) => {
