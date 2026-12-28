@@ -20,6 +20,7 @@ import { toast } from 'sonner';
 import { api, ApiError, copyText, formatTime } from '@/lib/client/api';
 import {
   registerAssetInsertHandler,
+  setAssetDrawerDocumentId,
   toggleAssetDrawer,
   useAssetDrawerState,
 } from '@/lib/client/assets';
@@ -43,6 +44,7 @@ interface DocInfo {
   url: string;
   title: string;
   description?: string;
+  docId?: string;
   version: number;
 }
 interface DeletedDoc {
@@ -634,6 +636,11 @@ export function Editor({
     if (!doc) return;
     return registerAssetInsertHandler(insertAtCursor);
   }, [doc, insertAtCursor]);
+
+  useEffect(() => {
+    setAssetDrawerDocumentId(doc?.docId);
+    return () => setAssetDrawerDocumentId(null);
+  }, [doc?.docId]);
 
   const metadataDirty =
     doc !== null &&

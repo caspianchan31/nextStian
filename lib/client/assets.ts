@@ -34,6 +34,7 @@ export interface AssetItem {
   id: string;
   spaceId: string;
   spaceSlug: string;
+  documentId: string | null;
   filename: string;
   mimeType: AllowedAssetMimeType;
   sizeBytes: number;
@@ -88,9 +89,18 @@ export function buildAssetMarkdownRef(
   return `![${alt}](${asset.url})`;
 }
 
-export async function fetchAssets(spaceSlug: string): Promise<AssetItem[]> {
+export function buildAssetCollectionUrl(spaceSlug: string, documentId?: string | null): string {
+  const base = `/api/spaces/${encodeURIComponent(spaceSlug)}/assets`;
+  const trimmed = documentId?.trim();
+  return trimmed ? `${base}?documentId=${encodeURIComponent(trimmed)}` : base;
+}
+
+export async function fetchAssets(
+  spaceSlug: string,
+  documentId?: string | null,
+): Promise<AssetItem[]> {
   const res = await api<{ assets: AssetItem[] }>(
-    `/api/spaces/${encodeURIComponent(spaceSlug)}/assets`,
+    buildAssetCollectionUrl(spaceSlug, documentId),
   );
   return res.assets;
 }
@@ -99,11 +109,15 @@ export async function uploadAssetFile(
   spaceSlug: string,
   file: File,
   alt?: string,
+  documentId?: string | null,
 ): Promise<{ asset: AssetItem; markdownRef: string }> {
   const form = new FormData();
   form.append('file', file);
   if (alt?.trim()) {
     form.append('alt', alt.trim());
+  }
+  if (documentId?.trim()) {
+    form.append('documentId', documentId.trim());
   }
 
   const response = await fetch(`/api/spaces/${encodeURIComponent(spaceSlug)}/assets`, {
@@ -145,16 +159,19 @@ export type AssetInsertHandler = (markdown: string) => void;
 interface AssetDrawerSnapshot {
   open: boolean;
   insertHandler: AssetInsertHandler | null;
+  documentId: string | null;
 }
 
 const SERVER_ASSET_DRAWER_SNAPSHOT: AssetDrawerSnapshot = {
   open: false,
   insertHandler: null,
+  documentId: null,
 };
 
 let assetDrawerSnapshot: AssetDrawerSnapshot = {
   open: false,
   insertHandler: null,
+  documentId: null,
 };
 
 const assetDrawerListeners = new Set<() => void>();
@@ -189,6 +206,13 @@ export function registerAssetInsertHandler(handler: AssetInsertHandler | null): 
       notifyAssetDrawerListeners();
     }
   };
+}
+
+export function setAssetDrawerDocumentId(documentId: string | null | undefined): void {
+  const next = documentId?.trim() || null;
+  if (assetDrawerSnapshot.documentId === next) return;
+  assetDrawerSnapshot = { ...assetDrawerSnapshot, documentId: next };
+  notifyAssetDrawerListeners();
 }
 
 function subscribeAssetDrawer(listener: () => void) {

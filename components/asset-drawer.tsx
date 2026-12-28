@@ -24,6 +24,7 @@ import {
   deleteAssetItem,
   fetchAssets,
   formatAssetBytes,
+  useAssetDrawerState,
   uploadAssetFile,
   validateClientAssetFile,
   type AssetItem,
@@ -45,6 +46,7 @@ export function AssetDrawer({
 }) {
   const prefersReducedMotion = useReducedMotion();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const { documentId } = useAssetDrawerState();
 
   const [assets, setAssets] = useState<AssetItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -59,7 +61,7 @@ export function AssetDrawer({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const list = await fetchAssets(spaceSlug);
+      const list = await fetchAssets(spaceSlug, documentId);
       setAssets(list);
     } catch (error) {
       const msg = (error as Error).message || '加载附件列表失败';
@@ -68,7 +70,7 @@ export function AssetDrawer({
     } finally {
       setLoading(false);
     }
-  }, [spaceSlug]);
+  }, [documentId, spaceSlug]);
 
   useEffect(() => {
     if (!open) return;
@@ -103,7 +105,7 @@ export function AssetDrawer({
           continue;
         }
         try {
-          const res = await uploadAssetFile(spaceSlug, file);
+          const res = await uploadAssetFile(spaceSlug, file, undefined, documentId);
           uploadedCount += 1;
           toast.success('图片已上传', {
             description: `${res.asset.filename} (${formatAssetBytes(res.asset.sizeBytes)})`,
@@ -197,7 +199,7 @@ export function AssetDrawer({
                 </span>
                 <div className="min-w-0">
                   <div className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--lg-text)]">
-                    空间附件与图片库
+                    {documentId ? '页面附件与图片库' : '空间附件与图片库'}
                   </div>
                   <div className="lg-mono truncate text-[11px] text-[var(--lg-text-3)] tabular-nums">
                     {spaceSlug} · {assets.length} 个文件 · {formatAssetBytes(totalBytes)}
@@ -289,7 +291,7 @@ export function AssetDrawer({
                 </div>
               ) : (
                 <div className="rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--lg-text-2)]">
-                  当前为只读权限，可浏览并复制空间图片的 Markdown 引用。
+                  当前为只读权限，可浏览并复制{documentId ? '页面' : '空间'}图片的 Markdown 引用。
                 </div>
               )}
 
