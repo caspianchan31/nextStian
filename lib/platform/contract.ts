@@ -15,6 +15,10 @@ export const PLATFORM_CAPABILITIES = [
   'webhooks',
   'mcp',
   'import_export',
+  'audit',
+  'session_management',
+  'oidc_pkce',
+  'stable_api',
 ] as const;
 
 export type PlatformCapability = (typeof PLATFORM_CAPABILITIES)[number];
@@ -28,6 +32,7 @@ export const PLATFORM_MIGRATIONS = [
   '0005_page_permissions',
   '0006_page_hierarchy',
   '0007_asset_page_links',
+  '0008_audit_events',
 ] as const;
 
 export function platformContractPayload(origin: string) {
