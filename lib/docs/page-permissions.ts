@@ -1,0 +1,231 @@
+import { and, eq } from 'drizzle-orm';
+import type { AppDbOrTx } from '@/lib/db/types';
+import { schema } from '@/lib/db';
+import { DocsError } from '@/lib/errors';
+import {
+  canReadSpaceWithRole,
+  canWriteSpaceWithRole,
+  effectiveSpaceRole,
+  isAdminRole,
+  isPathAllowedInSpace,
+  type PageAccessMode,
+  type PagePermissionSubjectType,
+  type PageRole,
+  type Principal,
+  type SpaceRole,
+  type SpaceVisibility,
+} from '@/lib/auth/types';
+import { assertNoNul } from '@/lib/auth/guard';
+
+export interface PagePermissionDocument {
+  id: string;
+  spaceId: string;
+  accessMode: PageAccessMode;
+  path?: string;
+}
+
+export interface PagePermissionGrant {
+  subjectType: PagePermissionSubjectType;
+  subjectId: string;
+  role: PageRole;
+}
+
+export type PagePermissionAction = 'read' | 'edit' | 'manage';
+
+function spaceAdmin(principal: Principal, memberRole: SpaceRole | null): boolean {
+  if (principal.kind !== 'user') return false;
+  return isAdminRole(principal.role) || effectiveSpaceRole(principal.role, memberRole) === 'owner' || effectiveSpaceRole(principal.role, memberRole) === 'admin';
+}
+
+function matchingGrant(principal: Principal, grants: readonly PagePermissionGrant[]): PageRole | null {
+  const subjectType: PagePermissionSubjectType = principal.kind === 'api_key' ? 'api_key' : 'user';
+  const subjectId = principal.kind === 'api_key' ? principal.keyId : principal.kind === 'user' ? principal.userId : null;
+  if (!subjectId) return null;
+  return grants.find((grant) => grant.subjectType === subjectType && grant.subjectId === subjectId)?.role ?? null;
+}
+
+function allowsRole(role: PageRole | null, action: PagePermissionAction): boolean {
+  if (!role) return false;
+  if (action === 'read') return true;
+  if (action === 'edit') return role === 'editor' || role === 'manager';
+  return role === 'manager';
+}
+
+function hasSpaceCapability(
+  principal: Principal,
+  space: { id: string; visibility: SpaceVisibility; allowMcpWrite?: boolean },
+  memberRole: SpaceRole | null,
+  action: PagePermissionAction,
+): boolean {
+  if (action === 'read') return canReadSpaceWithRole(principal, space, memberRole);
+  if (principal.kind === 'api_key' && principal.writeMode === 'propose') return false;
+  return canWriteSpaceWithRole(principal, { ...space, allowMcpWrite: space.allowMcpWrite ?? true }, action === 'manage' ? 'delete' : 'write', memberRole);
+}
+
+/** Pure page ACL evaluation. The caller supplies the document grants already loaded from the DB. */
+export function canAccessPage(
+  principal: Principal,
+  space: { id: string; visibility: SpaceVisibility; allowMcpWrite?: boolean },
+  memberRole: SpaceRole | null,
+  document: PagePermissionDocument,
+  grants: readonly PagePermissionGrant[],
+  action: PagePermissionAction,
+  path?: string,
+): boolean {
+  if (!hasSpaceCapability(principal, space, memberRole, action)) return false;
+  if (path && !isPathAllowedInSpace(principal, space.id, path)) return false;
+  if (document.accessMode === 'inherit') return true;
+  if (spaceAdmin(principal, memberRole)) return true;
+  return allowsRole(matchingGrant(principal, grants), action);
+}
+
+export const canReadPage = (
+  principal: Principal,
+  space: { id: string; visibility: SpaceVisibility; allowMcpWrite?: boolean },
+  memberRole: SpaceRole | null,
+  document: PagePermissionDocument,
+  grants: readonly PagePermissionGrant[],
+  path?: string,
+) => canAccessPage(principal, space, memberRole, document, grants, 'read', path);
+
+export const canEditPage = (
+  principal: Principal,
+  space: { id: string; visibility: SpaceVisibility; allowMcpWrite?: boolean },
+  memberRole: SpaceRole | null,
+  document: PagePermissionDocument,
+  grants: readonly PagePermissionGrant[],
+  path?: string,
+) => canAccessPage(principal, space, memberRole, document, grants, 'edit', path);
+
+export const canManagePage = (
+  principal: Principal,
+  space: { id: string; visibility: SpaceVisibility; allowMcpWrite?: boolean },
+  memberRole: SpaceRole | null,
+  document: PagePermissionDocument,
+  grants: readonly PagePermissionGrant[],
+  path?: string,
+) => canAccessPage(principal, space, memberRole, document, grants, 'manage', path);
+
+export async function listPagePermissions(
+  db: AppDbOrTx,
+  spaceId: string,
+  documentId: string,
+): Promise<PagePermissionGrant[]> {
+  const rows = await db
+    .select({
+      subjectType: schema.documentPermissions.subjectType,
+      subjectId: schema.documentPermissions.subjectId,
+      role: schema.documentPermissions.role,
+    })
+    .from(schema.documentPermissions)
+    .where(
+      and(
+        eq(schema.documentPermissions.spaceId, spaceId),
+        eq(schema.documentPermissions.documentId, documentId),
+      ),
+    );
+  return rows;
+}
+
+export async function listPagePermissionsForSpace(
+  db: AppDbOrTx,
+  spaceId: string,
+): Promise<Map<string, PagePermissionGrant[]>> {
+  const rows = await db
+    .select({
+      documentId: schema.documentPermissions.documentId,
+      subjectType: schema.documentPermissions.subjectType,
+      subjectId: schema.documentPermissions.subjectId,
+      role: schema.documentPermissions.role,
+    })
+    .from(schema.documentPermissions)
+    .where(eq(schema.documentPermissions.spaceId, spaceId));
+  const grants = new Map<string, PagePermissionGrant[]>();
+  for (const row of rows) {
+    const current = grants.get(row.documentId) ?? [];
+    current.push({ subjectType: row.subjectType, subjectId: row.subjectId, role: row.role });
+    grants.set(row.documentId, current);
+  }
+  return grants;
+}
+
+/**
+ * Centralized DB-backed page authorization. Restricted pages deliberately use a uniform 404
+ * for read and write actions so a direct URL cannot reveal that a hidden page exists.
+ */
+export async function assertPageAccess(
+  db: AppDbOrTx,
+  principal: Principal,
+  space: { id: string; visibility: SpaceVisibility; allowMcpWrite?: boolean },
+  memberRole: SpaceRole | null,
+  document: PagePermissionDocument,
+  action: PagePermissionAction,
+  path?: string,
+): Promise<void> {
+  const grants = await listPagePermissions(db, document.spaceId, document.id);
+  if (!canAccessPage(principal, space, memberRole, document, grants, action, path)) {
+    throw new DocsError('not_found', 'Document or space not found');
+  }
+}
+
+export interface SetPageAccessInput {
+  accessMode: PageAccessMode;
+  grants: PagePermissionGrant[];
+}
+
+/** Updates a page's access mode and grants after the current manager check. */
+export async function updatePageAccess(
+  db: AppDbOrTx,
+  principal: Principal,
+  space: { id: string; visibility: SpaceVisibility; allowMcpWrite?: boolean },
+  memberRole: SpaceRole | null,
+  document: PagePermissionDocument,
+  input: SetPageAccessInput,
+): Promise<{ accessMode: PageAccessMode; grants: PagePermissionGrant[] }> {
+  assertNoNul(document.id, 'Document ID');
+  if (input.accessMode !== 'inherit' && input.accessMode !== 'restricted') {
+    throw new DocsError('bad_request', 'Invalid page access mode');
+  }
+  const grants = input.grants.map((grant) => {
+    if (!['user', 'api_key'].includes(grant.subjectType)) {
+      throw new DocsError('bad_request', 'Invalid page permission subject type');
+    }
+    if (!grant.subjectId.trim()) throw new DocsError('bad_request', 'Page permission subject is required');
+    if (!['viewer', 'editor', 'manager'].includes(grant.role)) {
+      throw new DocsError('bad_request', 'Invalid page permission role');
+    }
+    return { ...grant, subjectId: grant.subjectId.trim() };
+  });
+  await assertPageAccess(db, principal, space, memberRole, document, 'manage', document.path);
+
+  const now = new Date();
+  await db.transaction(async (tx) => {
+    await tx
+      .update(schema.documents)
+      .set({ accessMode: input.accessMode, updatedAt: now })
+      .where(and(eq(schema.documents.id, document.id), eq(schema.documents.spaceId, document.spaceId)));
+    await tx
+      .delete(schema.documentPermissions)
+      .where(
+        and(
+          eq(schema.documentPermissions.spaceId, document.spaceId),
+          eq(schema.documentPermissions.documentId, document.id),
+        ),
+      );
+    if (grants.length > 0) {
+      await tx.insert(schema.documentPermissions).values(
+        grants.map((grant) => ({
+          spaceId: document.spaceId,
+          documentId: document.id,
+          subjectType: grant.subjectType,
+          subjectId: grant.subjectId,
+          role: grant.role,
+          createdBy: principal.kind === 'user' ? principal.userId : null,
+          createdAt: now,
+          updatedAt: now,
+        })),
+      );
+    }
+  });
+  return { accessMode: input.accessMode, grants };
+}

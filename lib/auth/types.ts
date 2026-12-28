@@ -10,6 +10,17 @@ export type SpaceVisibility = (typeof SPACE_VISIBILITIES)[number];
 export const SPACE_ROLES = ['owner', 'admin', 'editor', 'viewer'] as const;
 export type SpaceRole = (typeof SPACE_ROLES)[number];
 
+/** Page-level access is inherited from the containing space unless explicitly restricted. */
+export const PAGE_ACCESS_MODES = ['inherit', 'restricted'] as const;
+export type PageAccessMode = (typeof PAGE_ACCESS_MODES)[number];
+
+/** Minimal page ACL roles. `manager` can change sharing and structural actions. */
+export const PAGE_ROLES = ['viewer', 'editor', 'manager'] as const;
+export type PageRole = (typeof PAGE_ROLES)[number];
+
+export const PAGE_PERMISSION_SUBJECT_TYPES = ['user', 'api_key'] as const;
+export type PagePermissionSubjectType = (typeof PAGE_PERMISSION_SUBJECT_TYPES)[number];
+
 export const ACTOR_TYPES = ['user', 'api_key', 'system'] as const;
 export type ActorType = (typeof ACTOR_TYPES)[number];
 
@@ -108,6 +119,21 @@ export function isValidSpaceVisibility(value: unknown): value is SpaceVisibility
 
 export function isValidSpaceRole(value: unknown): value is SpaceRole {
   return typeof value === 'string' && (SPACE_ROLES as readonly string[]).includes(value);
+}
+
+export function isValidPageAccessMode(value: unknown): value is PageAccessMode {
+  return typeof value === 'string' && (PAGE_ACCESS_MODES as readonly string[]).includes(value);
+}
+
+export function isValidPageRole(value: unknown): value is PageRole {
+  return typeof value === 'string' && (PAGE_ROLES as readonly string[]).includes(value);
+}
+
+export function isValidPagePermissionSubjectType(value: unknown): value is PagePermissionSubjectType {
+  return (
+    typeof value === 'string' &&
+    (PAGE_PERMISSION_SUBJECT_TYPES as readonly string[]).includes(value)
+  );
 }
 
 export function isValidApiKeyWriteMode(value: unknown): value is ApiKeyWriteMode {

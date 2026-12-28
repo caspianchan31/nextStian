@@ -59,6 +59,11 @@ import {
 import { findSection, listSections, patchSectionBody, type PatchMode } from './sections';
 import { contentSignature } from './signature';
 import { assertNoNul, splitFrontmatter, validateDocument } from './validate';
+import {
+  assertPageAccess,
+  canReadPage,
+  listPagePermissionsForSpace,
+} from './page-permissions';
 
 export const NOT_FOUND_MESSAGE = 'Document or space not found';
 
@@ -796,6 +801,7 @@ export interface SpaceStatsSnapshot {
 
 interface SummaryRow {
   id: string;
+  accessMode: 'inherit' | 'restricted';
   path: string;
   title: string;
   description: string;
@@ -843,6 +849,7 @@ export async function summaries(
   const rows = await db
     .select({
       id: schema.documents.id,
+      accessMode: schema.documents.accessMode,
       path: schema.documents.path,
       title: schema.documents.title,
       description: schema.documents.description,
@@ -865,11 +872,21 @@ export async function summaries(
     .where(and(eq(schema.documents.spaceId, space.id), isNull(schema.documents.deletedAt)))
     .orderBy(asc(schema.documents.path));
 
+  const permissionMap = await listPagePermissionsForSpace(db, space.id);
+  const memberRole = await getPrincipalMemberRole(db, principal, space.id);
   return rows
     .filter(
       (row) =>
         isPathAllowedInSpace(principal, space.id, row.path) &&
-        (!wanted || row.path.startsWith(`${wanted}/`)),
+        (!wanted || row.path.startsWith(`${wanted}/`)) &&
+        canReadPage(
+          principal,
+          space,
+          memberRole,
+          { id: row.id, spaceId: space.id, accessMode: row.accessMode },
+          permissionMap.get(row.id) ?? [],
+          row.path,
+        ),
     )
     .map((row) => toDocSummary(row, space.slug));
 }
@@ -923,6 +940,7 @@ export async function readDoc(
   const [row] = await db
     .select({
       id: schema.documents.id,
+      accessMode: schema.documents.accessMode,
       path: schema.documents.path,
       title: schema.documents.title,
       description: schema.documents.description,
@@ -956,6 +974,15 @@ export async function readDoc(
     throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
   assertWithinSpacePrefixes(space, row.path, principal);
+  await assertPageAccess(
+    db,
+    principal,
+    space,
+    await getPrincipalMemberRole(db, principal, space.id),
+    { id: row.id, spaceId: space.id, accessMode: row.accessMode },
+    'read',
+    row.path,
+  );
 
   return {
     ...toDocSummary(row, space.slug, firstHeadingOf(row.content)),
@@ -1206,6 +1233,7 @@ export async function patchSection(
     viaMcp: options?.viaMcp ?? input.viaMcp,
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
+  const pageMemberRole = await getPrincipalMemberRole(db, principal, space.id);
 
   if (isProposeOnlyApiKey(principal)) {
     const [row] = await db
@@ -1224,6 +1252,7 @@ export async function patchSection(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
+    await assertPageAccess(db, principal, space, pageMemberRole, row, 'edit', row.path);
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const { body } = splitFrontmatter(row.content);
@@ -1432,6 +1461,7 @@ export async function replaceDoc(
     viaMcp: options?.viaMcp ?? input.viaMcp,
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
+  const pageMemberRole = await getPrincipalMemberRole(db, principal, space.id);
   const { data: fm } = validateDocument(input.content, formatOf(docPath));
   const description = typeof fm.description === 'string' ? fm.description : '';
   const contentHash = hashContent(input.content);
@@ -1453,6 +1483,7 @@ export async function replaceDoc(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
+    await assertPageAccess(db, principal, space, pageMemberRole, row, 'edit', row.path);
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const proposal = await createProposal(principal, {
@@ -1494,6 +1525,7 @@ export async function replaceDoc(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
+    await assertPageAccess(tx, principal, space, pageMemberRole, row, 'edit', row.path);
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const now = new Date();
@@ -1790,6 +1822,7 @@ export async function moveDoc(
   if (formatOf(sourceAuth.docPath) !== formatOf(targetAuth.docPath)) {
     throw new DocsError('bad_request', 'move_doc cannot change the file extension');
   }
+  const pageMemberRole = await getPrincipalMemberRole(db, principal, sourceAuth.space.id);
 
   options?.onAuthorizedSpace?.(sourceAuth.space.id);
 
@@ -1811,6 +1844,7 @@ export async function moveDoc(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(sourceAuth.space, row.path, principal);
+    await assertPageAccess(tx, principal, sourceAuth.space, pageMemberRole, row, 'manage', row.path);
 
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
@@ -2119,6 +2153,7 @@ export async function deleteDoc(
     viaMcp: options?.viaMcp ?? input.viaMcp,
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
+  const pageMemberRole = await getPrincipalMemberRole(db, principal, space.id);
 
   const deleted = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
@@ -2138,6 +2173,7 @@ export async function deleteDoc(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
+    await assertPageAccess(tx, principal, space, pageMemberRole, row, 'manage', row.path);
 
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
@@ -2544,6 +2580,8 @@ export async function getTree(
   const [docRows, metaRows] = await Promise.all([
     db
       .select({
+        id: schema.documents.id,
+        accessMode: schema.documents.accessMode,
         path: schema.documents.path,
         title: schema.documents.title,
         version: schema.documents.version,
@@ -2560,10 +2598,20 @@ export async function getTree(
       .where(eq(schema.folderMeta.spaceId, space.id)),
   ]);
 
+  const permissionMap = await listPagePermissionsForSpace(db, space.id);
+  const memberRole = await getPrincipalMemberRole(db, principal, space.id);
   const visiblePages = docRows.filter(
     (row) =>
       isPathAllowedInSpace(principal, space.id, row.path) &&
-      (!start || row.path.startsWith(`${start}/`)),
+      (!start || row.path.startsWith(`${start}/`)) &&
+      canReadPage(
+        principal,
+        space,
+        memberRole,
+        { id: row.id, spaceId: space.id, accessMode: row.accessMode },
+        permissionMap.get(row.id) ?? [],
+        row.path,
+      ),
   );
 
   const metaByFolder = new Map<string, { title?: string; pages?: string[] }>();

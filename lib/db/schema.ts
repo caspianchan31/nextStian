@@ -18,6 +18,9 @@ import type {
   Scope,
   SpaceRole,
   SpaceVisibility,
+  PageAccessMode,
+  PagePermissionSubjectType,
+  PageRole,
   UserRole,
   WebhookEvent,
 } from '../auth/types';
@@ -137,6 +140,7 @@ export const documents = pgTable(
     path: text('path').notNull(),
     title: text('title').notNull(),
     description: text('description').notNull().default(''),
+    accessMode: text('access_mode').$type<PageAccessMode>().notNull().default('inherit'),
     content: text('content').notNull(),
     frontmatter: jsonb('frontmatter').$type<Record<string, unknown>>().notNull().default({}),
     contentHash: text('content_hash').notNull(),
@@ -157,6 +161,30 @@ export const documents = pgTable(
       .where(sql`${table.deletedAt} IS NULL`),
     index('documents_space_deleted_idx').on(table.spaceId, table.deletedAt),
     index('documents_space_updated_idx').on(table.spaceId, table.updatedAt),
+  ],
+);
+
+/** Page-level grants. A missing row means the page follows its space role. */
+export const documentPermissions = pgTable(
+  'document_permissions',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    documentId: text('document_id')
+      .notNull()
+      .references(() => documents.id, { onDelete: 'cascade' }),
+    subjectType: text('subject_type').$type<PagePermissionSubjectType>().notNull(),
+    subjectId: text('subject_id').notNull(),
+    role: text('role').$type<PageRole>().notNull(),
+    createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.spaceId, table.documentId, table.subjectType, table.subjectId] }),
+    index('document_permissions_document_idx').on(table.spaceId, table.documentId),
+    index('document_permissions_subject_idx').on(table.subjectType, table.subjectId),
   ],
 );
 
@@ -388,6 +416,7 @@ export const schema = {
   spaces,
   spaceMembers,
   documents,
+  documentPermissions,
   revisions,
   folderMeta,
   apiKeys,
@@ -413,6 +442,8 @@ export type SpaceMemberRow = typeof spaceMembers.$inferSelect;
 export type NewSpaceMemberRow = typeof spaceMembers.$inferInsert;
 export type DocumentRow = typeof documents.$inferSelect;
 export type NewDocumentRow = typeof documents.$inferInsert;
+export type DocumentPermissionRow = typeof documentPermissions.$inferSelect;
+export type NewDocumentPermissionRow = typeof documentPermissions.$inferInsert;
 export type RevisionRow = typeof revisions.$inferSelect;
 export type NewRevisionRow = typeof revisions.$inferInsert;
 export type FolderMetaRow = typeof folderMeta.$inferSelect;
