@@ -13,7 +13,7 @@ export interface SessionUser {
 export interface SessionSnapshot {
   needsSetup: boolean;
   setupTokenConfigured: boolean;
-  oauthProviders: Array<'github' | 'google'>;
+  oauthProviders: Array<'github' | 'google' | 'oidc'>;
   signedIn: boolean;
   user: SessionUser | null;
 }

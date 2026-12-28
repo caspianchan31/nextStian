@@ -12,6 +12,7 @@ import {
   KeyRound,
   Lock,
   Mail,
+  Network,
   ShieldCheck,
   Terminal,
   UserPlus,
@@ -369,7 +370,7 @@ export function SignInForm({
   callbackURL = '/keys',
   onSuccess,
 }: {
-  oauthProviders?: Array<'github' | 'google'>;
+  oauthProviders?: Array<'github' | 'google' | 'oidc'>;
   callbackURL?: string;
   onSuccess?: () => void;
 }) {
@@ -380,7 +381,7 @@ export function SignInForm({
   const [busy, setBusy] = useState(false);
   const [oauthBusy, setOauthBusy] = useState<string | null>(null);
 
-  async function handleOAuth(provider: 'github' | 'google') {
+  async function handleOAuth(provider: 'github' | 'google' | 'oidc') {
     setErrorMsg(null);
     setOauthBusy(provider);
     try {
@@ -547,6 +548,17 @@ export function SignInForm({
               >
                 <GoogleGlyph />
                 <span>{oauthBusy === 'google' ? '正在跳转 Google…' : '使用 Google 登录'}</span>
+              </button>
+            )}
+            {oauthProviders.includes('oidc') && (
+              <button
+                type="button"
+                className="lg-btn !h-9 w-full"
+                disabled={Boolean(oauthBusy)}
+                onClick={() => void handleOAuth('oidc')}
+              >
+                <Network className="h-4 w-4" strokeWidth={1.8} />
+                <span>{oauthBusy === 'oidc' ? '正在跳转团队登录…' : '使用团队单点登录'}</span>
               </button>
             )}
           </div>

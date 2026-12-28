@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { APIError, createAuthMiddleware } from 'better-auth/api';
+import { genericOAuth } from 'better-auth/plugins';
 import { eq } from 'drizzle-orm';
 import { ensureDbReady, schema, type AppDb } from '@/lib/db';
 import { sanitizeErrorForLog } from './guard';
@@ -15,6 +16,7 @@ import {
   type RateLimitReservation,
 } from './rate-limit';
 import { normalizeEmail, normalizeUserName } from './setup';
+import { getOidcConfig } from './oidc';
 
 const SENSITIVE_LOG_KEY_RE = /(?:param|password|token|secret|hash|cookie|authorization|key)/i;
 
@@ -68,7 +70,7 @@ export function createSanitizedAuthLogger() {
 
 const activeSignInReservations = new WeakMap<Request, RateLimitReservation>();
 
-export type OAuthProviderId = 'github' | 'google';
+export type OAuthProviderId = 'github' | 'google' | 'oidc';
 
 const MIN_SECRET_LENGTH = 32;
 
@@ -91,6 +93,7 @@ export function getEnabledOAuthProviders(): OAuthProviderId[] {
   if (process.env.GOOGLE_CLIENT_ID?.trim() && process.env.GOOGLE_CLIENT_SECRET?.trim()) {
     providers.push('google');
   }
+  if (getOidcConfig()) providers.push('oidc');
   return providers;
 }
 
@@ -214,6 +217,7 @@ function isErrorResult(returned: unknown): { isError: boolean; statusCode?: numb
 
 function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean) {
   const socialProviders = buildSocialProviders();
+  const oidc = getOidcConfig();
   const trustProxy = isTrustProxyEnabled();
   const proxyHeader = trustProxy ? getTrustedProxyHeader() : null;
 
@@ -239,6 +243,25 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
     },
     disabledPaths: ['/sign-up/email'],
     socialProviders: Object.keys(socialProviders).length > 0 ? socialProviders : undefined,
+    plugins: oidc
+      ? [
+          genericOAuth({
+            config: [
+              {
+                providerId: oidc.providerId,
+                name: oidc.name,
+                discoveryUrl: oidc.discoveryUrl,
+                clientId: oidc.clientId,
+                clientSecret: oidc.clientSecret,
+                scopes: oidc.scopes,
+                pkce: true,
+                requireIdTokenVerification: true,
+                disableSignUp: !oidc.autoProvision,
+              },
+            ],
+          }),
+        ]
+      : undefined,
     account: {
       accountLinking: {
         enabled: true,
@@ -360,9 +383,13 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
     databaseHooks: {
       user: {
         create: {
-          // Block any uninvited user creation through public Better Auth endpoints (e.g. OAuth).
-          // Authorized user creation happens transactionally inside setup.ts / invitations.ts.
-          before: async () => false,
+          // Keep invite-only local login by default. OIDC auto-provisioning is an explicit
+          // administrator opt-in and still requires a verified discovery document.
+          before: async (_user, context) => {
+            const activeOidc = getOidcConfig();
+            if (activeOidc?.autoProvision && context?.path === '/callback/:id') return;
+            return false;
+          },
         },
         update: {
           before: async (userData) => {
