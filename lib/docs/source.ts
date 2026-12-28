@@ -95,6 +95,7 @@ export async function buildSource(
     db
       .select({
         id: schema.documents.id,
+        parentId: schema.documents.parentId,
         path: schema.documents.path,
         title: schema.documents.title,
         description: schema.documents.description,
@@ -167,6 +168,7 @@ export async function buildSource(
       heading: /^#{2,6}[ \t]+(.+?)[ \t]*$/m.exec(body)?.[1],
       version: doc.version,
       docId: doc.id,
+      parentId: doc.parentId,
       updatedAt: doc.updatedAt.toISOString(),
       lastActor: rowToActor(doc.updatedByType, doc.updatedById, doc.updatedByName),
       lastAction: doc.lastAction ?? 'create',

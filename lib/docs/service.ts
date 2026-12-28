@@ -778,6 +778,7 @@ export interface DocSummary {
   heading?: string;
   version: number;
   docId: string;
+  parentId?: string | null;
   updatedAt: string;
   lastActor: ActorInfo;
   lastAction: string;
@@ -801,6 +802,7 @@ export interface SpaceStatsSnapshot {
 
 interface SummaryRow {
   id: string;
+  parentId: string | null;
   accessMode: 'inherit' | 'restricted';
   path: string;
   title: string;
@@ -822,6 +824,7 @@ function toDocSummary(row: SummaryRow, spaceSlug: string, heading?: string): Doc
     ...(heading ? { heading } : {}),
     version: row.version,
     docId: row.id,
+    parentId: row.parentId,
     updatedAt: row.updatedAt.toISOString(),
     lastActor: rowToActor(row.updatedByType, row.updatedById, row.updatedByName),
     lastAction: row.lastAction ?? 'create',
@@ -849,6 +852,7 @@ export async function summaries(
   const rows = await db
     .select({
       id: schema.documents.id,
+      parentId: schema.documents.parentId,
       accessMode: schema.documents.accessMode,
       path: schema.documents.path,
       title: schema.documents.title,
@@ -1031,6 +1035,8 @@ export async function readSection(
 export interface CreateInput {
   path: string;
   space?: string;
+  /** Stable parent page ID for Notion-style nested pages. */
+  parentId?: string;
   title?: string;
   description?: string;
   /** Markdown body, or a full file starting with frontmatter */
@@ -1067,6 +1073,24 @@ export async function createDoc(
     rejectDuplicateSpacePrefix: true,
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
+  const parentId = input.parentId?.trim() || null;
+  const pageMemberRole = await getPrincipalMemberRole(db, principal, space.id);
+  if (parentId) {
+    assertNoNul(parentId, 'Parent page ID');
+    const [parent] = await db
+      .select({ id: schema.documents.id, spaceId: schema.documents.spaceId, accessMode: schema.documents.accessMode, path: schema.documents.path })
+      .from(schema.documents)
+      .where(
+        and(
+          eq(schema.documents.id, parentId),
+          eq(schema.documents.spaceId, space.id),
+          isNull(schema.documents.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (!parent) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    await assertPageAccess(db, principal, space, pageMemberRole, parent, 'edit', parent.path);
+  }
   const source = input.content.startsWith('---')
     ? input.content
     : `---\n${stringify({ title: input.title, ...(input.description ? { description: input.description } : {}) })}---\n\n${input.content.trim()}\n`;
@@ -1075,6 +1099,9 @@ export async function createDoc(
   const contentHash = hashContent(source);
 
   if (isProposeOnlyApiKey(principal)) {
+    if (parentId) {
+      throw new DocsError('bad_request', 'Propose-mode API keys cannot create child pages yet');
+    }
     await assertStemFreeTx(db, space.id, docPath);
     const proposal = await createProposal(principal, {
       spaceSlug: space.slug,
@@ -1132,6 +1159,7 @@ export async function createDoc(
       await tx.insert(schema.documents).values({
         id: docId,
         spaceId: space.id,
+        parentId,
         path: docPath,
         title: fm.title,
         description,
@@ -2549,6 +2577,7 @@ export interface TreeNode {
   path: string;
   title: string;
   version?: number;
+  parentId?: string | null;
   url?: string;
   children?: TreeNode[];
 }
@@ -2581,6 +2610,7 @@ export async function getTree(
     db
       .select({
         id: schema.documents.id,
+        parentId: schema.documents.parentId,
         accessMode: schema.documents.accessMode,
         path: schema.documents.path,
         title: schema.documents.title,
@@ -2646,6 +2676,7 @@ export async function getTree(
         path: page.path,
         title: page.title || path.posix.basename(page.path).replace(/\.mdx?$/i, ''),
         version: page.version,
+        parentId: page.parentId,
         url: spaceDocUrl(page.path, space.slug),
       }));
 
@@ -2675,6 +2706,126 @@ export async function getTree(
   }
 
   return build(start);
+}
+
+export interface PageHierarchyNode {
+  id: string;
+  parentId: string | null;
+  path: string;
+  title: string;
+  version: number;
+  url: string;
+}
+
+/** Lists visible direct child pages while keeping the existing path tree compatible. */
+export async function listPageChildren(
+  principal: Principal,
+  parentId: string | null,
+  spaceSlug = DEFAULT_SPACE_SLUG,
+  options?: SpaceCallbackOptions,
+): Promise<PageHierarchyNode[]> {
+  const db = await ensureDbReady();
+  const { space, memberRole } = await resolveAuthorizedSpaceWithRole(db, principal, spaceSlug, 'read', options);
+  const permissionMap = await listPagePermissionsForSpace(db, space.id);
+  if (parentId) {
+    assertNoNul(parentId, 'Parent page ID');
+  }
+  const [parent] = parentId
+    ? await db
+        .select({ id: schema.documents.id, accessMode: schema.documents.accessMode, path: schema.documents.path })
+        .from(schema.documents)
+        .where(and(eq(schema.documents.id, parentId), eq(schema.documents.spaceId, space.id), isNull(schema.documents.deletedAt)))
+        .limit(1)
+    : [];
+  if (parentId && (!parent || !canReadPage(principal, space, memberRole, { ...parent, spaceId: space.id }, permissionMap.get(parentId) ?? [], parent.path))) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
+  const rows = await db
+    .select({
+      id: schema.documents.id,
+      parentId: schema.documents.parentId,
+      accessMode: schema.documents.accessMode,
+      path: schema.documents.path,
+      title: schema.documents.title,
+      version: schema.documents.version,
+    })
+    .from(schema.documents)
+    .where(
+      and(
+        eq(schema.documents.spaceId, space.id),
+        parentId ? eq(schema.documents.parentId, parentId) : isNull(schema.documents.parentId),
+        isNull(schema.documents.deletedAt),
+      ),
+    )
+    .orderBy(asc(schema.documents.path));
+  return rows
+    .filter((row) =>
+      isPathAllowedInSpace(principal, space.id, row.path) &&
+      canReadPage(principal, space, memberRole, { id: row.id, spaceId: space.id, accessMode: row.accessMode }, permissionMap.get(row.id) ?? [], row.path),
+    )
+    .map((row) => ({
+      id: row.id,
+      parentId: row.parentId,
+      path: row.path,
+      title: row.title,
+      version: row.version,
+      url: spaceDocUrl(row.path, space.slug),
+    }));
+}
+
+/** Returns visible ancestors from the space root to a page, with uniform 404s for hidden parents. */
+export async function getPageBreadcrumbs(
+  principal: Principal,
+  documentId: string,
+  spaceSlug = DEFAULT_SPACE_SLUG,
+  options?: SpaceCallbackOptions,
+): Promise<PageHierarchyNode[]> {
+  assertNoNul(documentId, 'Document ID');
+  const db = await ensureDbReady();
+  const { space, memberRole } = await resolveAuthorizedSpaceWithRole(db, principal, spaceSlug, 'read', options);
+  const rows = await db
+    .select({
+      id: schema.documents.id,
+      parentId: schema.documents.parentId,
+      accessMode: schema.documents.accessMode,
+      path: schema.documents.path,
+      title: schema.documents.title,
+      version: schema.documents.version,
+    })
+    .from(schema.documents)
+    .where(and(eq(schema.documents.spaceId, space.id), isNull(schema.documents.deletedAt)));
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const permissionMap = await listPagePermissionsForSpace(db, space.id);
+  const result: PageHierarchyNode[] = [];
+  const seen = new Set<string>();
+  let current = byId.get(documentId);
+  while (current) {
+    if (seen.has(current.id)) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    seen.add(current.id);
+    if (!isPathAllowedInSpace(principal, space.id, current.path) || !canReadPage(
+      principal,
+      space,
+      memberRole,
+      { id: current.id, spaceId: space.id, accessMode: current.accessMode },
+      permissionMap.get(current.id) ?? [],
+      current.path,
+    )) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    result.push({
+      id: current.id,
+      parentId: current.parentId,
+      path: current.path,
+      title: current.title,
+      version: current.version,
+      url: spaceDocUrl(current.path, space.slug),
+    });
+    current = current.parentId ? byId.get(current.parentId) : undefined;
+    if (current === undefined && result[result.length - 1].parentId) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+  }
+  return result.reverse();
 }
 
 export const MAX_BATCH_WRITE_OPS = 20;

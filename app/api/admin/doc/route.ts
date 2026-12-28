@@ -23,6 +23,12 @@ function optionalSpaceField(body: Record<string, unknown>): string | undefined {
   return value || undefined;
 }
 
+function optionalParentField(body: Record<string, unknown>): string | undefined {
+  if (body.parentId === undefined) return undefined;
+  const value = str(body, 'parentId').trim();
+  return value || undefined;
+}
+
 export async function GET(request: Request) {
   try {
     assertTrustedRequest(request.headers);
@@ -58,6 +64,7 @@ export async function POST(request: Request) {
     const result = await createDoc(principal, {
       path: str(body, 'path'),
       space: optionalSpaceField(body),
+      parentId: optionalParentField(body),
       title: body.title === undefined ? undefined : str(body, 'title'),
       description: body.description === undefined ? undefined : str(body, 'description'),
       content: str(body, 'content'),

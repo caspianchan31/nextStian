@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  type AnyPgColumn,
   boolean,
   index,
   integer,
@@ -137,6 +138,7 @@ export const documents = pgTable(
     spaceId: text('space_id')
       .notNull()
       .references(() => spaces.id, { onDelete: 'cascade' }),
+    parentId: text('parent_id').references((): AnyPgColumn => documents.id, { onDelete: 'set null' }),
     path: text('path').notNull(),
     title: text('title').notNull(),
     description: text('description').notNull().default(''),
@@ -160,6 +162,7 @@ export const documents = pgTable(
       .on(table.spaceId, sql`lower(regexp_replace(${table.path}, '\\.(mdx|md)$', '', 'i'))`)
       .where(sql`${table.deletedAt} IS NULL`),
     index('documents_space_deleted_idx').on(table.spaceId, table.deletedAt),
+    index('documents_space_parent_idx').on(table.spaceId, table.parentId),
     index('documents_space_updated_idx').on(table.spaceId, table.updatedAt),
   ],
 );
