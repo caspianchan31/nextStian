@@ -53,7 +53,7 @@
 - v0.9 复用现有 ACL 过滤后的搜索结果，增加分页对象和 `totalIsExact` 标记，旧搜索客户端继续获得数组响应。没有引入外部搜索服务或向量数据库。
 - v1.0 先冻结稳定平台契约，发布 `/api/v1/meta` 和按稳定页面 ID 读写的 `/api/v1/pages` API。页面 API 复用现有版本冲突、空间角色、路径前缀和页面祖先 ACL。
 - v0.8 另加入管理员配置的 OIDC discovery、PKCE 和可选自动注册。默认保持邀请制，配置不完整或非 HTTPS discovery 会直接拒绝启动配置。
-- 155 最终镜像为 `nextstian:0.5.0-issue5-final2-20261228`。类型检查、串行定向回归 131 项和 `npm run verify` 25/25 通过，测试和正式环境均健康。v1/meta 的端点地址按代理域名动态生成。
+- 155 最终镜像为 `nextstian:0.5.0-issue5-final3-20261228`。类型检查、OIDC/稳定 API 回归 5 项、此前串行定向回归 131 项和 `npm run verify` 25/25 通过，测试和正式环境均健康。v1/meta 的端点地址按代理域名动态生成，OIDC provider 标识固定为 `oidc`。
 - 这批实现没有引入 OIDC、SCIM、pgvector 或 block editor。它们仍属于后续独立产品切片，不能从当前稳定契约接口推断已经支持。
 
 ## 波次 1 进展
