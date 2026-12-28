@@ -28,10 +28,9 @@ export function getOidcConfig(): OidcConfig | null {
   if (parsed.protocol !== 'https:') {
     throw new Error('NEXTSTIAN_OIDC_DISCOVERY_URL must use HTTPS');
   }
-  const providerId = process.env.NEXTSTIAN_OIDC_PROVIDER_ID?.trim() || 'oidc';
-  if (!/^[a-z][a-z0-9_-]{1,31}$/i.test(providerId)) {
-    throw new Error('NEXTSTIAN_OIDC_PROVIDER_ID must be 2 to 32 letters, numbers, underscores, or hyphens');
-  }
+  // Keep the client-facing provider ID stable so the login page and callback URL
+  // remain compatible across deployments.
+  const providerId = 'oidc';
   const scopes = (process.env.NEXTSTIAN_OIDC_SCOPES?.trim() || 'openid,profile,email')
     .split(',')
     .map((scope) => scope.trim())
