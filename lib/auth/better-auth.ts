@@ -301,7 +301,9 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
           required: false,
           input: true,
           returned: false,
-          fieldName: 'oidc_groups',
+          // Better Auth's Drizzle schema check uses the schema property key.
+          // Drizzle maps this property to the physical `oidc_groups` column.
+          fieldName: 'oidcGroups',
         },
       },
     },
