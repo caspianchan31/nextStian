@@ -137,6 +137,15 @@ function UserAccountMenu({
                     <span>API Key 与成员管理</span>
                   </Link>
 
+                  <Link
+                    href="/account"
+                    onClick={() => setOpen(false)}
+                    className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                    <span>账号与登录设备</span>
+                  </Link>
+
                   <button
                     type="button"
                     onClick={() => {
