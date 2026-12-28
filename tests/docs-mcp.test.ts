@@ -29,11 +29,12 @@ import {
   parseBoundPathPrefix,
   type Principal,
 } from '@/lib/auth/types';
-import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema, type AppDb } from '@/lib/db';
+import { closeDb, DEFAULT_SPACE_ID, ensureDbReady, resetDbForTests, schema, type AppDb } from '@/lib/db';
 import { FolderMetaSchema, sanitizeFolderMeta, validateFolderMeta } from '@/lib/docs/meta-schema';
 import { parseDocsRouteSlug, validateSpaceSlug } from '@/lib/docs/paths';
 import { countToolCall, readCallCount } from '@/lib/docs/revisions';
 import * as docs from '@/lib/docs/service';
+import { updatePageAccess } from '@/lib/docs/page-permissions';
 import {
   buildSource,
   clearSearchCacheForTests,
@@ -785,6 +786,52 @@ describe('P0 security: mandatory principal & private/internal space isolation', 
     // Original document remains intact in `secret`
     const stillInSecret = await docs.readDoc(adminUser, 'secret/vault.mdx');
     expect(stillInSecret.version).toBe(2);
+  });
+});
+
+describe('Issue #5 source ancestor ACL isolation', () => {
+  it('removes children of an unreadable restricted parent from source, search, and llms', async () => {
+    const parent = await docs.createDoc(ownerUser, {
+      space: 'main',
+      path: 'acl-source-parent.mdx',
+      title: 'Restricted Parent',
+      content: docContent('Restricted Parent', 'ParentOnlyMarker'),
+    });
+    const child = await docs.createDoc(ownerUser, {
+      space: 'main',
+      path: 'acl-source-parent/child.mdx',
+      parentId: parent.docId,
+      title: 'Hidden Child',
+      content: docContent('Hidden Child', 'HiddenChildMarker'),
+    });
+    const db = await ensureDbReady();
+    const [space] = await db
+      .select()
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, DEFAULT_SPACE_ID))
+      .limit(1);
+    await updatePageAccess(
+      db,
+      ownerUser,
+      space,
+      'owner',
+      { id: parent.docId, spaceId: DEFAULT_SPACE_ID, accessMode: 'inherit', path: parent.path },
+      { accessMode: 'restricted', grants: [] },
+    );
+
+    const memberSource = await buildSource(memberUser, 'main');
+    const visiblePaths = memberSource.getPages().map((page) => page.data.summary.path);
+    expect(visiblePaths).not.toContain(parent.path);
+    expect(visiblePaths).not.toContain(child.path);
+    expect(await searchServer(memberSource).search('HiddenChildMarker')).toHaveLength(0);
+
+    const llms = await (await serveLlmsText(memberUser, 'full', 'main')).text();
+    expect(llms).not.toContain('Restricted Parent');
+    expect(llms).not.toContain('HiddenChildMarker');
+    await expectDocsError(
+      serveLlmsMarkdown(memberUser, ['docs', 'main', 'acl-source-parent', 'child.md']),
+      'not_found',
+    );
   });
 });
 
