@@ -146,3 +146,9 @@
 - `npm run verify` 的 25 项端到端 HTTP/MCP 检查全部通过。
 - 直接执行 `npm run build` 的 Turbopack 路径仍受当前环境禁止子进程端口绑定影响，报 `Operation not permitted`。Webpack 构建已成功，说明本批次代码可编译。
 - 本地 `.worktrees/` 目录保留群蜂代理 worktree，未纳入提交。页面层级、附件兼容和写入 ACL 已合并到 `main`，尚未推送远端或部署到服务器。
+
+### API Key 重复复制补充
+
+- `c8a094f` 让刚签发的 API Key 在当前页面会话内可以反复复制，密钥列表行提供「复制 Key」入口。
+- 明文 token 只保存在 React 内存状态，切换账号、吊销 Key 或刷新页面后清除。数据库和 API 仍只保存、返回 SHA-256 哈希与 hint。
+- 相关回归为 `tests/auth.test.ts`、`tests/proposals.test.ts` 共 43 项通过，类型检查、Webpack 构建和 `npm run verify` 25/25 通过。
