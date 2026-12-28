@@ -1000,10 +1000,18 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
   const [writeMode, setWriteMode] = useState<ApiKeyWriteMode>('direct');
   const [issued, setIssued] = useState<{ token: string; key: Key } | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
+  // Plaintext tokens stay in this tab's memory only. The API and database keep hashes.
+  const [tokenCache, setTokenCache] = useState<Record<string, string>>({});
+  const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
   const [sorting, setSorting] = useState<SortingState>([{ id: 'createdAt', desc: true }]);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setTokenCache({});
+    setIssued(null);
+  }, [currentUser?.id]);
 
   const load = useCallback(async () => setKeys((await api<{ keys: Key[] }>('/api/admin/keys')).keys), []);
   useEffect(() => {
@@ -1047,6 +1055,22 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
 
   const current = keys.find((key) => key.id === selected && !key.revokedAt);
 
+  const copyCachedKey = useCallback(async (key: Key) => {
+    const token = tokenCache[key.id];
+    if (!token) {
+      toast.error('当前浏览器会话没有保存这把 Key，请重新签发');
+      return;
+    }
+    try {
+      await copyText(token);
+      setCopiedKeyId(key.id);
+      window.setTimeout(() => setCopiedKeyId((current) => (current === key.id ? null : current)), 1800);
+      toast.success('Key 已复制到剪贴板', { description: key.name });
+    } catch {
+      toast.error('复制失败，请检查浏览器剪贴板权限');
+    }
+  }, [tokenCache]);
+
   function toggleScope(id: string, next: boolean) {
     if (id === 'admin' && !isAdmin) return;
     setScopes((prev) => (next ? (prev.includes(id) ? prev : [...prev, id]) : prev.filter((item) => item !== id)));
@@ -1068,6 +1092,12 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
       try {
         await api('/api/admin/keys', 'DELETE', { id: key.id });
         if (issued?.key.id === key.id) setIssued(null);
+        setTokenCache((prev) => {
+          if (!(key.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[key.id];
+          return next;
+        });
         await Promise.all([load(), refreshStats()]);
         toast.success('Key 已吊销（即时生效）', { description: key.name });
       } catch (error) {
@@ -1228,6 +1258,17 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               >
                 接入
               </button>
+              {tokenCache[key.id] && (
+                <button
+                  type="button"
+                  className="lg-btn lg-btn-sm shrink-0 whitespace-nowrap"
+                  onClick={() => void copyCachedKey(key)}
+                  title="在当前浏览器会话中重复复制这把 Key"
+                >
+                  {copiedKeyId === key.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedKeyId === key.id ? '已复制' : '复制 Key'}
+                </button>
+              )}
               <button
                 type="button"
                 className="lg-btn-destructive shrink-0 whitespace-nowrap"
@@ -1242,7 +1283,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
         },
       }),
     ],
-    [confirming, revokeKey, selected, spaceSlugById],
+    [confirming, copyCachedKey, copiedKeyId, revokeKey, selected, spaceSlugById, tokenCache],
   );
 
   const table = useReactTable({
@@ -1274,6 +1315,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                 .filter(Boolean),
             });
             setIssued(result);
+            setTokenCache((prev) => ({ ...prev, [result.key.id]: result.token }));
             setSelected(result.key.id);
             await Promise.all([load(), refreshStats()]);
             toast.success('API Key 已签发', { description: `${result.key.name}（${result.key.scopes.join(', ')}）` });
@@ -1484,6 +1526,9 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
             {isAdmin ? '全部已签发密钥' : '我的 API 密钥'} · 共 {keys.length} 条记录
           </span>
         </div>
+        <p className="text-[11.5px] text-[var(--lg-text-3)]">
+          当前页面中刚签发的 Key 可以重复复制。服务端仍只保存哈希，刷新页面后需要重新签发才能再次复制。
+        </p>
 
         {keys.length === 0 ? (
           <div className="flex flex-col items-center gap-2 rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] py-12 text-center">
