@@ -150,5 +150,5 @@
 ### API Key 重复复制补充
 
 - `c8a094f` 让刚签发的 API Key 在当前页面会话内可以反复复制，密钥列表行提供「复制 Key」入口。
-- 明文 token 只保存在 React 内存状态，切换账号、吊销 Key 或刷新页面后清除。数据库和 API 仍只保存、返回 SHA-256 哈希与 hint。
+- 明文 token 按用户 ID 命名空间保存在浏览器 localStorage，刷新页面后仍可复制。吊销 Key 和「清除本机 Key」会删除对应缓存，数据库和 API 仍只保存、返回 SHA-256 哈希与 hint。
 - 相关回归为 `tests/auth.test.ts`、`tests/proposals.test.ts` 共 43 项通过，类型检查、Webpack 构建和 `npm run verify` 25/25 通过。
