@@ -422,6 +422,60 @@ export interface SearchReadablePage {
   totalIsExact: boolean;
 }
 
+const CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+/**
+ * Expands CJK queries with overlapping Unicode bigrams. Fumadocs' default
+ * tokenizer is excellent for Latin text, but a long Chinese/Japanese/Korean
+ * phrase can be treated as one token. Keeping the original query first
+ * preserves ranking, while the bigrams provide a portable fallback that works
+ * with both PGlite and PostgreSQL without requiring an extension.
+ */
+export function expandCjkSearchQueries(query: string): string[] {
+  const trimmed = query.trim();
+  if (!trimmed || !CJK_SCRIPT_RE.test(trimmed)) return trimmed ? [trimmed] : [];
+
+  const codePoints = [...trimmed];
+  const queries = [trimmed];
+  for (let index = 0; index + 1 < codePoints.length && queries.length < 33; index += 1) {
+    const first = codePoints[index];
+    const second = codePoints[index + 1];
+    if (CJK_SCRIPT_RE.test(first) && CJK_SCRIPT_RE.test(second)) {
+      queries.push(`${first}${second}`);
+    }
+  }
+  return [...new Set(queries)];
+}
+
+async function searchWithCjkRecall(
+  server: SearchApi,
+  query: string,
+  options: SearchReadableOptions,
+): Promise<SearchResultItem[]> {
+  const queries = expandCjkSearchQueries(query);
+  if (queries.length === 0) return [];
+
+  const perQueryLimit = options.limit === undefined ? undefined : Math.max(options.limit, 20);
+  const searchOpts = {
+    ...options,
+    ...(perQueryLimit === undefined ? {} : { limit: perQueryLimit }),
+  };
+  const merged: SearchResultItem[] = [];
+  const seen = new Set<string>();
+  for (const candidate of queries) {
+    const hits = await server.search(candidate, searchOpts);
+    for (const hit of hits) {
+      const key = hit.url ?? hit.id;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(hit);
+    }
+  }
+  return options.limit !== undefined && options.limit > 0
+    ? merged.slice(0, options.limit)
+    : merged;
+}
+
 /**
  * Searches either a single authorized space (throwing uniform 404 when invisible/missing)
  * or merges isolated per-space search results across all spaces readable by `principal`.
@@ -446,7 +500,7 @@ export async function searchReadableSpaces(
   if (trimmedSpace) {
     const source = await buildSource(principal, trimmedSpace);
     if (!query.trim()) return [];
-    return searchServer(source).search(query, searchOpts);
+    return searchWithCjkRecall(searchServer(source), query, searchOpts);
   }
 
   if (!hasScope(principal, 'read')) {
@@ -461,7 +515,7 @@ export async function searchReadableSpaces(
   const merged: SearchResultItem[] = [];
   for (const space of readableSpaces) {
     const source = await buildSource(principal, space.slug);
-    const hits = await searchServer(source).search(query, searchOpts);
+    const hits = await searchWithCjkRecall(searchServer(source), query, searchOpts);
     merged.push(...hits);
   }
 
