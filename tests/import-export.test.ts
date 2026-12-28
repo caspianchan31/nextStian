@@ -650,7 +650,6 @@ describe('permissions — space visibility & prefix filtering on export', () => 
     const db = await resetDbForTests({ dataDir: 'memory://' });
     const zip = zipSync({
       'parent.mdx': strToU8('---\ntitle: Parent\n---\n\nParent'),
-      'parent/child.mdx': strToU8('---\ntitle: Child\n---\n\nChild'),
     });
     await importFromZip(zip, { spaceSlug: DEFAULT_SPACE_SLUG });
 
@@ -666,6 +665,13 @@ describe('permissions — space visibility & prefix filtering on export', () => 
       .limit(1);
     expect(parent).toBeTruthy();
     expect(space).toBeTruthy();
+    await docsService.createDoc(ownerPrincipal, {
+      space: DEFAULT_SPACE_SLUG,
+      path: 'parent/child.mdx',
+      parentId: parent!.id,
+      title: 'Child',
+      content: '---\ntitle: Child\n---\n\nChild',
+    });
 
     await updatePageAccess(
       db,
