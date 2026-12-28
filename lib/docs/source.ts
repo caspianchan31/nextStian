@@ -406,6 +406,22 @@ export interface SearchReadableOptions {
   locale?: string;
 }
 
+export interface SearchReadablePageOptions extends SearchReadableOptions {
+  page?: number;
+  pageSize?: number;
+}
+
+export interface SearchReadablePage {
+  query: string;
+  results: SearchResultItem[];
+  page: number;
+  pageSize: number;
+  /** Exact when hasMore is false, otherwise the number of inspected hits. */
+  total: number;
+  hasMore: boolean;
+  totalIsExact: boolean;
+}
+
 /**
  * Searches either a single authorized space (throwing uniform 404 when invisible/missing)
  * or merges isolated per-space search results across all spaces readable by `principal`.
@@ -453,4 +469,34 @@ export async function searchReadableSpaces(
     return merged.slice(0, options.limit);
   }
   return merged;
+}
+
+/** Paged Notion-style search over the same ACL-filtered index as the legacy array API. */
+export async function searchReadableSpacesPaged(
+  principal: Principal,
+  query: string,
+  spaceSlug?: string,
+  options: SearchReadablePageOptions = {},
+): Promise<SearchReadablePage> {
+  const rawPage = options.page ?? 1;
+  const rawPageSize = options.pageSize ?? 20;
+  const page = Number.isInteger(rawPage) && rawPage > 0 ? Math.min(rawPage, 10_000) : 1;
+  const pageSize = Number.isInteger(rawPageSize) && rawPageSize > 0 ? Math.min(rawPageSize, 50) : 20;
+  const start = (page - 1) * pageSize;
+  const inspectionLimit = Math.min(5_000, start + pageSize + 1);
+  const hits = await searchReadableSpaces(principal, query, spaceSlug, {
+    ...options,
+    limit: inspectionLimit,
+  });
+  const results = hits.slice(start, start + pageSize);
+  const hasMore = hits.length > start + pageSize;
+  return {
+    query: query.trim(),
+    results,
+    page,
+    pageSize,
+    total: hits.length,
+    hasMore,
+    totalIsExact: !hasMore && hits.length < inspectionLimit,
+  };
 }

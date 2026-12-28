@@ -25,12 +25,22 @@ export function useSearchState(query: string) {
     }
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      fetch(`/api/search?query=${encodeURIComponent(trimmed)}`, { signal: controller.signal, cache: 'no-store' })
+      fetch(
+        `/api/search?format=notion&page=1&pageSize=20&query=${encodeURIComponent(trimmed)}`,
+        { signal: controller.signal, cache: 'no-store' },
+      )
         .then((response) => (response.ok ? response.json() : []))
-        .then((results: { id: string; url: string; type: SearchHit['type']; content: string }[]) => {
-          setHits(results.map(({ content, ...rest }) => ({ ...rest, text: plain(content) })));
-          setSettledQuery(trimmed);
-        })
+        .then(
+          (
+            payload:
+              | { id: string; url: string; type: SearchHit['type']; content: string }[]
+              | { results?: { id: string; url: string; type: SearchHit['type']; content: string }[] },
+          ) => {
+            const results = Array.isArray(payload) ? payload : payload.results ?? [];
+            setHits(results.map(({ content, ...rest }) => ({ ...rest, text: plain(content) })));
+            setSettledQuery(trimmed);
+          },
+        )
         .catch(() => undefined);
     }, 180);
     return () => {

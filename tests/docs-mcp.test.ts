@@ -40,6 +40,7 @@ import {
   clearSearchCacheForTests,
   getSourceMeta,
   searchReadableSpaces,
+  searchReadableSpacesPaged,
   searchServer,
   serveLlmsMarkdown,
   serveLlmsText,
@@ -2109,6 +2110,16 @@ describe('v0.3 Wave 2B: live space_members RBAC, allow_mcp_write, multi-space se
     const hitsBQuartz = await searchReadableSpaces(userB, 'QuartzNova');
     expect(hitsBQuartz).toHaveLength(0);
 
+    const paged = await searchReadableSpacesPaged(userB, 'CommonKeywordPrism', undefined, {
+      page: 1,
+      pageSize: 1,
+    });
+    expect(paged.page).toBe(1);
+    expect(paged.pageSize).toBe(1);
+    expect(paged.results).toHaveLength(1);
+    expect(paged.hasMore).toBe(true);
+    expect(paged.results[0]?.url).not.toContain('/docs/priv-a/');
+
     // Explicit ?space=priv-a for userB -> 404
     await expectDocsError(searchReadableSpaces(userB, 'QuartzNova', 'priv-a'), 'not_found');
 
@@ -2133,6 +2144,26 @@ describe('v0.3 Wave 2B: live space_members RBAC, allow_mcp_write, multi-space se
     const searchPrivJson = (await searchPrivRes.json()) as Array<{ url: string }>;
     expect(searchPrivJson.some((r) => r.url.startsWith('/docs/priv-a/secret'))).toBe(true);
     expect(searchPrivJson.some((r) => r.url.startsWith('/docs/main/'))).toBe(false);
+
+    const pagedPrivRes = await searchGet(
+      new Request('http://127.0.0.1:3000/api/search?format=notion&page=1&pageSize=1&query=CommonKeywordPrism', {
+        headers: {
+          host: '127.0.0.1:3000',
+          authorization: `Bearer ${issuedPrivA.token}`,
+        },
+      }),
+    );
+    expect(pagedPrivRes.status).toBe(200);
+    const pagedPrivJson = (await pagedPrivRes.json()) as {
+      results: Array<{ url: string }>;
+      page: number;
+      pageSize: number;
+      hasMore: boolean;
+    };
+    expect(pagedPrivJson.page).toBe(1);
+    expect(pagedPrivJson.pageSize).toBe(1);
+    expect(pagedPrivJson.results).toHaveLength(1);
+    expect(pagedPrivJson.results[0]?.url).toContain('/docs/priv-a/secret');
 
     // Single /llms.txt & /llms-full.txt with Bearer key scoped to space_priv_a
     const llmsPrivRes = await llmsGet(

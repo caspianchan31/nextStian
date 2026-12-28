@@ -4,7 +4,7 @@ import {
   createPrivateAnonymousPrincipal,
   resolvePrincipal,
 } from '@/lib/auth/principal';
-import { searchReadableSpaces } from '@/lib/docs/source';
+import { searchReadableSpaces, searchReadableSpacesPaged } from '@/lib/docs/source';
 
 export const dynamic = 'force-dynamic';
 
@@ -26,6 +26,28 @@ export async function GET(request: Request) {
         : undefined;
     const tag = url.searchParams.get('tag')?.split(',').filter(Boolean);
     const locale = url.searchParams.get('locale') ?? undefined;
+
+    const format = url.searchParams.get('format')?.trim().toLowerCase();
+    const rawPage = url.searchParams.get('page');
+    const rawPageSize = url.searchParams.get('pageSize');
+    const parsedPage = rawPage !== null ? Number(rawPage) : undefined;
+    const parsedPageSize = rawPageSize !== null ? Number(rawPageSize) : undefined;
+
+    if (format === 'notion' || rawPage !== null || rawPageSize !== null) {
+      const result = await searchReadableSpacesPaged(principal, query, spaceParam, {
+        page: parsedPage,
+        pageSize: parsedPageSize,
+        tag: tag && tag.length > 0 ? tag : undefined,
+        locale,
+      });
+      return Response.json(result, {
+        status: 200,
+        headers: {
+          'Cache-Control': cacheControlFor(principal),
+          Vary: 'Authorization, Cookie',
+        },
+      });
+    }
 
     const results = await searchReadableSpaces(principal, query, spaceParam, {
       limit,
