@@ -23,6 +23,7 @@ import {
   type DocSummary,
 } from './service';
 import { assertNoNul, splitFrontmatter } from './validate';
+import { canReadPageChain, listPagePermissionsForSpace } from './page-permissions';
 
 export interface DocPageData extends PageData {
   title: string;
@@ -84,7 +85,7 @@ export async function buildSource(
   }
 
   const db = await ensureDbReady();
-  const { space, effectiveRole } = await resolveAuthorizedSpaceWithRole(
+  const { space, memberRole, effectiveRole } = await resolveAuthorizedSpaceWithRole(
     db,
     principal,
     spaceSlug,
@@ -96,6 +97,7 @@ export async function buildSource(
       .select({
         id: schema.documents.id,
         parentId: schema.documents.parentId,
+        accessMode: schema.documents.accessMode,
         path: schema.documents.path,
         title: schema.documents.title,
         description: schema.documents.description,
@@ -129,8 +131,30 @@ export async function buildSource(
       .orderBy(asc(schema.folderMeta.folder)),
   ]);
 
+  const permissionMap = await listPagePermissionsForSpace(db, space.id);
+  const documentsById = new Map(
+    docRows.map((row) => [
+      row.id,
+      {
+        id: row.id,
+        spaceId: space.id,
+        parentId: row.parentId,
+        accessMode: row.accessMode,
+        path: row.path,
+      },
+    ] as const),
+  );
   const visibleDocs = docRows.filter((row) =>
-    isPathAllowedInSpace(principal, space.id, row.path),
+    isPathAllowedInSpace(principal, space.id, row.path) &&
+    canReadPageChain(
+      principal,
+      space,
+      memberRole,
+      documentsById.get(row.id)!,
+      permissionMap,
+      documentsById,
+      row.path,
+    ),
   );
 
   const visibleFolders = new Set<string>(['']);
