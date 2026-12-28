@@ -14,6 +14,7 @@ import {
 } from '../docs/paths';
 import { countToolCall } from '../docs/revisions';
 import * as docs from '../docs/service';
+import { canReadPage, listPagePermissionsForSpace } from '../docs/page-permissions';
 import { DocsError } from '../errors';
 
 export const RESOURCE_SCHEME = 'nextstian';
@@ -136,7 +137,9 @@ export function registerDocResources(mcp: McpServer, principal: Principal): void
 
       const rows = await db
         .select({
+          id: schema.documents.id,
           spaceId: schema.documents.spaceId,
+          accessMode: schema.documents.accessMode,
           path: schema.documents.path,
           title: schema.documents.title,
           description: schema.documents.description,
@@ -146,8 +149,30 @@ export function registerDocResources(mcp: McpServer, principal: Principal): void
         .orderBy(asc(schema.documents.path));
 
       const grouped = new Map<string, typeof rows>();
+      const permissionMaps = new Map<string, Awaited<ReturnType<typeof listPagePermissionsForSpace>>>();
+      const memberRoles = new Map<string, Awaited<ReturnType<typeof docs.getPrincipalMemberRole>>>();
+      await Promise.all(
+        orderedSpaces.map(async (space) => {
+          permissionMaps.set(space.id, await listPagePermissionsForSpace(db, space.id));
+          memberRoles.set(space.id, await docs.getPrincipalMemberRole(db, principal, space.id));
+        }),
+      );
       for (const row of rows) {
         if (!isPathAllowedInSpace(principal, row.spaceId, row.path)) continue;
+        const space = spaceById.get(row.spaceId);
+        if (!space) continue;
+        if (
+          !canReadPage(
+            principal,
+            space,
+            memberRoles.get(space.id) ?? null,
+            { id: row.id, spaceId: row.spaceId, accessMode: row.accessMode },
+            permissionMaps.get(space.id)?.get(row.id) ?? [],
+            row.path,
+          )
+        ) {
+          continue;
+        }
         const list = grouped.get(row.spaceId);
         if (list) list.push(row);
         else grouped.set(row.spaceId, [row]);

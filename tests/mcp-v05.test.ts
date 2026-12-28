@@ -346,6 +346,16 @@ describe('v0.5 MCP Resources (nextstian://<space>/<path>) & strict isolation', (
       title: 'MCP Overview',
       content: '## Overview\n\nAllowed MCP doc.',
     });
+    const restrictedDoc = await docs.createDoc(ownerUser, {
+      space: 'main',
+      path: 'mcp/restricted.mdx',
+      title: 'Restricted MCP Doc',
+      content: '## Restricted\n\nThis must stay hidden from the scoped key.',
+    });
+    await db
+      .update(schema.documents)
+      .set({ accessMode: 'restricted' })
+      .where(eq(schema.documents.id, restrictedDoc.docId));
     await docs.createDoc(ownerUser, {
       space: 'main',
       path: 'ai/private-notes.mdx',
