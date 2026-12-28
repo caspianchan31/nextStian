@@ -16,6 +16,7 @@ import {
 import { ensureDbReady, schema, type AppDbOrTx } from '@/lib/db';
 import type { AssetRow, AssetUploadTokenRow, SpaceRow } from '@/lib/db/schema';
 import { SPACE_SLUG_REGEX } from '@/lib/docs/paths';
+import { assertPageAccess, type PagePermissionDocument } from '@/lib/docs/page-permissions';
 import { DocsError } from '@/lib/errors';
 import {
   ALLOWED_ASSET_MIME_TYPES,
@@ -42,6 +43,7 @@ export interface AssetItem {
   id: string;
   spaceId: string;
   spaceSlug: string;
+  documentId: string | null;
   filename: string;
   mimeType: AllowedAssetMimeType;
   sizeBytes: number;
@@ -59,6 +61,7 @@ export interface IssuedUploadToken {
   uploadUrl: string;
   assetId: string;
   spaceSlug: string;
+  documentId: string | null;
   filename: string;
   maxBytes: number;
   expiresAt: string;
@@ -72,6 +75,31 @@ export interface PrecheckedUploadToken {
 
 function notFoundError(): DocsError {
   return new DocsError('not_found', ASSET_NOT_FOUND_MESSAGE);
+}
+
+async function assertAssetPageAccess(
+  db: AppDbOrTx,
+  principal: Principal,
+  space: SpaceRow,
+  memberRole: SpaceRole | null,
+  documentId: string | null | undefined,
+  action: 'read' | 'edit' | 'manage',
+): Promise<void> {
+  if (!documentId) return;
+  if (documentId.includes('\0') || documentId.length > 128) throw notFoundError();
+  const [row] = await db
+    .select({
+      id: schema.documents.id,
+      spaceId: schema.documents.spaceId,
+      parentId: schema.documents.parentId,
+      path: schema.documents.path,
+      accessMode: schema.documents.accessMode,
+    })
+    .from(schema.documents)
+    .where(and(eq(schema.documents.id, documentId), eq(schema.documents.spaceId, space.id), isNull(schema.documents.deletedAt)))
+    .limit(1);
+  if (!row) throw notFoundError();
+  await assertPageAccess(db, principal, space, memberRole, row satisfies PagePermissionDocument, action, row.path);
 }
 
 /**
@@ -180,6 +208,7 @@ function toAssetItem(
     id: row.id,
     spaceId: row.spaceId,
     spaceSlug,
+    documentId: row.documentId ?? null,
     filename: row.filename,
     mimeType,
     sizeBytes: row.sizeBytes,
@@ -203,6 +232,7 @@ function toAssetItem(
 export async function assertCanUploadAsset(
   principal: Principal,
   spaceSlug: string,
+  documentId?: string,
 ): Promise<{ space: SpaceRow; memberRole: SpaceRole | null }> {
   const db = await ensureDbReady();
   const { space, memberRole } = await loadReadableSpace(db, principal, spaceSlug);
@@ -213,27 +243,47 @@ export async function assertCanUploadAsset(
   if (!canWriteSpaceWithRole(principal, space, 'write', memberRole)) {
     throw new DocsError('forbidden', 'Write permission required to upload assets');
   }
+  await assertAssetPageAccess(db, principal, space, memberRole, documentId, 'edit');
   return { space, memberRole };
 }
 
 export async function listAssetsWithMeta(
   principal: Principal,
   spaceSlug: string,
-  options?: { onAuthorizedSpace?: (spaceId: string) => void },
+  options?: { onAuthorizedSpace?: (spaceId: string) => void; documentId?: string },
 ): Promise<{ assets: AssetItem[]; visibility: SpaceVisibility }> {
   const db = await ensureDbReady();
-  const { space } = await loadReadableSpace(db, principal, spaceSlug);
+  const { space, memberRole } = await loadReadableSpace(db, principal, spaceSlug);
+  await assertAssetPageAccess(db, principal, space, memberRole, options?.documentId, 'read');
   options?.onAuthorizedSpace?.(space.id);
 
   const rows = await db
     .select()
     .from(schema.assets)
-    .where(eq(schema.assets.spaceId, space.id))
+    .where(options?.documentId
+      ? and(eq(schema.assets.spaceId, space.id), eq(schema.assets.documentId, options.documentId))
+      : eq(schema.assets.spaceId, space.id))
     .orderBy(desc(schema.assets.createdAt), desc(schema.assets.id));
 
+  const visibleRows = options?.documentId
+    ? rows
+    : (
+        await Promise.all(
+          rows.map(async (row) => {
+            if (!row.documentId) return row;
+            try {
+              await assertAssetPageAccess(db, principal, space, memberRole, row.documentId, 'read');
+              return row;
+            } catch (error) {
+              if (error instanceof DocsError && error.code === 'not_found') return null;
+              throw error;
+            }
+          }),
+        )
+      ).filter((row): row is (typeof rows)[number] => row !== null);
   const redactUploader = principal.kind === 'anonymous';
   return {
-    assets: rows.map((row) => toAssetItem(row, space.slug, { redactUploader })),
+    assets: visibleRows.map((row) => toAssetItem(row, space.slug, { redactUploader })),
     visibility: space.visibility,
   };
 }
@@ -241,7 +291,7 @@ export async function listAssetsWithMeta(
 export async function listAssets(
   principal: Principal,
   spaceSlug: string,
-  options?: { onAuthorizedSpace?: (spaceId: string) => void },
+  options?: { onAuthorizedSpace?: (spaceId: string) => void; documentId?: string },
 ): Promise<AssetItem[]> {
   const { assets } = await listAssetsWithMeta(principal, spaceSlug, options);
   return assets;
@@ -250,7 +300,7 @@ export async function listAssets(
 export async function uploadAsset(
   principal: Principal,
   spaceSlug: string,
-  input: { filename: string; bytes: Uint8Array; alt?: string },
+  input: { filename: string; bytes: Uint8Array; alt?: string; documentId?: string },
 ): Promise<{ asset: AssetItem; markdownRef: string }> {
   const db = await ensureDbReady();
   const { space, memberRole } = await loadReadableSpace(db, principal, spaceSlug);
@@ -262,6 +312,7 @@ export async function uploadAsset(
   if (!canWriteSpaceWithRole(principal, space, 'write', memberRole)) {
     throw new DocsError('forbidden', 'Write permission required to upload assets');
   }
+  await assertAssetPageAccess(db, principal, space, memberRole, input.documentId, 'edit');
 
   const magic = detectImageMagic(input.bytes);
   const sha256 = sha256Hex(input.bytes);
@@ -297,6 +348,7 @@ export async function uploadAsset(
         .values({
           id: assetId,
           spaceId: lockedSpace.id,
+          documentId: input.documentId ?? null,
           filename,
           mimeType: magic.mimeType,
           sizeBytes: input.bytes.byteLength,
@@ -325,7 +377,7 @@ export async function getAssetContent(
   assetId: string,
 ): Promise<{ asset: AssetItem; visibility: SpaceVisibility; bytes: Uint8Array }> {
   const db = await ensureDbReady();
-  const { space } = await loadReadableSpace(db, principal, spaceSlug);
+  const { space, memberRole } = await loadReadableSpace(db, principal, spaceSlug);
 
   if (typeof assetId !== 'string' || !assetId || assetId.includes('\0') || assetId.length > 128) {
     throw notFoundError();
@@ -340,6 +392,7 @@ export async function getAssetContent(
   if (!row) {
     throw notFoundError();
   }
+  await assertAssetPageAccess(db, principal, space, memberRole, row.documentId, 'read');
 
   const driver = getAssetStorageDriver();
   const bytes = await driver.get(row.storageKey);
@@ -373,6 +426,14 @@ export async function deleteAsset(
   if (typeof assetId !== 'string' || !assetId || assetId.includes('\0') || assetId.length > 128) {
     throw notFoundError();
   }
+
+  const [existingAsset] = await db
+    .select({ documentId: schema.assets.documentId })
+    .from(schema.assets)
+    .where(and(eq(schema.assets.spaceId, space.id), eq(schema.assets.id, assetId)))
+    .limit(1);
+  if (!existingAsset) throw notFoundError();
+  await assertAssetPageAccess(db, principal, space, memberRole, existingAsset.documentId, 'manage');
 
   const deletedRow = await db.transaction(async (tx) => {
     const [lockedSpace] = await tx
@@ -415,6 +476,7 @@ export async function issueAssetUploadToken(
     filename: string;
     alt?: string;
     ttlSeconds?: number;
+    documentId?: string;
     onAuthorizedSpace?: (spaceId: string) => void;
   },
 ): Promise<IssuedUploadToken> {
@@ -431,6 +493,7 @@ export async function issueAssetUploadToken(
   if (!canWriteSpaceWithRole(principal, space, 'write', memberRole)) {
     throw new DocsError('forbidden', 'Write permission required to issue upload tokens');
   }
+  await assertAssetPageAccess(db, principal, space, memberRole, input.documentId, 'edit');
 
   const rawTtl = input.ttlSeconds ?? DEFAULT_UPLOAD_TOKEN_TTL_SECONDS;
   if (
@@ -476,6 +539,7 @@ export async function issueAssetUploadToken(
       id: tokenId,
       tokenHash,
       spaceId: lockedSpace.id,
+      documentId: input.documentId ?? null,
       assetId,
       filename,
       principalType: principal.actor.type,
@@ -498,6 +562,7 @@ export async function issueAssetUploadToken(
     uploadUrl: `/api/assets/upload/${rawToken}`,
     assetId,
     spaceSlug: space.slug,
+    documentId: input.documentId ?? null,
     filename,
     maxBytes: MAX_ASSET_BYTES,
     expiresAt: expiresAt.toISOString(),
@@ -571,6 +636,7 @@ async function verifyLiveTokenIssuer(
     if (!canWriteSpaceWithRole(livePrincipal, space, 'write', memberRole)) {
       throw new DocsError('forbidden', 'Upload token issuer no longer has write permission');
     }
+    await assertAssetPageAccess(db, livePrincipal, space, memberRole, token.documentId, 'edit');
     return space;
   }
 
@@ -605,6 +671,7 @@ async function verifyLiveTokenIssuer(
     if (!canWriteSpaceWithRole(livePrincipal, space, 'write', memberRole)) {
       throw new DocsError('forbidden', 'User no longer has write permission for this space');
     }
+    await assertAssetPageAccess(db, livePrincipal, space, memberRole, token.documentId, 'edit');
     return space;
   }
 
@@ -745,6 +812,7 @@ export async function consumeAssetUploadToken(
         .values({
           id: token.assetId,
           spaceId: lockedSpace.id,
+          documentId: token.documentId ?? null,
           filename,
           mimeType: magic.mimeType,
           sizeBytes: bytes.byteLength,

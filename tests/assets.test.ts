@@ -53,6 +53,8 @@ import { createApiKeyPrincipal, createUserPrincipal } from '@/lib/auth/types';
 import { closeDb, getDb, resetDbForTests, schema } from '@/lib/db';
 import { DocsError } from '@/lib/errors';
 import { removeSpaceMember, updateSpace } from '@/lib/spaces/service';
+import { updatePageAccess } from '@/lib/docs/page-permissions';
+import * as docs from '@/lib/docs/service';
 
 // Minimal valid raster image byte fixtures
 const PNG_BYTES = new Uint8Array([
@@ -1436,5 +1438,37 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
       errorSpy.mockRestore();
       setAssetStorageDriverForTests(null);
     }
+  });
+});
+
+
+describe('page-bound asset ACL', () => {
+  it('hides assets bound to descendants of an unreadable restricted page', async () => {
+    const owner = await setupOwner();
+    const member = await inviteUser(owner.cookie, { email: 'page-member@example.com', name: 'Page Member', role: 'member' });
+    const parent = await docs.createDoc(owner.principal, {
+      space: 'main', path: 'asset-acl-parent.mdx', title: 'Asset ACL Parent', content: '---\ntitle: Asset ACL Parent\n---\n\nParent',
+    });
+    const child = await docs.createDoc(owner.principal, {
+      space: 'main', path: 'asset-acl-parent/child.mdx', parentId: parent.docId, title: 'Asset ACL Child', content: '---\ntitle: Asset ACL Child\n---\n\nChild',
+    });
+    const db = await getDb();
+    const [space] = await db.select().from(schema.spaces).where(eq(schema.spaces.id, 'space_main')).limit(1);
+    await updatePageAccess(db, owner.principal, space!, 'owner', {
+      id: parent.docId, spaceId: 'space_main', accessMode: 'inherit', path: parent.path,
+    }, { accessMode: 'restricted', grants: [] });
+
+    const uploaded = await uploadAsset(owner.principal, 'main', {
+      filename: 'hidden.png', bytes: PNG_BYTES, documentId: child.docId,
+    });
+    expect(uploaded.asset.documentId).toBe(child.docId);
+
+    const memberList = await listAssets(member.principal, 'main');
+    expect(memberList.some((item) => item.id === uploaded.asset.id)).toBe(false);
+    await expect(getAssetContent(member.principal, 'main', uploaded.asset.id)).rejects.toMatchObject({ code: 'not_found' });
+    await expect(deleteAsset(member.principal, 'main', uploaded.asset.id)).rejects.toMatchObject({ code: 'forbidden' });
+
+    const ownerList = await listAssets(owner.principal, 'main');
+    expect(ownerList.some((item) => item.id === uploaded.asset.id && item.documentId === child.docId)).toBe(true);
   });
 });

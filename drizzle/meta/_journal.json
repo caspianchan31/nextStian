@@ -50,6 +50,13 @@
       "when": 1798438308251,
       "tag": "0006_page_hierarchy",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1798440000000,
+      "tag": "0007_asset_page_links",
+      "breakpoints": true
     }
   ]
 }

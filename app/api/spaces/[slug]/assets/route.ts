@@ -29,7 +29,8 @@ export async function GET(request: Request, context: AssetsRouteContext): Promis
     assertTrustedRequest(request.headers);
     const principal = await resolvePrincipal(request);
     const { slug } = await context.params;
-    const { assets, visibility } = await listAssetsWithMeta(principal, slug);
+    const documentId = new URL(request.url).searchParams.get('documentId')?.trim() || undefined;
+    const { assets, visibility } = await listAssetsWithMeta(principal, slug, { documentId });
     const safeAssets =
       principal.kind === 'anonymous' ? assets.map(redactAssetForAnonymous) : assets;
 
@@ -61,8 +62,9 @@ export async function POST(request: Request, context: AssetsRouteContext): Promi
     assertTrustedRequest(request.headers);
     const principal = await resolvePrincipal(request);
     const { slug } = await context.params;
+    const requestedDocumentId = new URL(request.url).searchParams.get('documentId')?.trim() || undefined;
 
-    await assertCanUploadAsset(principal, slug);
+    await assertCanUploadAsset(principal, slug, requestedDocumentId);
     assertContentLengthWithin(request.headers, MAX_MULTIPART_BODY_BYTES, MAX_ASSET_BYTES);
 
     const contentType = request.headers.get('content-type') ?? '';
@@ -100,8 +102,12 @@ export async function POST(request: Request, context: AssetsRouteContext): Promi
       fileEntry instanceof File && fileEntry.name.trim().length > 0 ? fileEntry.name : 'upload';
     const rawAlt = form.get('alt');
     const alt = typeof rawAlt === 'string' && rawAlt.trim().length > 0 ? rawAlt : undefined;
+    const rawDocumentId = form.get('documentId');
+    const documentId = typeof rawDocumentId === 'string' && rawDocumentId.trim().length > 0
+      ? rawDocumentId.trim()
+      : requestedDocumentId;
 
-    const result = await uploadAsset(principal, slug, { filename, bytes, alt });
+    const result = await uploadAsset(principal, slug, { filename, bytes, alt, documentId });
     return Response.json(result, {
       status: 201,
       headers: {

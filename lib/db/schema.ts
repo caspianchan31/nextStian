@@ -327,6 +327,7 @@ export const assets = pgTable(
     spaceId: text('space_id')
       .notNull()
       .references(() => spaces.id, { onDelete: 'cascade' }),
+    documentId: text('document_id').references(() => documents.id, { onDelete: 'set null' }),
     filename: text('filename').notNull(),
     mimeType: text('mime_type').notNull(),
     sizeBytes: integer('size_bytes').notNull(),
@@ -340,6 +341,7 @@ export const assets = pgTable(
   (table) => [
     index('assets_space_created_idx').on(table.spaceId, table.createdAt),
     index('assets_space_sha256_idx').on(table.spaceId, table.sha256),
+    index('assets_space_document_idx').on(table.spaceId, table.documentId),
   ],
 );
 
@@ -351,6 +353,7 @@ export const assetUploadTokens = pgTable(
     spaceId: text('space_id')
       .notNull()
       .references(() => spaces.id, { onDelete: 'cascade' }),
+    documentId: text('document_id').references(() => documents.id, { onDelete: 'set null' }),
     assetId: text('asset_id').notNull(),
     filename: text('filename').notNull(),
     principalType: text('principal_type').$type<ActorType>().notNull(),
@@ -365,6 +368,7 @@ export const assetUploadTokens = pgTable(
   (table) => [
     index('asset_upload_tokens_space_idx').on(table.spaceId),
     index('asset_upload_tokens_expires_idx').on(table.expiresAt),
+    index('asset_upload_tokens_space_document_idx').on(table.spaceId, table.documentId),
   ],
 );
 

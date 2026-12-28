@@ -609,6 +609,7 @@ export function createDocsMcpServer(principal: Principal) {
         space: optionalSpace,
         filename: z.string().min(1).max(200).describe('Image filename, e.g. "architecture.png"'),
         alt: z.string().max(160).optional().describe('Optional Markdown alt text for the returned markdownRef'),
+        documentId: z.string().max(128).optional().describe('Optional page document ID to bind the asset to'),
         ttlSeconds: z
           .number()
           .int()
@@ -623,10 +624,12 @@ export function createDocsMcpServer(principal: Principal) {
         assertNoNul(args.space, 'Space');
         assertNoNul(args.filename, 'Filename');
         assertNoNul(args.alt, 'Alt text');
+        assertNoNul(args.documentId, 'Document ID');
         const targetSpace = args.space?.trim() || DEFAULT_SPACE_SLUG;
         const issued = await assets.issueAssetUploadToken(principal, targetSpace, {
           filename: args.filename,
           alt: args.alt,
+          documentId: args.documentId,
           ttlSeconds: args.ttlSeconds,
           onAuthorizedSpace: onSpace,
         });
@@ -648,13 +651,16 @@ export function createDocsMcpServer(principal: Principal) {
       description: 'List uploaded image assets in the target space (PNG, JPEG, WebP, GIF, AVIF)',
       inputSchema: z.object({
         space: optionalSpace,
+        documentId: z.string().max(128).optional().describe('Optional page document ID filter'),
       }),
     },
     async (args) =>
       run(async (onSpace) => {
         assertNoNul(args.space, 'Space');
+        assertNoNul(args.documentId, 'Document ID');
         const targetSpace = args.space?.trim() || DEFAULT_SPACE_SLUG;
         const items = await assets.listAssets(principal, targetSpace, {
+          documentId: args.documentId,
           onAuthorizedSpace: onSpace,
         });
         return {
