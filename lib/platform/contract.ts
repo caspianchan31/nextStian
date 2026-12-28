@@ -13,6 +13,7 @@ export const PLATFORM_CAPABILITIES = [
   'assets',
   'search',
   'webhooks',
+  'webhook_outbox',
   'mcp',
   'import_export',
   'audit',
@@ -34,6 +35,7 @@ export const PLATFORM_MIGRATIONS = [
   '0007_asset_page_links',
   '0008_audit_events',
   '0009_oidc_group_memberships',
+  '0010_webhook_outbox',
 ] as const;
 
 export function platformContractPayload(origin: string) {

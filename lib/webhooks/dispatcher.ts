@@ -2,7 +2,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
-import { and, desc, eq, notInArray } from 'drizzle-orm';
+import { and, desc, eq, isNull, lte, lt, notInArray, or } from 'drizzle-orm';
 import { sanitizeErrorForLog } from '@/lib/auth/guard';
 import type { ActorType, WebhookEvent } from '@/lib/auth/types';
 import { ensureDbReady, getActiveDbIfReady, schema } from '@/lib/db';
@@ -14,6 +14,8 @@ export const WEBHOOK_TIMEOUT_MS = 10_000;
 export const WEBHOOK_MAX_RESPONSE_BYTES = 4096;
 export const WEBHOOK_MAX_DELIVERIES_PER_SPACE = 100;
 export const WEBHOOK_DISPATCH_CONCURRENCY = 5;
+export const WEBHOOK_OUTBOX_MAX_ATTEMPTS = 5;
+export const WEBHOOK_OUTBOX_BATCH_SIZE = 20;
 export const WEBHOOK_USER_AGENT = 'NextStian-Webhook/0.5';
 export const WEBHOOK_REDIRECT_ERROR = 'Redirect responses are not allowed for webhooks';
 
@@ -48,6 +50,8 @@ export interface DeliverWebhookInput {
   actor: { type: ActorType; id?: string | null; name: string };
   data: Record<string, unknown>;
   timeoutMs?: number;
+  /** Internal retry worker flag. Failed retries must not recursively enqueue themselves. */
+  suppressOutbox?: boolean;
 }
 
 export interface WebhookTransportRequest {
@@ -391,6 +395,38 @@ async function trimSpaceDeliveries(spaceId: string): Promise<void> {
   }
 }
 
+function webhookRetryDelayMs(attempts: number): number {
+  const exponent = Math.max(0, Math.min(5, attempts - 1));
+  return Math.min(15 * 60_000, 30_000 * 2 ** exponent);
+}
+
+async function enqueueWebhookRetry(
+  input: DeliverWebhookInput,
+  error: string | null,
+): Promise<void> {
+  try {
+    const db = await ensureDbReady();
+    const now = new Date();
+    await db.insert(schema.webhookOutbox).values({
+      id: `who_${randomBytes(8).toString('hex')}`,
+      webhookId: input.webhookId,
+      spaceId: input.spaceId,
+      event: input.event,
+      spaceSlug: input.spaceSlug,
+      actorType: input.actor.type,
+      actorId: input.actor.id ?? null,
+      actorName: input.actor.name,
+      data: sanitizeWebhookData(input.data),
+      attempts: 1,
+      nextAttemptAt: new Date(now.getTime() + webhookRetryDelayMs(1)),
+      lastError: error,
+      createdAt: now,
+    });
+  } catch (error) {
+    console.error('Failed to enqueue webhook retry:', sanitizeErrorForLog(error));
+  }
+}
+
 /**
  * Signs and delivers a single webhook event, enforces connection-time SSRF/DNS
  * rebinding protection, disables 3xx redirects, enforces 10s timeout & 4 KiB
@@ -497,11 +533,110 @@ export async function deliverWebhook(input: DeliverWebhookInput): Promise<Webhoo
       .returning();
 
     await trimSpaceDeliveries(input.spaceId);
+    if (!outcome.ok && !input.suppressOutbox) {
+      await enqueueWebhookRetry(input, sanitizedError);
+    }
     return inserted ? serializeDeliveryRow(inserted) : fallbackItem;
   } catch (error) {
     console.error('Failed to persist webhook delivery:', sanitizeErrorForLog(error));
     return fallbackItem;
   }
+}
+
+export interface ProcessWebhookOutboxResult {
+  claimed: number;
+  delivered: number;
+  retried: number;
+  deadLettered: number;
+}
+
+/**
+ * Processes due durable webhook retries. Call this from a cron job or the admin
+ * worker endpoint. Rows are leased briefly so multiple workers can run safely.
+ */
+export async function processWebhookOutbox(
+  options: { limit?: number; now?: Date } = {},
+): Promise<ProcessWebhookOutboxResult> {
+  const db = await ensureDbReady();
+  const now = options.now ?? new Date();
+  const limit = Math.max(1, Math.min(WEBHOOK_OUTBOX_BATCH_SIZE, Math.floor(options.limit ?? WEBHOOK_OUTBOX_BATCH_SIZE)));
+  const dueRows = await db
+    .select()
+    .from(schema.webhookOutbox)
+    .where(
+      and(
+        isNull(schema.webhookOutbox.completedAt),
+        lte(schema.webhookOutbox.nextAttemptAt, now),
+        or(isNull(schema.webhookOutbox.lockedUntil), lt(schema.webhookOutbox.lockedUntil, now)),
+      ),
+    )
+    .orderBy(schema.webhookOutbox.nextAttemptAt, schema.webhookOutbox.createdAt)
+    .limit(limit);
+
+  const result: ProcessWebhookOutboxResult = { claimed: 0, delivered: 0, retried: 0, deadLettered: 0 };
+  for (const row of dueRows) {
+    const leaseUntil = new Date(now.getTime() + WEBHOOK_TIMEOUT_MS * 2);
+    const [claimed] = await db
+      .update(schema.webhookOutbox)
+      .set({ lockedUntil: leaseUntil })
+      .where(
+        and(
+          eq(schema.webhookOutbox.id, row.id),
+          isNull(schema.webhookOutbox.completedAt),
+          or(isNull(schema.webhookOutbox.lockedUntil), lt(schema.webhookOutbox.lockedUntil, now)),
+        ),
+      )
+      .returning();
+    if (!claimed) continue;
+    result.claimed += 1;
+
+    const [hook] = await db
+      .select()
+      .from(schema.webhooks)
+      .where(eq(schema.webhooks.id, claimed.webhookId))
+      .limit(1);
+    if (!hook || !hook.enabled) {
+      await db
+        .update(schema.webhookOutbox)
+        .set({ completedAt: now, lockedUntil: null, lastError: hook ? 'Webhook is disabled' : 'Webhook was deleted' })
+        .where(eq(schema.webhookOutbox.id, claimed.id));
+      result.deadLettered += 1;
+      continue;
+    }
+
+    const delivery = await deliverWebhook({
+      webhookId: hook.id,
+      spaceId: claimed.spaceId,
+      spaceSlug: claimed.spaceSlug,
+      url: hook.url,
+      secret: hook.secret,
+      event: claimed.event as WebhookEvent,
+      actor: { type: claimed.actorType, id: claimed.actorId, name: claimed.actorName },
+      data: claimed.data,
+      suppressOutbox: true,
+    });
+    if (delivery.ok) {
+      await db.update(schema.webhookOutbox).set({ completedAt: now, lockedUntil: null, lastError: null }).where(eq(schema.webhookOutbox.id, claimed.id));
+      result.delivered += 1;
+      continue;
+    }
+
+    const nextAttempts = claimed.attempts + 1;
+    const terminal = nextAttempts >= WEBHOOK_OUTBOX_MAX_ATTEMPTS;
+    await db
+      .update(schema.webhookOutbox)
+      .set({
+        attempts: nextAttempts,
+        nextAttemptAt: new Date(now.getTime() + webhookRetryDelayMs(nextAttempts)),
+        lockedUntil: null,
+        lastError: delivery.error,
+        ...(terminal ? { completedAt: now } : {}),
+      })
+      .where(eq(schema.webhookOutbox.id, claimed.id));
+    if (terminal) result.deadLettered += 1;
+    else result.retried += 1;
+  }
+  return result;
 }
 
 async function runBoundedAllSettled<T>(

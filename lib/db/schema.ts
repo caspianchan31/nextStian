@@ -437,6 +437,36 @@ export const webhookDeliveries = pgTable(
   ],
 );
 
+/** Durable retry queue for failed webhook deliveries. A completed row is kept as a dead-letter record. */
+export const webhookOutbox = pgTable(
+  'webhook_outbox',
+  {
+    id: text('id').primaryKey(),
+    webhookId: text('webhook_id')
+      .notNull()
+      .references(() => webhooks.id, { onDelete: 'cascade' }),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    event: text('event').notNull(),
+    spaceSlug: text('space_slug').notNull(),
+    actorType: text('actor_type').$type<ActorType>().notNull(),
+    actorId: text('actor_id'),
+    actorName: text('actor_name').notNull(),
+    data: jsonb('data').$type<Record<string, unknown>>().notNull().default({}),
+    attempts: integer('attempts').notNull().default(1),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }).notNull(),
+    lockedUntil: timestamp('locked_until', { withTimezone: true }),
+    lastError: text('last_error'),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('webhook_outbox_due_idx').on(table.nextAttemptAt, table.lockedUntil),
+    index('webhook_outbox_space_created_idx').on(table.spaceId, table.createdAt),
+  ],
+);
+
 /** Structured, space-scoped operational and security events. */
 export const auditEvents = pgTable(
   'audit_events',
@@ -481,6 +511,7 @@ export const schema = {
   assetUploadTokens,
   webhooks,
   webhookDeliveries,
+  webhookOutbox,
   auditEvents,
 };
 
@@ -518,5 +549,7 @@ export type WebhookRow = typeof webhooks.$inferSelect;
 export type NewWebhookRow = typeof webhooks.$inferInsert;
 export type WebhookDeliveryRow = typeof webhookDeliveries.$inferSelect;
 export type NewWebhookDeliveryRow = typeof webhookDeliveries.$inferInsert;
+export type WebhookOutboxRow = typeof webhookOutbox.$inferSelect;
+export type NewWebhookOutboxRow = typeof webhookOutbox.$inferInsert;
 export type AuditEventRow = typeof auditEvents.$inferSelect;
 export type NewAuditEventRow = typeof auditEvents.$inferInsert;
