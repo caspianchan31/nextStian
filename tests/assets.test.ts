@@ -1443,6 +1443,12 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
 
 
 describe('page-bound asset ACL', () => {
+  beforeEach(async () => {
+    resetAuthCache();
+    resetRateLimitsForTests();
+    await resetDbForTests({ dataDir: 'memory://' });
+  }, 20_000);
+
   it('hides assets bound to descendants of an unreadable restricted page', async () => {
     const owner = await setupOwner();
     const member = await inviteUser(owner.cookie, { email: 'page-member@example.com', name: 'Page Member', role: 'member' });
