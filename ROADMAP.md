@@ -53,16 +53,18 @@ The next release sequence follows the product decision to improve the human know
 
 This release completes the first Notion-oriented workflow on top of the existing MDX storage model.
 
+- Make page hierarchy and page-level access control the foundation of the release. A space remains the top boundary, while every document becomes a page node that can contain child pages.
 - Finish the current quick-create flow for empty and populated spaces.
 - Keep page title, description, and source content as distinct editing areas while preserving Markdown and MDX compatibility.
-- Add permission-aware page actions for rename, move, delete, restore, and conflict-safe saves.
+- Add page-level `inherit` and `restricted` access modes with `viewer`, `editor`, and `manager` grants. Effective access remains the intersection of space role, page ACL, API Key scope, and path prefix.
+- Add child-page creation, page breadcrumbs, subtree move, permission-aware page actions for rename, delete, restore, and conflict-safe saves.
 - Add recent pages, favorites, breadcrumbs, and persisted folder expansion state.
 - Keep the current revision history, optimistic locking, AI drawer, MCP write tools, and proposal workflow unchanged.
 - Add mobile coverage for the page action menu and new-page flow.
 
-The release does not include a block editor, a slash-command system, or a rewrite of the document storage layer.
+The release keeps `path` and `folder_meta` as compatibility projections for URLs, Markdown/MDX import and export, and MCP path prefixes. It does not include a block editor, a slash-command system, database pages, or a full storage rewrite.
 
-Exit criteria require the empty-space and populated-space creation paths to work after refresh and space switching. Viewer and read-only principals must not see write controls. Rename, move, delete, restore, and version-conflict cases must be covered by the permission matrix. The existing MCP, REST, import/export, and revision tests must remain green.
+Exit criteria require the empty-space and populated-space creation paths to work after refresh and space switching. Root, nested, and deep child pages must render with stable breadcrumbs. Viewer and read-only principals must not see write controls. Hidden pages and their descendants must return uniform 404 responses across page reads, trees, search, `llms.txt`, exports, attachments, proposals, and MCP. Rename, subtree move, delete, restore, page ACL, and version-conflict cases must be covered by the permission matrix. The existing MCP, REST, import/export, and revision tests must remain green.
 
 ### v0.7 — Production Operations
 
