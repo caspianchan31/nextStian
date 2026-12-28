@@ -141,6 +141,8 @@
 - `00a3b73` 修复页面附件抽屉对历史 `documentId = NULL` 空间级资产的兼容性，页面范围同时显示旧资产和当前页面资产，其他页面资产继续走页面 ACL 过滤。
 - `eee5ccf` 增加客户端页面树投影和侧边栏递归展开，按 `parentId` 挂载子页面，保留旧 folder 节点、URL、收藏、最近打开和页面操作。
 - `331c761` 审计 `patchSection`、`updateFrontmatter`、`batchWriteDocs`、`reorderTree`、revision 查询和恢复等写入路径，补齐页面 ACL 及祖先链门禁，并新增 `tests/page-acl-write-audit.test.ts`。
-- 组合回归为 8 个测试文件、82 项通过，`npm run types:check` 通过，`npx next build --webpack` 通过。
+- `8665799` 修复页面结构操作的 API Key scope 映射，让 `tree` scope 可以在继承页面上执行移动/排序，并保留 restricted 页面必须具备 manager grant 的约束。
+- 组合回归为 8 个测试文件、82 项通过，追加 scope 回归后定向测试为 5 个文件、61 项通过，`npm run types:check` 和 `npx next build --webpack` 通过。
+- `npm run verify` 的 25 项端到端 HTTP/MCP 检查全部通过。
 - 直接执行 `npm run build` 的 Turbopack 路径仍受当前环境禁止子进程端口绑定影响，报 `Operation not permitted`。Webpack 构建已成功，说明本批次代码可编译。
 - 本地 `.worktrees/` 目录保留群蜂代理 worktree，未纳入提交。页面层级、附件兼容和写入 ACL 已合并到 `main`，尚未推送远端或部署到服务器。
