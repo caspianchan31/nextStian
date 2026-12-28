@@ -944,6 +944,7 @@ export async function readDoc(
   const [row] = await db
     .select({
       id: schema.documents.id,
+      parentId: schema.documents.parentId,
       accessMode: schema.documents.accessMode,
       path: schema.documents.path,
       title: schema.documents.title,
