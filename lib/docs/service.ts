@@ -2800,6 +2800,7 @@ export async function getPageBreadcrumbs(
   const result: PageHierarchyNode[] = [];
   const seen = new Set<string>();
   let current = byId.get(documentId);
+  if (!current) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   while (current) {
     if (seen.has(current.id)) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     seen.add(current.id);

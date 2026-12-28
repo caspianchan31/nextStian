@@ -69,4 +69,10 @@ describe('page hierarchy contract', () => {
       }),
     ).rejects.toMatchObject({ code: 'not_found' });
   });
+
+  it('returns a uniform not-found error for missing breadcrumb pages', async () => {
+    await expect(getPageBreadcrumbs(owner, 'missing-page', 'main')).rejects.toMatchObject({
+      code: 'not_found',
+    });
+  });
 });
