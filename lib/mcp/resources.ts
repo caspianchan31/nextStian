@@ -14,7 +14,7 @@ import {
 } from '../docs/paths';
 import { countToolCall } from '../docs/revisions';
 import * as docs from '../docs/service';
-import { canReadPage, listPagePermissionsForSpace } from '../docs/page-permissions';
+import { canReadPageChain, listPagePermissionsForSpace } from '../docs/page-permissions';
 import { DocsError } from '../errors';
 
 export const RESOURCE_SCHEME = 'nextstian';
@@ -138,6 +138,7 @@ export function registerDocResources(mcp: McpServer, principal: Principal): void
       const rows = await db
         .select({
           id: schema.documents.id,
+          parentId: schema.documents.parentId,
           spaceId: schema.documents.spaceId,
           accessMode: schema.documents.accessMode,
           path: schema.documents.path,
@@ -149,6 +150,9 @@ export function registerDocResources(mcp: McpServer, principal: Principal): void
         .orderBy(asc(schema.documents.path));
 
       const grouped = new Map<string, typeof rows>();
+      const documentsBySpace = new Map<string, Map<string, { id: string; spaceId: string; parentId: string | null; accessMode: typeof rows[number]['accessMode']; path: string }>>();
+      for (const space of orderedSpaces) documentsBySpace.set(space.id, new Map());
+      for (const row of rows) documentsBySpace.get(row.spaceId)?.set(row.id, { id: row.id, spaceId: row.spaceId, parentId: row.parentId, accessMode: row.accessMode, path: row.path });
       const permissionMaps = new Map<string, Awaited<ReturnType<typeof listPagePermissionsForSpace>>>();
       const memberRoles = new Map<string, Awaited<ReturnType<typeof docs.getPrincipalMemberRole>>>();
       await Promise.all(
@@ -162,12 +166,13 @@ export function registerDocResources(mcp: McpServer, principal: Principal): void
         const space = spaceById.get(row.spaceId);
         if (!space) continue;
         if (
-          !canReadPage(
+          !canReadPageChain(
             principal,
             space,
             memberRoles.get(space.id) ?? null,
-            { id: row.id, spaceId: row.spaceId, accessMode: row.accessMode },
-            permissionMaps.get(space.id)?.get(row.id) ?? [],
+            documentsBySpace.get(space.id)?.get(row.id)!,
+            permissionMaps.get(space.id) ?? new Map(),
+            documentsBySpace.get(space.id) ?? new Map(),
             row.path,
           )
         ) {
