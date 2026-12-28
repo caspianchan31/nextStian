@@ -23,6 +23,7 @@ import {
 } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema, type AppDb } from '@/lib/db';
 import * as docs from '@/lib/docs/service';
+import { updatePageAccess } from '@/lib/docs/page-permissions';
 import { clearSearchCacheForTests } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
 import { createDocsMcpServer } from '@/lib/mcp/server';
@@ -2025,5 +2026,67 @@ describe('Wave R1B: member-only proposal visibility, space lock on write, and pr
 
     const keyList = await listProposalsForApiKey(agentKey, { spaceSlug: 'main' });
     expect(keyList.proposals.map((p) => p.id)).toEqual(expectedOrder);
+  });
+});
+
+describe('Issue #5 page ACL proposal isolation', () => {
+  it('hides proposals targeting a child of an unreadable restricted page', async () => {
+    const parent = await docs.createDoc(ownerUser, {
+      space: 'main',
+      path: 'acl-parent.mdx',
+      title: 'ACL Parent',
+      content: docContent('ACL Parent', 'Parent body'),
+    });
+    const child = await docs.createDoc(ownerUser, {
+      space: 'main',
+      path: 'acl-parent/child.mdx',
+      parentId: parent.docId,
+      title: 'ACL Child',
+      content: docContent('ACL Child', 'Child body'),
+    });
+    const [space] = await db
+      .select()
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, DEFAULT_SPACE_ID))
+      .limit(1);
+    await updatePageAccess(
+      db,
+      ownerUser,
+      space,
+      'owner',
+      { id: parent.docId, spaceId: DEFAULT_SPACE_ID, accessMode: 'inherit', path: parent.path },
+      { accessMode: 'restricted', grants: [] },
+    );
+
+    const { token } = await issueKey(ownerUser, {
+      name: 'ACL proposal bot',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['*'],
+      spaceIds: [DEFAULT_SPACE_ID],
+      writeMode: 'propose',
+    });
+    const proposalKey = (await verifyToken(token))!;
+    const proposal = await createProposal(proposalKey, {
+      spaceSlug: 'main',
+      documentId: child.docId,
+      path: child.path,
+      title: 'ACL Child',
+      action: 'replace',
+      baseVersion: child.version,
+      proposedContent: docContent('ACL Child', 'Proposed secret body'),
+      summary: 'Restricted child update',
+    });
+
+    const viewerList = await listProposals(viewerUser, { spaceSlug: 'main' });
+    expect(viewerList.proposals.map((item) => item.id)).not.toContain(proposal.id);
+    expect(viewerList.counts.all).toBe(0);
+    await expectDocsError(getProposal(viewerUser, proposal.id), 'not_found');
+    await expectDocsError(approveProposal(editorUser, proposal.id), 'not_found');
+    await expectDocsError(rejectProposal(editorUser, proposal.id), 'not_found');
+    expect(await countPendingProposalsForSpace(viewerUser, DEFAULT_SPACE_ID)).toBe(0);
+
+    const ownerList = await listProposals(ownerUser, { spaceSlug: 'main' });
+    expect(ownerList.proposals.map((item) => item.id)).toContain(proposal.id);
+    expect((await getProposal(ownerUser, proposal.id)).id).toBe(proposal.id);
   });
 });

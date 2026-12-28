@@ -11,11 +11,18 @@ import {
   type Principal,
   type ProposalAction,
   type ProposalStatus,
+  type SpaceRole,
   type UserPrincipal,
 } from '../auth/types';
 import { ensureDbReady, schema, type AppDbOrTx } from '../db';
 import type { ProposalRow } from '../db/schema';
 import { normalizeDocPath, normalizeSpaceSlug } from '../docs/paths';
+import {
+  assertPageAccess,
+  canReadPageChain,
+  listPagePermissionsForSpace,
+  type PagePermissionDocument,
+} from '../docs/page-permissions';
 import { hashContent, insertRevisionTx, newDocId } from '../docs/revisions';
 import {
   bumpSpaceStatsTx,
@@ -163,6 +170,98 @@ function computeCounts(rows: readonly ProposalRow[]): ProposalCounts {
     }
   }
   return counts;
+}
+
+type ProposalAccessSpace = {
+  id: string;
+  visibility: 'public' | 'internal' | 'private';
+  allowMcpWrite: boolean;
+};
+
+type ProposalAccessDocument = PagePermissionDocument & {
+  deletedAt: Date | null;
+};
+
+async function filterProposalRowsByPageAccess(
+  db: AppDbOrTx,
+  principal: Principal,
+  rows: readonly ProposalRow[],
+  spacesById: ReadonlyMap<string, ProposalAccessSpace>,
+  memberRoles: ReadonlyMap<string, SpaceRole | null>,
+): Promise<ProposalRow[]> {
+  const spaceIds = Array.from(new Set(rows.filter((row) => row.documentId).map((row) => row.spaceId)));
+  if (spaceIds.length === 0) return [...rows];
+
+  const documents = await db
+    .select({
+      id: schema.documents.id,
+      spaceId: schema.documents.spaceId,
+      parentId: schema.documents.parentId,
+      path: schema.documents.path,
+      accessMode: schema.documents.accessMode,
+      deletedAt: schema.documents.deletedAt,
+    })
+    .from(schema.documents)
+    .where(inArray(schema.documents.spaceId, spaceIds));
+  const documentsBySpace = new Map<string, Map<string, ProposalAccessDocument>>();
+  for (const spaceId of spaceIds) documentsBySpace.set(spaceId, new Map());
+  for (const document of documents) {
+    documentsBySpace.get(document.spaceId)?.set(document.id, document);
+  }
+
+  const grantsBySpace = new Map<string, Awaited<ReturnType<typeof listPagePermissionsForSpace>>>();
+  await Promise.all(
+    spaceIds.map(async (spaceId) => {
+      grantsBySpace.set(spaceId, await listPagePermissionsForSpace(db, spaceId));
+    }),
+  );
+
+  return rows.filter((row) => {
+    if (!row.documentId) return true;
+    const document = documentsBySpace.get(row.spaceId)?.get(row.documentId);
+    if (!document || document.deletedAt) return true;
+    const space = spacesById.get(row.spaceId);
+    if (!space) return false;
+    return canReadPageChain(
+      principal,
+      space,
+      memberRoles.get(row.spaceId) ?? null,
+      document,
+      grantsBySpace.get(row.spaceId) ?? new Map(),
+      documentsBySpace.get(row.spaceId) ?? new Map(),
+      row.path,
+    );
+  });
+}
+
+async function assertProposalPageAccess(
+  db: AppDbOrTx,
+  principal: Principal,
+  proposal: ProposalRow,
+  space: ProposalAccessSpace,
+  memberRole: SpaceRole | null,
+  action: 'read' | 'edit',
+): Promise<void> {
+  if (!proposal.documentId) return;
+  const [document] = await db
+    .select({
+      id: schema.documents.id,
+      spaceId: schema.documents.spaceId,
+      parentId: schema.documents.parentId,
+      path: schema.documents.path,
+      accessMode: schema.documents.accessMode,
+      deletedAt: schema.documents.deletedAt,
+    })
+    .from(schema.documents)
+    .where(
+      and(
+        eq(schema.documents.id, proposal.documentId),
+        eq(schema.documents.spaceId, proposal.spaceId),
+      ),
+    )
+    .limit(1);
+  if (!document || document.deletedAt) return;
+  await assertPageAccess(db, principal, space, memberRole, document, action, proposal.path);
 }
 
 function normalizeStatusFilter(status?: ProposalStatus | 'all' | string): ProposalStatus | 'all' {
@@ -404,6 +503,8 @@ export async function listProposals(
   const db = await ensureDbReady();
 
   const spaceSlugById = new Map<string, string>();
+  const spacesById = new Map<string, ProposalAccessSpace>();
+  const memberRoles = new Map<string, SpaceRole | null>();
   let targetSpaceIds: string[];
 
   const trimmedSpace = options?.spaceSlug?.trim();
@@ -419,18 +520,22 @@ export async function listProposals(
     }
     targetSpaceIds = [space.id];
     spaceSlugById.set(space.id, space.slug);
+    spacesById.set(space.id, space);
+    memberRoles.set(space.id, await getMemberRole(db, space.id, actor.userId));
   } else {
-    const [visibleSpaces, memberRoles] = await Promise.all([
+    const [visibleSpaces, loadedMemberRoles] = await Promise.all([
       listVisibleSpaces(actor, db),
       actor.role === 'owner'
         ? Promise.resolve(null)
         : getMemberRolesForUser(db, actor.userId),
     ]);
     const memberSpaces = visibleSpaces.filter(
-      (space) => effectiveSpaceRole(actor.role, memberRoles?.get(space.id) ?? null) !== null,
+      (space) => effectiveSpaceRole(actor.role, loadedMemberRoles?.get(space.id) ?? null) !== null,
     );
     targetSpaceIds = memberSpaces.map((space) => {
       spaceSlugById.set(space.id, space.slug);
+      spacesById.set(space.id, space);
+      memberRoles.set(space.id, loadedMemberRoles?.get(space.id) ?? null);
       return space.id;
     });
   }
@@ -445,8 +550,9 @@ export async function listProposals(
     .where(inArray(schema.proposals.spaceId, targetSpaceIds))
     .orderBy(PROPOSAL_STATUS_PRIORITY, desc(schema.proposals.createdAt));
 
-  const counts = computeCounts(rows);
-  const filtered = statusFilter === 'all' ? rows : rows.filter((row) => row.status === statusFilter);
+  const readableRows = await filterProposalRowsByPageAccess(db, actor, rows, spacesById, memberRoles);
+  const counts = computeCounts(readableRows);
+  const filtered = statusFilter === 'all' ? readableRows : readableRows.filter((row) => row.status === statusFilter);
 
   return {
     proposals: filtered.map((row) => toProposalSummary(row, spaceSlugById.get(row.spaceId) ?? '')),
@@ -475,6 +581,8 @@ export async function listProposalsForApiKey(
   const db = await ensureDbReady();
 
   const spaceSlugById = new Map<string, string>();
+  const spacesById = new Map<string, ProposalAccessSpace>();
+  const memberRoles = new Map<string, SpaceRole | null>();
   let targetSpaceIds: string[];
 
   const trimmedSpace = options?.spaceSlug?.trim();
@@ -490,9 +598,11 @@ export async function listProposalsForApiKey(
     }
     targetSpaceIds = [space.id];
     spaceSlugById.set(space.id, space.slug);
+    spacesById.set(space.id, space);
+    memberRoles.set(space.id, await getMemberRole(db, space.id, principal.userId));
     options?.onAuthorizedSpace?.(space.id);
   } else {
-    const [visibleSpaces, memberRoles] = await Promise.all([
+    const [visibleSpaces, loadedMemberRoles] = await Promise.all([
       listVisibleSpaces(principal, db),
       principal.userRole === 'owner'
         ? Promise.resolve(null)
@@ -500,10 +610,12 @@ export async function listProposalsForApiKey(
     ]);
     const memberSpaces = visibleSpaces.filter(
       (space) =>
-        effectiveSpaceRole(principal.userRole, memberRoles?.get(space.id) ?? null) !== null,
+        effectiveSpaceRole(principal.userRole, loadedMemberRoles?.get(space.id) ?? null) !== null,
     );
     targetSpaceIds = memberSpaces.map((space) => {
       spaceSlugById.set(space.id, space.slug);
+      spacesById.set(space.id, space);
+      memberRoles.set(space.id, loadedMemberRoles?.get(space.id) ?? null);
       return space.id;
     });
     if (memberSpaces.length === 1) {
@@ -521,8 +633,10 @@ export async function listProposalsForApiKey(
     .where(inArray(schema.proposals.spaceId, targetSpaceIds))
     .orderBy(PROPOSAL_STATUS_PRIORITY, desc(schema.proposals.createdAt));
 
-  // Enforce strict per-space and per-prefix isolation before counting or returning.
-  const allowedRows = rows.filter((row) => isPathAllowedInSpace(principal, row.spaceId, row.path));
+  // Enforce strict per-space, per-prefix, and page ACL isolation before counting or returning.
+  const allowedRows = (await filterProposalRowsByPageAccess(db, principal, rows, spacesById, memberRoles)).filter(
+    (row) => isPathAllowedInSpace(principal, row.spaceId, row.path),
+  );
   const counts = computeCounts(allowedRows);
   const filtered =
     statusFilter === 'all' ? allowedRows : allowedRows.filter((row) => row.status === statusFilter);
@@ -569,6 +683,7 @@ export async function getProposal(
     throw new DocsError('forbidden', PROPOSAL_MEMBER_FORBIDDEN_MESSAGE);
   }
 
+  await assertProposalPageAccess(db, actor, found.proposal, found.space, memberRole, 'read');
   return buildProposalDetail(db, found.proposal, found.space.slug);
 }
 
@@ -618,6 +733,7 @@ export async function approveProposal(
   if (!canWriteSpaceWithRole(actor, initial.space, 'write', preMemberRole, false)) {
     throw new DocsError('forbidden', 'You do not have permission to approve proposals in this space');
   }
+  await assertProposalPageAccess(db, actor, initial.proposal, initial.space, preMemberRole, 'edit');
 
   type TxOutcome =
     | { conflict: true; proposalRow: ProposalRow; spaceSlug: string }
@@ -662,6 +778,8 @@ export async function approveProposal(
       if (!lockedProposal) {
         throw new DocsError('not_found', NOT_FOUND_MESSAGE);
       }
+
+      await assertProposalPageAccess(tx, actor, lockedProposal, lockedSpace, liveMemberRole, 'edit');
 
       if (lockedProposal.status !== 'pending') {
         throw new DocsError(
@@ -1055,6 +1173,7 @@ export async function rejectProposal(
   if (!canWriteSpaceWithRole(actor, initial.space, 'write', preMemberRole, false)) {
     throw new DocsError('forbidden', 'You do not have permission to reject proposals in this space');
   }
+  await assertProposalPageAccess(db, actor, initial.proposal, initial.space, preMemberRole, 'edit');
 
   let updatedRow: ProposalRow;
   let spaceSlug = initial.space.slug;
@@ -1088,6 +1207,8 @@ export async function rejectProposal(
       if (!lockedProposal) {
         throw new DocsError('not_found', NOT_FOUND_MESSAGE);
       }
+
+      await assertProposalPageAccess(tx, actor, lockedProposal, lockedSpace, liveMemberRole, 'edit');
 
       if (lockedProposal.status !== 'pending' && lockedProposal.status !== 'stale') {
         throw new DocsError(
@@ -1151,6 +1272,7 @@ export async function countPendingProposalsForSpace(
     .select({
       id: schema.spaces.id,
       visibility: schema.spaces.visibility,
+      allowMcpWrite: schema.spaces.allowMcpWrite,
     })
     .from(schema.spaces)
     .where(eq(schema.spaces.id, spaceId))
@@ -1170,15 +1292,29 @@ export async function countPendingProposalsForSpace(
   if (principal.kind === 'api_key') {
     if (!hasScope(principal, 'read')) return 0;
     const rows = await db
-      .select({ path: schema.proposals.path })
+      .select()
       .from(schema.proposals)
       .where(and(eq(schema.proposals.spaceId, space.id), eq(schema.proposals.status, 'pending')));
-    return rows.filter((row) => isPathAllowedInSpace(principal, space.id, row.path)).length;
+    const readableRows = await filterProposalRowsByPageAccess(
+      db,
+      principal,
+      rows,
+      new Map([[space.id, space]]),
+      new Map([[space.id, memberRole]]),
+    );
+    return readableRows.filter((row) => isPathAllowedInSpace(principal, space.id, row.path)).length;
   }
 
-  const [counted] = await db
-    .select({ count: sql<number>`count(*)::int` })
+  const rows = await db
+    .select()
     .from(schema.proposals)
     .where(and(eq(schema.proposals.spaceId, space.id), eq(schema.proposals.status, 'pending')));
-  return counted?.count ?? 0;
+  const readableRows = await filterProposalRowsByPageAccess(
+    db,
+    principal,
+    rows,
+    new Map([[space.id, space]]),
+    new Map([[space.id, memberRole]]),
+  );
+  return readableRows.length;
 }
