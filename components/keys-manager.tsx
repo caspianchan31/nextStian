@@ -47,6 +47,11 @@ import { toast } from 'sonner';
 import { isAdminRole, isOwnerRole, type ApiKeyWriteMode, type UserRole } from '@/lib/auth/types';
 import { api, copyText, formatTime } from '@/lib/client/api';
 import { setPlaygroundKey } from '@/lib/client/key-store';
+import {
+  clearStoredKeyTokens,
+  readStoredKeyTokens,
+  writeStoredKeyTokens,
+} from '@/lib/client/key-token-store';
 import { useSessionState } from '@/lib/client/session';
 import {
   DEFAULT_SPACE_SLUG,
@@ -1000,8 +1005,10 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
   const [writeMode, setWriteMode] = useState<ApiKeyWriteMode>('direct');
   const [issued, setIssued] = useState<{ token: string; key: Key } | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
-  // Plaintext tokens stay in this tab's memory only. The API and database keep hashes.
+  // Plaintext tokens are kept in browser storage per user so a page reload can
+  // restore copying. The API and database still keep hashes only.
   const [tokenCache, setTokenCache] = useState<Record<string, string>>({});
+  const [tokenCacheOwner, setTokenCacheOwner] = useState<string | null>(null);
   const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
@@ -1009,11 +1016,26 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    setTokenCache({});
+    const userId = currentUser?.id ?? null;
+    setTokenCacheOwner(userId);
+    setTokenCache(userId ? readStoredKeyTokens(userId) : {});
     setIssued(null);
   }, [currentUser?.id]);
 
-  const load = useCallback(async () => setKeys((await api<{ keys: Key[] }>('/api/admin/keys')).keys), []);
+  const visibleTokenCache = tokenCacheOwner === (currentUser?.id ?? null) ? tokenCache : {};
+
+  const load = useCallback(async () => {
+    const nextKeys = (await api<{ keys: Key[] }>('/api/admin/keys')).keys;
+    setKeys(nextKeys);
+    if (currentUser?.id) {
+      setTokenCache((prev) => {
+        const validIds = new Set(nextKeys.filter((key) => !key.revokedAt).map((key) => key.id));
+        const next = Object.fromEntries(Object.entries(prev).filter(([keyId]) => validIds.has(keyId)));
+        if (Object.keys(next).length !== Object.keys(prev).length) writeStoredKeyTokens(currentUser.id, next);
+        return next;
+      });
+    }
+  }, [currentUser?.id]);
   useEffect(() => {
     load().catch((error) => toast.error((error as Error).message));
   }, [load]);
@@ -1056,9 +1078,9 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
   const current = keys.find((key) => key.id === selected && !key.revokedAt);
 
   const copyCachedKey = useCallback(async (key: Key) => {
-    const token = tokenCache[key.id];
+    const token = visibleTokenCache[key.id];
     if (!token) {
-      toast.error('当前浏览器会话没有保存这把 Key，请重新签发');
+      toast.error('当前浏览器没有保存这把 Key，请重新签发');
       return;
     }
     try {
@@ -1069,7 +1091,15 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
     } catch {
       toast.error('复制失败，请检查浏览器剪贴板权限');
     }
-  }, [tokenCache]);
+  }, [visibleTokenCache]);
+
+  const clearPersistentKeys = useCallback(() => {
+    if (!currentUser?.id) return;
+    clearStoredKeyTokens(currentUser.id);
+    setTokenCache({});
+    setIssued(null);
+    toast.success('已清除本机保存的 Key');
+  }, [currentUser?.id]);
 
   function toggleScope(id: string, next: boolean) {
     if (id === 'admin' && !isAdmin) return;
@@ -1096,6 +1126,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
           if (!(key.id in prev)) return prev;
           const next = { ...prev };
           delete next[key.id];
+          if (currentUser?.id) writeStoredKeyTokens(currentUser.id, next);
           return next;
         });
         await Promise.all([load(), refreshStats()]);
@@ -1106,7 +1137,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
         setConfirming(null);
       }
     },
-    [confirming, issued, load],
+    [confirming, currentUser?.id, issued, load],
   );
 
   const columns = useMemo(
@@ -1258,12 +1289,12 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               >
                 接入
               </button>
-              {tokenCache[key.id] && (
+              {visibleTokenCache[key.id] && (
                 <button
                   type="button"
                   className="lg-btn lg-btn-sm shrink-0 whitespace-nowrap"
                   onClick={() => void copyCachedKey(key)}
-                  title="在当前浏览器会话中重复复制这把 Key"
+                  title="在当前浏览器本机重复复制这把 Key"
                 >
                   {copiedKeyId === key.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                   {copiedKeyId === key.id ? '已复制' : '复制 Key'}
@@ -1283,7 +1314,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
         },
       }),
     ],
-    [confirming, copyCachedKey, copiedKeyId, revokeKey, selected, spaceSlugById, tokenCache],
+    [confirming, copyCachedKey, copiedKeyId, revokeKey, selected, spaceSlugById, visibleTokenCache],
   );
 
   const table = useReactTable({
@@ -1315,7 +1346,11 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                 .filter(Boolean),
             });
             setIssued(result);
-            setTokenCache((prev) => ({ ...prev, [result.key.id]: result.token }));
+            setTokenCache((prev) => {
+              const next = { ...prev, [result.key.id]: result.token };
+              if (currentUser?.id) writeStoredKeyTokens(currentUser.id, next);
+              return next;
+            });
             setSelected(result.key.id);
             await Promise.all([load(), refreshStats()]);
             toast.success('API Key 已签发', { description: `${result.key.name}（${result.key.scopes.join(', ')}）` });
@@ -1465,7 +1500,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[13.5px] font-semibold text-[var(--lg-text)]">
-                请立即保存明文密钥：{issued.key.name}
+                明文密钥已保存到本机：{issued.key.name}
               </span>
               <span
                 className="lg-chip !text-[10.5px]"
@@ -1475,7 +1510,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               </span>
             </div>
             <span className="lg-chip" data-tone="amber">
-              仅显示一次
+              浏览器本机保存
             </span>
           </div>
 
@@ -1526,9 +1561,17 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
             {isAdmin ? '全部已签发密钥' : '我的 API 密钥'} · 共 {keys.length} 条记录
           </span>
         </div>
-        <p className="text-[11.5px] text-[var(--lg-text-3)]">
-          当前页面中刚签发的 Key 可以重复复制。服务端仍只保存哈希，刷新页面后需要重新签发才能再次复制。
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-[11.5px] text-[var(--lg-text-3)]">
+            Key 明文会保存在此浏览器本机，刷新页面后仍可重复复制。服务端仍只保存哈希，更换浏览器后需要重新签发。
+          </p>
+          {Object.keys(visibleTokenCache).length > 0 && (
+            <button type="button" className="lg-btn lg-btn-sm" onClick={clearPersistentKeys}>
+              <Trash2 className="h-3.5 w-3.5" />
+              清除本机 Key
+            </button>
+          )}
+        </div>
 
         {keys.length === 0 ? (
           <div className="flex flex-col items-center gap-2 rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] py-12 text-center">
