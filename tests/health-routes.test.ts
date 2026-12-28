@@ -1,0 +1,57 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const mocks = vi.hoisted(() => ({
+  assertTrustedRequest: vi.fn(),
+  ensureDbReady: vi.fn(),
+  getDbDriver: vi.fn(),
+}));
+
+vi.mock('@/lib/auth/network', () => ({ assertTrustedRequest: mocks.assertTrustedRequest }));
+vi.mock('@/lib/db', () => ({
+  ensureDbReady: mocks.ensureDbReady,
+  getDbDriver: mocks.getDbDriver,
+}));
+
+import { GET as liveGET } from '@/app/api/health/live/route';
+import { GET as readyGET } from '@/app/api/health/ready/route';
+
+describe('health probes', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('returns liveness without initializing the database', async () => {
+    const response = await liveGET();
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ status: 'ok', check: 'live' });
+    expect(mocks.ensureDbReady).not.toHaveBeenCalled();
+  });
+
+  it('returns readiness after migrations and a database ping succeed', async () => {
+    const execute = vi.fn().mockResolvedValue({ rows: [{ '?column?': 1 }] });
+    mocks.ensureDbReady.mockResolvedValue({ execute });
+    mocks.getDbDriver.mockReturnValue('postgres');
+
+    const response = await readyGET(new Request('https://nextstian.test/api/health/ready'));
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ status: 'ok', check: 'ready', database: 'postgres' });
+    expect(mocks.assertTrustedRequest).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
+  it('returns 503 with a safe error when the database is unavailable', async () => {
+    mocks.ensureDbReady.mockRejectedValue(new Error('password=super-secret connection failed'));
+
+    const response = await readyGET(new Request('https://nextstian.test/api/health/ready'));
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({
+      status: 'error',
+      service: 'nextstian',
+      check: 'ready',
+      error: 'database_unavailable',
+    });
+  });
+});
