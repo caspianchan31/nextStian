@@ -53,9 +53,10 @@
 - v0.9 复用现有 ACL 过滤后的搜索结果，增加分页对象和 `totalIsExact` 标记，旧搜索客户端继续获得数组响应。没有引入外部搜索服务或向量数据库。
 - v1.0 先冻结稳定平台契约，发布 `/api/v1/meta` 和按稳定页面 ID 读写的 `/api/v1/pages` API。页面 API 复用现有版本冲突、空间角色、路径前缀和页面祖先 ACL。
 - v0.8 另加入管理员配置的 OIDC discovery、PKCE 和可选自动注册。默认保持邀请制，配置不完整或非 HTTPS discovery 会直接拒绝启动配置。
+- v0.7 追加持久化 Webhook outbox，失败投递按退避重试，worker 使用短租约避免重复处理，达到上限后保留 dead-letter 状态。
 - v0.8 进一步加入组到空间角色映射，格式为 `group=space-slug:viewer|editor|admin`，并保留手工成员关系。
 - v0.9 增加应用层中日韩 Unicode 双字召回，保持 PGlite 兼容，仍未引入 pgvector。
-- 155 最终镜像为 `nextstian:0.5.0-issue5-final4-20261228`。类型检查、最新 42 项串行回归、此前串行定向回归 131 项和 `npm run verify` 25/25 通过，测试和正式环境均健康。v1/meta 的端点地址按代理域名动态生成，OIDC provider 标识固定为 `oidc`。
+- 155 最终镜像为 `nextstian:0.5.0-issue5-final5-20261228`。类型检查、最新 42 项串行回归、Webhook/outbox 14 项、此前串行定向回归 131 项和 `npm run verify` 25/25 通过，测试和正式环境均健康。v1/meta 的端点地址按代理域名动态生成，OIDC provider 标识固定为 `oidc`。
 - 仍未纳入本轮的范围是 SCIM、pgvector、Tiptap/block editor、slash commands 和扩展 SDK。页面附件客户端抽屉仍需后续显式传入 `documentId`。
 
 ## 波次 1 进展
