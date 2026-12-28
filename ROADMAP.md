@@ -49,9 +49,15 @@ NextStian is an open-source (**AGPL-3.0**) AI-native documentation platform buil
 
 The next release sequence follows the product decision to improve the human knowledge-base workflow while keeping AI and MCP as first-class collaboration paths. Dates are intentionally omitted until each release has a testable scope and a deployment target.
 
-### v0.6 — Human Workspace *(Next)*
+### v0.6 — Human Workspace *(Implementation in progress)*
 
 This release completes the first Notion-oriented workflow on top of the existing MDX storage model.
+
+The current local implementation has the page tree projection, page-level ACL write audit, page-bound
+attachments with legacy space-level asset compatibility, and API Key tree-scope regression coverage.
+Commits `68231b3`, `00a3b73`, `eee5ccf`, `331c761`, and `8665799` are merged into local `main`.
+The 25-check HTTP/MCP verification passes locally. Deployment and authenticated browser smoke coverage
+remain before this milestone is marked released.
 
 - Make page hierarchy and page-level access control the foundation of the release. A space remains the top boundary, while every document becomes a page node that can contain child pages.
 - Finish the current quick-create flow for empty and populated spaces.
