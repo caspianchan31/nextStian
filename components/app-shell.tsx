@@ -8,10 +8,12 @@ import {
   type ReactNode,
 } from 'react';
 import Link from 'next/link';
-import { usePathname } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import { AnimatePresence, motion } from 'motion/react';
-import { ChevronDown, FileText, Folder, PanelLeft, Search, X } from 'lucide-react';
+import { ChevronDown, FileText, Folder, MoreHorizontal, PanelLeft, Plus, Search, X } from 'lucide-react';
+import { toast } from 'sonner';
 import { isAdminRole } from '@/lib/auth/types';
+import { api } from '@/lib/client/api';
 import {
   closeAssetDrawer,
   toggleAssetDrawer,
@@ -32,21 +34,34 @@ import { useShell } from './providers';
 import { SidebarMetrics } from './sidebar-metrics';
 import { SpaceSwitcher } from './space-switcher';
 import { TopIsland } from './top-island';
-import { APPLE_SPRING, GlassTooltip } from './ui/liquid-primitives';
+import { APPLE_SPRING, GlassTooltip, PrimaryActionButton } from './ui/liquid-primitives';
 
 export type NavNode =
-  | { type: 'page'; name: string; url: string }
+  | { type: 'page'; name: string; url: string; path: string; version?: number }
   | { type: 'folder'; name: string; indexUrl?: string; children: NavNode[] };
+
+export type PageActionKind = 'rename' | 'move' | 'delete';
+export type PageActionNode = Extract<NavNode, { type: 'page' }>;
+
+function editorPathForDocument(space: string, path: string) {
+  const withoutExtension = path.replace(/\.(?:md|mdx)$/i, '');
+  const segments = withoutExtension.split('/').filter(Boolean).map(encodeURIComponent);
+  return `/edit/${encodeURIComponent(space)}${segments.length > 0 ? `/${segments.join('/')}` : ''}`;
+}
 
 function SidebarTree({
   nodes,
   pathname,
   onNavigate,
+  canWrite,
+  onPageAction,
   depth = 0,
 }: {
   nodes: NavNode[];
   pathname: string;
   onNavigate?: () => void;
+  canWrite: boolean;
+  onPageAction: (action: PageActionKind, node: PageActionNode) => void;
   depth?: number;
 }) {
   const [openFolders, setOpenFolders] = useState<Record<string, boolean>>({});
@@ -58,20 +73,55 @@ function SidebarTree({
           const active = pathname === node.url || pathname === `/edit${node.url.replace(/^\/docs/, '')}`;
           return (
             <li key={node.url}>
-              <Link
-                href={node.url}
-                data-active={active ? 'true' : 'false'}
-                onClick={onNavigate}
-                className="lg-nav-item"
-              >
-                {depth === 0 && (
-                  <FileText
-                    className={`h-3.5 w-3.5 shrink-0 ${active ? 'text-[var(--lg-text)]' : 'text-[var(--lg-text-3)]'}`}
-                    strokeWidth={1.8}
-                  />
+              <div className="group relative">
+                <Link
+                  href={node.url}
+                  data-active={active ? 'true' : 'false'}
+                  onClick={onNavigate}
+                  className="lg-nav-item pe-9"
+                >
+                  {depth === 0 && (
+                    <FileText
+                      className={`h-3.5 w-3.5 shrink-0 ${active ? 'text-[var(--lg-text)]' : 'text-[var(--lg-text-3)]'}`}
+                      strokeWidth={1.8}
+                    />
+                  )}
+                  <span className="truncate">{node.name}</span>
+                </Link>
+                {canWrite && (
+                  <details className="absolute end-1 top-1/2 z-20 -translate-y-1/2">
+                    <summary
+                      aria-label={`页面操作：${node.name}`}
+                      className="flex h-6 w-6 cursor-pointer list-none items-center justify-center rounded-md text-[var(--lg-text-3)] opacity-0 transition hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)] group-hover:opacity-100 [&::-webkit-details-marker]:hidden"
+                    >
+                      <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={2} />
+                    </summary>
+                    <div className="absolute end-0 top-7 flex min-w-[112px] flex-col gap-0.5 rounded-[10px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] p-1 shadow-[var(--lg-shadow-float)]">
+                      <button
+                        type="button"
+                        className="rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)]"
+                        onClick={() => onPageAction('rename', node)}
+                      >
+                        重命名
+                      </button>
+                      <button
+                        type="button"
+                        className="rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)]"
+                        onClick={() => onPageAction('move', node)}
+                      >
+                        移动
+                      </button>
+                      <button
+                        type="button"
+                        className="rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--lg-red)] hover:bg-[var(--lg-red-soft)]"
+                        onClick={() => onPageAction('delete', node)}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </details>
                 )}
-                <span className="truncate">{node.name}</span>
-              </Link>
+              </div>
             </li>
           );
         }
@@ -94,7 +144,14 @@ function SidebarTree({
             </button>
             {isOpen && (
               <div className="mt-0.5">
-                <SidebarTree nodes={node.children} pathname={pathname} onNavigate={onNavigate} depth={depth + 1} />
+                <SidebarTree
+                  nodes={node.children}
+                  pathname={pathname}
+                  onNavigate={onNavigate}
+                  canWrite={canWrite}
+                  onPageAction={onPageAction}
+                  depth={depth + 1}
+                />
               </div>
             )}
           </li>
@@ -114,6 +171,9 @@ function SidebarBody({
   onClose,
   onSpacesSync,
   onSpaceCreated,
+  onQuickCreate,
+  canWrite,
+  onPageAction,
   isMobile = false,
 }: {
   spaces: SpaceNavItem[];
@@ -125,6 +185,9 @@ function SidebarBody({
   onClose: () => void;
   onSpacesSync: (next: SpaceNavItem[]) => void;
   onSpaceCreated: (created: SpaceSummary) => void;
+  onQuickCreate: () => void;
+  canWrite: boolean;
+  onPageAction: (action: PageActionKind, node: PageActionNode) => void;
   isMobile?: boolean;
 }) {
   return (
@@ -186,12 +249,25 @@ function SidebarBody({
         <div className="mb-2 flex items-center gap-1.5 px-2.5 text-[12px] font-medium text-[var(--lg-text-3)]">
           <Folder className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
           <span className="lg-mono truncate text-[var(--lg-text-2)]">{activeSpace}</span>
+          {canWrite && (
+            <button
+              type="button"
+              aria-label="新建页面"
+              title="新建页面"
+              onClick={onQuickCreate}
+              className="ms-auto inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--lg-text-3)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
+            >
+              <Plus className="h-3.5 w-3.5" strokeWidth={2} />
+            </button>
+          )}
         </div>
         {tree.length > 0 ? (
           <SidebarTree
             nodes={tree}
             pathname={pathname}
             onNavigate={isMobile ? onClose : undefined}
+            canWrite={canWrite}
+            onPageAction={onPageAction}
           />
         ) : (
           <div className="px-2.5 py-2 text-[12px] text-[var(--lg-text-3)]">
@@ -203,6 +279,106 @@ function SidebarBody({
       {/* Bottom 2x2 Bento Telemetry Card */}
       <div className="mt-3 pt-1">
         <SidebarMetrics spaceSlug={activeSpace} />
+      </div>
+    </div>
+  );
+}
+
+function PageActionDialog({
+  space,
+  action,
+  node,
+  onClose,
+  onCompleted,
+}: {
+  space: string;
+  action: PageActionKind;
+  node: PageActionNode;
+  onClose: () => void;
+  onCompleted: (nextPath?: string) => void;
+}) {
+  const [targetPath, setTargetPath] = useState(node.path);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const structural = action === 'rename' || action === 'move';
+  const title = action === 'rename' ? '重命名页面' : action === 'move' ? '移动页面' : '删除页面';
+
+  async function submit() {
+    setBusy(true);
+    setError(null);
+    try {
+      const expectedVersion = node.version;
+      let nextPath: string | undefined;
+      if (action === 'delete') {
+        await api('/api/admin/doc', 'DELETE', {
+          space,
+          path: node.path,
+          ...(expectedVersion === undefined ? {} : { expectedVersion }),
+        });
+      } else {
+        const cleanTarget = targetPath.trim().replace(/^\/+|\/+$/g, '');
+        if (!cleanTarget) throw new Error('请输入目标路径');
+        nextPath = cleanTarget;
+        await api('/api/admin/doc', 'PATCH', {
+          space,
+          from: node.path,
+          to: cleanTarget,
+          ...(expectedVersion === undefined ? {} : { expectedVersion }),
+        });
+      }
+      toast.success(action === 'rename' ? '页面已重命名' : action === 'move' ? '页面已移动' : '页面已删除');
+      onCompleted(nextPath);
+    } catch (err) {
+      setError((err as Error).message || `${title}失败`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/25 p-4 backdrop-blur-[6px] dark:bg-black/60">
+      <div role="dialog" aria-modal="true" aria-labelledby="page-action-title" className="lg-float w-full max-w-[440px] p-6">
+        <div className="mb-5">
+          <div className="lg-mono text-[11px] text-[var(--lg-text-3)]">页面操作 · {space}</div>
+          <h2 id="page-action-title" className="mt-1 text-[17px] font-semibold text-[var(--lg-text)]">
+            {title}
+          </h2>
+          <p className="mt-1 break-all text-[12.5px] text-[var(--lg-text-2)]">{node.path}</p>
+        </div>
+
+        {structural ? (
+          <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
+            目标路径
+            <input
+              className="lg-input lg-mono"
+              value={targetPath}
+              onChange={(event) => setTargetPath(event.target.value)}
+              placeholder="guides/getting-started.mdx"
+              autoFocus
+            />
+            <span className="text-[11.5px] font-normal text-[var(--lg-text-3)]">
+              路径相对当前空间，重命名或移动会保留原文件扩展名。
+            </span>
+          </label>
+        ) : (
+          <p className="rounded-[10px] bg-[var(--lg-red-soft)] px-3 py-2.5 text-[12.5px] text-[var(--lg-red)]">
+            页面会被软删除，并从目录中移除。之后仍可在编辑器的修订时间轴中恢复。
+          </p>
+        )}
+
+        {error && <p className="mt-3 text-[12px] text-[var(--lg-red)]">{error}</p>}
+        <div className="mt-5 flex justify-end gap-2.5">
+          <button type="button" className="lg-btn" onClick={onClose} disabled={busy}>
+            取消
+          </button>
+          <PrimaryActionButton
+            loading={busy}
+            onClick={() => void submit()}
+            className={action === 'delete' ? '!bg-[var(--lg-red)] !text-white' : ''}
+          >
+            {action === 'delete' ? '删除页面' : action === 'rename' ? '保存重命名' : '移动页面'}
+          </PrimaryActionButton>
+        </div>
       </div>
     </div>
   );
@@ -227,6 +403,7 @@ export function AppShell({
   children: ReactNode;
 }) {
   const pathname = usePathname();
+  const router = useRouter();
   const { openSearch, toggleAI, aiOpen } = useShell();
   const session = useSessionState(initialUser);
   const activeUser = session ? session.user : (initialUser ?? null);
@@ -292,6 +469,19 @@ export function AppShell({
     return role === 'owner' || role === 'admin' || role === 'editor';
   }, [activeSpace, activeUser, spaces]);
 
+  const handleQuickCreate = useCallback(() => {
+    router.push(`/edit/${encodeURIComponent(activeSpace)}?new=1`);
+  }, [activeSpace, router]);
+
+  const [pageAction, setPageAction] = useState<{
+    action: PageActionKind;
+    node: PageActionNode;
+  } | null>(null);
+
+  const handlePageAction = useCallback((action: PageActionKind, node: PageActionNode) => {
+    setPageAction({ action, node });
+  }, []);
+
   useEffect(() => {
     setMobileOpen(false);
   }, [pathname]);
@@ -351,6 +541,9 @@ export function AppShell({
             onClose={() => setCollapsed(true)}
             onSpacesSync={setSpaces}
             onSpaceCreated={handleSpaceCreated}
+            onQuickCreate={handleQuickCreate}
+            canWrite={canWriteActiveSpace}
+            onPageAction={handlePageAction}
           />
         </div>
       </aside>
@@ -386,6 +579,9 @@ export function AppShell({
                 onClose={() => setMobileOpen(false)}
                 onSpacesSync={setSpaces}
                 onSpaceCreated={handleSpaceCreated}
+                onQuickCreate={handleQuickCreate}
+                canWrite={canWriteActiveSpace}
+                onPageAction={handlePageAction}
                 isMobile
               />
             </motion.aside>
@@ -417,6 +613,26 @@ export function AppShell({
           </main>
         </div>
       </div>
+
+      {pageAction && (
+        <PageActionDialog
+          space={activeSpace}
+          action={pageAction.action}
+          node={pageAction.node}
+          onClose={() => setPageAction(null)}
+          onCompleted={(nextPath) => {
+            const editedPath = `/edit${pageAction.node.url.replace(/^\/docs/, '')}`;
+            setPageAction(null);
+            if (nextPath) {
+              router.push(editorPathForDocument(activeSpace, nextPath));
+            } else if (pathname === editedPath) {
+              router.push(`/edit/${encodeURIComponent(activeSpace)}`);
+            } else {
+              router.refresh();
+            }
+          }}
+        />
+      )}
 
       <AssetDrawer
         open={assetsOpen}

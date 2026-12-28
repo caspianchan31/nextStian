@@ -17,7 +17,10 @@ import { contentSignature } from '@/lib/docs/signature';
 import { getSource } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
 
-function serializeTree(nodes: PageTree.Node[]): NavNode[] {
+function serializeTree(
+  nodes: PageTree.Node[],
+  pageByUrl: ReadonlyMap<string, { path: string; version: number }>,
+): NavNode[] {
   const result: NavNode[] = [];
   for (const node of nodes) {
     if (node.type === 'page') {
@@ -25,13 +28,15 @@ function serializeTree(nodes: PageTree.Node[]): NavNode[] {
         type: 'page',
         name: typeof node.name === 'string' ? node.name : node.url,
         url: node.url,
+        path: pageByUrl.get(node.url)?.path ?? (node.url.split('/').slice(3).join('/') || 'index.mdx'),
+        version: pageByUrl.get(node.url)?.version,
       });
     } else if (node.type === 'folder') {
       result.push({
         type: 'folder',
         name: typeof node.name === 'string' ? node.name : '目录',
         indexUrl: node.index?.url,
-        children: serializeTree(node.children),
+        children: serializeTree(node.children, pageByUrl),
       });
     }
   }
@@ -114,7 +119,13 @@ export default async function Layout({ children }: { children: ReactNode }) {
     spaces.map(async (space) => {
       try {
         const source = await getSource(principal, space.slug);
-        treesBySpace[space.slug] = serializeTree(source.getPageTree().children);
+        const pageByUrl = new Map(
+          source.getPages().map((page) => [
+            page.data.summary.url,
+            { path: page.data.summary.path, version: page.data.summary.version },
+          ]),
+        );
+        treesBySpace[space.slug] = serializeTree(source.getPageTree().children, pageByUrl);
         signaturesBySpace[space.slug] = contentSignature(
           source.getPages().map((page) => page.data.summary),
         );

@@ -11,6 +11,7 @@ import {
   EyeOff,
   Image as ImageIcon,
   Info,
+  Plus,
   RefreshCw,
   RotateCcw,
   Trash2,
@@ -41,6 +42,7 @@ interface DocInfo {
   path: string;
   url: string;
   title: string;
+  description?: string;
   version: number;
 }
 interface DeletedDoc {
@@ -84,6 +86,38 @@ function parseFrontmatter(source: string): { title?: string; description?: strin
     else if (kv[1] === 'description') description = val;
   }
   return { title, description, body: source.slice(match[0].length) };
+}
+
+/** Updates only title and description while preserving other frontmatter keys and the body. */
+export function updateEditorFrontmatter(source: string, title: string, description: string): string {
+  const cleanTitle = title.trim() || 'Untitled';
+  const cleanDescription = description.trim();
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n*/.exec(source);
+  const lines = match ? match[1].split(/\r?\n/) : [];
+  const nextLines: string[] = [];
+  let hasTitle = false;
+  let hasDescription = false;
+
+  for (const line of lines) {
+    if (/^\s*title\s*:/i.test(line)) {
+      nextLines.push(`title: ${JSON.stringify(cleanTitle)}`);
+      hasTitle = true;
+    } else if (/^\s*description\s*:/i.test(line)) {
+      if (cleanDescription) nextLines.push(`description: ${JSON.stringify(cleanDescription)}`);
+      hasDescription = true;
+    } else {
+      nextLines.push(line);
+    }
+  }
+
+  if (!hasTitle) nextLines.unshift(`title: ${JSON.stringify(cleanTitle)}`);
+  if (cleanDescription && !hasDescription) {
+    const titleIndex = nextLines.findIndex((line) => /^\s*title\s*:/i.test(line));
+    nextLines.splice(titleIndex + 1, 0, `description: ${JSON.stringify(cleanDescription)}`);
+  }
+
+  const body = match ? source.slice(match[0].length) : source;
+  return `---\n${nextLines.join('\n')}\n---\n${body.startsWith('\n') ? '' : '\n'}${body}`;
 }
 
 function readAttr(tag: string, name: string): string | undefined {
@@ -492,6 +526,25 @@ export function normalizeEditorDocPath(relPath: string): string {
   return relPath.trim().replace(/^\/+|\/+$/g, '');
 }
 
+/** Returns a usable space-relative path that does not collide with the current list. */
+export function suggestCreateDocPath(
+  existingPaths: readonly string[],
+  emptySpacePath = 'index.mdx',
+): string {
+  const used = new Set(existingPaths.map((item) => normalizeEditorDocPath(item).toLowerCase()));
+  const preferred = normalizeEditorDocPath(emptySpacePath) || 'index.mdx';
+  if (!used.has(preferred.toLowerCase())) return preferred;
+
+  const dot = preferred.lastIndexOf('.');
+  const stem = dot > 0 ? preferred.slice(0, dot) : preferred;
+  const extension = dot > 0 ? preferred.slice(dot) : '.mdx';
+  for (let index = 2; index < 10_000; index += 1) {
+    const candidate = `${stem}-${index}${extension}`;
+    if (!used.has(candidate.toLowerCase())) return candidate;
+  }
+  return `${stem}-${Date.now()}${extension}`;
+}
+
 /**
  * Builds query parameters (`space` + pure space-relative `path`) for editor API calls.
  */
@@ -512,7 +565,7 @@ export function buildEditorDocQuery(
   return params.toString();
 }
 
-export function Editor({ initialUrl }: { initialUrl: string }) {
+export function Editor({ initialUrl, startCreate = false }: { initialUrl: string; startCreate?: boolean }) {
   const router = useRouter();
   const spaceSlug = useMemo(
     () => extractSpaceFromPathname(initialUrl) ?? DEFAULT_SPACE_SLUG,
@@ -525,11 +578,19 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
   const [doc, setDoc] = useState<Doc | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [draft, setDraft] = useState('');
+  const [pageTitle, setPageTitle] = useState('');
+  const [pageDescription, setPageDescription] = useState('');
   const [revisions, setRevisions] = useState<Revision[]>([]);
   const [preview, setPreview] = useState<{ version: number; content: string } | null>(null);
   const [mode, setMode] = useState<ViewMode>('split');
   const [confirmVersion, setConfirmVersion] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
+  const [createOpen, setCreateOpen] = useState(startCreate);
+  const [createBusy, setCreateBusy] = useState(false);
+  const [createPath, setCreatePath] = useState('index.mdx');
+  const [createTitle, setCreateTitle] = useState('空间首页');
+  const [createDescription, setCreateDescription] = useState('');
+  const [createContent, setCreateContent] = useState('# 空间首页\n\n开始撰写你的知识库内容。');
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { open: assetsOpen } = useAssetDrawerState();
@@ -566,7 +627,14 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
     return registerAssetInsertHandler(insertAtCursor);
   }, [doc, insertAtCursor]);
 
-  const dirty = doc !== null && draft !== doc.content;
+  const metadataDirty =
+    doc !== null &&
+    (pageTitle.trim() !== doc.title.trim() || pageDescription.trim() !== (doc.description ?? '').trim());
+  const contentForSave = useMemo(
+    () => (metadataDirty ? updateEditorFrontmatter(draft, pageTitle, pageDescription) : draft),
+    [draft, metadataDirty, pageDescription, pageTitle],
+  );
+  const dirty = doc !== null && contentForSave !== doc.content;
   const remoteVersion = stats?.docs.find((item) => item.path === doc?.path)?.version;
   const stale = doc !== null && remoteVersion !== undefined && remoteVersion > doc.version;
   const lines = useMemo(() => (draft ? draft.split(/\r?\n/) : ['']), [draft]);
@@ -583,6 +651,20 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
   }, []);
 
   const fail = (error: unknown) => toast.error((error as Error).message);
+
+  const beginCreate = useCallback(
+    (existingPaths: readonly string[] = []) => {
+      const emptySpace = existingPaths.length === 0;
+      const title = emptySpace ? '空间首页' : '新文档';
+      const path = suggestCreateDocPath(existingPaths, emptySpace ? 'index.mdx' : 'new-document.mdx');
+      setCreatePath(path);
+      setCreateTitle(title);
+      setCreateDescription('');
+      setCreateContent(`# ${title}\n\n开始撰写你的知识库内容。`);
+      setCreateOpen(true);
+    },
+    [],
+  );
 
   const loadList = useCallback(async () => {
     const data = await api<{ docs: DocInfo[]; deleted: DeletedDoc[] }>(
@@ -602,6 +684,9 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
       ]);
       setDoc(next);
       setDraft(next.content);
+      const parsed = parseFrontmatter(next.content);
+      setPageTitle(next.title || parsed.title || '');
+      setPageDescription(next.description ?? parsed.description ?? '');
       setRevisions(history.revisions);
       setPreview(null);
       setConfirmVersion(null);
@@ -618,11 +703,20 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
           list.find((item) => item.url === initialUrl) ??
           list.find((item) => item.url === `/docs/${spaceSlug}`) ??
           list[0];
-        return target ? open(target.path) : undefined;
+        if (!target) {
+          beginCreate(list.map((item) => item.path));
+          return undefined;
+        }
+        if (startCreate) {
+          beginCreate(list.map((item) => item.path));
+        } else {
+          setCreateOpen(false);
+        }
+        return open(target.path);
       })
       .catch(fail)
       .finally(() => setLoaded(true));
-  }, [initialUrl, loadList, open, spaceSlug]);
+  }, [beginCreate, initialUrl, loadList, open, spaceSlug, startCreate]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -636,6 +730,38 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
     router.refresh();
   }
 
+  async function createDocument() {
+    if (createBusy) return;
+    const relPath = normalizeEditorDocPath(createPath);
+    const title = createTitle.trim();
+    if (!relPath) {
+      toast.error('请输入文档路径');
+      return;
+    }
+    if (!title) {
+      toast.error('请输入文档标题');
+      return;
+    }
+
+    setCreateBusy(true);
+    try {
+      const result = await api<{ path: string; version: number }>('/api/admin/doc', 'POST', {
+        space: spaceSlug,
+        path: relPath,
+        title,
+        ...(createDescription.trim() ? { description: createDescription.trim() } : {}),
+        content: createContent,
+      });
+      setCreateOpen(false);
+      await afterWrite(result.path);
+      toast.success('文档创建成功', { description: `${spaceSlug}/${result.path}` });
+    } catch (error) {
+      fail(error);
+    } finally {
+      setCreateBusy(false);
+    }
+  }
+
   async function save() {
     if (!doc || busy || !dirty) return;
     setBusy(true);
@@ -644,7 +770,7 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
       const result = await api<{ version: number }>('/api/admin/doc', 'PUT', {
         space: spaceSlug,
         path: relPath,
-        content: draft,
+        content: contentForSave,
         expectedVersion: doc.version,
       });
       await afterWrite(relPath);
@@ -694,6 +820,84 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
     }
   }
 
+  function renderCreatePanel(showCancel: boolean) {
+    return (
+      <section className="border-b border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] px-5 py-5">
+        <div className="mx-auto flex w-full max-w-4xl flex-col gap-4">
+          <div>
+            <h2 className="text-[15px] font-semibold text-[var(--lg-text)]">
+              {docs.length === 0 ? '创建空间的第一篇文档' : '新建文档'}
+            </h2>
+            <p className="mt-1 text-[12.5px] text-[var(--lg-text-2)]">
+              路径相对当前空间，支持 <code className="lg-mono">.md</code> 和{' '}
+              <code className="lg-mono">.mdx</code>，不填写扩展名时会自动按 MDX 创建。
+            </p>
+          </div>
+
+          <div className="grid gap-3 md:grid-cols-2">
+            <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text-2)]" htmlFor="new-doc-path">
+              文档路径
+              <input
+                id="new-doc-path"
+                className="lg-input"
+                value={createPath}
+                onChange={(event) => setCreatePath(event.target.value)}
+                placeholder="guide/getting-started.mdx"
+                autoComplete="off"
+              />
+            </label>
+            <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text-2)]" htmlFor="new-doc-title">
+              文档标题
+              <input
+                id="new-doc-title"
+                className="lg-input"
+                value={createTitle}
+                onChange={(event) => setCreateTitle(event.target.value)}
+                placeholder="Getting started"
+                autoComplete="off"
+              />
+            </label>
+          </div>
+
+          <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text-2)]" htmlFor="new-doc-description">
+            描述（可选）
+            <input
+              id="new-doc-description"
+              className="lg-input"
+              value={createDescription}
+              onChange={(event) => setCreateDescription(event.target.value)}
+              placeholder="这篇文档会解决什么问题？"
+              autoComplete="off"
+            />
+          </label>
+
+          <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text-2)]" htmlFor="new-doc-content">
+            文档正文
+            <textarea
+              id="new-doc-content"
+              className="lg-input lg-mono min-h-[190px] resize-y !py-3 text-[12.5px] leading-relaxed"
+              value={createContent}
+              onChange={(event) => setCreateContent(event.target.value)}
+              spellCheck={false}
+            />
+          </label>
+
+          <div className="flex flex-wrap items-center justify-end gap-2.5">
+            {showCancel && (
+              <button type="button" className="lg-btn" onClick={() => setCreateOpen(false)} disabled={createBusy}>
+                取消
+              </button>
+            )}
+            <PrimaryActionButton loading={createBusy} onClick={() => void createDocument()}>
+              <Plus className="h-3.5 w-3.5" strokeWidth={2} />
+              创建并编辑
+            </PrimaryActionButton>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
   if (!doc) {
     if (!loaded) {
       return (
@@ -704,19 +908,45 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
       );
     }
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-10 text-center">
-        <div className="text-[14px] font-semibold text-[var(--lg-text)]">
-          空间 <code className="lg-mono">{spaceSlug}</code> 暂无可编辑文档
-        </div>
-        <p className="max-w-md text-[12.5px] text-[var(--lg-text-2)]">
-          可通过 MCP <code className="lg-mono">create_doc</code> 工具或在「API Key」页的 ZIP 导入面板向该空间写入首篇文档。
-        </p>
+      <div className="flex min-w-0 flex-1 flex-col">
+        {createOpen ? (
+          renderCreatePanel(false)
+        ) : (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
+            <div className="text-[14px] font-semibold text-[var(--lg-text)]">
+              空间 <code className="lg-mono">{spaceSlug}</code> 暂无可编辑文档
+            </div>
+            <p className="max-w-md text-[12.5px] text-[var(--lg-text-2)]">
+              现在可以直接在这里创建首篇文档，也可以通过 MCP <code className="lg-mono">create_doc</code> 或 ZIP 导入。
+            </p>
+            <button type="button" className="lg-btn lg-btn-primary" onClick={() => beginCreate([])}>
+              <Plus className="h-3.5 w-3.5" />
+              新建第一篇文档
+            </button>
+          </div>
+        )}
       </div>
     );
   }
 
   return (
     <div className="flex min-w-0 flex-1 flex-col">
+      <div className="border-b border-[var(--lg-hairline)] px-5 py-5 sm:px-7">
+        <input
+          aria-label="页面标题"
+          className="w-full bg-transparent text-[26px] font-semibold tracking-[-0.035em] text-[var(--lg-text)] outline-none placeholder:text-[var(--lg-text-3)]"
+          value={pageTitle}
+          onChange={(event) => setPageTitle(event.target.value)}
+          placeholder="未命名页面"
+        />
+        <input
+          aria-label="页面描述"
+          className="mt-2 w-full bg-transparent text-[13px] text-[var(--lg-text-2)] outline-none placeholder:text-[var(--lg-text-3)]"
+          value={pageDescription}
+          onChange={(event) => setPageDescription(event.target.value)}
+          placeholder="添加页面描述…"
+        />
+      </div>
       {/* Compact 1-row Editor Toolbar directly under integrated topbar (Design Master 03) */}
       <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--lg-hairline)] px-4 py-3 sm:px-5">
         <div className="flex flex-wrap items-center gap-2.5">
@@ -760,6 +990,14 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
+            className="lg-btn lg-btn-sm !h-[32px]"
+            onClick={() => beginCreate(docs.map((item) => item.path))}
+          >
+            <Plus className="h-3.5 w-3.5" strokeWidth={1.9} />
+            <span>新建文档</span>
+          </button>
+          <button
+            type="button"
             onClick={toggleAssetDrawer}
             aria-expanded={assetsOpen}
             className={`lg-btn lg-btn-sm !h-[32px] ${
@@ -787,6 +1025,8 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
           </PrimaryActionButton>
         </div>
       </div>
+
+      {createOpen && renderCreatePanel(true)}
 
       {stale && (
         <div className="flex flex-wrap items-center gap-3 border-b border-[var(--lg-hairline)] bg-[var(--lg-amber-soft)] px-5 py-2.5 text-[12.5px] text-[var(--lg-amber)]">
@@ -849,7 +1089,13 @@ export function Editor({ initialUrl }: { initialUrl: string }) {
                 onScroll={(event) => {
                   if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
                 }}
-                onChange={(event) => setDraft(event.target.value)}
+                onChange={(event) => {
+                  const nextDraft = event.target.value;
+                  const parsed = parseFrontmatter(nextDraft);
+                  setDraft(nextDraft);
+                  setPageTitle(parsed.title ?? '');
+                  setPageDescription(parsed.description ?? '');
+                }}
                 onKeyDown={(event) => {
                   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
                     event.preventDefault();

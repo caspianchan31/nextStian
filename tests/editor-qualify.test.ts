@@ -1,9 +1,34 @@
 import { describe, expect, it } from 'vitest';
-import { buildEditorDocQuery, normalizeEditorDocPath } from '@/components/editor';
+import {
+  buildEditorDocQuery,
+  normalizeEditorDocPath,
+  suggestCreateDocPath,
+  updateEditorFrontmatter,
+} from '@/components/editor';
 import { buildPlaygroundTemplate } from '@/components/playground';
 import { resolveSpaceDocTarget } from '@/lib/docs/paths';
 
 describe('editor explicit-space relative path helpers', () => {
+  it('suggests a unique first-document path without colliding case-insensitively', () => {
+    expect(suggestCreateDocPath([])).toBe('index.mdx');
+    expect(suggestCreateDocPath(['index.mdx'])).toBe('index-2.mdx');
+    expect(suggestCreateDocPath(['INDEX.MDX', 'index-2.mdx'])).toBe('index-3.mdx');
+    expect(suggestCreateDocPath(['guide/intro.mdx'], 'guide/intro.mdx')).toBe('guide/intro-2.mdx');
+    expect(suggestCreateDocPath([], 'guide/getting-started')).toBe('guide/getting-started');
+  });
+
+  it('edits title and description without dropping custom frontmatter or body content', () => {
+    const source = '---\ntitle: Old\ndescription: Old description\nfull: true\n---\n\n# Body\n';
+    expect(updateEditorFrontmatter(source, '新标题: v2', '新的描述')).toBe(
+      '---\ntitle: "新标题: v2"\ndescription: "新的描述"\nfull: true\n---\n\n# Body\n',
+    );
+    expect(updateEditorFrontmatter('## Body\n', 'First page', '')).toBe(
+      '---\ntitle: "First page"\n---\n\n## Body\n',
+    );
+    expect(updateEditorFrontmatter(source, 'Kept title', '')).toContain('full: true');
+    expect(updateEditorFrontmatter(source, 'Kept title', '')).not.toContain('description:');
+  });
+
   it('keeps pure space-relative paths intact without prepending or stripping space slugs', () => {
     expect(normalizeEditorDocPath('index.mdx')).toBe('index.mdx');
     expect(normalizeEditorDocPath('mcp/overview.mdx')).toBe('mcp/overview.mdx');

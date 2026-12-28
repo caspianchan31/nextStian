@@ -3,7 +3,7 @@ import { assertTrustedRequest } from '@/lib/auth/network';
 import { cacheControlFor, requireAuthenticated } from '@/lib/auth/principal';
 import type { Principal } from '@/lib/auth/types';
 import { DEFAULT_SPACE_SLUG } from '@/lib/docs/paths';
-import { createDoc, deleteDoc, listDeleted, readDoc, replaceDoc, summaries } from '@/lib/docs/service';
+import { createDoc, deleteDoc, listDeleted, moveDoc, readDoc, replaceDoc, summaries } from '@/lib/docs/service';
 import { DocsError } from '@/lib/errors';
 
 export const dynamic = 'force-dynamic';
@@ -92,6 +92,29 @@ export async function PUT(request: Request) {
       content: str(body, 'content'),
       expectedVersion: int(body, 'expectedVersion'),
       summary,
+    });
+    return Response.json(result, {
+      headers: {
+        'Cache-Control': cacheControlFor(principal),
+        Vary: 'Authorization, Cookie',
+      },
+    });
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
+
+export async function PATCH(request: Request) {
+  try {
+    assertTrustedRequest(request.headers);
+    const principal = await requireAuthenticated(request);
+    assertRestWriteAllowed(principal);
+    const body = await readBody(request);
+    const result = await moveDoc(principal, {
+      from: str(body, 'from'),
+      to: str(body, 'to'),
+      space: optionalSpaceField(body),
+      expectedVersion: body.expectedVersion === undefined ? undefined : int(body, 'expectedVersion'),
     });
     return Response.json(result, {
       headers: {

@@ -21,6 +21,8 @@ export const metadata: Metadata = { title: '在线编辑与回滚' };
 
 export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
   const { slug } = await props.params;
+  const searchParams = await props.searchParams;
+  const startCreate = searchParams.new === '1';
   const principal = await resolvePrincipal();
   const db = await ensureDbReady();
   const visibleSpaces = await listVisibleSpaceSlugs(principal, db);
@@ -83,7 +85,7 @@ export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
     <ViewPage compact>
       <AdminGate>
         {canEdit ? (
-          <Editor initialUrl={initialUrl} />
+          <Editor initialUrl={initialUrl} startCreate={startCreate} />
         ) : (
           <div className="flex flex-1 items-center justify-center p-8">
             <div className="lg-float flex max-w-[440px] flex-col items-center gap-3.5 p-7 text-center">
