@@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DELETE as adminDocDelete,
+  PATCH as adminDocPatch,
   POST as adminDocPost,
   PUT as adminDocPut,
 } from '@/app/api/admin/doc/route';
@@ -284,6 +285,84 @@ describe('API Key writeMode persistence and HTTP validation', () => {
       const listBody = (await listRes.json()) as { keys: Array<{ id: string; writeMode: string }> };
       expect(listBody.keys.find((k) => k.id === okBody.key.id)?.writeMode).toBe('propose');
     });
+  });
+});
+
+describe('v0.6 page action HTTP contract', () => {
+  it('supports rename and move through PATCH, preserves the extension, and rejects stale or read-only writes', async () => {
+    const created = await docs.createDoc(ownerUser, {
+      space: 'main',
+      path: 'qa/mobile-page.mdx',
+      title: 'Mobile page action',
+      description: 'Page action test',
+      content: docContent('Mobile page action', 'Body', 'Page action test'),
+    });
+    expect(created.version).toBe(1);
+
+    const ownerKey = await issueKey(ownerUser, {
+      name: 'Page action owner key',
+      scopes: ['read', 'write', 'tree', 'delete'],
+      pathPrefixes: ['*'],
+    });
+    const viewerKey = await issueKey(viewerUser, {
+      name: 'Page action viewer key',
+      scopes: ['read', 'write', 'tree', 'delete'],
+      pathPrefixes: ['*'],
+    });
+
+    const renamed = await adminDocPatch(
+      makeTrustedRequest('http://127.0.0.1:3000/api/admin/doc', {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${ownerKey.token}` },
+        body: {
+          space: 'main',
+          from: 'qa/mobile-page.mdx',
+          to: 'qa/renamed-page',
+          expectedVersion: 1,
+        },
+      }),
+    );
+    expect(renamed.status).toBe(200);
+    expect((await renamed.json()).path).toBe('qa/renamed-page.mdx');
+
+    const stale = await adminDocPatch(
+      makeTrustedRequest('http://127.0.0.1:3000/api/admin/doc', {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${ownerKey.token}` },
+        body: {
+          space: 'main',
+          from: 'qa/renamed-page.mdx',
+          to: 'qa/stale-page.mdx',
+          expectedVersion: 1,
+        },
+      }),
+    );
+    expect(stale.status).toBe(409);
+    expect((await stale.json()).error).toBe('version_conflict');
+
+    const viewer = await adminDocPatch(
+      makeTrustedRequest('http://127.0.0.1:3000/api/admin/doc', {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${viewerKey.token}` },
+        body: {
+          space: 'main',
+          from: 'qa/renamed-page.mdx',
+          to: 'qa/viewer-page.mdx',
+          expectedVersion: 2,
+        },
+      }),
+    );
+    expect(viewer.status).toBe(403);
+    expect((await viewer.json()).error).toBe('forbidden');
+
+    const deleted = await adminDocDelete(
+      makeTrustedRequest('http://127.0.0.1:3000/api/admin/doc', {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${ownerKey.token}` },
+        body: { space: 'main', path: 'qa/renamed-page.mdx', expectedVersion: 2 },
+      }),
+    );
+    expect(deleted.status).toBe(200);
   });
 });
 
