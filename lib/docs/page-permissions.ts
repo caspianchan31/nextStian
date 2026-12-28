@@ -6,6 +6,7 @@ import {
   canReadSpaceWithRole,
   canWriteSpaceWithRole,
   effectiveSpaceRole,
+  intersectSpaceKeyScopes,
   isAdminRole,
   isPathAllowedInSpace,
   type PageAccessMode,
@@ -58,7 +59,19 @@ function hasSpaceCapability(
   action: PagePermissionAction,
 ): boolean {
   if (action === 'read') return canReadSpaceWithRole(principal, space, memberRole);
-  if (principal.kind === 'api_key' && principal.writeMode === 'propose') return false;
+  if (principal.kind === 'api_key' && principal.writeMode === 'propose') {
+    // Propose-mode keys may prepare edits for human approval when their original
+    // key scope includes write. They still need a matching page grant below and
+    // can never manage page ACL or structural actions.
+    return (
+      action === 'edit' &&
+      intersectSpaceKeyScopes(
+        principal,
+        { ...space, allowMcpWrite: space.allowMcpWrite ?? true },
+        memberRole,
+      ).includes('write')
+    );
+  }
   return canWriteSpaceWithRole(principal, { ...space, allowMcpWrite: space.allowMcpWrite ?? true }, action === 'manage' ? 'delete' : 'write', memberRole);
 }
 
