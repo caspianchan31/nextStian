@@ -1347,6 +1347,7 @@ export async function patchSection(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
+    await assertPageAccess(tx, principal, space, pageMemberRole, row, 'edit', row.path);
 
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
@@ -1673,6 +1674,7 @@ export async function updateFrontmatter(
     viaMcp: options?.viaMcp ?? input.viaMcp,
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
+  const pageMemberRole = await getPrincipalMemberRole(db, principal, space.id);
 
   if (isProposeOnlyApiKey(principal)) {
     const [row] = await db
@@ -1691,6 +1693,7 @@ export async function updateFrontmatter(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
+    await assertPageAccess(db, principal, space, pageMemberRole, row, 'edit', row.path);
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const { yaml, body } = splitFrontmatter(row.content);
@@ -1741,6 +1744,7 @@ export async function updateFrontmatter(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, row.path, principal);
+    await assertPageAccess(tx, principal, space, pageMemberRole, row, 'edit', row.path);
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const { yaml, body } = splitFrontmatter(row.content);

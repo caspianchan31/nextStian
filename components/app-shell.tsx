@@ -29,6 +29,11 @@ import {
   type SpaceSummary,
 } from '@/lib/client/spaces';
 import {
+  collectPageNodes,
+  findPageBreadcrumbs,
+  type PageTreeNode,
+} from '@/lib/client/page-tree';
+import {
   emptyPagePreferences,
   pagePreferenceKey,
   readPagePreferences,
@@ -46,9 +51,7 @@ import { SpaceSwitcher } from './space-switcher';
 import { TopIsland } from './top-island';
 import { APPLE_SPRING, GlassTooltip, PrimaryActionButton } from './ui/liquid-primitives';
 
-export type NavNode =
-  | { type: 'page'; id?: string; parentId?: string | null; name: string; url: string; path: string; version?: number }
-  | { type: 'folder'; name: string; indexUrl?: string; children: NavNode[] };
+export type NavNode = PageTreeNode;
 
 export type PageActionKind = 'permissions' | 'rename' | 'move' | 'delete';
 export type PageActionNode = Extract<NavNode, { type: 'page' }>;
@@ -64,23 +67,6 @@ function docsPathForDocument(space: string, path: string) {
   const withoutExtension = path.replace(/\.(?:md|mdx)$/i, '');
   const segments = withoutExtension.split('/').filter(Boolean).map(encodeURIComponent);
   return `/docs/${encodeURIComponent(space)}${segments.length > 0 ? `/${segments.join('/')}` : ''}`;
-}
-
-function collectPageNodes(nodes: NavNode[]): PageActionNode[] {
-  return nodes.flatMap((node) => (node.type === 'page' ? [node] : collectPageNodes(node.children)));
-}
-
-function findPageBreadcrumbs(nodes: NavNode[], pathname: string, trail: string[] = []): string[] {
-  for (const node of nodes) {
-    if (node.type === 'page') {
-      const editUrl = `/edit${node.url.replace(/^\/docs/, '')}`;
-      if (pathname === node.url || pathname === editUrl) return [...trail, node.name];
-      continue;
-    }
-    const found = findPageBreadcrumbs(node.children, pathname, [...trail, node.name]);
-    if (found.length > 0) return found;
-  }
-  return [];
 }
 
 function SidebarTree({
@@ -119,6 +105,9 @@ function SidebarTree({
       {nodes.map((node) => {
         if (node.type === 'page') {
           const active = pathname === node.url || pathname === `/edit${node.url.replace(/^\/docs/, '')}`;
+          const pageKey = `${space}:page:${node.id ?? node.url}`;
+          const hasChildren = Boolean(node.children && node.children.length > 0);
+          const isOpen = expandedFolders[pageKey] ?? true;
           return (
             <li key={node.url}>
               <div className="group relative">
@@ -131,12 +120,29 @@ function SidebarTree({
                   }}
                   className="lg-nav-item pe-9"
                 >
-                  {depth === 0 && (
+                  {hasChildren ? (
+                    <button
+                      type="button"
+                      aria-label={isOpen ? `收起子页面：${node.name}` : `展开子页面：${node.name}`}
+                      onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        onToggleFolder(pageKey, !isOpen);
+                      }}
+                      className="lg-mobile-touch-visible -ms-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--lg-text-3)] hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
+                    >
+                      {isOpen ? (
+                        <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.8} />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.8} />
+                      )}
+                    </button>
+                  ) : depth === 0 ? (
                     <FileText
                       className={`h-3.5 w-3.5 shrink-0 ${active ? 'text-[var(--lg-text)]' : 'text-[var(--lg-text-3)]'}`}
                       strokeWidth={1.8}
                     />
-                  )}
+                  ) : null}
                   <span className="truncate">{node.name}</span>
                 </Link>
                 <button
@@ -200,6 +206,26 @@ function SidebarTree({
                   </details>
                 )}
               </div>
+              {hasChildren && isOpen && (
+                <div className="mt-0.5">
+                  <SidebarTree
+                    nodes={node.children!}
+                    pathname={pathname}
+                    space={space}
+                    onNavigate={onNavigate}
+                    onPageOpen={onPageOpen}
+                    isFavorite={isFavorite}
+                    onToggleFavorite={onToggleFavorite}
+                    expandedFolders={expandedFolders}
+                    onToggleFolder={onToggleFolder}
+                    folderPath={folderPath}
+                    canWrite={canWrite}
+                    onPageAction={onPageAction}
+                    onCreateChild={onCreateChild}
+                    depth={depth + 1}
+                  />
+                </div>
+              )}
             </li>
           );
         }

@@ -110,3 +110,27 @@
 - `f2d6742` 重定位深层 `folder_meta` 并合并目标目录排序。
 - 155 页面层级 4/4、组合定向 106 项和 `npm run verify` 25/25 均通过，最终镜像 `nextstian:0.5.0-issue5-subtree-meta-20261228`。
 - v0.6 核心工作区可交付。附件页面 ACL 仍受当前空间级资产模型限制，Import 继续保持 Owner/Admin 整包治理语义。
+
+## 波次 4：页面层级与权限收口
+
+用户确认要按群蜂模式继续开发，并把知识库层级和权限都对齐到 Notion。当前波次从 `main` 的 `a9a42ee` 开始，使用三个独立 worktree。
+
+1. `codex/issue-5-asset-drawer`
+   - 负责 `components/asset-drawer.tsx`、`lib/client/assets.ts` 和附件前端专项测试。
+   - 将当前编辑页面的 `documentId` 传入附件列表、上传、删除和 Markdown 引用流程。
+   - 复用已经存在的页面祖先 ACL 服务，保持未绑定历史资产兼容。
+2. `codex/issue-5-acl-write-audit`
+   - 负责 `lib/docs/service.ts`、MCP 写工具和页面 ACL 合同测试。
+   - 审计 direct/propose API Key、viewer/editor/manager、restricted 祖先和所有文档写入路径。
+   - 修复任何未调用 `assertPageAccess` 的写入入口，不改 UI 或附件文件。
+3. `codex/issue-5-hierarchy-tree-ui`
+   - 负责 `app/(shell)/layout.tsx`、`components/app-shell.tsx` 和页面树专项测试。
+   - 把 `parentId` 页面构造成真正的可展开子页面树，兼容旧 folder 节点和既有路径 URL。
+   - 保持收藏、最近打开、页面操作和新建子页面行为，不改 schema、文档服务或 MCP。
+
+### 波次 4 收口条件
+
+- 每个代理必须在自己的分支提交 commit，并回报改动文件、测试命令、结果和剩余风险。
+- 主代理逐支检查 diff，确认没有越过文件 ownership 后才 cherry-pick。
+- 合并后运行类型检查、受影响专项测试、页面 ACL/层级组合测试和 `npm run verify`。
+- 在页面树和页面 ACL合并前，不把 v0.6 页面层级与权限标为最终完成。

@@ -16,6 +16,7 @@ import { DEFAULT_SPACE_SLUG, ensureDbReady, schema } from '@/lib/db';
 import { contentSignature } from '@/lib/docs/signature';
 import { getSource } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
+import { nestPageChildren } from '@/lib/client/page-tree';
 
 function serializeTree(
   nodes: PageTree.Node[],
@@ -132,7 +133,7 @@ export default async function Layout({ children }: { children: ReactNode }) {
             },
           ]),
         );
-        treesBySpace[space.slug] = serializeTree(source.getPageTree().children, pageByUrl);
+        treesBySpace[space.slug] = nestPageChildren(serializeTree(source.getPageTree().children, pageByUrl));
         signaturesBySpace[space.slug] = contentSignature(
           source.getPages().map((page) => page.data.summary),
         );
