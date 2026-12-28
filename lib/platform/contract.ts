@@ -1,0 +1,48 @@
+export const PLATFORM_API_VERSION = '1';
+export const PLATFORM_RELEASE = 'issue-5-v1.0';
+
+/**
+ * Stable capability names exposed to clients that want to adapt to a self-hosted
+ * NextStian instance without scraping the UI or guessing the deployed version.
+ */
+export const PLATFORM_CAPABILITIES = [
+  'pages',
+  'page_hierarchy',
+  'page_acl',
+  'revisions',
+  'assets',
+  'search',
+  'webhooks',
+  'mcp',
+  'import_export',
+] as const;
+
+export type PlatformCapability = (typeof PLATFORM_CAPABILITIES)[number];
+
+export const PLATFORM_MIGRATIONS = [
+  '0000_sloppy_domino',
+  '0001_graceful_scourge',
+  '0002_silly_silver_sable',
+  '0003_bitter_sinister_six',
+  '0004_legal_nuke',
+  '0005_page_permissions',
+  '0006_page_hierarchy',
+  '0007_asset_page_links',
+] as const;
+
+export function platformContractPayload(origin: string) {
+  return {
+    platform: 'nextstian',
+    release: PLATFORM_RELEASE,
+    apiVersion: PLATFORM_API_VERSION,
+    capabilities: [...PLATFORM_CAPABILITIES],
+    migrations: [...PLATFORM_MIGRATIONS],
+    endpoints: {
+      pages: `${origin}/api/v1/pages`,
+      search: `${origin}/api/search`,
+      mcp: `${origin}/api/mcp`,
+      health: `${origin}/api/health/ready`,
+    },
+  } as const;
+}
+
