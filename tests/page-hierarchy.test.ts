@@ -11,6 +11,7 @@ import {
   createDoc,
   getPageBreadcrumbs,
   listPageChildren,
+  moveDoc,
 } from '@/lib/docs/service';
 
 const owner = createUserPrincipal({
@@ -74,5 +75,50 @@ describe('page hierarchy contract', () => {
     await expect(getPageBreadcrumbs(owner, 'missing-page', 'main')).rejects.toMatchObject({
       code: 'not_found',
     });
+  });
+
+  it('moves a page subtree while preserving child IDs and relative paths', async () => {
+    const parent = await createDoc(owner, {
+      space: 'main',
+      path: 'hierarchy-move-parent.mdx',
+      title: 'Movable parent',
+      content: 'Parent body',
+    });
+    const child = await createDoc(owner, {
+      space: 'main',
+      path: 'hierarchy-move-parent/child.mdx',
+      title: 'Movable child',
+      content: 'Child body',
+      parentId: parent.docId,
+    });
+
+    const moved = await moveDoc(owner, {
+      space: 'main',
+      from: 'hierarchy-move-parent.mdx',
+      to: 'hierarchy-move-new.mdx',
+      expectedVersion: 1,
+    });
+    expect(moved.docId).toBe(parent.docId);
+    expect(moved.path).toBe('hierarchy-move-new.mdx');
+
+    const db = await ensureDbReady();
+    const rows = await db
+      .select({ id: schema.documents.id, path: schema.documents.path, version: schema.documents.version })
+      .from(schema.documents)
+      .where(eq(schema.documents.spaceId, 'space_main'));
+    expect(rows.find((row) => row.id === parent.docId)).toMatchObject({
+      path: 'hierarchy-move-new.mdx',
+      version: 2,
+    });
+    expect(rows.find((row) => row.id === child.docId)).toMatchObject({
+      path: 'hierarchy-move-new/child.mdx',
+      version: 2,
+    });
+
+    const breadcrumbs = await getPageBreadcrumbs(owner, child.docId, 'main');
+    expect(breadcrumbs.map((item) => item.path)).toEqual([
+      'hierarchy-move-new.mdx',
+      'hierarchy-move-new/child.mdx',
+    ]);
   });
 });

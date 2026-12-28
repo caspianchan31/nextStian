@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
-import { and, asc, desc, eq, isNotNull, isNull, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, isNotNull, isNull, ne, or, sql } from 'drizzle-orm';
 import { parseDocument, stringify } from 'yaml';
 import {
   canAccessFolderInSpace,
@@ -1887,7 +1887,47 @@ export async function moveDoc(
       throw new DocsError('already_exists', `A document already exists at ${targetAuth.docPath}`);
     }
 
-    await assertStemFreeTx(tx, targetAuth.space.id, targetAuth.docPath, row.id);
+    const sourceRootStem = row.path.replace(/\.mdx?$/i, '');
+    const targetRootStem = targetAuth.docPath.replace(/\.mdx?$/i, '');
+    const sourceChildPrefix = `${sourceRootStem}/`;
+    const targetChildPrefix = `${targetRootStem}/`;
+    if (targetAuth.docPath.toLowerCase().startsWith(sourceChildPrefix.toLowerCase())) {
+      throw new DocsError('bad_request', 'Cannot move a page into its own subtree');
+    }
+
+    const subtreeRows = await tx
+      .select()
+      .from(schema.documents)
+      .where(
+        and(
+          eq(schema.documents.spaceId, sourceAuth.space.id),
+          isNull(schema.documents.deletedAt),
+          or(
+            eq(schema.documents.id, row.id),
+            sql`lower(${schema.documents.path}) LIKE lower(${`${sourceChildPrefix}%`})`,
+          ),
+        ),
+      )
+      .orderBy(asc(schema.documents.path))
+      .for('update');
+    const movingIds = new Set(subtreeRows.map((entry) => entry.id));
+    const movedRows = subtreeRows.map((entry) => ({
+      row: entry,
+      nextPath:
+        entry.id === row.id
+          ? targetAuth.docPath
+          : `${targetChildPrefix}${entry.path.slice(sourceChildPrefix.length)}`,
+    }));
+    const existingRows = await tx
+      .select({ id: schema.documents.id, path: schema.documents.path })
+      .from(schema.documents)
+      .where(and(eq(schema.documents.spaceId, sourceAuth.space.id), isNull(schema.documents.deletedAt)));
+    for (const movedRow of movedRows) {
+      if (existingRows.some((entry) => !movingIds.has(entry.id) && entry.path.toLowerCase() === movedRow.nextPath.toLowerCase())) {
+        throw new DocsError('already_exists', `A document already exists at ${movedRow.nextPath}`);
+      }
+      await assertStemFreeTx(tx, targetAuth.space.id, movedRow.nextPath, movedRow.row.id);
+    }
 
     const fromRawDir = path.posix.dirname(row.path);
     const fromFolder = fromRawDir === '.' ? '' : fromRawDir;
@@ -1907,46 +1947,49 @@ export async function moveDoc(
     const nextVersion = row.version + 1;
 
     try {
-      await tx
-        .update(schema.documents)
-        .set({
+      for (const movedRow of movedRows) {
+        const nextVersionForRow = movedRow.row.version + 1;
+        await tx
+          .update(schema.documents)
+          .set({
+            spaceId: targetAuth.space.id,
+            path: movedRow.nextPath,
+            version: nextVersionForRow,
+            updatedByType: principal.actor.type,
+            updatedById: principal.actor.id,
+            updatedByName: principal.actor.name,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(schema.documents.id, movedRow.row.id),
+              eq(schema.documents.version, movedRow.row.version),
+              isNull(schema.documents.deletedAt),
+            ),
+          );
+
+        await insertRevisionTx(tx, {
           spaceId: targetAuth.space.id,
-          path: targetAuth.docPath,
-          version: nextVersion,
-          updatedByType: principal.actor.type,
-          updatedById: principal.actor.id,
-          updatedByName: principal.actor.name,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(schema.documents.id, row.id),
-            eq(schema.documents.version, row.version),
-            isNull(schema.documents.deletedAt),
-          ),
-        );
+          documentId: movedRow.row.id,
+          path: movedRow.nextPath,
+          title: movedRow.row.title,
+          description: movedRow.row.description,
+          content: movedRow.row.content,
+          frontmatter: movedRow.row.frontmatter,
+          contentHash: movedRow.row.contentHash,
+          version: nextVersionForRow,
+          action: 'move',
+          summary: `移动 ${movedRow.row.path} → ${movedRow.nextPath}`,
+          actor: principal.actor,
+          createdAt: now,
+        });
+      }
     } catch (error) {
       if (isUniqueViolation(error)) {
         throw new DocsError('already_exists', `A document already exists at ${targetAuth.docPath}`);
       }
       throw error;
     }
-
-    await insertRevisionTx(tx, {
-      spaceId: targetAuth.space.id,
-      documentId: row.id,
-      path: targetAuth.docPath,
-      title: row.title,
-      description: row.description,
-      content: row.content,
-      frontmatter: row.frontmatter,
-      contentHash: row.contentHash,
-      version: nextVersion,
-      action: 'move',
-      summary: `移动 ${row.path} → ${targetAuth.docPath}`,
-      actor: principal.actor,
-      createdAt: now,
-    });
 
     if (sourceAuth.space.id === targetAuth.space.id && fromFolder === toFolder) {
       const key = folderLockKey(sourceAuth.space.id, fromFolder);
