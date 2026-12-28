@@ -931,10 +931,10 @@ export function Editor({ initialUrl, startCreate = false }: { initialUrl: string
 
   return (
     <div className="flex min-w-0 flex-1 flex-col">
-      <div className="border-b border-[var(--lg-hairline)] px-5 py-5 sm:px-7">
+      <div className="border-b border-[var(--lg-hairline)] px-4 py-4 sm:px-7 sm:py-5">
         <input
           aria-label="页面标题"
-          className="w-full bg-transparent text-[26px] font-semibold tracking-[-0.035em] text-[var(--lg-text)] outline-none placeholder:text-[var(--lg-text-3)]"
+          className="w-full bg-transparent text-[24px] font-semibold tracking-[-0.035em] text-[var(--lg-text)] outline-none placeholder:text-[var(--lg-text-3)] sm:text-[26px]"
           value={pageTitle}
           onChange={(event) => setPageTitle(event.target.value)}
           placeholder="未命名页面"
@@ -948,12 +948,12 @@ export function Editor({ initialUrl, startCreate = false }: { initialUrl: string
         />
       </div>
       {/* Compact 1-row Editor Toolbar directly under integrated topbar (Design Master 03) */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--lg-hairline)] px-4 py-3 sm:px-5">
-        <div className="flex flex-wrap items-center gap-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--lg-hairline)] px-4 py-3 max-sm:flex-col max-sm:items-stretch max-sm:gap-3 sm:px-5">
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5 max-sm:w-full max-sm:flex-nowrap">
           <span className="lg-chip lg-mono !rounded-full !px-2.5 !py-0.5">{spaceSlug}</span>
           <select
             aria-label="选择文档"
-            className="lg-input !w-auto max-w-[260px] !rounded-[9px] !py-1.5 font-medium"
+            className="lg-input !w-auto max-w-[260px] !rounded-[9px] !py-1.5 font-medium max-sm:min-w-0 max-sm:flex-1"
             value={doc.path}
             onChange={(event) => {
               if (dirty && !window.confirm('放弃未保存的修改？')) return;
@@ -987,10 +987,10 @@ export function Editor({ initialUrl, startCreate = false }: { initialUrl: string
           </GlassTooltip>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5 max-sm:grid max-sm:grid-cols-2 max-sm:gap-2">
           <button
             type="button"
-            className="lg-btn lg-btn-sm !h-[32px]"
+            className="lg-btn lg-btn-sm !h-[32px] max-sm:w-full"
             onClick={() => beginCreate(docs.map((item) => item.path))}
           >
             <Plus className="h-3.5 w-3.5" strokeWidth={1.9} />
@@ -1000,7 +1000,7 @@ export function Editor({ initialUrl, startCreate = false }: { initialUrl: string
             type="button"
             onClick={toggleAssetDrawer}
             aria-expanded={assetsOpen}
-            className={`lg-btn lg-btn-sm !h-[32px] ${
+            className={`lg-btn lg-btn-sm !h-[32px] max-sm:w-full ${
               assetsOpen ? '!border-transparent !bg-[var(--lg-ink)] !text-[var(--lg-ink-fg)]' : ''
             }`}
           >
@@ -1020,7 +1020,7 @@ export function Editor({ initialUrl, startCreate = false }: { initialUrl: string
             ]}
           />
 
-          <PrimaryActionButton loading={busy} disabled={!dirty} onClick={save} className="!h-[32px]">
+          <PrimaryActionButton loading={busy} disabled={!dirty} onClick={save} className="!h-[32px] max-sm:w-full">
             <span>保存快照</span>
           </PrimaryActionButton>
         </div>

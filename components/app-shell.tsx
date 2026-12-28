@@ -142,7 +142,7 @@ function SidebarTree({
                   aria-label={isFavorite(node) ? `取消收藏：${node.name}` : `收藏：${node.name}`}
                   title={isFavorite(node) ? '取消收藏' : '收藏页面'}
                   onClick={() => onToggleFavorite(node)}
-                  className="absolute end-7 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-[var(--lg-text-3)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-amber)]"
+                  className="lg-mobile-touch-visible absolute end-7 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 touch-manipulation items-center justify-center rounded-md text-[var(--lg-text-3)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-amber)]"
                 >
                   <Star
                     className={isFavorite(node) ? 'fill-[var(--lg-amber)] text-[var(--lg-amber)]' : ''}
@@ -154,11 +154,11 @@ function SidebarTree({
                   <details className="absolute end-1 top-1/2 z-20 -translate-y-1/2">
                     <summary
                       aria-label={`页面操作：${node.name}`}
-                      className="flex h-6 w-6 cursor-pointer list-none items-center justify-center rounded-md text-[var(--lg-text-3)] opacity-0 transition hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)] group-hover:opacity-100 [&::-webkit-details-marker]:hidden"
+                      className="lg-mobile-touch-visible flex h-7 w-7 cursor-pointer touch-manipulation list-none items-center justify-center rounded-md text-[var(--lg-text-3)] opacity-0 transition hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)] group-hover:opacity-100 [&::-webkit-details-marker]:hidden"
                     >
                       <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={2} />
                     </summary>
-                    <div className="absolute end-0 top-7 flex min-w-[112px] flex-col gap-0.5 rounded-[10px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] p-1 shadow-[var(--lg-shadow-float)]">
+                    <div className="absolute end-0 top-8 flex min-w-[132px] flex-col gap-0.5 rounded-[10px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] p-1 shadow-[var(--lg-shadow-float)]">
                       <button
                         type="button"
                         className="rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)]"
@@ -493,7 +493,7 @@ function PageActionDialog({
 
   return (
     <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/25 p-4 backdrop-blur-[6px] dark:bg-black/60">
-      <div role="dialog" aria-modal="true" aria-labelledby="page-action-title" className="lg-float w-full max-w-[440px] p-6">
+      <div role="dialog" aria-modal="true" aria-labelledby="page-action-title" className="lg-float max-h-[calc(100dvh-2rem)] w-full max-w-[440px] overflow-y-auto p-5 sm:p-6">
         <div className="mb-5">
           <div className="lg-mono text-[11px] text-[var(--lg-text-3)]">页面操作 · {space}</div>
           <h2 id="page-action-title" className="mt-1 text-[17px] font-semibold text-[var(--lg-text)]">
@@ -706,12 +706,22 @@ export function AppShell({
   } | null>(null);
 
   const handlePageAction = useCallback((action: PageActionKind, node: PageActionNode) => {
+    setMobileOpen(false);
     setPageAction({ action, node });
   }, []);
 
   useEffect(() => {
     setMobileOpen(false);
   }, [pathname]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || !mobileOpen) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [mobileOpen]);
 
   const handleSpaceCreated = useCallback((created: SpaceSummary) => {
     setSpaces((prev) => {
@@ -802,7 +812,7 @@ export function AppShell({
               animate={{ x: 0 }}
               exit={{ x: '-100%' }}
               transition={APPLE_SPRING}
-              className="fixed inset-y-0 left-0 z-50 w-[280px] border-r border-[var(--lg-border)] bg-[var(--lg-canvas)] shadow-[var(--lg-shadow-float)] lg:hidden"
+              className="lg-mobile-drawer fixed inset-y-0 left-0 z-50 border-r border-[var(--lg-border)] bg-[var(--lg-canvas)] shadow-[var(--lg-shadow-float)] lg:hidden"
             >
               <SidebarBody
                 spaces={spaces}

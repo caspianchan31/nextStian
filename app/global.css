@@ -1356,6 +1356,20 @@ body {
   }
 }
 
+/* Touch-first navigation affordances. Hover-only controls must remain reachable on phones. */
+.lg-mobile-drawer {
+  width: min(320px, 88vw);
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  touch-action: pan-y;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .lg-mobile-touch-visible {
+    opacity: 1 !important;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
