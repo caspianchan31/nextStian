@@ -261,26 +261,29 @@ export async function listAssetsWithMeta(
     .select()
     .from(schema.assets)
     .where(options?.documentId
-      ? and(eq(schema.assets.spaceId, space.id), eq(schema.assets.documentId, options.documentId))
+      ? and(
+          eq(schema.assets.spaceId, space.id),
+          // Keep historical space-level assets visible from page-scoped drawers.
+          // They predate document binding and still inherit the space ACL.
+          sql`(${schema.assets.documentId} = ${options.documentId} OR ${schema.assets.documentId} IS NULL)`,
+        )
       : eq(schema.assets.spaceId, space.id))
     .orderBy(desc(schema.assets.createdAt), desc(schema.assets.id));
 
-  const visibleRows = options?.documentId
-    ? rows
-    : (
-        await Promise.all(
-          rows.map(async (row) => {
-            if (!row.documentId) return row;
-            try {
-              await assertAssetPageAccess(db, principal, space, memberRole, row.documentId, 'read');
-              return row;
-            } catch (error) {
-              if (error instanceof DocsError && error.code === 'not_found') return null;
-              throw error;
-            }
-          }),
-        )
-      ).filter((row): row is (typeof rows)[number] => row !== null);
+  const visibleRows = (
+    await Promise.all(
+      rows.map(async (row) => {
+        if (!row.documentId || row.documentId === options?.documentId) return row;
+        try {
+          await assertAssetPageAccess(db, principal, space, memberRole, row.documentId, 'read');
+          return row;
+        } catch (error) {
+          if (error instanceof DocsError && error.code === 'not_found') return null;
+          throw error;
+        }
+      }),
+    )
+  ).filter((row): row is (typeof rows)[number] => row !== null);
   const redactUploader = principal.kind === 'anonymous';
   return {
     assets: visibleRows.map((row) => toAssetItem(row, space.slug, { redactUploader })),

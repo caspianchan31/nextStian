@@ -1469,6 +1469,14 @@ describe('page-bound asset ACL', () => {
     });
     expect(uploaded.asset.documentId).toBe(child.docId);
 
+    const legacy = await uploadAsset(owner.principal, 'main', {
+      filename: 'legacy-space.png', bytes: PNG_BYTES,
+    });
+    expect(legacy.asset.documentId).toBeNull();
+
+    const pageScopedOwnerList = await listAssets(owner.principal, 'main', { documentId: child.docId });
+    expect(pageScopedOwnerList.some((item) => item.id === legacy.asset.id && item.documentId === null)).toBe(true);
+
     const memberList = await listAssets(member.principal, 'main');
     expect(memberList.some((item) => item.id === uploaded.asset.id)).toBe(false);
     await expect(getAssetContent(member.principal, 'main', uploaded.asset.id)).rejects.toMatchObject({ code: 'not_found' });
