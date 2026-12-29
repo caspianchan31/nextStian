@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { api, formatTime } from '@/lib/client/api';
+import { useSessionState } from '@/lib/client/session';
 
 interface SessionDevice {
   id: string;
@@ -23,6 +24,7 @@ function deviceLabel(userAgent: string | null): string {
 }
 
 export function SessionManager() {
+  const session = useSessionState();
   const [sessions, setSessions] = useState<SessionDevice[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -61,6 +63,18 @@ export function SessionManager() {
 
   return (
     <section className="px-5 pb-8 sm:px-7" aria-labelledby="session-list-title">
+      {session?.signedIn && session.user && (
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] px-4 py-3.5">
+          <div className="min-w-0">
+            <div className="text-[11px] font-medium uppercase tracking-[0.14em] text-[var(--lg-text-3)]">当前账号</div>
+            <div className="mt-1 truncate text-[15px] font-semibold text-[var(--lg-text)]">{session.user.name}</div>
+            <div className="mt-0.5 truncate text-[12px] text-[var(--lg-text-2)]">{session.user.email}</div>
+          </div>
+          <span className="lg-chip !px-2 !py-1 text-[11px]" data-tone="green">
+            {session.user.role}
+          </span>
+        </div>
+      )}
       <div className="flex items-end justify-between gap-3">
         <div>
           <h2 id="session-list-title" className="text-[15px] font-semibold text-[var(--lg-text)]">

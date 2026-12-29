@@ -143,7 +143,7 @@ function UserAccountMenu({
                     className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
                   >
                     <ShieldCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-                    <span>账号与登录设备</span>
+                    <span>用户中心</span>
                   </Link>
 
                   <button
@@ -260,6 +260,7 @@ export function TopIsland({
     { id: 'playground', label: 'MCP 演练台', shortLabel: '演练台', href: `/playground${spaceSuffix}` },
     { id: 'spaces', label: '空间设置', shortLabel: '空间', href: `/spaces/${encodedSpace}` },
     { id: 'keys', label: 'API Key', shortLabel: 'Keys', href: `/keys${spaceSuffix}` },
+    { id: 'account', label: '用户中心', shortLabel: '我的', href: '/account' },
   ];
   const active = pathname.split('/')[1] || 'docs';
 
@@ -315,7 +316,7 @@ export function TopIsland({
 
         {/* Center: Apple iOS 26 Liquid Glass Segmented Lens Nav */}
         <nav
-          className={`lg-tabs ${refract ? 'lg-refract' : ''} max-[860px]:order-3 max-[860px]:grid max-[860px]:w-full max-[860px]:grid-cols-6`}
+          className={`lg-tabs ${refract ? 'lg-refract' : ''} max-[860px]:order-3 max-[860px]:grid max-[860px]:w-full max-[860px]:grid-cols-7`}
           aria-label="主视图"
         >
           {tabs.map(({ id, label, shortLabel, href }) => {
