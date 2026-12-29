@@ -1,10 +1,11 @@
 import { OAUTH_SCOPES } from '@/lib/auth/oauth';
+import { resolveRequestOrigin } from '@/lib/auth/network';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export function GET(request: Request) {
-  const origin = new URL(request.url).origin;
+  const origin = resolveRequestOrigin(request.headers, request.url) ?? new URL(request.url).origin;
   return Response.json(
     {
       issuer: origin,
