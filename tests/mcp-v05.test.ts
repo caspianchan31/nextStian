@@ -597,6 +597,52 @@ describe('v0.5 20th MCP Tool: atomic batch_write (direct rollback, direct commit
     expect((template.operations as unknown[]).length).toBeGreaterThanOrEqual(1);
   });
 
+  it('requires expectedVersion for batch patch and replace operations before any write starts', async () => {
+    const db = await resetDbForTests();
+    await seedBase(db);
+    await docs.createDoc(ownerUser, {
+      space: 'eng',
+      path: 'version-required.mdx',
+      title: 'Version Required',
+      content: '## Section One\n\nOriginal content.',
+    });
+
+    const directKey = createApiKeyPrincipal({
+      keyId: 'key_batch_required_version',
+      keyName: 'Required Version Bot',
+      userId: ownerUser.userId,
+      userRole: 'owner',
+      scopes: ['read', 'write'],
+      pathPrefixes: [''],
+      spaceIds: [SPACE_ENG_ID],
+      writeMode: 'direct',
+    });
+
+    await withMcpClient(directKey, async (client) => {
+      const missingPatch = await callMcpTool<{ error?: string }>(client, 'batch_write', {
+        space: 'eng',
+        operations: [
+          { action: 'create_doc', path: 'must-not-exist.mdx', title: 'No Partial Write', content: '## Draft\n\nDraft.' },
+          { action: 'patch_section', path: 'version-required.mdx', heading: 'Section One', content: 'Missing version.' },
+        ],
+      });
+      expect(missingPatch.isError).toBe(true);
+      expect(await docs.readDoc(ownerUser, 'version-required.mdx', 'eng')).toMatchObject({ version: 1 });
+      await expectDocsError(docs.readDoc(ownerUser, 'must-not-exist.mdx', 'eng'), 'not_found');
+
+      const missingReplace = await callMcpTool<{ error?: string }>(client, 'batch_write', {
+        space: 'eng',
+        operations: [
+          { action: 'create_doc', path: 'must-not-exist-replace.mdx', title: 'No Partial Replace', content: '## Draft\n\nDraft.' },
+          { action: 'replace', path: 'version-required.mdx', content: docMdx('Missing Replace Version', '## Section One\n\nMissing version.') },
+        ],
+      });
+      expect(missingReplace.isError).toBe(true);
+      await expectDocsError(docs.readDoc(ownerUser, 'must-not-exist-replace.mdx', 'eng'), 'not_found');
+      expect(await docs.readDoc(ownerUser, 'version-required.mdx', 'eng')).toMatchObject({ version: 1 });
+    });
+  });
+
   it('rolls back the ENTIRE PostgreSQL/PGlite transaction on expectedVersion conflict or invalid MDX in direct mode', async () => {
     const db = await resetDbForTests();
     await seedBase(db);

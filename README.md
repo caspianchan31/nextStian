@@ -445,3 +445,9 @@ Yes. Deploy with `docker compose up -d` behind an HTTPS reverse proxy (Nginx, Ca
 ## License
 
 NextStian is open-source software licensed under the **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)**.
+
+## v1.0 API compatibility notice
+
+The user-approved v1.0 compatibility exception makes `expectedVersion` required for existing-document `patch_section`, `replace_doc`, and batch `patch_section` / `replace_doc` / `replace` operations. Calls that omit it are rejected before the transaction begins, so a batch cannot partially write. A stale value returns `version_conflict` and rolls back the whole batch.
+
+Migration for callers is to read the document first, copy its returned integer `version` into every existing-document operation's `expectedVersion`, retry after re-reading on `version_conflict`, and leave `create_doc` / `create` operations unchanged. The Playground templates include the required field.

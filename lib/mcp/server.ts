@@ -453,7 +453,7 @@ export function createDocsMcpServer(principal: Principal) {
     space: optionalSpace,
     path,
     content: z.string(),
-    expectedVersion: optionalVersion,
+    expectedVersion: version.describe('The version you read; required for atomic batch updates'),
     summary: z.string().max(240).optional(),
   };
   mcp.registerTool(
@@ -477,7 +477,7 @@ export function createDocsMcpServer(principal: Principal) {
                 heading: z.string().describe('Heading id or exact title'),
                 content: z.string(),
                 mode: z.enum(['replace', 'append', 'prepend']).optional().default('replace'),
-                expectedVersion: optionalVersion,
+                expectedVersion: version.describe('The version you read; required for atomic batch updates'),
                 summary: z.string().max(240).optional(),
               }),
               z.object({ action: z.literal('replace_doc'), ...batchReplaceFields }),

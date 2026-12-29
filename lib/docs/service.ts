@@ -494,8 +494,13 @@ function checkVersion(
   actual: number,
   docPath: string,
   source?: string,
+  required = false,
 ) {
-  if (expected === undefined || expected === actual) return;
+  if (expected === undefined) {
+    if (!required) return;
+    throw new DocsError('bad_request', `${docPath} requires an integer expectedVersion`);
+  }
+  if (expected === actual) return;
   const outline =
     source !== undefined && hasScope(principal, 'read')
       ? buildOutline(source, docPath)
@@ -3089,7 +3094,7 @@ export type BatchWriteOperation =
       heading: string;
       content: string;
       mode?: PatchMode;
-      expectedVersion?: number;
+      expectedVersion: number;
       summary?: string;
     }
   | {
@@ -3097,7 +3102,7 @@ export type BatchWriteOperation =
       space?: string;
       path: string;
       content: string;
-      expectedVersion?: number;
+      expectedVersion: number;
       summary?: string;
     }
   | {
@@ -3105,7 +3110,7 @@ export type BatchWriteOperation =
       space?: string;
       path: string;
       content: string;
-      expectedVersion?: number;
+      expectedVersion: number;
       summary?: string;
     }
   | {
@@ -3117,6 +3122,10 @@ export type BatchWriteOperation =
       expectedVersion?: number;
       summary?: string;
     };
+
+function batchActionRequiresExpectedVersion(action: BatchWriteOperation['action']): boolean {
+  return action === 'patch_section' || action === 'replace_doc' || action === 'replace';
+}
 
 export interface BatchWriteInput {
   space?: string;
@@ -3256,6 +3265,13 @@ export async function batchWriteDocs(
           `Operation #${i}: expectedVersion must be a positive integer`,
         );
       }
+    }
+    const requiresExpectedVersion = batchActionRequiresExpectedVersion(op.action);
+    if (requiresExpectedVersion && !Number.isSafeInteger('expectedVersion' in op ? op.expectedVersion : undefined)) {
+      throw new DocsError(
+        'bad_request',
+        `Operation #${i}: ${op.action} requires an integer expectedVersion`,
+      );
     }
     if (op.action === 'update_frontmatter') {
       const hasSet = op.set !== undefined && Object.keys(op.set).length > 0;
@@ -3491,7 +3507,14 @@ export async function batchWriteDocs(
             'edit',
             row.path,
           );
-          checkVersion(principal, op.expectedVersion, row.version, row.path, row.content);
+          checkVersion(
+            principal,
+            op.expectedVersion,
+            row.version,
+            row.path,
+            row.content,
+            batchActionRequiresExpectedVersion(op.action),
+          );
 
           if (op.action === 'patch_section') {
             const { body } = splitFrontmatter(row.content);
@@ -3805,7 +3828,14 @@ export async function batchWriteDocs(
           'edit',
           row.path,
         );
-        checkVersion(principal, op.expectedVersion, row.version, row.path, row.content);
+        checkVersion(
+          principal,
+          op.expectedVersion,
+          row.version,
+          row.path,
+          row.content,
+          batchActionRequiresExpectedVersion(op.action),
+        );
 
         let nextContent: string;
         let nextFm: ReturnType<typeof validateDocument>['data'];

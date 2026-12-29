@@ -76,3 +76,9 @@ description: 完整列出 NextStian v0.5 开放的 20 个 Streamable HTTP MCP �
   ]
 }
 ```
+
+## v1.0 API compatibility notice
+
+This user-approved breaking change makes `expectedVersion` required for existing-document `patch_section`, `replace_doc`, and batch `patch_section` / `replace_doc` / `replace` operations. Missing values fail before the transaction starts, so no batch operation can partially persist. A stale value returns `version_conflict` and rolls back the full batch.
+
+Read the document's `version` first, copy it into every existing-document operation's `expectedVersion`, then re-read and retry after a conflict. Create operations remain unchanged.
