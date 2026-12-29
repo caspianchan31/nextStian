@@ -33,9 +33,9 @@ import {
   DEFAULT_SPACE_ID,
   getDb,
   getDbDriver,
-  getDbTarget,
   resetDbForTests,
   schema,
+  type AppDbOrTx,
 } from '@/lib/db';
 import { DocsError } from '@/lib/errors';
 import { addSpaceMember, removeSpaceMember } from '@/lib/spaces/service';
@@ -93,19 +93,23 @@ function slugContext(slug: string) {
   return { params: Promise.resolve({ slug }) };
 }
 
-async function waitForSpaceLockWaiters(expected: number): Promise<void> {
+async function waitForSpaceLockWaiters(
+  executor: AppDbOrTx,
+  holderTransactionId: number,
+  expected: number,
+): Promise<void> {
   const deadline = Date.now() + 5_000;
-  const pgSchema = getDbTarget().pgSchema;
-  if (!pgSchema) throw new Error('Expected a PostgreSQL test schema while waiting for row locks');
   while (Date.now() < deadline) {
-    const result = await getDb().execute(sql`
+    const result = await executor.execute(sql`
       SELECT count(*)::int AS count
       FROM pg_locks AS waiting
-      INNER JOIN pg_class AS relation ON relation.oid = waiting.relation
-      INNER JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+      INNER JOIN pg_stat_activity AS backend ON backend.pid = waiting.pid
       WHERE waiting.granted = false
-        AND relation.relname = 'spaces'
-        AND namespace.nspname = ${pgSchema}
+        AND waiting.locktype = 'transactionid'
+        AND waiting.transactionid = ${holderTransactionId}
+        AND backend.wait_event_type = 'Lock'
+        AND backend.wait_event = 'transactionid'
+        AND backend.query LIKE '%"spaces"%'
     `);
     const rows = (result as unknown as { rows?: Array<{ count?: number | string }> }).rows ?? [];
     if (Number(rows[0]?.count ?? 0) >= expected) return;
@@ -1577,50 +1581,73 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
     });
 
     const db = getDb();
-    let releaseSpaceLock!: () => void;
-    const releaseSpaceLockPromise = new Promise<void>((resolve) => {
-      releaseSpaceLock = resolve;
-    });
-    let spaceLockReady!: () => void;
-    const spaceLockReadyPromise = new Promise<void>((resolve) => {
-      spaceLockReady = resolve;
-    });
-
-    const lockHolder =
-      getDbDriver() === 'postgres'
-        ? db.transaction(async (tx) => {
-            await tx
-              .select({ id: schema.spaces.id })
-              .from(schema.spaces)
-              .where(eq(schema.spaces.id, raceSpace.id))
-              .for('no key update');
-            spaceLockReady();
-            await releaseSpaceLockPromise;
-          })
-        : Promise.resolve();
-
-    if (getDbDriver() === 'postgres') {
-      await spaceLockReadyPromise;
-    }
-
-    const removePromise = removeSpaceMember(siteOwnerPrincipal, 'race-vault', coOwner.user.id);
-    if (getDbDriver() === 'postgres') {
-      await waitForSpaceLockWaiters(1);
-    }
+    const makeGate = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    };
 
     let addPromise: Promise<Awaited<ReturnType<typeof addSpaceMember>>>;
+    let removePromise: Promise<Awaited<ReturnType<typeof removeSpaceMember>>>;
     if (getDbDriver() === 'postgres') {
-      addPromise = addSpaceMember(coOwnerPrincipal, 'race-vault', {
-        userId: nominee.user.id,
-        role: 'owner',
+      const releaseSpaceLock = makeGate();
+      const spaceLockReady = makeGate();
+      const removeStarted = makeGate();
+      const removeQueued = makeGate();
+      const addStarted = makeGate();
+      const addQueued = makeGate();
+      let rejectHolderFailure!: (error: unknown) => void;
+      const holderFailure = new Promise<never>((_, reject) => {
+        rejectHolderFailure = reject;
       });
-      // Give the second call time to finish its precheck and enqueue its transaction behind removal.
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      releaseSpaceLock();
-      await lockHolder;
+      const lockHolder = db.transaction(async (tx) => {
+        try {
+          const xidResult = await tx.execute(sql`SELECT txid_current() AS xid`);
+          const xidRows = (xidResult as unknown as { rows: Array<{ xid: number | string }> }).rows;
+          const holderTransactionId = Number(xidRows[0]?.xid);
+          if (!Number.isSafeInteger(holderTransactionId)) {
+            throw new Error('Could not read the PostgreSQL holder transaction ID');
+          }
+          await tx
+            .select({ id: schema.spaces.id })
+            .from(schema.spaces)
+            .where(eq(schema.spaces.id, raceSpace.id))
+            .for('no key update');
+          spaceLockReady.resolve();
+          await removeStarted.promise;
+          await waitForSpaceLockWaiters(tx, holderTransactionId, 1);
+          removeQueued.resolve();
+          await addStarted.promise;
+          await waitForSpaceLockWaiters(tx, holderTransactionId, 2);
+          addQueued.resolve();
+          await releaseSpaceLock.promise;
+        } catch (error) {
+          rejectHolderFailure(error);
+          throw error;
+        }
+      });
+
+      try {
+        await Promise.race([spaceLockReady.promise, holderFailure]);
+        removePromise = removeSpaceMember(siteOwnerPrincipal, 'race-vault', coOwner.user.id);
+        removeStarted.resolve();
+        await Promise.race([removeQueued.promise, holderFailure]);
+        addPromise = addSpaceMember(coOwnerPrincipal, 'race-vault', {
+          userId: nominee.user.id,
+          role: 'owner',
+        });
+        addStarted.resolve();
+        await Promise.race([addQueued.promise, holderFailure]);
+      } finally {
+        releaseSpaceLock.resolve();
+        await lockHolder.catch(() => undefined);
+      }
     } else {
       // PGlite serializes transaction work through one embedded connection, so it cannot expose
       // independent lock waiters. Keep the same permission assertion after the removal settles.
+      removePromise = removeSpaceMember(siteOwnerPrincipal, 'race-vault', coOwner.user.id);
       await removePromise;
       addPromise = addSpaceMember(coOwnerPrincipal, 'race-vault', {
         userId: nominee.user.id,
