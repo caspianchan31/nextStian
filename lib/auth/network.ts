@@ -109,6 +109,17 @@ export function resolveRequestOrigin(headers?: Headers, requestUrl?: string): st
   return null;
 }
 
+/** Returns the administrator-configured public origin when one is available. */
+export function resolveConfiguredOrigin(): string | null {
+  const configuredUrl = process.env.BETTER_AUTH_URL?.trim();
+  if (!configuredUrl) return null;
+  try {
+    return new URL(configuredUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
 export function getTrustedOrigins(headers?: Headers, requestUrl?: string): string[] {
   const origins = new Set<string>();
 

@@ -1,6 +1,6 @@
 import { requireUser } from '@/lib/auth/principal';
 import { createAuthorizationCode, getOAuthClient, parseOAuthScopes } from '@/lib/auth/oauth';
-import { resolveRequestOrigin } from '@/lib/auth/network';
+import { resolveConfiguredOrigin, resolveRequestOrigin } from '@/lib/auth/network';
 import { DocsError } from '@/lib/errors';
 
 export const runtime = 'nodejs';
@@ -54,7 +54,7 @@ async function handleGet(request: Request): Promise<Response> {
     return new Response(html, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
   } catch (error) {
     if (error instanceof DocsError && error.code === 'unauthorized') {
-      const origin = resolveRequestOrigin(request.headers, request.url) ?? new URL(request.url).origin;
+      const origin = resolveConfiguredOrigin() ?? resolveRequestOrigin(request.headers, request.url) ?? new URL(request.url).origin;
       const login = new URL('/login', origin);
       const oauthReturn = new URL(request.url);
       const publicOrigin = new URL(origin);

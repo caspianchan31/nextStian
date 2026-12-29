@@ -1,6 +1,6 @@
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import { verifyToken } from '@/lib/auth/keys';
-import { assertTrustedRequest, resolveRequestOrigin } from '@/lib/auth/network';
+import { assertTrustedRequest, resolveConfiguredOrigin, resolveRequestOrigin } from '@/lib/auth/network';
 import type { Principal } from '@/lib/auth/types';
 import { DocsError } from '@/lib/errors';
 import { createDocsMcpServer } from '@/lib/mcp/server';
@@ -51,7 +51,7 @@ async function handle(request: Request) {
   const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get('authorization') ?? '')?.[1];
   const principal = token ? await verifyToken(token) : null;
   if (!token || !principal) {
-    const origin = resolveRequestOrigin(request.headers, request.url) ?? new URL(request.url).origin;
+    const origin = resolveConfiguredOrigin() ?? resolveRequestOrigin(request.headers, request.url) ?? new URL(request.url).origin;
     return Response.json(
       { error: 'unauthorized', message: 'Send a live API key or OAuth access token in the Authorization Bearer header' },
       {
