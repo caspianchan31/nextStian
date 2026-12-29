@@ -128,6 +128,8 @@ This release follows the completion of the previous milestones and establishes a
 - Complete an upgrade guide, security review, disaster-recovery rehearsal, and release checklist.
 - Add OAuth 2.1 authorization code + PKCE for MCP clients, with discovery metadata, short-lived access tokens, refresh rotation, and the existing space/page/path ACL intersection.
 
+**Post-1.0 product priority**：先收口人类工作区体验，再扩大协作和集成。默认新建页面只要求页面名称，系统生成 slug 和内部 `.mdx` 路径，路径移入高级设置；标题修改与 URL 重命名分开，页面树和权限面板以稳定 `document_id` 和可解释的继承链为主。完整版本顺序、API/MCP 兼容规则、开源复用和验收指标见 [`docs/planning/2026-12-29-post-1.0-product-plan.md`](docs/planning/2026-12-29-post-1.0-product-plan.md)。
+
 ### v1.1 — Collaboration and Review
 
 This release improves human collaboration around pages while keeping the current MDX and revision model as the source of truth.
