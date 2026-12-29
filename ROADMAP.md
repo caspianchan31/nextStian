@@ -122,15 +122,39 @@ Exit criteria require a recorded search-quality and latency baseline, no cross-s
 This release follows the completion of the previous milestones and establishes a stable upgrade contract.
 
 - Document and test the compatibility contract for the 20 MCP tools, Resources, Prompts, REST endpoints, import/export format, and database migrations.
-- Keep the typed client or SDK decision deferred to v1.3 until repeated integrations justify a generated surface.
-- Keep extension points deferred to v1.3 so ordinary integrations continue through the stable REST, MCP, and webhook contracts without a second plugin runtime.
+- Keep the typed client or SDK decision deferred to v1.4 until repeated integrations justify a generated surface.
+- Keep extension points deferred to v1.4 so ordinary integrations continue through the stable REST, MCP, and webhook contracts without a second plugin runtime.
 - Revisit block editing and slash commands only after the MDX workflow, search, and permission model have stable telemetry.
 - Complete an upgrade guide, security review, disaster-recovery rehearsal, and release checklist.
 - Add OAuth 2.1 authorization code + PKCE for MCP clients, with discovery metadata, short-lived access tokens, refresh rotation, and the existing space/page/path ACL intersection.
 
 **Post-1.0 product priority**：先收口人类工作区体验，再扩大协作和集成。默认新建页面只要求页面名称，系统生成 slug 和内部 `.mdx` 路径，路径移入高级设置；标题修改与 URL 重命名分开，页面树和权限面板以稳定 `document_id` 和可解释的继承链为主。完整版本顺序、API/MCP 兼容规则、开源复用和验收指标见 [`docs/planning/2026-12-29-post-1.0-product-plan.md`](docs/planning/2026-12-29-post-1.0-product-plan.md)。
 
-### v1.1 — Collaboration and Review
+### v1.1 — Human Workspace Experience
+
+This release makes the human knowledge-base workflow predictable while preserving the existing MDX storage model, stable `document_id` references, and page-level permission intersection.
+
+- Make page creation title-only by default. The form shows a page name, parent page, and optional description, with no more than three first-screen fields.
+- Generate the URL slug and internal `.mdx` path from the name, show a link preview and conflict warning before creation, and keep custom slug, file path, and `.md`/`.mdx` choices in advanced settings.
+- Keep the page title, URL, and file path as separate fields. Renaming changes only the title. Link changes are explicit actions that show the old link, new link, reference impact, and a recoverable redirect strategy.
+- Create child pages from the current page context and enter the editor with focus in the body. The page tree shows titles and breadcrumbs, while internal file paths remain developer-mode details.
+- Explain effective permissions as the intersection of the Space role, inherited parent access, page ACL, API Key scope, and path prefix.
+- Preserve API and MCP compatibility. Existing `path + title + content` calls continue to work, while `title + parentId + content` calls may let the server generate the path. Responses continue to return `path` and also expose `url`, `title`, and `generatedPath`.
+- Keep the current MDX, revision, ACL, import/export, REST, and MCP contracts as the source of truth. This release does not introduce a block editor or a storage rewrite.
+
+**Known gap:** moving a page still requires typing a path, and choosing a parent page is not implemented（移动页面时仍需手填路径，尚不能选择父页面）. Until that P0 follow-up ships, moving a page must not be presented as a complete parent-picker experience.
+
+Exit criteria and acceptance metrics require the following.
+
+- Ordinary users create a page by entering one name, with no more than three first-screen fields, and at least 90% of new pages need no manual extension or full-path entry.
+- The title, sidebar, search result, and page header use the same display value. Title edits do not change the URL, while URL edits show an impact warning and a recoverable path.
+- HTTP and MCP creation with only `title`, `parentId`, and `content` succeeds, and legacy `path` calls remain compatible.
+- Empty and populated spaces support root and child page creation, automatic slug/path generation, direct editor entry, stable breadcrumbs, and refresh persistence.
+- Page tree, search, direct links, exports, attachments, proposals, and MCP uniformly filter hidden pages and descendants. Viewer and read-only principals do not see write controls.
+- The permission matrix covers rename, subtree move, delete, restore, page ACL, and version conflicts. Existing MCP, REST, import/export, and revision tests remain green.
+- Browser coverage includes desktop and mobile browser flows for creation and page-tree workflows. The missing parent-page selection when moving a page is recorded separately.
+
+### v1.2 — Collaboration and Review
 
 This release improves human collaboration around pages while keeping the current MDX and revision model as the source of truth.
 
@@ -144,7 +168,7 @@ The release does not introduce real-time collaborative text editing, a second co
 
 Exit criteria require comment, mention, review, notification, export, and deletion tests across owner, manager, editor, viewer, API Key, restricted ancestor, and cross-space cases. A retry must not duplicate a notification or review event. Browser coverage must include the page review flow on desktop and mobile.
 
-### v1.2 — Search and Knowledge Retrieval
+### v1.3 — Search and Knowledge Retrieval
 
 This release makes the local search experience predictable on multilingual knowledge bases.
 
@@ -158,7 +182,7 @@ The default installation remains local and does not upload document content or r
 
 Exit criteria require a recorded quality and latency baseline, no cross-space or cross-prefix leakage, a resumable rebuild that survives restart, and a documented fallback when the optional vector extension is unavailable.
 
-### v1.3 — SDK and Extension Surface
+### v1.4 — SDK, Integrations and Observability
 
 This release makes stable integration easier without turning the server into a plugin marketplace.
 
@@ -172,7 +196,7 @@ The release does not permit arbitrary server-side plugins or bypass principal, s
 
 Exit criteria require generated clients to pass contract tests against the running server, webhook replay to be idempotent, trace fields to exclude secrets and document bodies, and an upgrade guide to cover every versioned surface.
 
-### v1.4 — Identity and Governance
+### v1.5 — Identity and Governance
 
 This release completes the organization lifecycle after the local and OIDC paths have proven stable.
 
@@ -186,7 +210,7 @@ SCIM remains optional and cannot create a second role model. Local invite-based 
 
 Exit criteria require tests for group removal, manual-grant preservation, expired grants, SCIM duplicate events, access-review approval, audit export isolation, and emergency key rotation.
 
-### v2.0 — Structured Collaborative Editor
+### v2.0 — Optional Structured Editing
 
 This release is the first point at which a structured editor may become a storage projection rather than a replacement for the existing MDX workflow.
 
@@ -234,6 +258,6 @@ Candidate projects are references for evaluation, not commitments to add depende
 | [Yjs](https://github.com/yjs/yjs) + [Hocuspocus](https://github.com/ueberdosis/hocuspocus) | Evaluate only after page review workflows | GitHub metadata does not provide a single SPDX result for Yjs in this review. Confirm repository and transitive licenses before adoption | Synchronization cannot replace PostgreSQL revisions or bypass ancestor ACL |
 | [pgvector](https://github.com/pgvector/pgvector) | Optional search adapter, never a default dependency | GitHub metadata does not provide a single SPDX result in this review. Confirm the upstream license and image contents | Embeddings stay local and behind a feature flag, with native search as the fallback |
 | [PGroonga](https://github.com/pgroonga/pgroonga) / [pg_bigm](https://github.com/pgbigm/pg_bigm) | Benchmark only | GitHub metadata does not provide a single SPDX result in this review. Both also need PostgreSQL image and PGlite compatibility checks | Extensions cannot become required until licensing, operations and dual-engine support are documented |
-| [openapi-typescript](https://github.com/openapi-ts/openapi-typescript) | Evaluate for a generated typed client in v1.3 | MIT metadata; generated output must pass the stable REST contract tests | Generated clients use versioned endpoints and the same auth scopes, never a privileged shortcut |
+| [openapi-typescript](https://github.com/openapi-ts/openapi-typescript) | Evaluate for a generated typed client in v1.4 | MIT metadata; generated output must pass the stable REST contract tests | Generated clients use versioned endpoints and the same auth scopes, never a privileged shortcut |
 
 The matrix is an evaluation record, not a dependency list. A future pull request that adopts one of these projects must attach the exact repository commit, license files, dependency scan, runtime compatibility result and a rollback plan.
