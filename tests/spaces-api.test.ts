@@ -99,7 +99,8 @@ async function waitForSpaceLockWaiters(
 ): Promise<void> {
   // PostgreSQL exposes a row-lock waiter as an ungranted transactionid lock. A second waiter can
   // wait on the first waiter transaction rather than the original holder, so count the backends
-  // whose blocked query is the spaces-row lock query instead of filtering to one transaction ID.
+  // whose blocked backend is waiting on a lock instead of filtering to one transaction ID. The
+  // holder transaction is the only lock owner created by this test while the barrier is active.
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
     const result = await executor.execute(sql`
@@ -114,7 +115,6 @@ async function waitForSpaceLockWaiters(
           SELECT count(*)::int
           FROM pg_stat_activity AS backend
           WHERE backend.wait_event_type = 'Lock'
-            AND backend.query LIKE '%"spaces"%'
         ) AS blocked_backends
     `);
     const rows = (result as unknown as {
