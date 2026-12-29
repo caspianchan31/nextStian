@@ -6,7 +6,10 @@ export const MAX_OPENAPI_BLOCKS_PER_DOC = 10;
 export const MAX_OPENAPI_OPERATIONS = 100;
 export const MAX_OPENAPI_REF_DEPTH = 16;
 export const MAX_OPENAPI_ALIAS_COUNT = 25;
-export const MAX_OPENAPI_SCHEMA_NODES = 4096;
+export const MAX_OPENAPI_SCHEMA_NODES = 32768;
+export const MAX_OPENAPI_OUTPUT_BYTES = 1024 * 1024;
+export const MAX_OPENAPI_RESPONSES_PER_OPERATION = 50;
+export const MAX_OPENAPI_SERVERS = 20;
 
 const MAX_REF_RESOLUTIONS = 2000;
 const MAX_SCHEMA_FIELDS = 80;
@@ -206,6 +209,7 @@ interface RefContext {
   root: Record<string, unknown>;
   resolutions: number;
   schemaNodes: number;
+  outputBytes: number;
 }
 
 function consumeSchemaNode(ctx: RefContext): void {
@@ -216,6 +220,40 @@ function consumeSchemaNode(ctx: RefContext): void {
       `OpenAPI schema traversal exceeds maximum node budget of ${MAX_OPENAPI_SCHEMA_NODES}`,
       { reason: 'limit', limit: MAX_OPENAPI_SCHEMA_NODES },
     );
+  }
+}
+
+function consumeOutputBytes(ctx: RefContext, bytes: number): void {
+  if (!Number.isFinite(bytes) || bytes <= 0) return;
+  if (bytes > MAX_OPENAPI_OUTPUT_BYTES - ctx.outputBytes) {
+    ctx.outputBytes = MAX_OPENAPI_OUTPUT_BYTES + 1;
+    throw new DocsError(
+      'invalid_content',
+      `OpenAPI normalized output exceeds maximum byte budget of ${MAX_OPENAPI_OUTPUT_BYTES}`,
+      { reason: 'limit', limit: MAX_OPENAPI_OUTPUT_BYTES },
+    );
+  }
+  ctx.outputBytes += bytes;
+}
+
+function outputStringBytes(value: string): number {
+  return textEncoder.encode(value).byteLength;
+}
+
+function reserveOutputString(ctx: RefContext, value: string): string {
+  consumeOutputBytes(ctx, outputStringBytes(value));
+  return value;
+}
+
+function countOccurrences(value: string, needle: string): number {
+  if (!needle) return 0;
+  let count = 0;
+  let offset = 0;
+  while (true) {
+    const index = value.indexOf(needle, offset);
+    if (index < 0) return count;
+    count += 1;
+    offset = index + needle.length;
   }
 }
 
@@ -380,7 +418,36 @@ function formatSchemaType(
   return label;
 }
 
-function safeJsonStringify(value: unknown): string | null {
+function estimateJsonOutputBytes(
+  value: unknown,
+  active: Set<object> = new Set(),
+  depth = 0,
+): number | null {
+  if (value === null) return 4;
+  if (typeof value === 'string') return Math.min(MAX_OPENAPI_OUTPUT_BYTES + 1, 2 + value.length * 6);
+  if (typeof value === 'number') return 32;
+  if (typeof value === 'boolean') return value ? 4 : 5;
+  if (typeof value !== 'object') return 0;
+  if (active.has(value)) return null;
+
+  active.add(value);
+  let total = Array.isArray(value) ? 2 : 2;
+  for (const [key, child] of Object.entries(value)) {
+    const childBytes = estimateJsonOutputBytes(child, active, depth + 1);
+    if (childBytes === null) return null;
+    total += (Array.isArray(value) ? 0 : 2 + key.length * 6) + childBytes + 8 + depth * 2;
+    if (total > MAX_OPENAPI_OUTPUT_BYTES) return MAX_OPENAPI_OUTPUT_BYTES + 1;
+  }
+  active.delete(value);
+  return total;
+}
+
+function safeJsonStringify(value: unknown, ctx?: RefContext): string | null {
+  if (ctx) {
+    const estimatedBytes = estimateJsonOutputBytes(value);
+    if (estimatedBytes === null) return null;
+    consumeOutputBytes(ctx, estimatedBytes);
+  }
   try {
     return JSON.stringify(value, null, 2);
   } catch {
@@ -388,12 +455,15 @@ function safeJsonStringify(value: unknown): string | null {
   }
 }
 
-function stringifyScalar(value: unknown): string | undefined {
+function stringifyScalar(value: unknown, ctx?: RefContext): string | undefined {
   if (value === undefined || value === null) return undefined;
-  if (typeof value === 'string') return value;
+  if (typeof value === 'string') {
+    if (ctx) consumeOutputBytes(ctx, outputStringBytes(value));
+    return value;
+  }
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   try {
-    return JSON.stringify(value);
+    return safeJsonStringify(value, ctx) ?? undefined;
   } catch {
     return undefined;
   }
@@ -468,9 +538,12 @@ function extractSchemaFields(
           ? asTrimmedString(propSchema.description) ?? asTrimmedString(propSchema.title)
           : undefined;
         const example = isPlainObject(propSchema)
-          ? stringifyScalar(propSchema.example ?? (Array.isArray(propSchema.examples) ? propSchema.examples[0] : undefined))
+          ? stringifyScalar(
+              propSchema.example ?? (Array.isArray(propSchema.examples) ? propSchema.examples[0] : undefined),
+              ctx,
+            )
           : undefined;
-        const defaultValue = isPlainObject(propSchema) ? stringifyScalar(propSchema.default) : undefined;
+        const defaultValue = isPlainObject(propSchema) ? stringifyScalar(propSchema.default, ctx) : undefined;
         const enumValues =
           isPlainObject(propSchema) && Array.isArray(propSchema.enum)
             ? propSchema.enum.slice(0, 8).map((v) => String(v))
@@ -603,8 +676,8 @@ function synthesizeExample(
 function extractMediaExample(mediaObj: Record<string, unknown>, ctx: RefContext): string | null {
   if (mediaObj.example !== undefined) {
     return typeof mediaObj.example === 'string'
-      ? mediaObj.example
-      : safeJsonStringify(mediaObj.example);
+      ? reserveOutputString(ctx, mediaObj.example)
+      : safeJsonStringify(mediaObj.example, ctx);
   }
 
   if (isPlainObject(mediaObj.examples)) {
@@ -612,8 +685,8 @@ function extractMediaExample(mediaObj: Record<string, unknown>, ctx: RefContext)
       const resolved = resolveRefObject(rawExample, ctx);
       if (isPlainObject(resolved) && resolved.value !== undefined) {
         return typeof resolved.value === 'string'
-          ? resolved.value
-          : safeJsonStringify(resolved.value);
+          ? reserveOutputString(ctx, resolved.value)
+          : safeJsonStringify(resolved.value, ctx);
       }
     }
   }
@@ -621,7 +694,7 @@ function extractMediaExample(mediaObj: Record<string, unknown>, ctx: RefContext)
   if (isPlainObject(mediaObj.schema)) {
     const synthesized = synthesizeExample(mediaObj.schema, ctx);
     if (synthesized !== undefined) {
-      return safeJsonStringify(synthesized);
+      return safeJsonStringify(synthesized, ctx);
     }
   }
 
@@ -795,16 +868,21 @@ export function buildCurlCommand(
   return parts.join(' ');
 }
 
-function expandServerUrl(rawServer: Record<string, unknown>): string | undefined {
+function expandServerUrl(rawServer: Record<string, unknown>, ctx: RefContext): string | undefined {
   const rawUrl = asTrimmedString(rawServer.url);
   if (!rawUrl) return undefined;
   assertSafeOpenApiUrl(rawUrl, 'servers[].url');
 
   let expanded = rawUrl;
+  consumeOutputBytes(ctx, outputStringBytes(expanded));
   if (isPlainObject(rawServer.variables)) {
     for (const [varName, varDef] of Object.entries(rawServer.variables)) {
       if (isPlainObject(varDef) && typeof varDef.default === 'string') {
-        expanded = expanded.replaceAll(`{${varName}}`, varDef.default);
+        const token = `{${varName}}`;
+        const occurrences = countOccurrences(expanded, token);
+        const delta = occurrences * (outputStringBytes(varDef.default) - outputStringBytes(token));
+        if (delta > 0) consumeOutputBytes(ctx, delta);
+        expanded = expanded.replaceAll(token, varDef.default);
       }
     }
   }
@@ -812,15 +890,24 @@ function expandServerUrl(rawServer: Record<string, unknown>): string | undefined
   return expanded;
 }
 
-function normalizeServers(rawSpec: Record<string, unknown>): NormalizedOpenApiServer[] {
+function normalizeServers(rawSpec: Record<string, unknown>, ctx: RefContext): NormalizedOpenApiServer[] {
   const servers: NormalizedOpenApiServer[] = [];
 
   if (Array.isArray(rawSpec.servers)) {
+    if (rawSpec.servers.length > MAX_OPENAPI_SERVERS) {
+      throw new DocsError(
+        'invalid_content',
+        `OpenAPI specification exceeds maximum of ${MAX_OPENAPI_SERVERS} servers`,
+        { reason: 'limit', limit: MAX_OPENAPI_SERVERS },
+      );
+    }
     for (const entry of rawSpec.servers) {
       if (!isPlainObject(entry)) continue;
-      const url = expandServerUrl(entry);
+      const url = expandServerUrl(entry, ctx);
       if (url) {
-        servers.push({ url, description: asTrimmedString(entry.description) });
+        const description = asTrimmedString(entry.description);
+        if (description) consumeOutputBytes(ctx, outputStringBytes(description));
+        servers.push({ url, description });
       }
     }
   } else if (rawSpec.swagger === '2.0') {
@@ -861,7 +948,7 @@ function normalizeParameter(
         description: asTrimmedString(resolved.description),
         contentType: 'application/json',
         fields,
-        exampleJson: sample !== undefined ? safeJsonStringify(sample) : null,
+        exampleJson: sample !== undefined ? safeJsonStringify(sample, ctx) : null,
       },
     };
   }
@@ -874,10 +961,10 @@ function normalizeParameter(
   const resolvedSchema = resolveRefObject(schemaSource, ctx);
   const type = formatSchemaType(schemaSource, ctx, new Set(), 0);
   const example =
-    stringifyScalar(resolved.example) ??
-    (isPlainObject(resolvedSchema) ? stringifyScalar(resolvedSchema.example) : undefined);
+    stringifyScalar(resolved.example, ctx) ??
+    (isPlainObject(resolvedSchema) ? stringifyScalar(resolvedSchema.example, ctx) : undefined);
   const defaultValue = isPlainObject(resolvedSchema)
-    ? stringifyScalar(resolvedSchema.default)
+    ? stringifyScalar(resolvedSchema.default, ctx)
     : undefined;
   const enumValues =
     isPlainObject(resolvedSchema) && Array.isArray(resolvedSchema.enum)
@@ -928,8 +1015,17 @@ function normalizeResponses(
 ): NormalizedOpenApiResponse[] {
   if (!isPlainObject(rawResponses)) return [];
   const out: NormalizedOpenApiResponse[] = [];
+  const responseEntries = Object.entries(rawResponses);
+  if (responseEntries.length > MAX_OPENAPI_RESPONSES_PER_OPERATION) {
+    throw new DocsError(
+      'invalid_content',
+      `OpenAPI operation exceeds maximum of ${MAX_OPENAPI_RESPONSES_PER_OPERATION} responses`,
+      { reason: 'limit', limit: MAX_OPENAPI_RESPONSES_PER_OPERATION },
+    );
+  }
 
-  for (const [statusKey, rawResponse] of Object.entries(rawResponses)) {
+  for (const [statusKey, rawResponse] of responseEntries) {
+    consumeOutputBytes(ctx, 64 + outputStringBytes(statusKey));
     const resolved = resolveRefObject(rawResponse, ctx);
     if (!isPlainObject(resolved)) continue;
 
@@ -949,10 +1045,10 @@ function normalizeResponses(
       contentType = 'application/json';
       fields = extractSchemaFields(resolved.schema, ctx);
       if (isPlainObject(resolved.examples) && resolved.examples['application/json'] !== undefined) {
-        exampleJson = safeJsonStringify(resolved.examples['application/json']);
+        exampleJson = safeJsonStringify(resolved.examples['application/json'], ctx);
       } else {
         const sample = synthesizeExample(resolved.schema, ctx);
-        exampleJson = sample !== undefined ? safeJsonStringify(sample) : null;
+        exampleJson = sample !== undefined ? safeJsonStringify(sample, ctx) : null;
       }
     }
 
@@ -977,7 +1073,8 @@ function normalizeResponses(
  * Security invariants:
  * - Zero remote network fetching (external `$ref` is strictly rejected).
  * - YAML alias expansion capped at `MAX_OPENAPI_ALIAS_COUNT` (25) against YAML bombs.
- * - Size capped at `MAX_OPENAPI_BLOCK_BYTES` (64 KiB) and operations capped at 100.
+ * - Size capped at `MAX_OPENAPI_BLOCK_BYTES` (64 KiB), normalized output capped at 1 MiB,
+ *   and operations capped at 100.
  * - Unsafe URL protocols (`javascript:`, `data:`, `vbscript:`, etc.) strictly rejected.
  */
 export function parseOpenApiSpec(raw: string): NormalizedOpenApiSpec {
@@ -1073,7 +1170,8 @@ export function parseOpenApiSpec(raw: string): NormalizedOpenApiSpec {
   // Enforce zero external $ref across the entire document tree before resolving.
   assertNoExternalRefs(parsed);
 
-  const servers = normalizeServers(parsed);
+  const ctx: RefContext = { root: parsed, resolutions: 0, schemaNodes: 0, outputBytes: 0 };
+  const servers = normalizeServers(parsed, ctx);
 
   // Validate top-level info & externalDocs URLs
   const rawInfo = isPlainObject(parsed.info) ? parsed.info : {};
@@ -1097,7 +1195,6 @@ export function parseOpenApiSpec(raw: string): NormalizedOpenApiSpec {
     };
   }
 
-  const ctx: RefContext = { root: parsed, resolutions: 0, schemaNodes: 0 };
   const operations: NormalizedOpenApiOperation[] = [];
   const defaultBaseUrl = servers[0]?.url;
 
@@ -1109,9 +1206,16 @@ export function parseOpenApiSpec(raw: string): NormalizedOpenApiSpec {
       // Validate path-level servers if present
       let pathBaseUrl = defaultBaseUrl;
       if (Array.isArray(pathItem.servers)) {
+        if (pathItem.servers.length > MAX_OPENAPI_SERVERS) {
+          throw new DocsError(
+            'invalid_content',
+            `OpenAPI path item exceeds maximum of ${MAX_OPENAPI_SERVERS} servers`,
+            { reason: 'limit', limit: MAX_OPENAPI_SERVERS },
+          );
+        }
         for (const srv of pathItem.servers) {
           if (isPlainObject(srv)) {
-            const url = expandServerUrl(srv);
+            const url = expandServerUrl(srv, ctx);
             if (url && !pathBaseUrl) pathBaseUrl = url;
           }
         }
@@ -1142,9 +1246,16 @@ export function parseOpenApiSpec(raw: string): NormalizedOpenApiSpec {
         // Validate operation-level servers & externalDocs URLs
         let opBaseUrl = pathBaseUrl;
         if (Array.isArray(rawOp.servers)) {
+          if (rawOp.servers.length > MAX_OPENAPI_SERVERS) {
+            throw new DocsError(
+              'invalid_content',
+              `OpenAPI operation exceeds maximum of ${MAX_OPENAPI_SERVERS} servers`,
+              { reason: 'limit', limit: MAX_OPENAPI_SERVERS },
+            );
+          }
           for (const srv of rawOp.servers) {
             if (isPlainObject(srv)) {
-              const url = expandServerUrl(srv);
+              const url = expandServerUrl(srv, ctx);
               if (url) opBaseUrl = url;
             }
           }

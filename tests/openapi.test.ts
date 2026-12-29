@@ -11,6 +11,10 @@ import {
   MAX_OPENAPI_BLOCK_BYTES,
   MAX_OPENAPI_BLOCKS_PER_DOC,
   MAX_OPENAPI_OPERATIONS,
+  MAX_OPENAPI_OUTPUT_BYTES,
+  MAX_OPENAPI_RESPONSES_PER_OPERATION,
+  MAX_OPENAPI_SCHEMA_NODES,
+  MAX_OPENAPI_SERVERS,
   buildCurlCommand,
   parseOpenApiSpec,
   safeParseOpenApiSpec,
@@ -544,6 +548,173 @@ paths:
   });
 });
 
+describe('v0.5 OpenAPI traversal and output budgets', () => {
+  function buildLargeSpec(operationCount: number, responseCount: number, fieldCount: number): string {
+    const properties = Object.fromEntries(
+      Array.from({ length: fieldCount }, (_, index) => [`field${index}`, { type: 'string', example: `v${index}` }]),
+    );
+    const responses = Object.fromEntries(
+      Array.from({ length: responseCount }, (_, index) => {
+        const status = index === responseCount - 1 ? 'default' : String(200 + index);
+        return [status, { $ref: '#/components/responses/Shared' }];
+      }),
+    );
+    const paths = Object.fromEntries(
+      Array.from({ length: operationCount }, (_, index) => [
+        `/items-${index}`,
+        {
+          post: {
+            requestBody: {
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/Item' } } },
+            },
+            responses,
+          },
+        },
+      ]),
+    );
+    return JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Large but valid API' },
+      paths,
+      components: {
+        schemas: { Item: { type: 'object', properties } },
+        responses: {
+          Shared: {
+            description: 'Shared response',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/Item' } } },
+          },
+        },
+      },
+    });
+  }
+
+  it('allows normal large specs above the previous 4,096-node budget', () => {
+    const fiftyTwoOperations = buildLargeSpec(52, 5, 8);
+    const sixtyOperations = buildLargeSpec(60, 2, 20);
+
+    expect(new TextEncoder().encode(fiftyTwoOperations).byteLength).toBeLessThan(MAX_OPENAPI_BLOCK_BYTES);
+    expect(new TextEncoder().encode(sixtyOperations).byteLength).toBeLessThan(MAX_OPENAPI_BLOCK_BYTES);
+    expect(() => parseOpenApiSpec(fiftyTwoOperations)).not.toThrow();
+    expect(() => parseOpenApiSpec(sixtyOperations)).not.toThrow();
+    expect(MAX_OPENAPI_SCHEMA_NODES).toBeGreaterThanOrEqual(32768);
+  });
+
+  it('rejects response-count and server-count explosions before expanding their output', () => {
+    const manyResponses = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Response count limit' },
+      paths: {
+        '/responses': {
+          get: {
+            responses: Object.fromEntries(
+              Array.from({ length: 1000 }, (_, index) => [
+                String(200 + index),
+                { $ref: '#/components/responses/Deep' },
+              ]),
+            ),
+          },
+        },
+      },
+      components: {
+        responses: {
+          Deep: {
+            content: {
+              'application/json': {
+                example: { level1: { level2: { level3: { level4: { level5: 'deep' } } } } },
+              },
+            },
+          },
+        },
+      },
+    });
+    const manyLargeSchemas = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Large schema response count limit' },
+      paths: {
+        '/schemas': {
+          get: {
+            responses: Object.fromEntries(
+              Array.from({ length: 400 }, (_, index) => [
+                String(200 + index),
+                { $ref: '#/components/responses/Large' },
+              ]),
+            ),
+          },
+        },
+      },
+      components: {
+        schemas: { Large: { type: 'object', properties: { payload: { type: 'string', example: 'x'.repeat(40_000) } } } },
+        responses: {
+          Large: {
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/Large' } } },
+          },
+        },
+      },
+    });
+
+    const startedAt = performance.now();
+    expect(() => parseOpenApiSpec(manyResponses)).toThrow(/maximum of 50 responses/i);
+    expect(() => parseOpenApiSpec(manyLargeSchemas)).toThrow(/maximum of 50 responses/i);
+    expect(performance.now() - startedAt).toBeLessThan(500);
+
+    const largeDefault = 'r'.repeat(1_000);
+    const serverCountYaml = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Server count limit',
+      'servers:',
+      '  - &shared',
+      '    url: https://{region}.example.com',
+      '    variables:',
+      '      region:',
+      `        default: ${largeDefault}`,
+      ...Array.from({ length: 24 }, () => '  - *shared'),
+      'paths: {}',
+    ].join('\n');
+    expect(() => parseOpenApiSpec(serverCountYaml)).toThrow(/maximum of 20 servers/i);
+    expect(MAX_OPENAPI_RESPONSES_PER_OPERATION).toBe(50);
+    expect(MAX_OPENAPI_SERVERS).toBe(20);
+  });
+
+  it('charges safeJsonStringify, media examples, and server variable expansion before allocation', () => {
+    const sharedExample = 'x'.repeat(60_000);
+    const responseExampleYaml = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Output budget response examples',
+      'paths:',
+      '  /examples:',
+      '    get:',
+      '      responses:',
+      '        \'200\': &response',
+      '          description: Shared example',
+      '          content:',
+      '            application/json:',
+      `              example: ${sharedExample}`,
+      ...Array.from({ length: 19 }, (_, index) => `        '${201 + index}': *response`),
+    ].join('\n');
+    const serverOutputYaml = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Output budget servers',
+      'servers:',
+      '  - &shared',
+      '    url: https://{region}.example.com',
+      '    variables:',
+      '      region:',
+      `        default: ${sharedExample}`,
+      ...Array.from({ length: 19 }, () => '  - *shared'),
+      'paths: {}',
+    ].join('\n');
+
+    expect(new TextEncoder().encode(responseExampleYaml).byteLength).toBeLessThan(MAX_OPENAPI_BLOCK_BYTES);
+    expect(new TextEncoder().encode(serverOutputYaml).byteLength).toBeLessThan(MAX_OPENAPI_BLOCK_BYTES);
+    expect(() => parseOpenApiSpec(responseExampleYaml)).toThrow(/normalized output.*byte budget/i);
+    expect(() => parseOpenApiSpec(serverOutputYaml)).toThrow(/normalized output.*byte budget/i);
+    expect(MAX_OPENAPI_OUTPUT_BYTES).toBe(1024 * 1024);
+  });
+});
+
 describe('v0.5 OpenAPI markdown/MDX rendering & component integration', () => {
   it('validates and renders ```openapi fenced blocks in both .md and .mdx with Screen E layout', async () => {
     const body = ['```openapi', SAMPLE_YAML_SPEC, '```', '', '```json', '{"plain": true}', '```'].join('\n');
@@ -690,7 +861,7 @@ describe('v0.5 OpenAPI security adversarial tests', () => {
     expect(() => parseOpenApiSpec(selfReferentialProperties)).toThrow(
       /schema traversal exceeds maximum node budget/i,
     );
-    expect(performance.now() - startedAt).toBeLessThan(500);
+    expect(performance.now() - startedAt).toBeLessThan(1500);
 
     const document = page(['```openapi', selfReferentialProperties, '```'].join('\n'));
     expect(() => validateDocument(document, 'mdx')).toThrow(
