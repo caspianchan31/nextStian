@@ -525,6 +525,7 @@ export function createDocsMcpServer(principal: Principal) {
       inputSchema: z.object({
         from: path,
         to: path,
+        parentId: z.string().trim().min(1).nullable().optional(),
         space: optionalSpace,
         expectedVersion: optionalVersion,
       }),

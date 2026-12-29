@@ -1841,6 +1841,8 @@ export async function moveDoc(
   input: {
     from: string;
     to: string;
+    /** Stable parent page ID for Notion-style moves. Omitted keeps legacy path behavior. */
+    parentId?: string | null;
     space?: string;
     expectedVersion?: number;
     viaMcp?: boolean;
@@ -1861,12 +1863,57 @@ export async function moveDoc(
     spaceSlug: input.space,
     viaMcp,
   });
-  const targetAuth = await authorizeDoc(db, principal, 'tree', input.to, {
-    spaceSlug: input.space,
-    viaMcp,
-    requireExistingMainFolder: true,
-    rejectDuplicateSpacePrefix: true,
-  });
+  const pageMemberRole = await getPrincipalMemberRole(db, principal, sourceAuth.space.id);
+  const requestedParentId =
+    input.parentId === undefined ? undefined : input.parentId?.trim() || null;
+  if (requestedParentId !== undefined) assertNoNul(requestedParentId ?? '', 'Parent page ID');
+
+  let targetPath = input.to;
+  let targetParent: { id: string; path: string; accessMode: 'inherit' | 'restricted' } | null = null;
+  if (requestedParentId !== undefined && requestedParentId !== null) {
+    const [parent] = await db
+      .select({
+        id: schema.documents.id,
+        spaceId: schema.documents.spaceId,
+        path: schema.documents.path,
+        accessMode: schema.documents.accessMode,
+      })
+      .from(schema.documents)
+      .where(
+        and(
+          eq(schema.documents.id, requestedParentId),
+          eq(schema.documents.spaceId, sourceAuth.space.id),
+          isNull(schema.documents.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (!parent) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    await assertPageAccess(
+      db,
+      principal,
+      sourceAuth.space,
+      pageMemberRole,
+      parent,
+      'edit',
+      parent.path,
+    );
+    targetParent = parent;
+    const childName = path.posix.basename(sourceAuth.docPath);
+    targetPath = `${parent.path.replace(/\.mdx?$/i, '')}/${childName}`;
+  } else if (requestedParentId === null) {
+    targetPath = path.posix.basename(sourceAuth.docPath);
+  }
+
+  const targetAuth =
+    requestedParentId !== undefined
+      ? { space: sourceAuth.space, docPath: targetPath }
+      : await authorizeDoc(db, principal, 'tree', targetPath, {
+          spaceSlug: input.space,
+          viaMcp,
+          requireExistingMainFolder: true,
+          rejectDuplicateSpacePrefix: true,
+        });
+  assertWithinSpacePrefixes(sourceAuth.space, targetAuth.docPath, principal);
 
   if (sourceAuth.space.id !== targetAuth.space.id) {
     throw new DocsError('bad_request', 'Cannot move documents across spaces');
@@ -1875,8 +1922,6 @@ export async function moveDoc(
   if (formatOf(sourceAuth.docPath) !== formatOf(targetAuth.docPath)) {
     throw new DocsError('bad_request', 'move_doc cannot change the file extension');
   }
-  const pageMemberRole = await getPrincipalMemberRole(db, principal, sourceAuth.space.id);
-
   options?.onAuthorizedSpace?.(sourceAuth.space.id);
 
   const moved = await runWriteTx(db, sourceAuth.space.id, async (tx) => {
@@ -1898,6 +1943,24 @@ export async function moveDoc(
     }
     assertWithinSpacePrefixes(sourceAuth.space, row.path, principal);
     await assertPageAccess(tx, principal, sourceAuth.space, pageMemberRole, row, 'manage', row.path);
+
+    if (targetParent) {
+      const hierarchyRows = await tx
+        .select({ id: schema.documents.id, parentId: schema.documents.parentId })
+        .from(schema.documents)
+        .where(and(eq(schema.documents.spaceId, sourceAuth.space.id), isNull(schema.documents.deletedAt)));
+      const parentById = new Map(hierarchyRows.map((entry) => [entry.id, entry.parentId]));
+      let currentId: string | null | undefined = targetParent.id;
+      const seen = new Set<string>();
+      while (currentId) {
+        if (currentId === row.id) {
+          throw new DocsError('bad_request', 'Cannot move a page into its own subtree');
+        }
+        if (seen.has(currentId)) break;
+        seen.add(currentId);
+        currentId = parentById.get(currentId);
+      }
+    }
 
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
@@ -1975,6 +2038,9 @@ export async function moveDoc(
           .set({
             spaceId: targetAuth.space.id,
             path: movedRow.nextPath,
+            ...(movedRow.row.id === row.id && requestedParentId !== undefined
+              ? { parentId: requestedParentId }
+              : {}),
             version: nextVersionForRow,
             updatedByType: principal.actor.type,
             updatedById: principal.actor.id,

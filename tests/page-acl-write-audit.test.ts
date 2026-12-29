@@ -189,4 +189,25 @@ describe('page ACL write audit', () => {
       viaMcp: true,
     })).resolves.toMatchObject({ path: 'acl-tree-key-moved.mdx' });
   });
+
+  it('keeps inherited ACL visibility when moving a page under a restricted parent', async () => {
+    const source = await createPage(owner, 'acl-inherited-source.mdx', 'ACL inherited source');
+    const target = await createPage(owner, 'acl-inherited-target.mdx', 'ACL inherited target');
+    await setRestricted(activeDb, target.docId, [
+      { subjectType: 'user', subjectId: viewer.userId, role: 'viewer' },
+    ]);
+
+    const moved = await docs.moveDoc(owner, {
+      space: 'main',
+      from: source.path,
+      to: 'unused.mdx',
+      parentId: target.docId,
+      expectedVersion: source.version,
+    });
+    expect(moved.path).toBe('acl-inherited-target/acl-inherited-source.mdx');
+    await expect(docs.readDoc(viewer, moved.path, 'main')).resolves.toMatchObject({
+      path: moved.path,
+      docId: source.docId,
+    });
+  });
 });

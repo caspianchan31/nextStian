@@ -133,4 +133,57 @@ describe('page hierarchy contract', () => {
       'hierarchy-move-new/child.mdx',
     ]);
   });
+
+  it('moves by stable parent ID, updates the subtree path, and rejects descendant targets', async () => {
+    const source = await createDoc(owner, {
+      space: 'main',
+      path: 'parent-picker-source.mdx',
+      title: 'Source',
+      content: 'Source body',
+    });
+    const child = await createDoc(owner, {
+      space: 'main',
+      path: 'parent-picker-source/child.mdx',
+      title: 'Child',
+      content: 'Child body',
+      parentId: source.docId,
+    });
+    const target = await createDoc(owner, {
+      space: 'main',
+      path: 'parent-picker-target.mdx',
+      title: 'Target',
+      content: 'Target body',
+    });
+
+    const moved = await moveDoc(owner, {
+      space: 'main',
+      from: source.path,
+      to: 'ignored-by-parent-picker.mdx',
+      parentId: target.docId,
+      expectedVersion: source.version,
+    });
+    expect(moved.path).toBe('parent-picker-target/parent-picker-source.mdx');
+
+    const db = await ensureDbReady();
+    const rows = await db
+      .select({ id: schema.documents.id, parentId: schema.documents.parentId, path: schema.documents.path })
+      .from(schema.documents)
+      .where(eq(schema.documents.spaceId, 'space_main'));
+    expect(rows.find((row) => row.id === source.docId)).toMatchObject({
+      parentId: target.docId,
+      path: 'parent-picker-target/parent-picker-source.mdx',
+    });
+    expect(rows.find((row) => row.id === child.docId)?.path).toBe(
+      'parent-picker-target/parent-picker-source/child.mdx',
+    );
+
+    await expect(
+      moveDoc(owner, {
+        space: 'main',
+        from: 'parent-picker-target/parent-picker-source.mdx',
+        to: 'ignored-by-parent-picker.mdx',
+        parentId: child.docId,
+      }),
+    ).rejects.toMatchObject({ code: 'bad_request' });
+  });
 });

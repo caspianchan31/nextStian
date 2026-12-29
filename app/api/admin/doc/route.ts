@@ -23,10 +23,11 @@ function optionalSpaceField(body: Record<string, unknown>): string | undefined {
   return value || undefined;
 }
 
-function optionalParentField(body: Record<string, unknown>): string | undefined {
+function optionalParentField(body: Record<string, unknown>): string | null | undefined {
   if (body.parentId === undefined) return undefined;
+  if (body.parentId === null) return null;
   const value = str(body, 'parentId').trim();
-  return value || undefined;
+  return value || null;
 }
 
 export async function GET(request: Request) {
@@ -64,7 +65,7 @@ export async function POST(request: Request) {
     const result = await createDoc(principal, {
       path: str(body, 'path'),
       space: optionalSpaceField(body),
-      parentId: optionalParentField(body),
+      parentId: optionalParentField(body) ?? undefined,
       title: body.title === undefined ? undefined : str(body, 'title'),
       description: body.description === undefined ? undefined : str(body, 'description'),
       content: str(body, 'content'),
@@ -128,6 +129,7 @@ export async function PATCH(request: Request) {
     const result = await moveDoc(principal, {
       from: str(body, 'from'),
       to: str(body, 'to'),
+      parentId: optionalParentField(body),
       space: optionalSpaceField(body),
       expectedVersion: body.expectedVersion === undefined ? undefined : int(body, 'expectedVersion'),
       ...(synchronizedTitle ? { syncTitle: synchronizedTitle } : {}),

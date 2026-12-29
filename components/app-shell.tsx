@@ -69,6 +69,46 @@ function docsPathForDocument(space: string, path: string) {
   return `/docs/${encodeURIComponent(space)}${segments.length > 0 ? `/${segments.join('/')}` : ''}`;
 }
 
+function pagePathForParent(node: PageActionNode, parent: PageActionNode | null) {
+  const name = node.path.split('/').pop() ?? node.path;
+  return parent ? `${parent.path.replace(/\.(?:md|mdx)$/i, '')}/${name}` : name;
+}
+
+function pageParentOptions(nodes: NavNode[], node: PageActionNode) {
+  const pages = collectPageNodes(nodes);
+  const descendants = new Set<string>();
+  const byParent = new Map<string, PageActionNode[]>();
+  for (const page of pages) {
+    if (!page.parentId) continue;
+    const siblings = byParent.get(page.parentId) ?? [];
+    siblings.push(page);
+    byParent.set(page.parentId, siblings);
+  }
+  const visit = (parentId: string) => {
+    for (const child of byParent.get(parentId) ?? []) {
+      if (child.id && !descendants.has(child.id)) {
+        descendants.add(child.id);
+        visit(child.id);
+      }
+    }
+  };
+  if (node.id) visit(node.id);
+  const breadcrumbs = new Map<string, string>();
+  const byId = new Map(pages.filter((page) => page.id).map((page) => [page.id!, page]));
+  for (const page of pages) {
+    const trail: string[] = [];
+    const seen = new Set<string>();
+    let current: PageActionNode | undefined = page;
+    while (current && current.id && !seen.has(current.id)) {
+      seen.add(current.id);
+      trail.unshift(current.name);
+      current = current.parentId ? byId.get(current.parentId) : undefined;
+    }
+    if (page.id) breadcrumbs.set(page.id, trail.join(' / '));
+  }
+  return { pages, descendants, breadcrumbs };
+}
+
 function SidebarTree({
   nodes,
   pathname,
@@ -488,23 +528,38 @@ function SidebarBody({
 
 function PageActionDialog({
   space,
+  tree,
   action,
   node,
   onClose,
   onCompleted,
 }: {
   space: string;
+  tree: NavNode[];
   action: PageActionKind;
   node: PageActionNode;
   onClose: () => void;
   onCompleted: (nextPath?: string) => void;
 }) {
   const [targetPath, setTargetPath] = useState(node.path);
+  const [targetParentId, setTargetParentId] = useState<string | null>(node.parentId ?? null);
   const [syncTitle, setSyncTitle] = useState(action === 'rename');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const structural = action === 'rename' || action === 'move';
   const title = action === 'rename' ? '重命名页面' : action === 'move' ? '移动页面' : '删除页面';
+  const parentOptions = useMemo(
+    () => (action === 'move' ? pageParentOptions(tree, node) : null),
+    [action, node, tree],
+  );
+  const targetParent =
+    targetParentId && parentOptions
+      ? parentOptions.pages.find((page) => page.id === targetParentId) ?? null
+      : null;
+  const moveTargetPath = action === 'move' ? pagePathForParent(node, targetParent) : targetPath;
+  const moveTargetBreadcrumb = targetParent
+    ? `${parentOptions?.breadcrumbs.get(targetParent.id ?? '') ?? targetParent.name} / ${node.name}`
+    : `根目录 / ${node.name}`;
 
   async function submit() {
     setBusy(true);
@@ -519,12 +574,16 @@ function PageActionDialog({
           ...(expectedVersion === undefined ? {} : { expectedVersion }),
         });
       } else {
-        const cleanTarget = targetPath.trim().replace(/^\/+|\/+$/g, '');
+        const cleanTarget =
+          action === 'move'
+            ? moveTargetPath.trim().replace(/^\/+|\/+$/g, '')
+            : targetPath.trim().replace(/^\/+|\/+$/g, '');
         if (!cleanTarget) throw new Error('请输入目标路径');
         const result = await api<{ path?: string }>('/api/admin/doc', 'PATCH', {
           space,
           from: node.path,
           to: cleanTarget,
+          ...(action === 'move' ? { parentId: targetParentId } : {}),
           ...(action === 'rename' && syncTitle ? { syncTitle: true } : {}),
           ...(expectedVersion === undefined ? {} : { expectedVersion }),
         });
@@ -552,17 +611,45 @@ function PageActionDialog({
 
         {structural ? (
           <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
-            目标路径
-            <input
-              className="lg-input lg-mono"
-              value={targetPath}
-              onChange={(event) => setTargetPath(event.target.value)}
-              placeholder="guides/getting-started.mdx"
-              autoFocus
-            />
-            <span className="text-[11.5px] font-normal text-[var(--lg-text-3)]">
-              路径相对当前空间，重命名或移动会保留原文件扩展名。
-            </span>
+            {action === 'move' ? '目标父页面' : '目标路径'}
+            {action === 'move' ? (
+              <>
+                <select
+                  className="lg-input"
+                  value={targetParentId ?? ''}
+                  onChange={(event) => setTargetParentId(event.target.value || null)}
+                  autoFocus
+                >
+                  <option value="">根目录</option>
+                  {parentOptions?.pages
+                    .filter((page) => page.id && page.id !== node.id && !parentOptions.descendants.has(page.id))
+                    .map((page) => (
+                      <option key={page.id} value={page.id}>
+                        {parentOptions.breadcrumbs.get(page.id!) ?? page.name}
+                      </option>
+                    ))}
+                </select>
+                <span className="text-[11.5px] font-normal text-[var(--lg-text-2)]">
+                  目标层级预览：{moveTargetBreadcrumb}
+                </span>
+                <span className="break-all text-[11.5px] font-normal text-[var(--lg-text-3)]">
+                  URL 预览：{moveTargetPath}
+                </span>
+              </>
+            ) : (
+              <>
+                <input
+                  className="lg-input lg-mono"
+                  value={targetPath}
+                  onChange={(event) => setTargetPath(event.target.value)}
+                  placeholder="guides/getting-started.mdx"
+                  autoFocus
+                />
+                <span className="text-[11.5px] font-normal text-[var(--lg-text-3)]">
+                  路径相对当前空间，重命名或移动会保留原文件扩展名。
+                </span>
+              </>
+            )}
             {action === 'rename' && (
               <label className="mt-2 inline-flex items-center gap-2 text-[12px] font-normal text-[var(--lg-text-2)]">
                 <input
@@ -1130,6 +1217,7 @@ export function AppShell({
         ) : (
           <PageActionDialog
             space={activeSpace}
+            tree={tree}
             action={pageAction.action}
             node={pageAction.node}
             onClose={() => setPageAction(null)}
