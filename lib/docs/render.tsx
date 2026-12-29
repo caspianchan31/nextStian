@@ -19,7 +19,7 @@ import {
   remarkStrictMath,
   restoreUnpairedDoubleDollarDelimiters,
 } from './math-plugin';
-import { MAX_OPENAPI_BLOCKS_PER_DOC } from './openapi';
+import { MAX_OPENAPI_BLOCKS_PER_DOC, createOpenApiOutputBudget } from './openapi';
 import { ALLOWED_COMPONENTS, isSafeUrl } from './validate';
 
 interface AnyNode {
@@ -219,6 +219,7 @@ function rehypeMermaidBlocks() {
 function rehypeOpenApiBlocks() {
   return (tree: AnyNode) => {
     let blockCount = 0;
+    const outputBudget = createOpenApiOutputBudget();
 
     const visit = (parent: AnyNode) => {
       if (!Array.isArray(parent.children)) return;
@@ -246,6 +247,7 @@ function rehypeOpenApiBlocks() {
                 tagName: 'OpenAPIBlock',
                 properties: {
                   spec: node.properties.spec,
+                  outputBudget,
                   ...(title !== undefined ? { title } : {}),
                   ...(defaultExpanded !== undefined ? { defaultExpanded } : {}),
                 },
@@ -270,6 +272,7 @@ function rehypeOpenApiBlocks() {
                 tagName: 'OpenAPIBlock',
                 properties: {
                   spec,
+                  outputBudget,
                   ...(title !== undefined ? { title } : {}),
                   ...(defaultExpanded !== undefined ? { defaultExpanded } : {}),
                 },
@@ -289,7 +292,7 @@ function rehypeOpenApiBlocks() {
             parent.children[i] = {
               type: 'element',
               tagName: 'OpenAPIBlock',
-              properties: { spec },
+              properties: { spec, outputBudget },
               children: [],
             };
             continue;

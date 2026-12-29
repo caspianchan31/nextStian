@@ -10,6 +10,7 @@ import { validateFolderMeta } from '@/lib/docs/meta-schema';
 import {
   MAX_OPENAPI_BLOCK_BYTES,
   MAX_OPENAPI_BLOCKS_PER_DOC,
+  MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES,
   MAX_OPENAPI_OPERATIONS,
   MAX_OPENAPI_OUTPUT_BYTES,
   MAX_OPENAPI_RESPONSES_PER_OPERATION,
@@ -915,6 +916,93 @@ describe('v0.5 OpenAPI traversal and output budgets', () => {
     expect(() => parseOpenApiSpec(responseExampleYaml)).toThrow(/normalized output.*byte budget/i);
     expect(() => parseOpenApiSpec(serverOutputYaml)).toThrow(/normalized output.*byte budget/i);
     expect(MAX_OPENAPI_OUTPUT_BYTES).toBe(1024 * 1024);
+  });
+});
+
+describe('v0.5 OpenAPI round-four regressions', () => {
+  it('rejects nested oneOf intermediate joins and dollar-backtick server expansion under a small heap', () => {
+    const nestedLines = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Nested oneOf',
+      `x-s: &s ${'n'.repeat(1_000)}`,
+      'components:',
+      '  schemas:',
+    ];
+    for (let level = 0; level < 5; level += 1) {
+      nestedLines.push(`    L${level}:`, '      oneOf:');
+      for (let branch = 0; branch < 4; branch += 1) {
+        nestedLines.push(`        - $ref: '#/components/schemas/L${level + 1}'`);
+      }
+    }
+    nestedLines.push(
+      '    L5:',
+      `      type: [${Array.from({ length: 20 }, () => '*s').join(', ')}]`,
+      'paths:',
+      '  /nested:',
+      '    get:',
+      '      parameters:',
+      '        - name: q',
+      '          in: query',
+      '          schema:',
+      "            $ref: '#/components/schemas/L0'",
+    );
+    expect(() => parseOpenApiSpec(nestedLines.join('\n'))).toThrow(/normalized output.*byte budget/i);
+
+    const dollarServer = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Dollar server' },
+      servers: [{ url: `https://x.example/${'p'.repeat(30_000)}{a}`, variables: { a: { default: '$`'.repeat(15_000) } } }],
+      paths: {},
+    });
+    const parsedDollarServer = parseOpenApiSpec(dollarServer);
+    expect(parsedDollarServer.servers[0]?.url.length).toBeLessThan(100_000);
+    expect(parsedDollarServer.servers[0]?.url).toContain('$`');
+  });
+
+  it('keeps operation-level server overrides in rendered curl without client-side unbudgeted rebuilding', async () => {
+    const paths = Object.fromEntries(
+      Array.from({ length: 20 }, (_, index) => [
+        `/override-${index}`,
+        { get: { servers: [{ url: '/operation-server' }], responses: { '200': { description: 'OK' } } } },
+      ]),
+    );
+    const spec = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Server override' },
+      servers: [{ url: `https://x.example/${'{a}'.repeat(30)}`, variables: { a: { default: '<'.repeat(30_000) } } }],
+      paths,
+    });
+    expect(() => validateDocument(page(['```openapi', spec, '```'].join('\n')), 'mdx')).not.toThrow();
+    const html = await renderHtml(['```openapi', spec, '```'].join('\n'), 'mdx');
+    expect(html).toContain('/operation-server');
+    expect(html).not.toContain('<'.repeat(1_000));
+  });
+
+  it('applies a cross-block rendered-output budget while allowing ten tiny compliant blocks', () => {
+    const tinySpec = 'openapi: 3.1.0\ninfo:\n  title: Tiny\npaths: {}';
+    const tenTinyBlocks = Array.from({ length: MAX_OPENAPI_BLOCKS_PER_DOC }, () =>
+      ['```openapi', tinySpec, '```'].join('\n'),
+    ).join('\n\n');
+    expect(() => validateDocument(page(tenTinyBlocks), 'mdx')).not.toThrow();
+
+    const sharedDescription = "'".repeat(9_800);
+    const noisySpec = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Noisy',
+      `x-d: &d "${sharedDescription}"`,
+      'paths:',
+      ...Array.from(
+        { length: 20 },
+        (_, index) => `  /noisy-${index}:\n    get:\n      responses:\n        '200':\n          description: *d`,
+      ),
+    ].join('\n');
+    const tenNoisyBlocks = Array.from({ length: MAX_OPENAPI_BLOCKS_PER_DOC }, () =>
+      ['```openapi', noisySpec, '```'].join('\n'),
+    ).join('\n\n');
+    expect(() => validateDocument(page(tenNoisyBlocks), 'mdx')).toThrow(/document rendered output.*byte budget/i);
+    expect(MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES).toBe(8 * 1024 * 1024);
   });
 });
 

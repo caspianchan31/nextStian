@@ -8,8 +8,10 @@ export const MAX_OPENAPI_REF_DEPTH = 16;
 export const MAX_OPENAPI_ALIAS_COUNT = 25;
 export const MAX_OPENAPI_SCHEMA_NODES = 32768;
 export const MAX_OPENAPI_OUTPUT_BYTES = 1024 * 1024;
+export const MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES = 8 * 1024 * 1024;
 export const MAX_OPENAPI_RESPONSES_PER_OPERATION = 50;
 export const MAX_OPENAPI_SERVERS = 20;
+const MAX_OPENAPI_HTML_ESCAPE_FACTOR = 6;
 
 const MAX_REF_RESOLUTIONS = 2000;
 const MAX_SCHEMA_FIELDS = 80;
@@ -205,11 +207,20 @@ function assertNoExternalRefs(root: unknown): void {
   walk(root, 0);
 }
 
+export interface OpenApiOutputBudget {
+  outputBytes: number;
+  documentBytes: number;
+}
+
+export function createOpenApiOutputBudget(): OpenApiOutputBudget {
+  return { outputBytes: 0, documentBytes: 0 };
+}
+
 interface RefContext {
   root: Record<string, unknown>;
   resolutions: number;
   schemaNodes: number;
-  outputBytes: number;
+  output: OpenApiOutputBudget;
 }
 
 function consumeSchemaNode(ctx: RefContext): void {
@@ -226,17 +237,26 @@ function consumeSchemaNode(ctx: RefContext): void {
 function consumeOutputBytes(ctx: RefContext, bytes: number): void {
   if (!Number.isFinite(bytes) || bytes <= 0) return;
   ensureOutputBytes(ctx, bytes);
-  ctx.outputBytes += bytes;
+  ctx.output.outputBytes += bytes;
+  ctx.output.documentBytes += bytes * MAX_OPENAPI_HTML_ESCAPE_FACTOR;
 }
 
 function ensureOutputBytes(ctx: RefContext, bytes: number): void {
   if (!Number.isFinite(bytes) || bytes <= 0) return;
-  if (bytes > MAX_OPENAPI_OUTPUT_BYTES - ctx.outputBytes) {
-    ctx.outputBytes = MAX_OPENAPI_OUTPUT_BYTES + 1;
+  if (bytes > MAX_OPENAPI_OUTPUT_BYTES - ctx.output.outputBytes) {
+    ctx.output.outputBytes = MAX_OPENAPI_OUTPUT_BYTES + 1;
     throw new DocsError(
       'invalid_content',
       `OpenAPI normalized output exceeds maximum byte budget of ${MAX_OPENAPI_OUTPUT_BYTES}`,
       { reason: 'limit', limit: MAX_OPENAPI_OUTPUT_BYTES },
+    );
+  }
+  if (bytes * MAX_OPENAPI_HTML_ESCAPE_FACTOR > MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES - ctx.output.documentBytes) {
+    ctx.output.documentBytes = MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES + 1;
+    throw new DocsError(
+      'invalid_content',
+      `OpenAPI document rendered output exceeds maximum byte budget of ${MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES}`,
+      { reason: 'limit', limit: MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES },
     );
   }
 }
@@ -246,6 +266,7 @@ function outputStringBytes(value: string): number {
 }
 
 function reserveOutputString(ctx: RefContext, value: string, charge = true): string {
+  ensureOutputBytes(ctx, outputStringBytes(value));
   if (charge) consumeOutputBytes(ctx, outputStringBytes(value));
   return value;
 }
@@ -265,6 +286,12 @@ function countOccurrences(value: string, needle: string): number {
     count += 1;
     offset = index + needle.length;
   }
+}
+
+function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end -= 1;
+  return end === value.length ? value : value.slice(0, end);
 }
 
 function estimateJsonStringBytes(value: string): number {
@@ -362,15 +389,17 @@ function resolveRefObject(
 }
 
 function joinOutputStrings(ctx: RefContext, values: string[], separator: string, charge = true): string {
-  if (charge) {
-    const bytes = values.reduce((total, value) => total + outputStringBytes(value), 0);
-    consumeOutputBytes(ctx, bytes + Math.max(0, values.length - 1) * outputStringBytes(separator));
-  }
+  const bytes = values.reduce((total, value) => total + outputStringBytes(value), 0) +
+    Math.max(0, values.length - 1) * outputStringBytes(separator);
+  ensureOutputBytes(ctx, bytes);
+  if (charge) consumeOutputBytes(ctx, bytes);
   return values.join(separator);
 }
 
 function concatenateOutputStrings(ctx: RefContext, values: string[], charge = true): string {
-  if (charge) consumeOutputBytes(ctx, values.reduce((total, value) => total + outputStringBytes(value), 0));
+  const bytes = values.reduce((total, value) => total + outputStringBytes(value), 0);
+  ensureOutputBytes(ctx, bytes);
+  if (charge) consumeOutputBytes(ctx, bytes);
   return values.join('');
 }
 
@@ -933,7 +962,7 @@ export function buildCurlCommand(
     }
   }
 
-  const trimmedBase = stripControlAndBidi(baseUrl ?? '').trim().replace(/\/+$/, '');
+  const trimmedBase = trimTrailingSlashes(stripControlAndBidi(baseUrl ?? '').trim());
   const origin = trimmedBase || 'https://api.example.com';
   if (ctx) {
     ensureOutputBytes(
@@ -1016,7 +1045,7 @@ function expandServerUrl(rawServer: Record<string, unknown>, ctx: RefContext): s
         const occurrences = countOccurrences(expanded, token);
         const delta = occurrences * (outputStringBytes(varDef.default) - outputStringBytes(token));
         if (delta > 0) consumeOutputBytes(ctx, delta);
-        expanded = expanded.replaceAll(token, varDef.default);
+        expanded = expanded.replaceAll(token, () => varDef.default as string);
       }
     }
   }
@@ -1230,7 +1259,8 @@ function normalizeResponses(
  *   and operations capped at 100.
  * - Unsafe URL protocols (`javascript:`, `data:`, `vbscript:`, etc.) strictly rejected.
  */
-export function parseOpenApiSpec(raw: string): NormalizedOpenApiSpec {
+export function parseOpenApiSpec(raw: string, outputBudget: OpenApiOutputBudget = createOpenApiOutputBudget()): NormalizedOpenApiSpec {
+  outputBudget.outputBytes = 0;
   if (raw.includes('\0')) {
     throw new DocsError('invalid_content', 'OpenAPI specification must not contain NUL bytes', {
       reason: 'security',
@@ -1323,7 +1353,7 @@ export function parseOpenApiSpec(raw: string): NormalizedOpenApiSpec {
   // Enforce zero external $ref across the entire document tree before resolving.
   assertNoExternalRefs(parsed);
 
-  const ctx: RefContext = { root: parsed, resolutions: 0, schemaNodes: 0, outputBytes: 0 };
+  const ctx: RefContext = { root: parsed, resolutions: 0, schemaNodes: 0, output: outputBudget };
   const servers = normalizeServers(parsed, ctx);
 
   // Validate top-level info & externalDocs URLs
@@ -1505,9 +1535,10 @@ export function parseOpenApiSpec(raw: string): NormalizedOpenApiSpec {
  */
 export function safeParseOpenApiSpec(
   raw: string,
+  outputBudget?: OpenApiOutputBudget,
 ): { ok: true; spec: NormalizedOpenApiSpec } | { ok: false; error: string } {
   try {
-    return { ok: true, spec: parseOpenApiSpec(raw) };
+    return { ok: true, spec: parseOpenApiSpec(raw, outputBudget) };
   } catch (error) {
     const message = error instanceof Error && error.message ? error.message : 'Unable to parse OpenAPI specification';
     return { ok: false, error: message };
@@ -1523,7 +1554,7 @@ const RAW_EXTERNAL_REF_RE = /['"]?\$ref['"]?\s*:\s*['"]?(?:https?:|file:|ftp:)/i
  * external `$ref`, dangerous URL schemes, > 100 operations), while permitting benign YAML/JSON
  * syntax typos so drafts can be saved and gracefully degraded in `<OpenAPIBlock />`.
  */
-export function validateOpenApiBlockInDocument(raw: string): void {
+export function validateOpenApiBlockInDocument(raw: string, outputBudget?: OpenApiOutputBudget): void {
   if (raw.includes('\0')) {
     throw new DocsError('bad_request', 'OpenAPI block must not contain NUL bytes');
   }
@@ -1537,7 +1568,7 @@ export function validateOpenApiBlockInDocument(raw: string): void {
   }
 
   try {
-    parseOpenApiSpec(raw);
+    parseOpenApiSpec(raw, outputBudget);
   } catch (error) {
     if (!(error instanceof DocsError)) {
       const message =

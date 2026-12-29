@@ -13,15 +13,16 @@ import {
   Terminal,
 } from 'lucide-react';
 import {
-  buildCurlCommand,
   isSafeOpenApiUrl,
   safeParseOpenApiSpec,
+  type OpenApiOutputBudget,
   type HttpMethod,
   type NormalizedOpenApiOperation,
 } from '@/lib/docs/openapi';
 
 export interface OpenAPIBlockProps {
   spec: string;
+  outputBudget?: OpenApiOutputBudget;
   title?: string;
   defaultExpanded?: boolean;
   className?: string;
@@ -120,12 +121,10 @@ function buildParamRows(op: NormalizedOpenApiOperation): UnifiedParamRow[] {
 
 function OperationCard({
   operation,
-  baseUrl,
   initialExpanded,
   singleEndpoint,
 }: {
   operation: NormalizedOpenApiOperation;
-  baseUrl?: string;
   initialExpanded: boolean;
   singleEndpoint: boolean;
 }): ReactElement {
@@ -133,10 +132,7 @@ function OperationCard({
   const [selectedStatus, setSelectedStatus] = useState(operation.responses[0]?.status ?? '');
   const [copiedCurl, setCopiedCurl] = useState(false);
 
-  const curlCommand = useMemo(
-    () => (baseUrl ? buildCurlCommand(operation, baseUrl) : operation.curl),
-    [operation, baseUrl],
-  );
+  const curlCommand = operation.curl;
 
   const paramRows = useMemo(() => buildParamRows(operation), [operation]);
 
@@ -382,11 +378,12 @@ function OperationCard({
 
 export function OpenAPIBlock({
   spec,
+  outputBudget,
   title,
   defaultExpanded,
   className,
 }: OpenAPIBlockProps): ReactElement {
-  const parsed = useMemo(() => safeParseOpenApiSpec(spec), [spec]);
+  const parsed = useMemo(() => safeParseOpenApiSpec(spec, outputBudget), [spec, outputBudget]);
   const [selectedServerIdx, setSelectedServerIdx] = useState(0);
   const [copiedSource, setCopiedSource] = useState(false);
 
@@ -521,7 +518,6 @@ export function OpenAPIBlock({
             <OperationCard
               key={`${op.method}-${op.path}-${index}`}
               operation={op}
-              baseUrl={activeServer?.url}
               initialExpanded={
                 defaultExpanded === true
                   ? true

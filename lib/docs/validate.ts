@@ -13,7 +13,9 @@ import {
 } from './math-plugin';
 import {
   MAX_OPENAPI_BLOCKS_PER_DOC,
+  createOpenApiOutputBudget,
   validateOpenApiBlockInDocument,
+  type OpenApiOutputBudget,
 } from './openapi';
 
 export { MAX_MATH_EXPRESSIONS };
@@ -157,11 +159,12 @@ export function parseBody(body: string, format: 'md' | 'mdx'): MdNode {
 interface CheckState {
   mathCount: number;
   openapiCount: number;
+  openapiBudget: OpenApiOutputBudget;
 }
 
-function checkOpenApiBlock(node: MdNode, raw: string, lineOffset: number): void {
+function checkOpenApiBlock(node: MdNode, raw: string, lineOffset: number, outputBudget: OpenApiOutputBudget): void {
   try {
-    validateOpenApiBlockInDocument(raw);
+    validateOpenApiBlockInDocument(raw, outputBudget);
   } catch (error) {
     if (error instanceof DocsError) throw error;
     const line = node.position ? node.position.start.line + lineOffset : undefined;
@@ -213,7 +216,7 @@ function checkNode(node: MdNode, depth: number, lineOffset: number, state: Check
             lineOffset,
           );
         }
-        checkOpenApiBlock(node, node.value ?? '', lineOffset);
+        checkOpenApiBlock(node, node.value ?? '', lineOffset, state.openapiBudget);
       }
       break;
     }
@@ -278,7 +281,7 @@ function checkNode(node: MdNode, depth: number, lineOffset: number, state: Check
               lineOffset,
             );
           }
-          checkOpenApiBlock(node, specAttr.value, lineOffset);
+          checkOpenApiBlock(node, specAttr.value, lineOffset, state.openapiBudget);
         }
       }
       enclosing = node;
@@ -298,6 +301,10 @@ export function validateDocument(source: string, format: 'md' | 'mdx'): { data: 
   const data = checkFrontmatter(readFrontmatter(yaml));
   const lineOffset = source.slice(0, source.length - body.length).split('\n').length - 1;
   assertBalancedDoubleDollarDelimiters(body, lineOffset);
-  checkNode(parseBody(body, format), 0, lineOffset, { mathCount: 0, openapiCount: 0 });
+  checkNode(parseBody(body, format), 0, lineOffset, {
+    mathCount: 0,
+    openapiCount: 0,
+    openapiBudget: createOpenApiOutputBudget(),
+  });
   return { data, body };
 }
