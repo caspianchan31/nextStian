@@ -599,6 +599,209 @@ describe('v0.5 OpenAPI traversal and output budgets', () => {
     expect(MAX_OPENAPI_SCHEMA_NODES).toBeGreaterThanOrEqual(32768);
   });
 
+  it('accepts 100 operations sharing 24 UUID example fields without byte-estimation false positives', () => {
+    const properties = Object.fromEntries(
+      Array.from({ length: 24 }, (_, index) => [
+        `field${index}`,
+        { type: 'string', format: 'uuid', example: '550e8400-e29b-41d4-a716-446655440000' },
+      ]),
+    );
+    const paths = Object.fromEntries(
+      Array.from({ length: 100 }, (_, index) => [
+        `/uuid-${index}`,
+        {
+          get: {
+            responses: {
+              '200': {
+                content: { 'application/json': { schema: { $ref: '#/components/schemas/UuidItem' } } },
+              },
+            },
+          },
+        },
+      ]),
+    );
+    const raw = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'UUID model API' },
+      paths,
+      components: { schemas: { UuidItem: { type: 'object', properties } } },
+    });
+    expect(() => parseOpenApiSpec(raw)).not.toThrow();
+  });
+
+  it('keeps scalar JSON examples compact and rejects curl URL/path expansion before allocation', () => {
+    const compact = parseOpenApiSpec(
+      JSON.stringify({
+        openapi: '3.1.0',
+        info: { title: 'Compact examples' },
+        paths: {
+          '/search': {
+            get: {
+              parameters: [{ name: 'tags', in: 'query', schema: { type: 'array', example: ['a', 'b'] } }],
+              responses: { '200': { description: 'OK' } },
+            },
+          },
+        },
+      }),
+    );
+    expect(compact.operations[0]?.parameters[0]?.example).toBe('["a","b"]');
+
+    const largeServerDefault = '<'.repeat(30_000);
+    const curlServerPaths = Object.fromEntries(
+      Array.from({ length: 40 }, (_, index) => [`/server-${index}`, { get: { responses: { '200': { description: 'OK' } } } }]),
+    );
+    const largeServerSpec = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Curl server URL expansion' },
+      servers: [{ url: 'https://x.example/{a}', variables: { a: { default: largeServerDefault } } }],
+      paths: curlServerPaths,
+    });
+    expect(() => parseOpenApiSpec(largeServerSpec)).toThrow(/normalized output.*byte budget/i);
+
+    const largePathExample = 'x'.repeat(30_000);
+    const largePathPaths = Object.fromEntries(
+      Array.from({ length: 5 }, (_, index) => [
+        `/path-${index}/{a}/{a}/{a}/{a}/{a}/{a}/{a}/{a}`,
+        {
+          get: {
+            parameters: [{ $ref: '#/components/parameters/LargePath' }],
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      ]),
+    );
+    const largePathSpec = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Curl path expansion' },
+      paths: largePathPaths,
+      components: {
+        parameters: { LargePath: { name: 'a', in: 'path', required: true, schema: { type: 'string', example: largePathExample } } },
+      },
+    });
+    expect(() => parseOpenApiSpec(largePathSpec)).toThrow(/normalized output.*byte budget/i);
+
+    const largeBody = 'b'.repeat(30_000);
+    const largeBodyPaths = Object.fromEntries(
+      Array.from({ length: 20 }, (_, index) => [
+        `/body-${index}`,
+        {
+          post: {
+            requestBody: { $ref: '#/components/requestBodies/LargeBody' },
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      ]),
+    );
+    const largeBodySpec = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Curl request body expansion' },
+      paths: largeBodyPaths,
+      components: {
+        requestBodies: {
+          LargeBody: {
+            content: { 'text/plain': { example: largeBody } },
+          },
+        },
+      },
+    });
+    expect(() => parseOpenApiSpec(largeBodySpec)).toThrow(/normalized output.*byte budget/i);
+  });
+
+  it('charges type arrays, oneOf strings, enum values, and aliased descriptions', () => {
+    const typeItems = Array.from({ length: 5_000 }, () => 'abcdefg');
+    const typeProperties = Array.from({ length: 22 }, (_, index) => `                  field${index}:\n                    type: *types`).join('\n');
+    const typeArrayYaml = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Type array output budget',
+      'types: &types',
+      ...typeItems.map((item) => `  - ${item}`),
+      'paths:',
+      '  /types:',
+      '    get:',
+      '      responses:',
+      "        '200':",
+      '          content:',
+      '            application/json:',
+      '              schema:',
+      '                type: object',
+      '                properties:',
+      typeProperties,
+    ].join('\n');
+    expect(() => parseOpenApiSpec(typeArrayYaml)).toThrow(/normalized output.*byte budget/i);
+
+    const oneOfBranches = Array.from({ length: 4 }, () => `  - type: ${'q'.repeat(13_500)}`).join('\n');
+    const oneOfProperties = Array.from({ length: 20 }, (_, index) => `                  field${index}:\n                    oneOf: *branches`).join('\n');
+    const oneOfYaml = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: oneOf output budget',
+      'branches: &branches',
+      oneOfBranches,
+      'paths:',
+      '  /one-of:',
+      '    get:',
+      '      responses:',
+      "        '200':",
+      '          content:',
+      '            application/json:',
+      '              schema:',
+      '                type: object',
+      '                properties:',
+      oneOfProperties,
+    ].join('\n');
+    expect(() => parseOpenApiSpec(oneOfYaml)).toThrow(/normalized output.*byte budget/i);
+
+    const enumValues = Array.from({ length: 8 }, () => 'e'.repeat(7_000));
+    const enumProperties = Array.from({ length: 20 }, (_, index) => `                  field${index}:\n                    type: string\n                    enum: *values`).join('\n');
+    const enumYaml = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Enum output budget',
+      'values: &values',
+      ...enumValues.map((value) => `  - ${value}`),
+      'paths:',
+      '  /enum:',
+      '    get:',
+      '      responses:',
+      "        '200':",
+      '          content:',
+      '            application/json:',
+      '              schema:',
+      '                type: object',
+      '                properties:',
+      enumProperties,
+    ].join('\n');
+    expect(() => parseOpenApiSpec(enumYaml)).toThrow(/normalized output.*byte budget/i);
+
+    const description = 'd'.repeat(50_000);
+    const descriptionProperties = Array.from({ length: 22 }, (_, index) => `                  field${index}:\n                    type: string\n                    description: *longDescription`).join('\n');
+    const descriptionYaml = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Description output budget',
+      `longDescription: &longDescription ${description}`,
+      'paths:',
+      '  /description:',
+      '    get:',
+      '      responses:',
+      "        '200':",
+      '          content:',
+      '            application/json:',
+      '              schema:',
+      '                type: object',
+      '                properties:',
+      descriptionProperties,
+    ].join('\n');
+    expect(() => parseOpenApiSpec(descriptionYaml)).toThrow(/normalized output.*byte budget/i);
+
+    const tinySpec = 'openapi: 3.1.0\ninfo:\n  title: Tiny\npaths: {}';
+    const tenBlocks = Array.from({ length: MAX_OPENAPI_BLOCKS_PER_DOC }, () =>
+      ['```openapi', tinySpec, '```'].join('\n'),
+    ).join('\n\n');
+    expect(() => validateDocument(page(tenBlocks), 'mdx')).not.toThrow();
+  });
+
   it('rejects response-count and server-count explosions before expanding their output', () => {
     const manyResponses = JSON.stringify({
       openapi: '3.1.0',
