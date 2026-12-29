@@ -91,6 +91,16 @@ export interface AddSpaceMemberInput {
   role: SpaceRole;
 }
 
+/** Internal synchronization hook used by the PostgreSQL lock regression test. */
+export interface AddSpaceMemberTestHooks {
+  onPrecheckComplete?: () => void;
+}
+
+/** Internal synchronization hook used by the PostgreSQL lock regression test. */
+export interface RemoveSpaceMemberTestHooks {
+  onLocked?: () => Promise<void> | void;
+}
+
 const ROLE_ORDER: Record<SpaceRole, number> = {
   owner: 0,
   admin: 1,
@@ -916,6 +926,7 @@ export async function addSpaceMember(
   actor: UserPrincipal,
   slug: string,
   input: AddSpaceMemberInput,
+  testHooks?: AddSpaceMemberTestHooks,
 ): Promise<SpaceMemberItem> {
   const db = await ensureDbReady();
 
@@ -944,6 +955,8 @@ export async function addSpaceMember(
       'Only space or site owners can assign "owner" or "admin" space roles',
     );
   }
+
+  testHooks?.onPrecheckComplete?.();
 
   const now = new Date();
 
@@ -1172,6 +1185,7 @@ export async function removeSpaceMember(
   actor: UserPrincipal,
   slug: string,
   userId: string,
+  testHooks?: RemoveSpaceMemberTestHooks,
 ): Promise<{ removed: true; userId: string }> {
   const db = await ensureDbReady();
 
@@ -1191,6 +1205,7 @@ export async function removeSpaceMember(
         slug,
         'no key update',
       );
+      await testHooks?.onLocked?.();
       if (!canManageSpace(liveActor, memberRole)) {
         throw new DocsError('forbidden', 'You do not have permission to manage members of this space');
       }

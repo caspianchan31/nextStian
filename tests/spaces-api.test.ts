@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { POST as createInvitationRoute } from '@/app/api/admin/invitations/route';
 import {
@@ -28,7 +28,15 @@ import { resetAuthCache } from '@/lib/auth/better-auth';
 import { verifyToken } from '@/lib/auth/keys';
 import { resetRateLimitsForTests } from '@/lib/auth/rate-limit';
 import { createUserPrincipal, intersectSpaceKeyScopes } from '@/lib/auth/types';
-import { closeDb, DEFAULT_SPACE_ID, getDb, resetDbForTests, schema } from '@/lib/db';
+import {
+  closeDb,
+  DEFAULT_SPACE_ID,
+  getDb,
+  getDbDriver,
+  resetDbForTests,
+  schema,
+  type AppDbOrTx,
+} from '@/lib/db';
 import { DocsError } from '@/lib/errors';
 import { addSpaceMember, removeSpaceMember } from '@/lib/spaces/service';
 
@@ -83,6 +91,33 @@ function makeRequest(
 
 function slugContext(slug: string) {
   return { params: Promise.resolve({ slug }) };
+}
+
+async function waitForSpaceLockWaiters(
+  executor: AppDbOrTx,
+  holderTransactionId: number,
+  expected: number,
+): Promise<void> {
+  // PostgreSQL exposes a row-lock waiter as an ungranted transactionid lock. Bind the probe to the
+  // holder transaction so unrelated locks in the shared CI database cannot satisfy the barrier.
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const result = await executor.execute(sql`
+      SELECT count(DISTINCT waiting.pid)::int AS transactionid_waiters
+      FROM pg_locks AS waiting
+      INNER JOIN pg_stat_activity AS backend ON backend.pid = waiting.pid
+      WHERE waiting.granted = false
+        AND waiting.locktype = 'transactionid'
+        AND waiting.transactionid = ${holderTransactionId}
+        AND backend.wait_event_type = 'Lock'
+        AND backend.wait_event = 'transactionid'
+    `);
+    const rows = (result as unknown as { rows?: Array<{ transactionid_waiters?: number | string }> })
+      .rows ?? [];
+    if (Number(rows[0]?.transactionid_waiters ?? 0) >= expected) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`Timed out waiting for ${expected} holder transactionid waiter(s)`);
 }
 
 async function setupOwner() {
@@ -1499,7 +1534,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
     expect(stats.version).toBe(4);
   }, 20_000);
 
-  it('prevents a concurrently removed space owner from adding a new owner by locking the space row before re-reading live role', async () => {
+  it('rejects a removed space owner from adding a new owner after removal commits', async () => {
     const siteOwner = await setupOwner();
     const coOwner = await inviteUser(siteOwner.cookie, {
       email: 'co-owner@example.com',
@@ -1530,10 +1565,10 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
     );
     expect(addCoOwnerRes.status).toBe(201);
 
-    // Deterministic concurrent TOCTOU race: both service calls pass precheck while coOwner is still
-    // an owner, then removeSpaceMember acquires FOR NO KEY UPDATE first and removes coOwner.
-    // Because addSpaceMember locks the space row FIRST and re-reads live membership inside the tx,
-    // coOwner's addSpaceMember MUST fail with 404 (not_found) instead of inserting nominee.
+    // Hold the spaces row so the removal call can pass its non-locking precheck and queue its
+    // transaction first. Start the add call while that lock is still held, then release the holder.
+    // PostgreSQL grants the row lock to removeSpaceMember first, which removes the co-owner before
+    // addSpaceMember can pass its transaction-level live-role check.
     const siteOwnerPrincipal = createUserPrincipal({
       id: siteOwner.user.id,
       email: siteOwner.user.email,
@@ -1547,20 +1582,104 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       role: 'admin',
     });
 
-    const [removeOutcome, addOutcome] = await Promise.allSettled([
-      removeSpaceMember(siteOwnerPrincipal, 'race-vault', coOwner.user.id),
-      addSpaceMember(coOwnerPrincipal, 'race-vault', {
+    const db = getDb();
+    const makeGate = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    };
+
+    let addPromise!: Promise<Awaited<ReturnType<typeof addSpaceMember>>>;
+    let removePromise!: Promise<Awaited<ReturnType<typeof removeSpaceMember>>>;
+    if (getDbDriver() === 'postgres') {
+      const releaseSpaceLock = makeGate();
+      const spaceLockReady = makeGate();
+      const removeStarted = makeGate();
+      const removeQueued = makeGate();
+      const removeLockAcquired = makeGate();
+      const removeRelease = makeGate();
+      const addPrecheckComplete = makeGate();
+      let addPrecheckDidComplete = false;
+      let rejectHolderFailure!: (error: unknown) => void;
+      const holderFailure = new Promise<never>((_, reject) => {
+        rejectHolderFailure = reject;
+      });
+      const lockHolder = db.transaction(async (tx) => {
+        try {
+          const holderResult = await tx.execute(sql`SELECT txid_current() AS xid`);
+          const holderRows = (holderResult as unknown as { rows: Array<{ xid: number | string }> }).rows;
+          const holderTransactionId = Number(holderRows[0]?.xid);
+          if (!Number.isSafeInteger(holderTransactionId)) {
+            throw new Error('Could not read the PostgreSQL holder transaction ID');
+          }
+          await tx
+            .select({ id: schema.spaces.id })
+            .from(schema.spaces)
+            .where(eq(schema.spaces.id, raceSpace.id))
+            .for('no key update');
+          spaceLockReady.resolve();
+          await removeStarted.promise;
+          await waitForSpaceLockWaiters(tx, holderTransactionId, 1);
+          removeQueued.resolve();
+          await releaseSpaceLock.promise;
+        } catch (error) {
+          rejectHolderFailure(error);
+          throw error;
+        }
+      });
+
+      try {
+        await Promise.race([spaceLockReady.promise, holderFailure]);
+        removePromise = removeSpaceMember(siteOwnerPrincipal, 'race-vault', coOwner.user.id, {
+          onLocked: () => {
+            removeLockAcquired.resolve();
+            return removeRelease.promise;
+          },
+        });
+        removeStarted.resolve();
+        await Promise.race([removeQueued.promise, holderFailure]);
+        releaseSpaceLock.resolve();
+        await Promise.race([removeLockAcquired.promise, holderFailure]);
+        addPromise = addSpaceMember(coOwnerPrincipal, 'race-vault', {
+          userId: nominee.user.id,
+          role: 'owner',
+        }, {
+          onPrecheckComplete: () => {
+            addPrecheckDidComplete = true;
+            addPrecheckComplete.resolve();
+          },
+        }).finally(() => addPrecheckComplete.resolve());
+        await Promise.race([addPrecheckComplete.promise, holderFailure]);
+        expect(addPrecheckDidComplete).toBe(true);
+        removeRelease.resolve();
+      } finally {
+        releaseSpaceLock.resolve();
+        removeRelease.resolve();
+        await lockHolder.catch(() => undefined);
+        const pendingPromises: Promise<unknown>[] = [];
+        if (removePromise) pendingPromises.push(removePromise);
+        if (addPromise) pendingPromises.push(addPromise);
+        await Promise.allSettled(pendingPromises);
+      }
+    } else {
+      // PGlite serializes transaction work through one embedded connection, so it cannot expose
+      // independent lock waiters. Keep the same permission assertion after the removal settles.
+      removePromise = removeSpaceMember(siteOwnerPrincipal, 'race-vault', coOwner.user.id);
+      await removePromise;
+      addPromise = addSpaceMember(coOwnerPrincipal, 'race-vault', {
         userId: nominee.user.id,
         role: 'owner',
-      }),
-    ]);
+      });
+    }
 
+    const [removeOutcome, addOutcome] = await Promise.allSettled([removePromise, addPromise]);
     expect(removeOutcome.status).toBe('fulfilled');
     expect(addOutcome.status).toBe('rejected');
     expect((addOutcome as PromiseRejectedResult).reason).toBeInstanceOf(DocsError);
     expect(((addOutcome as PromiseRejectedResult).reason as DocsError).status).toBe(404);
 
-    const db = getDb();
     const remainingMembers = await db
       .select({ userId: schema.spaceMembers.userId })
       .from(schema.spaceMembers)
