@@ -14,10 +14,12 @@ import {
 } from 'lucide-react';
 import {
   isSafeOpenApiUrl,
+  buildCurlCommand,
   safeParseOpenApiSpec,
   type OpenApiOutputBudget,
   type HttpMethod,
   type NormalizedOpenApiOperation,
+  type NormalizedOpenApiSpec,
 } from '@/lib/docs/openapi';
 
 export interface OpenAPIBlockProps {
@@ -26,6 +28,9 @@ export interface OpenAPIBlockProps {
   title?: string;
   defaultExpanded?: boolean;
   className?: string;
+  /** Server-side parse result. Passing this keeps client renders immutable and cheap. */
+  normalizedSpec?: NormalizedOpenApiSpec;
+  parseError?: string;
 }
 
 const METHOD_BADGE_CLASSES: Record<HttpMethod, string> = {
@@ -121,10 +126,12 @@ function buildParamRows(op: NormalizedOpenApiOperation): UnifiedParamRow[] {
 
 function OperationCard({
   operation,
+  serverUrl,
   initialExpanded,
   singleEndpoint,
 }: {
   operation: NormalizedOpenApiOperation;
+  serverUrl?: string;
   initialExpanded: boolean;
   singleEndpoint: boolean;
 }): ReactElement {
@@ -132,7 +139,13 @@ function OperationCard({
   const [selectedStatus, setSelectedStatus] = useState(operation.responses[0]?.status ?? '');
   const [copiedCurl, setCopiedCurl] = useState(false);
 
-  const curlCommand = operation.curl;
+  const curlCommand = useMemo(
+    () =>
+      operation.serverSelectable && serverUrl
+        ? buildCurlCommand(operation, serverUrl)
+        : operation.curl,
+    [operation, serverUrl],
+  );
 
   const paramRows = useMemo(() => buildParamRows(operation), [operation]);
 
@@ -379,11 +392,21 @@ function OperationCard({
 export function OpenAPIBlock({
   spec,
   outputBudget,
+  normalizedSpec,
+  parseError,
   title,
   defaultExpanded,
   className,
 }: OpenAPIBlockProps): ReactElement {
-  const parsed = useMemo(() => safeParseOpenApiSpec(spec, outputBudget), [spec, outputBudget]);
+  const parsed = useMemo(
+    () =>
+      normalizedSpec
+        ? { ok: true as const, spec: normalizedSpec }
+        : parseError
+          ? { ok: false as const, error: parseError }
+          : safeParseOpenApiSpec(spec, outputBudget ? { ...outputBudget } : undefined),
+    [spec, outputBudget, normalizedSpec, parseError],
+  );
   const [selectedServerIdx, setSelectedServerIdx] = useState(0);
   const [copiedSource, setCopiedSource] = useState(false);
 
@@ -518,6 +541,7 @@ export function OpenAPIBlock({
             <OperationCard
               key={`${op.method}-${op.path}-${index}`}
               operation={op}
+              serverUrl={op.serverSelectable ? activeServer?.url : undefined}
               initialExpanded={
                 defaultExpanded === true
                   ? true

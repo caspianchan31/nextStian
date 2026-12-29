@@ -11,7 +11,11 @@ export const MAX_OPENAPI_OUTPUT_BYTES = 1024 * 1024;
 export const MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES = 8 * 1024 * 1024;
 export const MAX_OPENAPI_RESPONSES_PER_OPERATION = 50;
 export const MAX_OPENAPI_SERVERS = 20;
-const MAX_OPENAPI_HTML_ESCAPE_FACTOR = 6;
+/** Hard limits for the amount of work the renderer can materialize. */
+export const MAX_OPENAPI_PARAMETERS_PER_OPERATION = 100;
+export const MAX_OPENAPI_DOCUMENT_LINES = 20_000;
+export const MAX_OPENAPI_PATH_LENGTH = 8_192;
+export const MAX_OPENAPI_DOCUMENT_ROWS = 20_000;
 
 const MAX_REF_RESOLUTIONS = 2000;
 const MAX_SCHEMA_FIELDS = 80;
@@ -86,6 +90,8 @@ export interface NormalizedOpenApiOperation {
   requestBody: NormalizedOpenApiRequestBody | null;
   responses: NormalizedOpenApiResponse[];
   curl: string;
+  /** True when the curl base URL follows the document-level server picker. */
+  serverSelectable?: boolean;
 }
 
 export interface NormalizedOpenApiSpec {
@@ -207,6 +213,29 @@ function assertNoExternalRefs(root: unknown): void {
   walk(root, 0);
 }
 
+/** Reject actual YAML alias cycles before any normalization traversals run. */
+function assertNoCyclicYaml(root: unknown): void {
+  const active = new WeakSet<object>();
+  const walk = (node: unknown): void => {
+    if (node === null || typeof node !== 'object') return;
+    if (active.has(node)) {
+      throw new DocsError(
+        'invalid_content',
+        'Cyclic YAML aliases are not supported in OpenAPI blocks',
+        { reason: 'limit' },
+      );
+    }
+    active.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+    } else {
+      for (const value of Object.values(node as Record<string, unknown>)) walk(value);
+    }
+    active.delete(node);
+  };
+  walk(root);
+}
+
 export interface OpenApiOutputBudget {
   outputBytes: number;
   documentBytes: number;
@@ -221,6 +250,31 @@ interface RefContext {
   resolutions: number;
   schemaNodes: number;
   output: OpenApiOutputBudget;
+  rows: number;
+}
+
+function htmlEscapedBytes(value: string): number {
+  let bytes = 0;
+  for (const character of value) {
+    if (character === '&') bytes += 5; // &amp;
+    else if (character === '<' || character === '>') bytes += 4; // &lt; / &gt;
+    else if (character === '"') bytes += 6; // &quot;
+    else if (character === "'") bytes += 5; // &#x27;
+    else bytes += outputStringBytes(character);
+  }
+  return bytes;
+}
+
+function consumeOutputRows(ctx: RefContext, count: number): void {
+  if (!Number.isFinite(count) || count <= 0) return;
+  ctx.rows += count;
+  if (ctx.rows > MAX_OPENAPI_DOCUMENT_ROWS) {
+    throw new DocsError(
+      'invalid_content',
+      `OpenAPI document exceeds maximum of ${MAX_OPENAPI_DOCUMENT_ROWS} rendered rows`,
+      { reason: 'limit', limit: MAX_OPENAPI_DOCUMENT_ROWS },
+    );
+  }
 }
 
 function consumeSchemaNode(ctx: RefContext): void {
@@ -238,7 +292,24 @@ function consumeOutputBytes(ctx: RefContext, bytes: number): void {
   if (!Number.isFinite(bytes) || bytes <= 0) return;
   ensureOutputBytes(ctx, bytes);
   ctx.output.outputBytes += bytes;
-  ctx.output.documentBytes += bytes * MAX_OPENAPI_HTML_ESCAPE_FACTOR;
+  // Numeric estimates represent generated text whose exact characters are not
+  // available. They are charged at their UTF-8 size. Callers with the original
+  // string use consumeOutputText below for exact HTML escaping.
+  ctx.output.documentBytes += bytes;
+}
+
+function consumeOutputText(ctx: RefContext, value: string): void {
+  const bytes = outputStringBytes(value);
+  ensureOutputBytes(ctx, bytes);
+  ctx.output.outputBytes += bytes;
+  ctx.output.documentBytes += htmlEscapedBytes(value);
+  if (ctx.output.documentBytes > MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES) {
+    throw new DocsError(
+      'invalid_content',
+      `OpenAPI document rendered output exceeds maximum byte budget of ${MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES}`,
+      { reason: 'limit', limit: MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES },
+    );
+  }
 }
 
 function ensureOutputBytes(ctx: RefContext, bytes: number): void {
@@ -251,7 +322,7 @@ function ensureOutputBytes(ctx: RefContext, bytes: number): void {
       { reason: 'limit', limit: MAX_OPENAPI_OUTPUT_BYTES },
     );
   }
-  if (bytes * MAX_OPENAPI_HTML_ESCAPE_FACTOR > MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES - ctx.output.documentBytes) {
+  if (bytes > MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES - ctx.output.documentBytes) {
     ctx.output.documentBytes = MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES + 1;
     throw new DocsError(
       'invalid_content',
@@ -267,12 +338,12 @@ function outputStringBytes(value: string): number {
 
 function reserveOutputString(ctx: RefContext, value: string, charge = true): string {
   ensureOutputBytes(ctx, outputStringBytes(value));
-  if (charge) consumeOutputBytes(ctx, outputStringBytes(value));
+  if (charge) consumeOutputText(ctx, value);
   return value;
 }
 
 function reserveOptionalOutputString(ctx: RefContext, value: string | undefined): string | undefined {
-  if (value !== undefined) consumeOutputBytes(ctx, outputStringBytes(value));
+  if (value !== undefined) consumeOutputText(ctx, value);
   return value;
 }
 
@@ -389,18 +460,15 @@ function resolveRefObject(
 }
 
 function joinOutputStrings(ctx: RefContext, values: string[], separator: string, charge = true): string {
-  const bytes = values.reduce((total, value) => total + outputStringBytes(value), 0) +
-    Math.max(0, values.length - 1) * outputStringBytes(separator);
-  ensureOutputBytes(ctx, bytes);
-  if (charge) consumeOutputBytes(ctx, bytes);
-  return values.join(separator);
+  const rendered = values.join(separator);
+  if (charge) consumeOutputText(ctx, rendered);
+  return rendered;
 }
 
 function concatenateOutputStrings(ctx: RefContext, values: string[], charge = true): string {
-  const bytes = values.reduce((total, value) => total + outputStringBytes(value), 0);
-  ensureOutputBytes(ctx, bytes);
-  if (charge) consumeOutputBytes(ctx, bytes);
-  return values.join('');
+  const rendered = values.join('');
+  if (charge) consumeOutputText(ctx, rendered);
+  return rendered;
 }
 
 function formatSchemaType(
@@ -512,13 +580,11 @@ function estimateJsonOutputBytes(
 }
 
 function safeJsonStringify(value: unknown, ctx?: RefContext): string | null {
-  if (ctx) {
-    const estimatedBytes = estimateJsonOutputBytes(value);
-    if (estimatedBytes === null) return null;
-    consumeOutputBytes(ctx, estimatedBytes);
-  }
   try {
-    return JSON.stringify(value, null, 2);
+    const rendered = JSON.stringify(value, null, 2);
+    if (rendered === undefined) return null;
+    if (ctx) consumeOutputText(ctx, rendered);
+    return rendered;
   } catch {
     return null;
   }
@@ -1025,8 +1091,7 @@ export function buildCurlCommand(
   }
 
   if (ctx) {
-    const curlBytes = parts.reduce((total, part) => total + outputStringBytes(part), 0) + Math.max(0, parts.length - 1);
-    consumeOutputBytes(ctx, curlBytes);
+    consumeOutputText(ctx, parts.join(' '));
   }
   return parts.join(' ');
 }
@@ -1037,19 +1102,16 @@ function expandServerUrl(rawServer: Record<string, unknown>, ctx: RefContext): s
   assertSafeOpenApiUrl(rawUrl, 'servers[].url');
 
   let expanded = rawUrl;
-  consumeOutputBytes(ctx, outputStringBytes(expanded));
   if (isPlainObject(rawServer.variables)) {
     for (const [varName, varDef] of Object.entries(rawServer.variables)) {
       if (isPlainObject(varDef) && typeof varDef.default === 'string') {
         const token = `{${varName}}`;
-        const occurrences = countOccurrences(expanded, token);
-        const delta = occurrences * (outputStringBytes(varDef.default) - outputStringBytes(token));
-        if (delta > 0) consumeOutputBytes(ctx, delta);
         expanded = expanded.replaceAll(token, () => varDef.default as string);
       }
     }
   }
   assertSafeOpenApiUrl(expanded, 'servers[].url');
+  consumeOutputText(ctx, expanded);
   return expanded;
 }
 
@@ -1280,6 +1342,13 @@ export function parseOpenApiSpec(raw: string, outputBudget: OpenApiOutputBudget 
   if (!trimmed) {
     throw new DocsError('invalid_content', 'OpenAPI block is empty', { reason: 'syntax' });
   }
+  if (trimmed.split(/\r?\n/).length > MAX_OPENAPI_DOCUMENT_LINES) {
+    throw new DocsError(
+      'invalid_content',
+      `OpenAPI document exceeds maximum of ${MAX_OPENAPI_DOCUMENT_LINES} lines`,
+      { reason: 'limit', limit: MAX_OPENAPI_DOCUMENT_LINES },
+    );
+  }
 
   let parsed: unknown;
   if (trimmed.startsWith('{')) {
@@ -1352,8 +1421,9 @@ export function parseOpenApiSpec(raw: string, outputBudget: OpenApiOutputBudget 
 
   // Enforce zero external $ref across the entire document tree before resolving.
   assertNoExternalRefs(parsed);
+  assertNoCyclicYaml(parsed);
 
-  const ctx: RefContext = { root: parsed, resolutions: 0, schemaNodes: 0, output: outputBudget };
+  const ctx: RefContext = { root: parsed, resolutions: 0, schemaNodes: 0, rows: 0, output: outputBudget };
   const servers = normalizeServers(parsed, ctx);
 
   // Validate top-level info & externalDocs URLs
@@ -1398,6 +1468,13 @@ export function parseOpenApiSpec(raw: string, outputBudget: OpenApiOutputBudget 
 
   if (isPlainObject(parsed.paths)) {
     for (const [pathKey, rawPathItem] of Object.entries(parsed.paths)) {
+      if (outputStringBytes(pathKey) > MAX_OPENAPI_PATH_LENGTH) {
+        throw new DocsError(
+          'invalid_content',
+          `OpenAPI path exceeds maximum length of ${MAX_OPENAPI_PATH_LENGTH}`,
+          { reason: 'limit', limit: MAX_OPENAPI_PATH_LENGTH },
+        );
+      }
       const pathItem = resolveRefObject(rawPathItem, ctx);
       if (!isPlainObject(pathItem)) continue;
 
@@ -1414,7 +1491,7 @@ export function parseOpenApiSpec(raw: string, outputBudget: OpenApiOutputBudget 
         for (const srv of pathItem.servers) {
           if (isPlainObject(srv)) {
             const url = expandServerUrl(srv, ctx);
-            if (url && !pathBaseUrl) pathBaseUrl = url;
+            if (url) pathBaseUrl = url;
           }
         }
       }
@@ -1422,6 +1499,13 @@ export function parseOpenApiSpec(raw: string, outputBudget: OpenApiOutputBudget 
       const pathParams: NormalizedOpenApiParameter[] = [];
       let pathSwaggerBody: NormalizedOpenApiRequestBody | null = null;
       if (Array.isArray(pathItem.parameters)) {
+        if (pathItem.parameters.length > MAX_OPENAPI_PARAMETERS_PER_OPERATION) {
+          throw new DocsError(
+            'invalid_content',
+            `OpenAPI operation exceeds maximum of ${MAX_OPENAPI_PARAMETERS_PER_OPERATION} parameters`,
+            { reason: 'limit', limit: MAX_OPENAPI_PARAMETERS_PER_OPERATION },
+          );
+        }
         for (const rawParam of pathItem.parameters) {
           const { param, swaggerBody } = normalizeParameter(rawParam, ctx);
           if (param) pathParams.push(param);
@@ -1469,6 +1553,13 @@ export function parseOpenApiSpec(raw: string, outputBudget: OpenApiOutputBudget 
         }
         let opSwaggerBody: NormalizedOpenApiRequestBody | null = pathSwaggerBody;
         if (Array.isArray(rawOp.parameters)) {
+          if (rawOp.parameters.length > MAX_OPENAPI_PARAMETERS_PER_OPERATION) {
+            throw new DocsError(
+              'invalid_content',
+              `OpenAPI operation exceeds maximum of ${MAX_OPENAPI_PARAMETERS_PER_OPERATION} parameters`,
+              { reason: 'limit', limit: MAX_OPENAPI_PARAMETERS_PER_OPERATION },
+            );
+          }
           for (const rawParam of rawOp.parameters) {
             const { param, swaggerBody } = normalizeParameter(rawParam, ctx);
             if (param) paramMap.set(`${param.in}:${param.name}`, param);
@@ -1477,8 +1568,20 @@ export function parseOpenApiSpec(raw: string, outputBudget: OpenApiOutputBudget 
         }
 
         const parameters = Array.from(paramMap.values());
+        if (parameters.length > MAX_OPENAPI_PARAMETERS_PER_OPERATION) {
+          throw new DocsError(
+            'invalid_content',
+            `OpenAPI operation exceeds maximum of ${MAX_OPENAPI_PARAMETERS_PER_OPERATION} parameters`,
+            { reason: 'limit', limit: MAX_OPENAPI_PARAMETERS_PER_OPERATION },
+          );
+        }
         const requestBody = normalizeRequestBody(rawOp.requestBody, ctx) ?? opSwaggerBody;
         const responses = normalizeResponses(rawOp.responses, ctx);
+        consumeOutputRows(
+          ctx,
+          parameters.length + (requestBody?.fields.length ?? 0) +
+            responses.reduce((total, response) => total + response.fields.length, 0),
+        );
         const method = methodKey.toUpperCase() as HttpMethod;
         const operationId = asTrimmedString(rawOp.operationId);
 
@@ -1496,6 +1599,7 @@ export function parseOpenApiSpec(raw: string, outputBudget: OpenApiOutputBudget 
           parameters,
           requestBody,
           responses,
+          serverSelectable: !rawOp.servers && !pathItem.servers,
         };
 
         reserveOutputString(ctx, pathKey);
