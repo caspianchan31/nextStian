@@ -56,7 +56,11 @@ async function handleGet(request: Request): Promise<Response> {
     if (error instanceof DocsError && error.code === 'unauthorized') {
       const origin = resolveRequestOrigin(request.headers, request.url) ?? new URL(request.url).origin;
       const login = new URL('/login', origin);
-      login.searchParams.set('oauth_return', new URL(request.url).toString());
+      const oauthReturn = new URL(request.url);
+      const publicOrigin = new URL(origin);
+      oauthReturn.protocol = publicOrigin.protocol;
+      oauthReturn.host = publicOrigin.host;
+      login.searchParams.set('oauth_return', oauthReturn.toString());
       return Response.redirect(login, 302);
     }
     return oauthError(error);
