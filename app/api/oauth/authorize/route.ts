@@ -59,7 +59,8 @@ async function handleGet(request: Request): Promise<Response> {
       const oauthReturn = new URL(request.url);
       const publicOrigin = new URL(origin);
       oauthReturn.protocol = publicOrigin.protocol;
-      oauthReturn.host = publicOrigin.host;
+      oauthReturn.hostname = publicOrigin.hostname;
+      oauthReturn.port = publicOrigin.port;
       login.searchParams.set('oauth_return', oauthReturn.toString());
       return Response.redirect(login, 302);
     }
