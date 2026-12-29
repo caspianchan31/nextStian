@@ -171,7 +171,7 @@ Endpoint: **`POST /api/mcp`** (Streamable HTTP JSON-RPC) · Auth: **`Authorizati
 | `write` | `update_frontmatter` | Sets or removes (`null`) YAML frontmatter fields with optional optimistic version check. (Creates a proposal when `writeMode = 'propose'`.) |
 | `write` | `batch_write` | Atomically applies 1–20 `create`, `patch_section`, `replace`, or `update_frontmatter` operations (≤ 2 MiB total) in a single transaction; rolls back completely on any error, and creates proposals when `writeMode = 'propose'`. |
 | `write` | `create_asset_upload` | Issues a short-lived, single-use upload URL (`PUT /api/assets/upload/[token]`, ≤ 10 MiB, `PNG/JPEG/WebP/GIF/AVIF`) and Markdown reference for the target space. |
-| `tree` | `move_doc` | Moves or renames a document transactionally within the same space while preserving its revision history. |
+| `tree` | `move_doc` | Moves or renames a document transactionally within the same space while preserving its revision history. The legacy `{ from, to }` path form remains compatible. The optional `parentId` selects a visible parent page, or `null` for the space root. With `parentId`, the destination path is generated from the parent page path plus the moved page name and all descendants follow the new directory. Self/descendant targets return `400`, while missing or unauthorized source/parent pages return uniform `404`; an occupied destination returns `409`. |
 | `tree` | `reorder_tree` | Updates folder ordering in `folder_meta` (`meta.json` structure) with optional `expectedVersion` check. |
 | `delete` | `delete_doc` | Soft-deletes a document so it can be recovered later via `restore_revision`. |
 | `admin` | `restore_revision` | Restores any prior revision (or soft-deleted document) atomically as a new version. |

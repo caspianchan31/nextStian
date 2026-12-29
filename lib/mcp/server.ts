@@ -521,7 +521,8 @@ export function createDocsMcpServer(principal: Principal) {
   mcp.registerTool(
     'move_doc',
     {
-      description: 'Move or rename a document within the same space',
+      description:
+        'Move or rename a document within the same space. Pass optional parentId for a parent-page move. Use null for the space root. With parentId, the destination path is generated as the parent page path plus the moved page name and its subtree follows that directory. Legacy from/to path calls remain supported; self/descendant targets return 400 and missing or unauthorized pages return 404.',
       inputSchema: z.object({
         from: path,
         to: path,

@@ -70,6 +70,17 @@ export const NOT_FOUND_MESSAGE = 'Document or space not found';
 
 const formatOf = (docPath: string): 'md' | 'mdx' => (docPath.endsWith('.md') ? 'md' : 'mdx');
 
+/** The directory represented by a page, treating `dir/index.mdx` as `dir`. */
+function pageDirectory(docPath: string): string {
+  const stem = docPath.replace(/\.mdx?$/i, '');
+  return path.posix.basename(stem).toLowerCase() === 'index' ? path.posix.dirname(stem).replace(/^\.\/?$/, '') : stem;
+}
+
+function targetParentDirectory(docPath: string): string {
+  const stem = docPath.replace(/\.mdx?$/i, '');
+  return path.posix.dirname(stem).replace(/^\.\/?$/, '');
+}
+
 const firstHeadingOf = (source: string): string | undefined => {
   const { body } = splitFrontmatter(source);
   return /^#{2,6}[ \t]+(.+?)[ \t]*$/m.exec(body)?.[1];
@@ -785,6 +796,8 @@ export interface DocSummary {
   version: number;
   docId: string;
   parentId?: string | null;
+  /** Whether the requesting principal may edit this page and its inherited ACL chain. */
+  canEdit?: boolean;
   updatedAt: string;
   lastActor: ActorInfo;
   lastAction: string;
@@ -1864,6 +1877,21 @@ export async function moveDoc(
     viaMcp,
   });
   const pageMemberRole = await getPrincipalMemberRole(db, principal, sourceAuth.space.id);
+  const livePageRows = await db
+    .select({ id: schema.documents.id, parentId: schema.documents.parentId, path: schema.documents.path })
+    .from(schema.documents)
+    .where(and(eq(schema.documents.spaceId, sourceAuth.space.id), isNull(schema.documents.deletedAt)));
+  const requestedSourcePath = sourceAuth.docPath.toLowerCase();
+  const sourcePage =
+    livePageRows.find((entry) => entry.path.toLowerCase() === requestedSourcePath) ??
+    livePageRows
+      .filter((entry) => {
+        const entryStem = entry.path.replace(/\.mdx?$/i, '').toLowerCase();
+        const requestedStem = sourceAuth.docPath.replace(/\.mdx?$/i, '').toLowerCase();
+        return entryStem === `${requestedStem}/index`;
+      })
+      .sort((a, b) => (a.path.toLowerCase().endsWith('.mdx') ? -1 : b.path.toLowerCase().endsWith('.mdx') ? 1 : 0))[0];
+  const canonicalSourcePath = sourcePage?.path ?? sourceAuth.docPath;
   const requestedParentId =
     input.parentId === undefined ? undefined : input.parentId?.trim() || null;
   if (requestedParentId !== undefined) assertNoNul(requestedParentId ?? '', 'Parent page ID');
@@ -1898,10 +1926,10 @@ export async function moveDoc(
       parent.path,
     );
     targetParent = parent;
-    const childName = path.posix.basename(sourceAuth.docPath);
+    const childName = path.posix.basename(canonicalSourcePath);
     targetPath = `${parent.path.replace(/\.mdx?$/i, '')}/${childName}`;
   } else if (requestedParentId === null) {
-    targetPath = path.posix.basename(sourceAuth.docPath);
+    targetPath = path.posix.basename(canonicalSourcePath);
   }
 
   const targetAuth =
@@ -1919,9 +1947,17 @@ export async function moveDoc(
     throw new DocsError('bad_request', 'Cannot move documents across spaces');
   }
 
-  if (formatOf(sourceAuth.docPath) !== formatOf(targetAuth.docPath)) {
+  if (formatOf(canonicalSourcePath) !== formatOf(targetAuth.docPath)) {
     throw new DocsError('bad_request', 'move_doc cannot change the file extension');
   }
+  const legacyTargetParent =
+    requestedParentId === undefined
+      ? livePageRows.find(
+          (entry) =>
+            pageDirectory(entry.path).toLowerCase() === targetParentDirectory(targetAuth.docPath).toLowerCase(),
+        ) ?? null
+      : null;
+  const cycleTargetParent = targetParent ?? legacyTargetParent;
   options?.onAuthorizedSpace?.(sourceAuth.space.id);
 
   const moved = await runWriteTx(db, sourceAuth.space.id, async (tx) => {
@@ -1931,7 +1967,7 @@ export async function moveDoc(
       .where(
         and(
           eq(schema.documents.spaceId, sourceAuth.space.id),
-          sql`lower(${schema.documents.path}) = lower(${sourceAuth.docPath})`,
+          sql`lower(${schema.documents.path}) = lower(${canonicalSourcePath})`,
           isNull(schema.documents.deletedAt),
         ),
       )
@@ -1944,13 +1980,13 @@ export async function moveDoc(
     assertWithinSpacePrefixes(sourceAuth.space, row.path, principal);
     await assertPageAccess(tx, principal, sourceAuth.space, pageMemberRole, row, 'manage', row.path);
 
-    if (targetParent) {
+    if (cycleTargetParent) {
       const hierarchyRows = await tx
         .select({ id: schema.documents.id, parentId: schema.documents.parentId })
         .from(schema.documents)
         .where(and(eq(schema.documents.spaceId, sourceAuth.space.id), isNull(schema.documents.deletedAt)));
       const parentById = new Map(hierarchyRows.map((entry) => [entry.id, entry.parentId]));
-      let currentId: string | null | undefined = targetParent.id;
+      let currentId: string | null | undefined = cycleTargetParent.id;
       const seen = new Set<string>();
       while (currentId) {
         if (currentId === row.id) {
@@ -1971,36 +2007,64 @@ export async function moveDoc(
       throw new DocsError('already_exists', `A document already exists at ${targetAuth.docPath}`);
     }
 
-    const sourceRootStem = row.path.replace(/\.mdx?$/i, '');
-    const targetRootStem = targetAuth.docPath.replace(/\.mdx?$/i, '');
+    const sourceRootStem = pageDirectory(row.path);
+    const targetRootStem = pageDirectory(targetAuth.docPath);
     const sourceChildPrefix = `${sourceRootStem}/`;
     const targetChildPrefix = `${targetRootStem}/`;
-    if (targetAuth.docPath.toLowerCase().startsWith(sourceChildPrefix.toLowerCase())) {
+    const targetParentPath = targetParentDirectory(targetAuth.docPath);
+    if (
+      (sourceRootStem &&
+        (targetParentPath.toLowerCase() === sourceRootStem.toLowerCase() ||
+          targetParentPath.toLowerCase().startsWith(sourceChildPrefix.toLowerCase()))) ||
+      (cycleTargetParent && cycleTargetParent.id === row.id)
+    ) {
       throw new DocsError('bad_request', 'Cannot move a page into its own subtree');
     }
 
-    const subtreeRows = await tx
+    const allRows = await tx
       .select()
       .from(schema.documents)
       .where(
         and(
           eq(schema.documents.spaceId, sourceAuth.space.id),
           isNull(schema.documents.deletedAt),
-          or(
-            eq(schema.documents.id, row.id),
-            sql`lower(${schema.documents.path}) LIKE lower(${`${sourceChildPrefix}%`})`,
-          ),
         ),
       )
       .orderBy(asc(schema.documents.path))
       .for('update');
-    const movingIds = new Set(subtreeRows.map((entry) => entry.id));
+    const movingIds = new Set<string>([row.id]);
+    if (sourceRootStem) {
+      const lowerPrefix = sourceChildPrefix.toLowerCase();
+      for (const entry of allRows) {
+        if (entry.path.toLowerCase().startsWith(lowerPrefix)) movingIds.add(entry.id);
+      }
+    }
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const entry of allRows) {
+        if (!movingIds.has(entry.id) && entry.parentId && movingIds.has(entry.parentId)) {
+          movingIds.add(entry.id);
+          changed = true;
+        }
+      }
+    }
+    const subtreeRows = allRows.filter((entry) => movingIds.has(entry.id));
     const movedRows = subtreeRows.map((entry) => ({
       row: entry,
       nextPath:
         entry.id === row.id
           ? targetAuth.docPath
-          : `${targetChildPrefix}${entry.path.slice(sourceChildPrefix.length)}`,
+          : (() => {
+              const lowerPath = entry.path.toLowerCase();
+              const lowerPrefix = sourceChildPrefix.toLowerCase();
+              const relative = sourceRootStem && lowerPath.startsWith(lowerPrefix)
+                ? entry.path.slice(sourceChildPrefix.length)
+                : sourceRootStem
+                  ? path.posix.basename(entry.path)
+                  : entry.path;
+              return targetRootStem ? `${targetChildPrefix}${relative}` : relative;
+            })(),
     }));
     const existingRows = await tx
       .select({ id: schema.documents.id, path: schema.documents.path })

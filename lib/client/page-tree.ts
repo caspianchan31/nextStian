@@ -3,6 +3,7 @@ export type PageTreeNode =
       type: 'page';
       id?: string;
       parentId?: string | null;
+      canEdit?: boolean;
       name: string;
       url: string;
       path: string;

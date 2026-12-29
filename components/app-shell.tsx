@@ -548,6 +548,10 @@ function PageActionDialog({
   const [error, setError] = useState<string | null>(null);
   const structural = action === 'rename' || action === 'move';
   const title = action === 'rename' ? '重命名页面' : action === 'move' ? '移动页面' : '删除页面';
+  useEffect(() => {
+    setTargetParentId(node.parentId ?? null);
+    setTargetPath(node.path);
+  }, [node.id, node.parentId, node.path, tree]);
   const parentOptions = useMemo(
     () => (action === 'move' ? pageParentOptions(tree, node) : null),
     [action, node, tree],
@@ -624,8 +628,9 @@ function PageActionDialog({
                   {parentOptions?.pages
                     .filter((page) => page.id && page.id !== node.id && !parentOptions.descendants.has(page.id))
                     .map((page) => (
-                      <option key={page.id} value={page.id}>
+                      <option key={page.id} value={page.id} disabled={page.canEdit === false}>
                         {parentOptions.breadcrumbs.get(page.id!) ?? page.name}
+                        {page.canEdit === false ? '（无写权限）' : ''}
                       </option>
                     ))}
                 </select>
@@ -1217,7 +1222,7 @@ export function AppShell({
         ) : (
           <PageActionDialog
             space={activeSpace}
-            tree={tree}
+            tree={activeTree}
             action={pageAction.action}
             node={pageAction.node}
             onClose={() => setPageAction(null)}

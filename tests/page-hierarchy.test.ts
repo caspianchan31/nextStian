@@ -186,4 +186,42 @@ describe('page hierarchy contract', () => {
       }),
     ).rejects.toMatchObject({ code: 'bad_request' });
   });
+
+  it('rejects legacy path moves through an index page alias and preserves the hierarchy', async () => {
+    const source = await createDoc(owner, {
+      space: 'main',
+      path: 'idx/index.mdx',
+      title: 'Index source',
+      content: 'Index body',
+    });
+    const child = await createDoc(owner, {
+      space: 'main',
+      path: 'idx/child.mdx',
+      title: 'Index child',
+      content: 'Child body',
+      parentId: source.docId,
+    });
+
+    await expect(
+      moveDoc(owner, {
+        space: 'main',
+        from: 'IDX/INDEX.MDX',
+        to: 'idx/child/index.mdx',
+      }),
+    ).rejects.toMatchObject({ code: 'bad_request' });
+
+    const db = await ensureDbReady();
+    const rows = await db
+      .select({ id: schema.documents.id, parentId: schema.documents.parentId, path: schema.documents.path })
+      .from(schema.documents)
+      .where(eq(schema.documents.spaceId, 'space_main'));
+    expect(rows.find((row) => row.id === source.docId)).toMatchObject({
+      path: 'idx/index.mdx',
+      parentId: null,
+    });
+    expect(rows.find((row) => row.id === child.docId)).toMatchObject({
+      path: 'idx/child.mdx',
+      parentId: source.docId,
+    });
+  });
 });
