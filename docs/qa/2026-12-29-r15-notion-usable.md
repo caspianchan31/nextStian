@@ -9,13 +9,14 @@
 - 新建页面保留单一“页面名称”作为主要输入，路径放在高级设置。
 - 创建子页面时显示父页面选择器和完整层级路径预览。
 - 创建成功后刷新文档列表、打开新页面，并把浏览器地址切换到新页面编辑地址。
+- 统一 URL 编码和解码后的页面地址匹配，避免刷新新页面后回退到空间首页。
 - 用户中心提供账号摘要、登录设备、常用入口和浅色/深色偏好切换。
 - 常用入口使用稳定的 `/docs`、`/spaces`、`/keys`、`/proposals` 路径。
 
 ## 验收
 
 - `npm run types:check` 通过。
-- `npx vitest run tests/editor-qualify.test.ts --reporter=dot` 通过，8/8。
+- `npx vitest run tests/editor-qualify.test.ts --reporter=dot` 通过，9/9。
 - `npx next build --webpack` 通过。
 - 真实用户门禁先标记 BLOCKED，修复父页面状态依赖后再复核。
 - 测试环境和正式环境部署、真实浏览器回归完成后再记录发布版本。

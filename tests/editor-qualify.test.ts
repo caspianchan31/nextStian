@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildEditorDocQuery,
   buildEditorDocumentPath,
+  comparableDocumentUrl,
   normalizeEditorDocPath,
   slugifyDocumentName,
   suggestCreateDocPath,
@@ -91,6 +92,13 @@ describe('editor explicit-space relative path helpers', () => {
       '/edit/engineering-wiki/guides/OAuth%20%E6%8E%A5%E5%85%A5',
     );
     expect(buildEditorDocumentPath('main', 'index.mdx')).toBe('/edit/main/index');
+  });
+
+  it('matches encoded and decoded page URLs after a route transition', () => {
+    expect(comparableDocumentUrl('/docs/main/Codex-r15-%E6%B5%8F%E8%A7%88%E5%99%A8%E9%AA%8C%E6%94%B6'))
+      .toBe('/docs/main/Codex-r15-浏览器验收');
+    expect(comparableDocumentUrl('/docs/main/Codex-r15-浏览器验收'))
+      .toBe('/docs/main/Codex-r15-浏览器验收');
   });
 });
 

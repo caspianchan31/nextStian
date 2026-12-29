@@ -91,6 +91,14 @@ function parseFrontmatter(source: string): { title?: string; description?: strin
   return { title, description, body: source.slice(match[0].length) };
 }
 
+export function comparableDocumentUrl(url: string): string {
+  try {
+    return decodeURIComponent(url);
+  } catch {
+    return url;
+  }
+}
+
 /** Updates only title and description while preserving other frontmatter keys and the body. */
 export function updateEditorFrontmatter(source: string, title: string, description: string): string {
   const cleanTitle = title.trim() || 'Untitled';
@@ -783,7 +791,7 @@ export function Editor({
     loadList()
       .then((list) => {
         const target =
-          list.find((item) => item.url === initialUrl) ??
+          list.find((item) => comparableDocumentUrl(item.url) === comparableDocumentUrl(initialUrl)) ??
           list.find((item) => item.url === `/docs/${spaceSlug}`) ??
           list[0];
         if (!target) {
