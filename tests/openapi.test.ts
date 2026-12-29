@@ -280,7 +280,7 @@ components:
     expect(spec.operations[0].responses[0].exampleJson).toContain('"id"');
   });
 
-  it('handles YAML single-anchor self-referential cycles (&loop / *loop) and Swagger 2.0 circular examples without stack overflow or JSON TypeError', () => {
+  it('rejects YAML alias cycles before normalization with a resource limit error', () => {
     const anchorLoopYaml = `
 openapi: 3.1.0
 info:
@@ -315,12 +315,16 @@ paths:
               schema: *loop
 `.trim();
 
-    const spec = parseOpenApiSpec(anchorLoopYaml);
-    expect(spec.operations).toHaveLength(1);
-    expect(spec.operations[0].requestBody?.fields.some((f) => f.name === 'self')).toBe(true);
+    expect(() => parseOpenApiSpec(anchorLoopYaml)).toThrow(/Cyclic YAML aliases.*not supported/i);
+    try {
+      parseOpenApiSpec(anchorLoopYaml);
+    } catch (error) {
+      expect(error).toBeInstanceOf(DocsError);
+      expect((error as DocsError).details?.reason).toBe('limit');
+    }
     expect(() =>
       validateDocument(page(['```openapi', anchorLoopYaml, '```'].join('\n')), 'mdx'),
-    ).not.toThrow();
+    ).toThrow(/Cyclic YAML aliases.*not supported/i);
 
     const swaggerCircularExample = `
 swagger: '2.0'
@@ -345,12 +349,10 @@ paths:
               next: *ex
 `.trim();
 
-    const swaggerSpec = parseOpenApiSpec(swaggerCircularExample);
-    expect(swaggerSpec.operations).toHaveLength(1);
-    expect(swaggerSpec.operations[0].responses[0].exampleJson).toBeNull();
+    expect(() => parseOpenApiSpec(swaggerCircularExample)).toThrow(/Cyclic YAML aliases.*not supported/i);
     expect(() =>
       validateDocument(page(['```openapi', swaggerCircularExample, '```'].join('\n')), 'mdx'),
-    ).not.toThrow();
+    ).toThrow(/Cyclic YAML aliases.*not supported/i);
   });
 
   it('handles mutually recursive oneOf $refs instantaneously without exponential blowup', () => {
@@ -1150,13 +1152,19 @@ describe('v0.5 OpenAPI security adversarial tests', () => {
 
     const startedAt = performance.now();
     expect(() => parseOpenApiSpec(selfReferentialProperties)).toThrow(
-      /schema traversal exceeds maximum node budget/i,
+      /Cyclic YAML aliases.*not supported/i,
     );
+    try {
+      parseOpenApiSpec(selfReferentialProperties);
+    } catch (error) {
+      expect(error).toBeInstanceOf(DocsError);
+      expect((error as DocsError).details?.reason).toBe('limit');
+    }
     expect(performance.now() - startedAt).toBeLessThan(1500);
 
     const document = page(['```openapi', selfReferentialProperties, '```'].join('\n'));
     expect(() => validateDocument(document, 'mdx')).toThrow(
-      /schema traversal exceeds maximum node budget/i,
+      /Cyclic YAML aliases.*not supported/i,
     );
     const html = await renderHtml(['```openapi', selfReferentialProperties, '```'].join('\n'), 'mdx');
     expect(html).toContain('data-openapi-fallback="true"');

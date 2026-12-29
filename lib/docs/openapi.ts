@@ -7,6 +7,7 @@ export const MAX_OPENAPI_OPERATIONS = 100;
 export const MAX_OPENAPI_REF_DEPTH = 16;
 export const MAX_OPENAPI_ALIAS_COUNT = 25;
 export const MAX_OPENAPI_SCHEMA_NODES = 32768;
+export const MAX_OPENAPI_SCHEMA_BRANCHES = 512;
 export const MAX_OPENAPI_OUTPUT_BYTES = 1024 * 1024;
 export const MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES = 8 * 1024 * 1024;
 export const MAX_OPENAPI_RESPONSES_PER_OPERATION = 50;
@@ -251,6 +252,7 @@ interface RefContext {
   schemaNodes: number;
   output: OpenApiOutputBudget;
   rows: number;
+  branches: number;
 }
 
 function htmlEscapedBytes(value: string): number {
@@ -273,6 +275,18 @@ function consumeOutputRows(ctx: RefContext, count: number): void {
       'invalid_content',
       `OpenAPI document exceeds maximum of ${MAX_OPENAPI_DOCUMENT_ROWS} rendered rows`,
       { reason: 'limit', limit: MAX_OPENAPI_DOCUMENT_ROWS },
+    );
+  }
+}
+
+function consumeSchemaBranches(ctx: RefContext, count: number): void {
+  if (!Number.isFinite(count) || count <= 0) return;
+  ctx.branches += count;
+  if (ctx.branches > MAX_OPENAPI_SCHEMA_BRANCHES) {
+    throw new DocsError(
+      'invalid_content',
+      `OpenAPI schema traversal exceeds maximum branch budget of ${MAX_OPENAPI_SCHEMA_BRANCHES}`,
+      { reason: 'limit', limit: MAX_OPENAPI_SCHEMA_BRANCHES },
     );
   }
 }
@@ -460,6 +474,9 @@ function resolveRefObject(
 }
 
 function joinOutputStrings(ctx: RefContext, values: string[], separator: string, charge = true): string {
+  const bytes = values.reduce((total, value) => total + outputStringBytes(value), 0) +
+    Math.max(0, values.length - 1) * outputStringBytes(separator);
+  ensureOutputBytes(ctx, bytes);
   const rendered = values.join(separator);
   if (charge) consumeOutputText(ctx, rendered);
   return rendered;
@@ -510,6 +527,7 @@ function formatSchemaType(
   }
 
   if (Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
+    consumeSchemaBranches(ctx, Math.min(schema.oneOf.length, 4));
     return joinOutputStrings(ctx, schema.oneOf
       .slice(0, 4)
       .map((branch) => formatSchemaType(branch, ctx, nextActive, depth + 1, nextVisited, false)),
@@ -519,6 +537,7 @@ function formatSchemaType(
   }
 
   if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
+    consumeSchemaBranches(ctx, Math.min(schema.anyOf.length, 4));
     return joinOutputStrings(ctx, schema.anyOf
       .slice(0, 4)
       .map((branch) => formatSchemaType(branch, ctx, nextActive, depth + 1, nextVisited, false)),
@@ -1423,7 +1442,14 @@ export function parseOpenApiSpec(raw: string, outputBudget: OpenApiOutputBudget 
   assertNoExternalRefs(parsed);
   assertNoCyclicYaml(parsed);
 
-  const ctx: RefContext = { root: parsed, resolutions: 0, schemaNodes: 0, rows: 0, output: outputBudget };
+  const ctx: RefContext = {
+    root: parsed,
+    resolutions: 0,
+    schemaNodes: 0,
+    rows: 0,
+    branches: 0,
+    output: outputBudget,
+  };
   const servers = normalizeServers(parsed, ctx);
 
   // Validate top-level info & externalDocs URLs
