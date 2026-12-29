@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { POST as createInvitationRoute } from '@/app/api/admin/invitations/route';
 import {
@@ -28,7 +28,15 @@ import { resetAuthCache } from '@/lib/auth/better-auth';
 import { verifyToken } from '@/lib/auth/keys';
 import { resetRateLimitsForTests } from '@/lib/auth/rate-limit';
 import { createUserPrincipal, intersectSpaceKeyScopes } from '@/lib/auth/types';
-import { closeDb, DEFAULT_SPACE_ID, getDb, resetDbForTests, schema } from '@/lib/db';
+import {
+  closeDb,
+  DEFAULT_SPACE_ID,
+  getDb,
+  getDbDriver,
+  getDbTarget,
+  resetDbForTests,
+  schema,
+} from '@/lib/db';
 import { DocsError } from '@/lib/errors';
 import { addSpaceMember, removeSpaceMember } from '@/lib/spaces/service';
 
@@ -83,6 +91,27 @@ function makeRequest(
 
 function slugContext(slug: string) {
   return { params: Promise.resolve({ slug }) };
+}
+
+async function waitForSpaceLockWaiters(expected: number): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  const pgSchema = getDbTarget().pgSchema;
+  if (!pgSchema) throw new Error('Expected a PostgreSQL test schema while waiting for row locks');
+  while (Date.now() < deadline) {
+    const result = await getDb().execute(sql`
+      SELECT count(*)::int AS count
+      FROM pg_locks AS waiting
+      INNER JOIN pg_class AS relation ON relation.oid = waiting.relation
+      INNER JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+      WHERE waiting.granted = false
+        AND relation.relname = 'spaces'
+        AND namespace.nspname = ${pgSchema}
+    `);
+    const rows = (result as unknown as { rows?: Array<{ count?: number | string }> }).rows ?? [];
+    if (Number(rows[0]?.count ?? 0) >= expected) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`Timed out waiting for ${expected} spaces-row lock waiter(s)`);
 }
 
 async function setupOwner() {
@@ -1499,7 +1528,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
     expect(stats.version).toBe(4);
   }, 20_000);
 
-  it('prevents a concurrently removed space owner from adding a new owner by locking the space row before re-reading live role', async () => {
+  it('rejects a removed space owner from adding a new owner after removal commits', async () => {
     const siteOwner = await setupOwner();
     const coOwner = await inviteUser(siteOwner.cookie, {
       email: 'co-owner@example.com',
@@ -1530,10 +1559,10 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
     );
     expect(addCoOwnerRes.status).toBe(201);
 
-    // Deterministic concurrent TOCTOU race: both service calls pass precheck while coOwner is still
-    // an owner, then removeSpaceMember acquires FOR NO KEY UPDATE first and removes coOwner.
-    // Because addSpaceMember locks the space row FIRST and re-reads live membership inside the tx,
-    // coOwner's addSpaceMember MUST fail with 404 (not_found) instead of inserting nominee.
+    // Hold the spaces row so both calls can pass their non-locking prechecks and queue their
+    // transactions. The removal call is queued first, then the add call. Releasing the holder makes
+    // PostgreSQL grant the row lock to removeSpaceMember first, which removes the co-owner before
+    // addSpaceMember re-reads the live role inside its own transaction.
     const siteOwnerPrincipal = createUserPrincipal({
       id: siteOwner.user.id,
       email: siteOwner.user.email,
@@ -1547,20 +1576,64 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       role: 'admin',
     });
 
-    const [removeOutcome, addOutcome] = await Promise.allSettled([
-      removeSpaceMember(siteOwnerPrincipal, 'race-vault', coOwner.user.id),
-      addSpaceMember(coOwnerPrincipal, 'race-vault', {
+    const db = getDb();
+    let releaseSpaceLock!: () => void;
+    const releaseSpaceLockPromise = new Promise<void>((resolve) => {
+      releaseSpaceLock = resolve;
+    });
+    let spaceLockReady!: () => void;
+    const spaceLockReadyPromise = new Promise<void>((resolve) => {
+      spaceLockReady = resolve;
+    });
+
+    const lockHolder =
+      getDbDriver() === 'postgres'
+        ? db.transaction(async (tx) => {
+            await tx
+              .select({ id: schema.spaces.id })
+              .from(schema.spaces)
+              .where(eq(schema.spaces.id, raceSpace.id))
+              .for('no key update');
+            spaceLockReady();
+            await releaseSpaceLockPromise;
+          })
+        : Promise.resolve();
+
+    if (getDbDriver() === 'postgres') {
+      await spaceLockReadyPromise;
+    }
+
+    const removePromise = removeSpaceMember(siteOwnerPrincipal, 'race-vault', coOwner.user.id);
+    if (getDbDriver() === 'postgres') {
+      await waitForSpaceLockWaiters(1);
+    }
+
+    let addPromise: Promise<Awaited<ReturnType<typeof addSpaceMember>>>;
+    if (getDbDriver() === 'postgres') {
+      addPromise = addSpaceMember(coOwnerPrincipal, 'race-vault', {
         userId: nominee.user.id,
         role: 'owner',
-      }),
-    ]);
+      });
+      // Give the second call time to finish its precheck and enqueue its transaction behind removal.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      releaseSpaceLock();
+      await lockHolder;
+    } else {
+      // PGlite serializes transaction work through one embedded connection, so it cannot expose
+      // independent lock waiters. Keep the same permission assertion after the removal settles.
+      await removePromise;
+      addPromise = addSpaceMember(coOwnerPrincipal, 'race-vault', {
+        userId: nominee.user.id,
+        role: 'owner',
+      });
+    }
 
+    const [removeOutcome, addOutcome] = await Promise.allSettled([removePromise, addPromise]);
     expect(removeOutcome.status).toBe('fulfilled');
     expect(addOutcome.status).toBe('rejected');
     expect((addOutcome as PromiseRejectedResult).reason).toBeInstanceOf(DocsError);
     expect(((addOutcome as PromiseRejectedResult).reason as DocsError).status).toBe(404);
 
-    const db = getDb();
     const remainingMembers = await db
       .select({ userId: schema.spaceMembers.userId })
       .from(schema.spaceMembers)
