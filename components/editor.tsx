@@ -528,6 +528,20 @@ export function normalizeEditorDocPath(relPath: string): string {
   return relPath.trim().replace(/^\/+|\/+$/g, '');
 }
 
+/** Converts the single page name shown in the create flow into a readable file stem. */
+export function slugifyDocumentName(name: string): string {
+  const stem = name
+    .trim()
+    .normalize('NFKC')
+    .replace(/\.(?:md|mdx)$/i, '')
+    .replace(/[\\/]+/g, '-')
+    .replace(/\s+/g, '-')
+    .replace(/[^\p{L}\p{N}_-]+/gu, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return stem || 'new-document';
+}
+
 /** Returns a usable space-relative path that does not collide with the current list. */
 export function suggestCreateDocPath(
   existingPaths: readonly string[],
@@ -600,7 +614,9 @@ export function Editor({
   const [createPath, setCreatePath] = useState('index.mdx');
   const [createTitle, setCreateTitle] = useState('空间首页');
   const [createDescription, setCreateDescription] = useState('');
-  const [createContent, setCreateContent] = useState('# 空间首页\n\n开始撰写你的知识库内容。');
+  const [createContent, setCreateContent] = useState('');
+  const [createPathTouched, setCreatePathTouched] = useState(false);
+  const [createAdvanced, setCreateAdvanced] = useState(false);
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { open: assetsOpen } = useAssetDrawerState();
@@ -675,7 +691,9 @@ export function Editor({
       setCreatePath(path);
       setCreateTitle(title);
       setCreateDescription('');
-      setCreateContent(`# ${title}\n\n开始撰写你的知识库内容。`);
+      setCreateContent('');
+      setCreatePathTouched(false);
+      setCreateAdvanced(false);
       setCreateOpen(true);
     },
     [],
@@ -749,12 +767,12 @@ export function Editor({
     if (createBusy) return;
     const relPath = normalizeEditorDocPath(createPath);
     const title = createTitle.trim();
-    if (!relPath) {
-      toast.error('请输入文档路径');
+    if (!title) {
+      toast.error('请输入页面名称');
       return;
     }
-    if (!title) {
-      toast.error('请输入文档标题');
+    if (!relPath) {
+      toast.error('请输入文件路径');
       return;
     }
 
@@ -845,34 +863,34 @@ export function Editor({
               {parentId ? '新建子页面' : docs.length === 0 ? '创建空间的第一篇文档' : '新建文档'}
             </h2>
             <p className="mt-1 text-[12.5px] text-[var(--lg-text-2)]">
-              {parentId ? '创建后会继承当前父页面的层级和可见性。' : null} 路径相对当前空间，支持 <code className="lg-mono">.md</code> 和{' '}
-              <code className="lg-mono">.mdx</code>，不填写扩展名时会自动按 MDX 创建。
+              {parentId ? '创建后会继承当前父页面的层级和可见性。' : null} 输入一次页面名称，系统会自动生成标题、路径和 URL。正文可在创建后继续编辑。
             </p>
           </div>
 
-          <div className="grid gap-3 md:grid-cols-2">
-            <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text-2)]" htmlFor="new-doc-path">
-              文档路径
-              <input
-                id="new-doc-path"
-                className="lg-input"
-                value={createPath}
-                onChange={(event) => setCreatePath(event.target.value)}
-                placeholder="guide/getting-started.mdx"
-                autoComplete="off"
-              />
-            </label>
-            <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text-2)]" htmlFor="new-doc-title">
-              文档标题
-              <input
-                id="new-doc-title"
-                className="lg-input"
-                value={createTitle}
-                onChange={(event) => setCreateTitle(event.target.value)}
-                placeholder="Getting started"
-                autoComplete="off"
-              />
-            </label>
+          <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text-2)]" htmlFor="new-doc-title">
+            页面名称
+            <input
+              id="new-doc-title"
+              className="lg-input"
+              value={createTitle}
+              onChange={(event) => {
+                const nextTitle = event.target.value;
+                setCreateTitle(nextTitle);
+                if (!createPathTouched) {
+                  const preferred = `${slugifyDocumentName(nextTitle)}.mdx`;
+                  setCreatePath(suggestCreateDocPath(docs.map((item) => item.path), preferred));
+                }
+              }}
+              placeholder="例如：OAuth 接入指南"
+              autoComplete="off"
+            />
+          </label>
+
+          <div className="rounded-xl border border-[var(--lg-hairline)] bg-[var(--lg-surface)] px-3.5 py-3 text-[12px] text-[var(--lg-text-2)]">
+            <div className="flex items-center justify-between gap-3">
+              <span>路径预览</span>
+              <code className="lg-mono text-[var(--lg-text)]">{createPath || 'new-document.mdx'}</code>
+            </div>
           </div>
 
           <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text-2)]" htmlFor="new-doc-description">
@@ -887,16 +905,46 @@ export function Editor({
             />
           </label>
 
-          <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text-2)]" htmlFor="new-doc-content">
-            文档正文
-            <textarea
-              id="new-doc-content"
-              className="lg-input lg-mono min-h-[190px] resize-y !py-3 text-[12.5px] leading-relaxed"
-              value={createContent}
-              onChange={(event) => setCreateContent(event.target.value)}
-              spellCheck={false}
-            />
-          </label>
+          <div className="rounded-xl border border-[var(--lg-hairline)] bg-[var(--lg-surface)]">
+            <button
+              type="button"
+              className="flex w-full items-center justify-between gap-3 px-3.5 py-3 text-left text-[12px] font-medium text-[var(--lg-text-2)]"
+              onClick={() => setCreateAdvanced((current) => !current)}
+              aria-expanded={createAdvanced}
+            >
+              <span>高级设置</span>
+              <span className="text-[var(--lg-text-3)]">{createAdvanced ? '收起' : '路径、格式和初始正文'}</span>
+            </button>
+            {createAdvanced && (
+              <div className="space-y-3 border-t border-[var(--lg-hairline)] px-3.5 py-3">
+                <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text-2)]" htmlFor="new-doc-path">
+                  文件路径（可选）
+                  <input
+                    id="new-doc-path"
+                    className="lg-input"
+                    value={createPath}
+                    onChange={(event) => {
+                      setCreatePathTouched(true);
+                      setCreatePath(event.target.value);
+                    }}
+                    placeholder="guide/getting-started.mdx"
+                    autoComplete="off"
+                  />
+                </label>
+                <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text-2)]" htmlFor="new-doc-content">
+                  初始正文（可选）
+                  <textarea
+                    id="new-doc-content"
+                    className="lg-input lg-mono min-h-[150px] resize-y !py-3 text-[12.5px] leading-relaxed"
+                    value={createContent}
+                    onChange={(event) => setCreateContent(event.target.value)}
+                    placeholder="创建后也可以在编辑器中继续填写正文。"
+                    spellCheck={false}
+                  />
+                </label>
+              </div>
+            )}
+          </div>
 
           <div className="flex flex-wrap items-center justify-end gap-2.5">
             {showCancel && (

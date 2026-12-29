@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildEditorDocQuery,
   normalizeEditorDocPath,
+  slugifyDocumentName,
   suggestCreateDocPath,
   updateEditorFrontmatter,
 } from '@/components/editor';
@@ -9,6 +10,11 @@ import { buildPlaygroundTemplate } from '@/components/playground';
 import { resolveSpaceDocTarget } from '@/lib/docs/paths';
 
 describe('editor explicit-space relative path helpers', () => {
+  it('derives a readable file stem from the single page name', () => {
+    expect(slugifyDocumentName(' OAuth 接入指南 ')).toBe('OAuth-接入指南');
+    expect(slugifyDocumentName('Getting started.mdx')).toBe('Getting-started');
+    expect(slugifyDocumentName('///')).toBe('new-document');
+  });
   it('suggests a unique first-document path without colliding case-insensitively', () => {
     expect(suggestCreateDocPath([])).toBe('index.mdx');
     expect(suggestCreateDocPath(['index.mdx'])).toBe('index-2.mdx');
