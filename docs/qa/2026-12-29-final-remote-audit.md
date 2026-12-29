@@ -4,7 +4,7 @@
 
 ## 核对结果
 
-- 本地 HEAD 与 `origin/main` 已同步为 `34a4dbc`，包含 r11 部署、浏览器冒烟、Issue #5 评论链接、敏感信息泛化和会话蒸馏文档。
+- 本地 HEAD 与 `origin/main` 已同步，包含 r11 部署、浏览器冒烟、Issue #5 评论链接、敏感信息泛化和会话蒸馏文档。
 - 本轮先前的 `c27d327`、`9a6a441` 已随 `main` 一起推送，当前远端与工作树无提交差异。
 - GitHub Issue [#5](https://github.com/caspianchan31/nextStian/issues/5) 仍为 OPEN。
 - 已存在 OAuth 最终回归评论 [issuecomment-8172558389](https://github.com/caspianchan31/nextStian/issues/5#issuecomment-8172558389)，内容记录 9/9 OAuth 专项、31 个文件 367 个全量测试以及 test/formal r10 回归边界。
