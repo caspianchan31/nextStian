@@ -1598,7 +1598,8 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       const spaceLockReady = makeGate();
       const removeStarted = makeGate();
       const removeQueued = makeGate();
-      const addStarted = makeGate();
+      const removeLockAcquired = makeGate();
+      const removeRelease = makeGate();
       const addPrecheckComplete = makeGate();
       let addPrecheckDidComplete = false;
       let rejectHolderFailure!: (error: unknown) => void;
@@ -1622,7 +1623,6 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
           await removeStarted.promise;
           await waitForSpaceLockWaiters(tx, holderTransactionId, 1);
           removeQueued.resolve();
-          await addStarted.promise;
           await releaseSpaceLock.promise;
         } catch (error) {
           rejectHolderFailure(error);
@@ -1632,9 +1632,16 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
 
       try {
         await Promise.race([spaceLockReady.promise, holderFailure]);
-        removePromise = removeSpaceMember(siteOwnerPrincipal, 'race-vault', coOwner.user.id);
+        removePromise = removeSpaceMember(siteOwnerPrincipal, 'race-vault', coOwner.user.id, {
+          onLocked: () => {
+            removeLockAcquired.resolve();
+            return removeRelease.promise;
+          },
+        });
         removeStarted.resolve();
         await Promise.race([removeQueued.promise, holderFailure]);
+        releaseSpaceLock.resolve();
+        await Promise.race([removeLockAcquired.promise, holderFailure]);
         addPromise = addSpaceMember(coOwnerPrincipal, 'race-vault', {
           userId: nominee.user.id,
           role: 'owner',
@@ -1644,11 +1651,12 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
             addPrecheckComplete.resolve();
           },
         }).finally(() => addPrecheckComplete.resolve());
-        addStarted.resolve();
         await Promise.race([addPrecheckComplete.promise, holderFailure]);
         expect(addPrecheckDidComplete).toBe(true);
+        removeRelease.resolve();
       } finally {
         releaseSpaceLock.resolve();
+        removeRelease.resolve();
         await lockHolder.catch(() => undefined);
         const pendingPromises: Promise<unknown>[] = [];
         if (removePromise) pendingPromises.push(removePromise);
