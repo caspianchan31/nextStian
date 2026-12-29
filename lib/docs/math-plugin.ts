@@ -254,13 +254,168 @@ function findClosingCodeSpan(
 }
 
 /**
+ * Keeps an unmatched flow-style `$$` delimiter out of remark-math's block
+ * parser. The private-use marker is one UTF-16 code unit, so source offsets
+ * remain stable while the marker is restored after parsing.
+ */
+export const UNPAIRED_DOUBLE_DOLLAR_MARKER = '\uE000';
+
+interface DollarCandidate {
+  offset: number;
+  length: number;
+  lineIndex: number;
+  blockquoteDepth: number;
+  listMarker: boolean;
+}
+
+function isHeadingLine(line: string): boolean {
+  return /^(?:[ ]{0,3}>)*[ ]{0,3}#{1,6}(?:[ \t]|$)/.test(line);
+}
+
+function isValidFenceOpen(line: string): { char: '`' | '~'; len: number } | null {
+  const match = /^(?:[ ]{0,3}>)*[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!match || (match[1][0] === '`' && match[2].includes('`'))) return null;
+  return { char: match[1][0] as '`' | '~', len: match[1].length };
+}
+
+function findContainerDollarRun(line: string): {
+  offset: number;
+  run: string;
+  blockquoteDepth: number;
+  listMarker: boolean;
+} | null {
+  const match = /^(?:(?:[ ]{0,3}>[ \t]?)|(?:[ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+))*[ ]{0,3}(\${2,})/.exec(
+    line,
+  );
+  if (!match || match.index === undefined) return null;
+  const offset = match[0].length - match[1].length;
+  const prefix = line.slice(0, offset);
+  return {
+    offset,
+    run: match[1],
+    blockquoteDepth: (prefix.match(/>/g) ?? []).length,
+    listMarker: /(?:^|[ \t>])(?:[-+*]|\d{1,9}[.)])[ \t]+$/.test(prefix),
+  };
+}
+
+/**
+ * Rewrites only an unmatched delimiter that could start a remark-math flow
+ * block. Inline `$$...$$` remains untouched and is still parsed as display
+ * math. A heading ends an attempted flow block, which prevents an old literal
+ * `$$` from consuming the following section during rendering or edits.
+ */
+export function normalizeUnpairedDoubleDollarDelimiters(body: string): string {
+  const lines = body.split(/\r?\n/);
+  const candidates: DollarCandidate[] = [];
+  let inFence: { char: '`' | '~'; len: number } | null = null;
+  let offset = 0;
+
+  const advanceOffset = (line: string): void => {
+    if (offset + line.length >= body.length) {
+      offset += line.length;
+      return;
+    }
+    offset += line.length + (body[offset + line.length] === '\r' ? 2 : 1);
+  };
+
+  for (let li = 0; li < lines.length; li += 1) {
+    const line = lines[li];
+    if (inFence !== null) {
+      const closeFence = /^(?:[ ]{0,3}>)*[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (
+        closeFence &&
+        closeFence[1][0] === inFence.char &&
+        closeFence[1].length >= inFence.len
+      ) {
+        inFence = null;
+      }
+      advanceOffset(line);
+      continue;
+    }
+
+    const fence = isValidFenceOpen(line);
+    if (fence) {
+      inFence = fence;
+      advanceOffset(line);
+      continue;
+    }
+
+    // A container-start run can become a remark-math flow block. This covers
+    // block quotes, ordered/unordered list items, and their nested forms.
+    const containerRun = findContainerDollarRun(line);
+    if (containerRun) {
+      const runOffset = containerRun.offset;
+      const run = containerRun.run;
+      const sameLineClose = new RegExp(`\\${run}(?!\\$)`).test(line.slice(runOffset + run.length));
+      if (!sameLineClose) {
+        candidates.push({
+          offset: offset + runOffset,
+          length: run.length,
+          lineIndex: li,
+          blockquoteDepth: containerRun.blockquoteDepth,
+          listMarker: containerRun.listMarker,
+        });
+      }
+    }
+    advanceOffset(line);
+  }
+
+  const replacementOffsets = new Set<number>();
+  for (let i = 0; i < candidates.length; i += 1) {
+    const current = candidates[i];
+    const next = candidates[i + 1];
+    let paired = false;
+    if (
+      next &&
+      next.length >= current.length &&
+      next.blockquoteDepth === current.blockquoteDepth &&
+      (!current.listMarker || !next.listMarker)
+    ) {
+      const between = lines.slice(current.lineIndex + 1, next.lineIndex);
+      // Do not allow a legacy opener to absorb a subsequent Markdown heading.
+      paired = !between.some(isHeadingLine);
+    }
+    if (!paired) replacementOffsets.add(current.offset);
+    else i += 1;
+  }
+
+  if (replacementOffsets.size === 0) return body;
+  const replacementRanges = candidates
+    .filter((candidate) => replacementOffsets.has(candidate.offset))
+    .map((candidate) => ({ start: candidate.offset, end: candidate.offset + candidate.length }));
+  let result = '';
+  let rangeIndex = 0;
+  for (let index = 0; index < body.length; index += 1) {
+    while (rangeIndex < replacementRanges.length && index >= replacementRanges[rangeIndex].end) {
+      rangeIndex += 1;
+    }
+    const range = replacementRanges[rangeIndex];
+    result += range && index >= range.start && index < range.end
+      ? UNPAIRED_DOUBLE_DOLLAR_MARKER
+      : body[index];
+  }
+  return result;
+}
+
+interface TreeWithChildren {
+  value?: unknown;
+  children?: TreeWithChildren[];
+}
+
+export function restoreUnpairedDoubleDollarDelimiters(node: TreeWithChildren): void {
+  if (typeof node.value === 'string' && node.value.includes(UNPAIRED_DOUBLE_DOLLAR_MARKER)) {
+    node.value = node.value.replaceAll(UNPAIRED_DOUBLE_DOLLAR_MARKER, '$');
+  }
+  for (const child of node.children ?? []) restoreUnpairedDoubleDollarDelimiters(child);
+}
+
+/**
  * Scans Markdown/MDX outside fenced code blocks (` ``` ` / `~~~`) and inline backtick code spans
  * for unescaped bare `$$` delimiters.
  *
- * Rejects with HTTP 400 (`bad_request`) if:
- * - Any `$$` delimiter is unclosed (odd count, flow `$$` missing closing fence, or inline `$$`
- *   crossing a blank line / fenced code block without closing), OR
- * - A `$$...$$` pair spans across a JSX component tag (e.g. `<Callout>` / `</Callout>`).
+ * Rejects with HTTP 400 (`bad_request`) if a paired `$$...$$` block spans across
+ * a JSX component tag. Unpaired delimiters are retained as ordinary text for
+ * compatibility with existing documents.
  */
 export function assertBalancedDoubleDollarDelimiters(body: string, lineOffset = 0): void {
   const lines = body.split(/\r?\n/);
@@ -306,9 +461,9 @@ export function assertBalancedDoubleDollarDelimiters(body: string, lineOffset = 
 
     const isBlankLine = /^(?:[ ]{0,3}>)*[ \t]*$/.test(line);
     if (isBlankLine) {
-      if (openInlineMath !== null) {
-        fail(openInlineMath.line);
-      }
+      // An unmatched inline run is ordinary text. Reset the scan at a
+      // paragraph boundary so a later `$$` cannot accidentally close it.
+      openInlineMath = null;
       continue;
     }
 
@@ -318,9 +473,7 @@ export function assertBalancedDoubleDollarDelimiters(body: string, lineOffset = 
       const info = fenceOpen[2];
       // CommonMark: backtick fence info string cannot contain backticks.
       if (!(fenceChar === '`' && info.includes('`'))) {
-        if (openInlineMath !== null) {
-          fail(openInlineMath.line);
-        }
+        openInlineMath = null;
         inCodeFence = { char: fenceChar, len: fenceOpen[1].length };
         continue;
       }
@@ -404,10 +557,9 @@ export function assertBalancedDoubleDollarDelimiters(body: string, lineOffset = 
   }
 
   if (openFlowMath !== null) {
-    fail(openFlowMath.line);
-  }
-  if (openInlineMath !== null) {
-    fail(openInlineMath.line);
+    // A lone flow delimiter is retained as literal text for compatibility
+    // with documents written before strict delimiter validation.
+    openFlowMath = null;
   }
 }
 

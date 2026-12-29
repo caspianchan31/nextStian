@@ -11,6 +11,10 @@ import {
   MAX_OPENAPI_BLOCK_BYTES,
   MAX_OPENAPI_BLOCKS_PER_DOC,
   MAX_OPENAPI_OPERATIONS,
+  MAX_OPENAPI_OUTPUT_BYTES,
+  MAX_OPENAPI_RESPONSES_PER_OPERATION,
+  MAX_OPENAPI_SCHEMA_NODES,
+  MAX_OPENAPI_SERVERS,
   buildCurlCommand,
   parseOpenApiSpec,
   safeParseOpenApiSpec,
@@ -544,6 +548,376 @@ paths:
   });
 });
 
+describe('v0.5 OpenAPI traversal and output budgets', () => {
+  function buildLargeSpec(operationCount: number, responseCount: number, fieldCount: number): string {
+    const properties = Object.fromEntries(
+      Array.from({ length: fieldCount }, (_, index) => [`field${index}`, { type: 'string', example: `v${index}` }]),
+    );
+    const responses = Object.fromEntries(
+      Array.from({ length: responseCount }, (_, index) => {
+        const status = index === responseCount - 1 ? 'default' : String(200 + index);
+        return [status, { $ref: '#/components/responses/Shared' }];
+      }),
+    );
+    const paths = Object.fromEntries(
+      Array.from({ length: operationCount }, (_, index) => [
+        `/items-${index}`,
+        {
+          post: {
+            requestBody: {
+              content: { 'application/json': { schema: { $ref: '#/components/schemas/Item' } } },
+            },
+            responses,
+          },
+        },
+      ]),
+    );
+    return JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Large but valid API' },
+      paths,
+      components: {
+        schemas: { Item: { type: 'object', properties } },
+        responses: {
+          Shared: {
+            description: 'Shared response',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/Item' } } },
+          },
+        },
+      },
+    });
+  }
+
+  it('allows normal large specs above the previous 4,096-node budget', () => {
+    const fiftyTwoOperations = buildLargeSpec(52, 5, 8);
+    const sixtyOperations = buildLargeSpec(60, 2, 20);
+
+    expect(new TextEncoder().encode(fiftyTwoOperations).byteLength).toBeLessThan(MAX_OPENAPI_BLOCK_BYTES);
+    expect(new TextEncoder().encode(sixtyOperations).byteLength).toBeLessThan(MAX_OPENAPI_BLOCK_BYTES);
+    expect(() => parseOpenApiSpec(fiftyTwoOperations)).not.toThrow();
+    expect(() => parseOpenApiSpec(sixtyOperations)).not.toThrow();
+    expect(MAX_OPENAPI_SCHEMA_NODES).toBeGreaterThanOrEqual(32768);
+  });
+
+  it('accepts 100 operations sharing 24 UUID example fields without byte-estimation false positives', () => {
+    const properties = Object.fromEntries(
+      Array.from({ length: 24 }, (_, index) => [
+        `field${index}`,
+        { type: 'string', format: 'uuid', example: '550e8400-e29b-41d4-a716-446655440000' },
+      ]),
+    );
+    const paths = Object.fromEntries(
+      Array.from({ length: 100 }, (_, index) => [
+        `/uuid-${index}`,
+        {
+          get: {
+            responses: {
+              '200': {
+                content: { 'application/json': { schema: { $ref: '#/components/schemas/UuidItem' } } },
+              },
+            },
+          },
+        },
+      ]),
+    );
+    const raw = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'UUID model API' },
+      paths,
+      components: { schemas: { UuidItem: { type: 'object', properties } } },
+    });
+    expect(() => parseOpenApiSpec(raw)).not.toThrow();
+  });
+
+  it('keeps scalar JSON examples compact and rejects curl URL/path expansion before allocation', () => {
+    const compact = parseOpenApiSpec(
+      JSON.stringify({
+        openapi: '3.1.0',
+        info: { title: 'Compact examples' },
+        paths: {
+          '/search': {
+            get: {
+              parameters: [{ name: 'tags', in: 'query', schema: { type: 'array', example: ['a', 'b'] } }],
+              responses: { '200': { description: 'OK' } },
+            },
+          },
+        },
+      }),
+    );
+    expect(compact.operations[0]?.parameters[0]?.example).toBe('["a","b"]');
+
+    const largeServerDefault = '<'.repeat(30_000);
+    const curlServerPaths = Object.fromEntries(
+      Array.from({ length: 40 }, (_, index) => [`/server-${index}`, { get: { responses: { '200': { description: 'OK' } } } }]),
+    );
+    const largeServerSpec = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Curl server URL expansion' },
+      servers: [{ url: 'https://x.example/{a}', variables: { a: { default: largeServerDefault } } }],
+      paths: curlServerPaths,
+    });
+    expect(() => parseOpenApiSpec(largeServerSpec)).toThrow(/normalized output.*byte budget/i);
+
+    const largePathExample = 'x'.repeat(30_000);
+    const largePathPaths = Object.fromEntries(
+      Array.from({ length: 5 }, (_, index) => [
+        `/path-${index}/{a}/{a}/{a}/{a}/{a}/{a}/{a}/{a}`,
+        {
+          get: {
+            parameters: [{ $ref: '#/components/parameters/LargePath' }],
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      ]),
+    );
+    const largePathSpec = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Curl path expansion' },
+      paths: largePathPaths,
+      components: {
+        parameters: { LargePath: { name: 'a', in: 'path', required: true, schema: { type: 'string', example: largePathExample } } },
+      },
+    });
+    expect(() => parseOpenApiSpec(largePathSpec)).toThrow(/normalized output.*byte budget/i);
+
+    const largeBody = 'b'.repeat(30_000);
+    const largeBodyPaths = Object.fromEntries(
+      Array.from({ length: 20 }, (_, index) => [
+        `/body-${index}`,
+        {
+          post: {
+            requestBody: { $ref: '#/components/requestBodies/LargeBody' },
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      ]),
+    );
+    const largeBodySpec = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Curl request body expansion' },
+      paths: largeBodyPaths,
+      components: {
+        requestBodies: {
+          LargeBody: {
+            content: { 'text/plain': { example: largeBody } },
+          },
+        },
+      },
+    });
+    expect(() => parseOpenApiSpec(largeBodySpec)).toThrow(/normalized output.*byte budget/i);
+  });
+
+  it('charges type arrays, oneOf strings, enum values, and aliased descriptions', () => {
+    const typeItems = Array.from({ length: 5_000 }, () => 'abcdefg');
+    const typeProperties = Array.from({ length: 22 }, (_, index) => `                  field${index}:\n                    type: *types`).join('\n');
+    const typeArrayYaml = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Type array output budget',
+      'types: &types',
+      ...typeItems.map((item) => `  - ${item}`),
+      'paths:',
+      '  /types:',
+      '    get:',
+      '      responses:',
+      "        '200':",
+      '          content:',
+      '            application/json:',
+      '              schema:',
+      '                type: object',
+      '                properties:',
+      typeProperties,
+    ].join('\n');
+    expect(() => parseOpenApiSpec(typeArrayYaml)).toThrow(/normalized output.*byte budget/i);
+
+    const oneOfBranches = Array.from({ length: 4 }, () => `  - type: ${'q'.repeat(13_500)}`).join('\n');
+    const oneOfProperties = Array.from({ length: 20 }, (_, index) => `                  field${index}:\n                    oneOf: *branches`).join('\n');
+    const oneOfYaml = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: oneOf output budget',
+      'branches: &branches',
+      oneOfBranches,
+      'paths:',
+      '  /one-of:',
+      '    get:',
+      '      responses:',
+      "        '200':",
+      '          content:',
+      '            application/json:',
+      '              schema:',
+      '                type: object',
+      '                properties:',
+      oneOfProperties,
+    ].join('\n');
+    expect(() => parseOpenApiSpec(oneOfYaml)).toThrow(/normalized output.*byte budget/i);
+
+    const enumValues = Array.from({ length: 8 }, () => 'e'.repeat(7_000));
+    const enumProperties = Array.from({ length: 20 }, (_, index) => `                  field${index}:\n                    type: string\n                    enum: *values`).join('\n');
+    const enumYaml = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Enum output budget',
+      'values: &values',
+      ...enumValues.map((value) => `  - ${value}`),
+      'paths:',
+      '  /enum:',
+      '    get:',
+      '      responses:',
+      "        '200':",
+      '          content:',
+      '            application/json:',
+      '              schema:',
+      '                type: object',
+      '                properties:',
+      enumProperties,
+    ].join('\n');
+    expect(() => parseOpenApiSpec(enumYaml)).toThrow(/normalized output.*byte budget/i);
+
+    const description = 'd'.repeat(50_000);
+    const descriptionProperties = Array.from({ length: 22 }, (_, index) => `                  field${index}:\n                    type: string\n                    description: *longDescription`).join('\n');
+    const descriptionYaml = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Description output budget',
+      `longDescription: &longDescription ${description}`,
+      'paths:',
+      '  /description:',
+      '    get:',
+      '      responses:',
+      "        '200':",
+      '          content:',
+      '            application/json:',
+      '              schema:',
+      '                type: object',
+      '                properties:',
+      descriptionProperties,
+    ].join('\n');
+    expect(() => parseOpenApiSpec(descriptionYaml)).toThrow(/normalized output.*byte budget/i);
+
+    const tinySpec = 'openapi: 3.1.0\ninfo:\n  title: Tiny\npaths: {}';
+    const tenBlocks = Array.from({ length: MAX_OPENAPI_BLOCKS_PER_DOC }, () =>
+      ['```openapi', tinySpec, '```'].join('\n'),
+    ).join('\n\n');
+    expect(() => validateDocument(page(tenBlocks), 'mdx')).not.toThrow();
+  });
+
+  it('rejects response-count and server-count explosions before expanding their output', () => {
+    const manyResponses = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Response count limit' },
+      paths: {
+        '/responses': {
+          get: {
+            responses: Object.fromEntries(
+              Array.from({ length: 1000 }, (_, index) => [
+                String(200 + index),
+                { $ref: '#/components/responses/Deep' },
+              ]),
+            ),
+          },
+        },
+      },
+      components: {
+        responses: {
+          Deep: {
+            content: {
+              'application/json': {
+                example: { level1: { level2: { level3: { level4: { level5: 'deep' } } } } },
+              },
+            },
+          },
+        },
+      },
+    });
+    const manyLargeSchemas = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Large schema response count limit' },
+      paths: {
+        '/schemas': {
+          get: {
+            responses: Object.fromEntries(
+              Array.from({ length: 400 }, (_, index) => [
+                String(200 + index),
+                { $ref: '#/components/responses/Large' },
+              ]),
+            ),
+          },
+        },
+      },
+      components: {
+        schemas: { Large: { type: 'object', properties: { payload: { type: 'string', example: 'x'.repeat(40_000) } } } },
+        responses: {
+          Large: {
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/Large' } } },
+          },
+        },
+      },
+    });
+
+    const startedAt = performance.now();
+    expect(() => parseOpenApiSpec(manyResponses)).toThrow(/maximum of 50 responses/i);
+    expect(() => parseOpenApiSpec(manyLargeSchemas)).toThrow(/maximum of 50 responses/i);
+    expect(performance.now() - startedAt).toBeLessThan(500);
+
+    const largeDefault = 'r'.repeat(1_000);
+    const serverCountYaml = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Server count limit',
+      'servers:',
+      '  - &shared',
+      '    url: https://{region}.example.com',
+      '    variables:',
+      '      region:',
+      `        default: ${largeDefault}`,
+      ...Array.from({ length: 24 }, () => '  - *shared'),
+      'paths: {}',
+    ].join('\n');
+    expect(() => parseOpenApiSpec(serverCountYaml)).toThrow(/maximum of 20 servers/i);
+    expect(MAX_OPENAPI_RESPONSES_PER_OPERATION).toBe(50);
+    expect(MAX_OPENAPI_SERVERS).toBe(20);
+  });
+
+  it('charges safeJsonStringify, media examples, and server variable expansion before allocation', () => {
+    const sharedExample = 'x'.repeat(60_000);
+    const responseExampleYaml = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Output budget response examples',
+      'paths:',
+      '  /examples:',
+      '    get:',
+      '      responses:',
+      '        \'200\': &response',
+      '          description: Shared example',
+      '          content:',
+      '            application/json:',
+      `              example: ${sharedExample}`,
+      ...Array.from({ length: 19 }, (_, index) => `        '${201 + index}': *response`),
+    ].join('\n');
+    const serverOutputYaml = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Output budget servers',
+      'servers:',
+      '  - &shared',
+      '    url: https://{region}.example.com',
+      '    variables:',
+      '      region:',
+      `        default: ${sharedExample}`,
+      ...Array.from({ length: 19 }, () => '  - *shared'),
+      'paths: {}',
+    ].join('\n');
+
+    expect(new TextEncoder().encode(responseExampleYaml).byteLength).toBeLessThan(MAX_OPENAPI_BLOCK_BYTES);
+    expect(new TextEncoder().encode(serverOutputYaml).byteLength).toBeLessThan(MAX_OPENAPI_BLOCK_BYTES);
+    expect(() => parseOpenApiSpec(responseExampleYaml)).toThrow(/normalized output.*byte budget/i);
+    expect(() => parseOpenApiSpec(serverOutputYaml)).toThrow(/normalized output.*byte budget/i);
+    expect(MAX_OPENAPI_OUTPUT_BYTES).toBe(1024 * 1024);
+  });
+});
+
 describe('v0.5 OpenAPI markdown/MDX rendering & component integration', () => {
   it('validates and renders ```openapi fenced blocks in both .md and .mdx with Screen E layout', async () => {
     const body = ['```openapi', SAMPLE_YAML_SPEC, '```', '', '```json', '{"plain": true}', '```'].join('\n');
@@ -657,6 +1031,46 @@ describe('v0.5 OpenAPI security adversarial tests', () => {
     );
 
     const html = await renderHtml(['```openapi', yamlBomb, '```'].join('\n'), 'mdx');
+    expect(html).toContain('data-openapi-fallback="true"');
+  });
+
+  it('rejects shared properties self-reference after the schema node budget in parse, validation, and rendering', async () => {
+    const sharedProperties = Array.from(
+      { length: 16 },
+      (_, index) =>
+        `                field${index}:\n                  type: object\n                  properties: *properties`,
+    ).join('\n');
+    const selfReferentialProperties = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Shared Properties Loop API',
+      'paths:',
+      '  /loop:',
+      '    post:',
+      '      requestBody:',
+      '        required: true',
+      '        content:',
+      '          application/json:',
+      '            schema:',
+      '              type: object',
+      '              properties: &properties',
+      sharedProperties,
+      '      responses:',
+      "        '200':",
+      '          description: OK',
+    ].join('\n');
+
+    const startedAt = performance.now();
+    expect(() => parseOpenApiSpec(selfReferentialProperties)).toThrow(
+      /schema traversal exceeds maximum node budget/i,
+    );
+    expect(performance.now() - startedAt).toBeLessThan(1500);
+
+    const document = page(['```openapi', selfReferentialProperties, '```'].join('\n'));
+    expect(() => validateDocument(document, 'mdx')).toThrow(
+      /schema traversal exceeds maximum node budget/i,
+    );
+    const html = await renderHtml(['```openapi', selfReferentialProperties, '```'].join('\n'), 'mdx');
     expect(html).toContain('data-openapi-fallback="true"');
   });
 

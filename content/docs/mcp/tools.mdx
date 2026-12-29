@@ -28,7 +28,7 @@ description: 完整列出 NextStian v0.5 开放的 20 个 Streamable HTTP MCP �
 | `patch_section` | `write` | 生成待审 Proposal | 替换、追加或前置插入指定章节，强制校验 `expectedVersion` |
 | `replace_doc` | `write` | 生成待审 Proposal | 整篇替换文档（含 Frontmatter），强制校验 `expectedVersion` |
 | `update_frontmatter` | `write` | 生成待审 Proposal | 设置或删除（`null`）YAML Frontmatter 字段，支持可选 `expectedVersion` |
-| `batch_write` | `write` | 整批生成待审 Proposals | 在单次原子事务内批量执行最多 20 项文档变更（v0.5 新增） |
+| `batch_write` | `write` | 整批生成待审 Proposals | 在单次原子事务内批量执行最多 20 项文档变更（v0.5 新增） ; Existing-document `patch_section`, `replace_doc`, `replace`, and `update_frontmatter` operations require `expectedVersion` |
 | `create_asset_upload` | `write` | 返回 `403` | 签发 5 分钟有效、单次防重放的图片短链上传地址 |
 | `move_doc` | `tree` | 返回 `403` | 同空间内事务移动或重命名文档，完整保留历史修订 |
 | `reorder_tree` | `tree` | 返回 `403` | 调整目录 `folder_meta` 导航顺序，支持可选 `expectedVersion` |
@@ -76,3 +76,9 @@ description: 完整列出 NextStian v0.5 开放的 20 个 Streamable HTTP MCP �
   ]
 }
 ```
+
+## v1.0 API compatibility notice
+
+This user-approved breaking change makes `expectedVersion` required for existing-document `patch_section`, `replace_doc`, and batch `patch_section` / `replace_doc` / `replace` / `update_frontmatter` operations. Missing values fail before the transaction starts, so no batch operation can partially persist. A stale value returns `version_conflict` and rolls back the full batch.
+
+Read the document's `version` first, copy it into every existing-document operation's `expectedVersion`, then re-read and retry after a conflict. Create operations remain unchanged. The standalone `update_frontmatter` tool remains optional.

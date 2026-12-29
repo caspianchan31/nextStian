@@ -439,3 +439,9 @@ Fumadocs 原版非常适合做静态只读开发者文档；**NextStian 在保�
 ## 开源协议
 
 本项目基于 **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)** 协议开源。
+
+## v1.0 API compatibility notice
+
+This user-approved breaking change makes `expectedVersion` required for existing-document `patch_section`, `replace_doc`, and batch `patch_section` / `replace_doc` / `replace` / `update_frontmatter` operations. Missing values are rejected before the transaction begins, so a batch never partially writes. Stale values return `version_conflict` and roll back the entire batch.
+
+Callers must read the document first, copy its integer `version` into each existing-document operation's `expectedVersion`, and re-read before retrying after `version_conflict`. `create_doc` / `create` remain unchanged. The standalone `update_frontmatter` tool remains optional. The Playground templates include the required field.
