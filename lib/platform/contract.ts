@@ -19,6 +19,7 @@ export const PLATFORM_CAPABILITIES = [
   'audit',
   'session_management',
   'oidc_pkce',
+  'oauth_api_authorization',
   'stable_api',
 ] as const;
 
@@ -36,6 +37,7 @@ export const PLATFORM_MIGRATIONS = [
   '0008_audit_events',
   '0009_oidc_group_memberships',
   '0010_webhook_outbox',
+  '0011_oauth_api_authorization',
 ] as const;
 
 export function platformContractPayload(origin: string) {

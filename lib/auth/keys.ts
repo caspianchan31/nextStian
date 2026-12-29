@@ -22,6 +22,7 @@ import {
   type SpaceVisibility,
   type UserPrincipal,
 } from './types';
+import { verifyOAuthAccessToken } from './oauth';
 
 const NOT_FOUND_MESSAGE = 'Document or space not found';
 const MAX_SPACES_PER_KEY = 50;
@@ -550,7 +551,8 @@ export async function revokeKey(actor: UserPrincipal, id: string): Promise<Publi
  * Effective scopes are always `Key grants ∩ Creator's current role permissions`.
  */
 export async function verifyToken(token: string): Promise<ApiKeyPrincipal | null> {
-  if (!token.startsWith('sk_doc_') || token.length > 200 || token.includes('\0')) return null;
+  if (!token.startsWith('sk_doc_')) return verifyOAuthAccessToken(token);
+  if (token.length > 200 || token.includes('\0')) return null;
 
   const candidateHex = digestHex(token);
   const candidateBuf = Buffer.from(candidateHex, 'hex');

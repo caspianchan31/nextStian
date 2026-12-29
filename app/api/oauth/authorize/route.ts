@@ -1,0 +1,94 @@
+import { requireUser } from '@/lib/auth/principal';
+import { createAuthorizationCode, getOAuthClient, parseOAuthScopes } from '@/lib/auth/oauth';
+import { DocsError } from '@/lib/errors';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[char] ?? char);
+}
+
+function oauthError(error: unknown, status = 400): Response {
+  const message = error instanceof DocsError ? error.message : 'OAuth request failed';
+  return Response.json({ error: error instanceof DocsError ? error.code : 'invalid_request', error_description: message }, { status, headers: { 'Cache-Control': 'no-store' } });
+}
+
+function parseRequest(url: URL) {
+  const clientId = url.searchParams.get('client_id') ?? '';
+  const redirectUri = url.searchParams.get('redirect_uri') ?? '';
+  const responseType = url.searchParams.get('response_type') ?? '';
+  const challenge = url.searchParams.get('code_challenge') ?? '';
+  const challengeMethod = url.searchParams.get('code_challenge_method') ?? '';
+  const state = url.searchParams.get('state') ?? '';
+  const scopes = parseOAuthScopes(url.searchParams.get('scope') ?? 'read');
+  const pathPrefixes = url.searchParams.getAll('path_prefix').filter(Boolean);
+  const writeMode = url.searchParams.get('write_mode') === 'propose' ? 'propose' : 'direct';
+  if (!clientId || !redirectUri || responseType !== 'code' || challengeMethod !== 'S256' || !challenge) {
+    throw new DocsError('bad_request', 'OAuth authorization requires response_type=code and PKCE S256');
+  }
+  return { clientId, redirectUri, challenge, state, scopes, pathPrefixes, writeMode };
+}
+
+async function handleGet(request: Request): Promise<Response> {
+  try {
+    const url = new URL(request.url);
+    const input = parseRequest(url);
+    const client = await getOAuthClient(input.clientId);
+    if (!client) throw new DocsError('unauthorized', 'Unknown OAuth client');
+    if (!client.redirectUris.includes(input.redirectUri)) throw new DocsError('bad_request', 'redirect_uri does not match the registered client');
+    await requireUser(request);
+    const hidden = Object.entries({
+      client_id: input.clientId,
+      redirect_uri: input.redirectUri,
+      response_type: 'code',
+      code_challenge: input.challenge,
+      code_challenge_method: 'S256',
+      state: input.state,
+      scope: input.scopes.join(' '),
+      path_prefix: input.pathPrefixes,
+      write_mode: input.writeMode,
+    }).flatMap(([key, value]) => (Array.isArray(value) ? value.map((item) => `<input type="hidden" name="${escapeHtml(key)}" value="${escapeHtml(String(item))}">`) : [`<input type="hidden" name="${escapeHtml(key)}" value="${escapeHtml(String(value))}">`])).join('');
+    const html = `<!doctype html><meta charset="utf-8"><title>授权 NextStian</title><style>body{font-family:system-ui;max-width:36rem;margin:4rem auto;padding:0 1rem}button{padding:.6rem 1rem;margin-right:.5rem}code{background:#eee;padding:.15rem .3rem}</style><h1>授权 ${escapeHtml(client.name)}</h1><p>该客户端请求访问 NextStian API。</p><p>权限范围 <code>${escapeHtml(input.scopes.join(' '))}</code></p><p>授权会继续受到当前账号、空间成员关系、页面 ACL 和路径前缀限制。</p><form method="post">${hidden}<button name="decision" value="approve" type="submit">允许访问</button><button name="decision" value="deny" type="submit">拒绝</button></form>`;
+    return new Response(html, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
+  } catch (error) {
+    if (error instanceof DocsError && error.code === 'unauthorized') {
+      const login = new URL('/login', request.url);
+      login.searchParams.set('oauth_return', new URL(request.url).toString());
+      return Response.redirect(login, 302);
+    }
+    return oauthError(error);
+  }
+}
+
+export async function GET(request: Request) {
+  return handleGet(request);
+}
+
+export async function POST(request: Request) {
+  try {
+    const form = await request.formData();
+    const base = new URL(request.url);
+    for (const [key, value] of form.entries()) {
+      if (key === 'path_prefix') base.searchParams.append(key, String(value));
+      else if (key !== 'decision') base.searchParams.set(key, String(value));
+    }
+    const input = parseRequest(base);
+    const client = await getOAuthClient(input.clientId);
+    if (!client || !client.redirectUris.includes(input.redirectUri)) throw new DocsError('bad_request', 'Invalid OAuth client or redirect_uri');
+    const target = new URL(input.redirectUri);
+    const state = input.state;
+    if (form.get('decision') !== 'approve') {
+      target.searchParams.set('error', 'access_denied');
+      if (state) target.searchParams.set('state', state);
+      return Response.redirect(target, 302);
+    }
+    const user = await requireUser(request);
+    const code = await createAuthorizationCode({ clientId: input.clientId, user, redirectUri: input.redirectUri, codeChallenge: input.challenge, scopes: input.scopes, pathPrefixes: input.pathPrefixes, writeMode: input.writeMode as 'direct' | 'propose' });
+    target.searchParams.set('code', code);
+    if (state) target.searchParams.set('state', state);
+    return Response.redirect(target, 302);
+  } catch (error) {
+    return oauthError(error);
+  }
+}

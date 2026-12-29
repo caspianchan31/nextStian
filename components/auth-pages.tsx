@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { CheckCircle2, Lock } from 'lucide-react';
@@ -10,14 +10,28 @@ import { AcceptInviteForm, AuthPageShell, SetupOwnerForm, SignInForm } from './a
 export function LoginPageView() {
   const router = useRouter();
   const session = useSessionState();
+  const [callbackURL, setCallbackURL] = useState('/keys');
+
+  useEffect(() => {
+    const raw = new URLSearchParams(window.location.search).get('oauth_return');
+    if (!raw) return;
+    try {
+      const target = new URL(raw, window.location.origin);
+      if (target.origin === window.location.origin && target.pathname === '/api/oauth/authorize') {
+        setCallbackURL(target.toString());
+      }
+    } catch {
+      // Keep the normal console destination for malformed or cross-origin return URLs.
+    }
+  }, []);
 
   useEffect(() => {
     if (session?.needsSetup) {
       router.replace('/setup');
     } else if (session?.signedIn) {
-      router.replace('/keys');
+      router.replace(callbackURL);
     }
-  }, [router, session?.needsSetup, session?.signedIn]);
+  }, [callbackURL, router, session?.needsSetup, session?.signedIn]);
 
   return (
     <AuthPageShell>
@@ -34,8 +48,8 @@ export function LoginPageView() {
       ) : (
         <SignInForm
           oauthProviders={session.oauthProviders}
-          callbackURL="/keys"
-          onSuccess={() => router.replace('/keys')}
+          callbackURL={callbackURL}
+          onSuccess={() => router.replace(callbackURL)}
         />
       )}
     </AuthPageShell>

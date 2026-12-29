@@ -52,11 +52,11 @@ async function handle(request: Request) {
   const principal = token ? await verifyToken(token) : null;
   if (!token || !principal) {
     return Response.json(
-      { error: 'unauthorized', message: 'Send "Authorization: Bearer sk_doc_..." with a live API key' },
+      { error: 'unauthorized', message: 'Send a live API key or OAuth access token in the Authorization Bearer header' },
       {
         status: 401,
         headers: {
-          'WWW-Authenticate': 'Bearer realm="nextstian"',
+          'WWW-Authenticate': `Bearer realm="nextstian", resource_metadata="${new URL(request.url).origin}/.well-known/oauth-protected-resource"`,
           'Cache-Control': PRIVATE_NO_STORE,
         },
       },

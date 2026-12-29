@@ -126,6 +126,7 @@ This release follows the completion of the previous milestones and establishes a
 - Keep extension points deferred to v1.3 so ordinary integrations continue through the stable REST, MCP, and webhook contracts without a second plugin runtime.
 - Revisit block editing and slash commands only after the MDX workflow, search, and permission model have stable telemetry.
 - Complete an upgrade guide, security review, disaster-recovery rehearsal, and release checklist.
+- Add OAuth 2.1 authorization code + PKCE for MCP clients, with discovery metadata, short-lived access tokens, refresh rotation, and the existing space/page/path ACL intersection.
 
 ### v1.1 — Collaboration and Review
 

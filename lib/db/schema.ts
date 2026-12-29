@@ -279,6 +279,95 @@ export const apiKeys = pgTable(
   (table) => [index('api_keys_user_id_idx').on(table.userId)],
 );
 
+/** OAuth 2.1 public clients used by MCP and other API integrations. */
+export const oauthClients = pgTable(
+  'oauth_clients',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    redirectUris: jsonb('redirect_uris').$type<string[]>().notNull(),
+    allowedScopes: jsonb('allowed_scopes').$type<string[]>().notNull(),
+    clientSecretHash: text('client_secret_hash'),
+    createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+  },
+  (table) => [index('oauth_clients_created_by_idx').on(table.createdBy)],
+);
+
+export const oauthAuthorizationCodes = pgTable(
+  'oauth_authorization_codes',
+  {
+    id: text('id').primaryKey(),
+    codeHash: text('code_hash').notNull().unique(),
+    clientId: text('client_id')
+      .notNull()
+      .references(() => oauthClients.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    redirectUri: text('redirect_uri').notNull(),
+    scopes: jsonb('scopes').$type<string[]>().notNull(),
+    spaceIds: jsonb('space_ids').$type<string[]>().notNull(),
+    pathPrefixes: jsonb('path_prefixes').$type<string[]>().notNull(),
+    writeMode: text('write_mode').$type<ApiKeyWriteMode>().notNull().default('direct'),
+    codeChallenge: text('code_challenge').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    consumedAt: timestamp('consumed_at', { withTimezone: true }),
+  },
+  (table) => [index('oauth_codes_expires_idx').on(table.expiresAt)],
+);
+
+export const oauthAccessTokens = pgTable(
+  'oauth_access_tokens',
+  {
+    id: text('id').primaryKey(),
+    tokenHash: text('token_hash').notNull().unique(),
+    tokenPrefix: text('token_prefix').notNull(),
+    familyId: text('family_id').notNull(),
+    clientId: text('client_id')
+      .notNull()
+      .references(() => oauthClients.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    scopes: jsonb('scopes').$type<string[]>().notNull(),
+    spaceIds: jsonb('space_ids').$type<string[]>().notNull(),
+    pathPrefixes: jsonb('path_prefixes').$type<string[]>().notNull(),
+    writeMode: text('write_mode').$type<ApiKeyWriteMode>().notNull().default('direct'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+  },
+  (table) => [index('oauth_access_tokens_user_idx').on(table.userId)],
+);
+
+export const oauthRefreshTokens = pgTable(
+  'oauth_refresh_tokens',
+  {
+    id: text('id').primaryKey(),
+    tokenHash: text('token_hash').notNull().unique(),
+    familyId: text('family_id').notNull(),
+    clientId: text('client_id')
+      .notNull()
+      .references(() => oauthClients.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    scopes: jsonb('scopes').$type<string[]>().notNull(),
+    spaceIds: jsonb('space_ids').$type<string[]>().notNull(),
+    pathPrefixes: jsonb('path_prefixes').$type<string[]>().notNull(),
+    writeMode: text('write_mode').$type<ApiKeyWriteMode>().notNull().default('direct'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    usedAt: timestamp('used_at', { withTimezone: true }),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+  },
+  (table) => [index('oauth_refresh_tokens_family_idx').on(table.familyId)],
+);
+
 export const invitations = pgTable(
   'invitations',
   {
@@ -504,6 +593,10 @@ export const schema = {
   revisions,
   folderMeta,
   apiKeys,
+  oauthClients,
+  oauthAuthorizationCodes,
+  oauthAccessTokens,
+  oauthRefreshTokens,
   invitations,
   spaceStats,
   proposals,
@@ -536,6 +629,10 @@ export type NewRevisionRow = typeof revisions.$inferInsert;
 export type FolderMetaRow = typeof folderMeta.$inferSelect;
 export type ApiKeyRow = typeof apiKeys.$inferSelect;
 export type NewApiKeyRow = typeof apiKeys.$inferInsert;
+export type OAuthClientRow = typeof oauthClients.$inferSelect;
+export type OAuthAuthorizationCodeRow = typeof oauthAuthorizationCodes.$inferSelect;
+export type OAuthAccessTokenRow = typeof oauthAccessTokens.$inferSelect;
+export type OAuthRefreshTokenRow = typeof oauthRefreshTokens.$inferSelect;
 export type InvitationRow = typeof invitations.$inferSelect;
 export type NewInvitationRow = typeof invitations.$inferInsert;
 export type SpaceStatsRow = typeof spaceStats.$inferSelect;
