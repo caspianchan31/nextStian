@@ -213,6 +213,53 @@ describe('import/export engine — directory & ZIP roundtrip', () => {
     expect(snapshotAfter).toEqual(snapshotBefore);
   });
 
+  it('edits and ZIP-roundtrips legacy unpaired $$ without swallowing the next heading', async () => {
+    process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
+    await resetDbForTests({ dataDir: 'memory://' });
+    const legacyContent = [
+      '---',
+      'title: Legacy math',
+      '---',
+      '',
+      'A literal marker follows.',
+      '',
+      '$$',
+      '',
+      '## Following heading',
+      '',
+      'The heading must remain visible.',
+      '',
+      '$$',
+      'x + y',
+      '$$',
+    ].join('\n');
+
+    const imported = await importFromZip(
+      zipSync({ 'legacy.mdx': strToU8(legacyContent) }),
+      { mode: 'merge', actor: ownerPrincipal.actor },
+    );
+    expect(imported.errors).toEqual([]);
+    expect(imported.importedDocs).toBe(1);
+
+    const edited = await docsService.replaceDoc(ownerPrincipal, {
+      path: 'legacy.mdx',
+      content: legacyContent.replace('The heading must remain visible.', 'Edited legacy text.'),
+      expectedVersion: 1,
+    });
+    expect(edited.version).toBe(2);
+    const editedSnapshot = await snapshotSpace();
+    expect(editedSnapshot.docs[0].content).toContain('## Following heading');
+    expect(editedSnapshot.docs[0].content).toContain('Edited legacy text.');
+
+    const zipBytes = await exportToZip(ownerPrincipal, DEFAULT_SPACE_SLUG);
+    await resetDbForTests({ dataDir: 'memory://' });
+    const reimported = await importFromZip(zipBytes, { mode: 'merge' });
+    expect(reimported.errors).toEqual([]);
+    expect(reimported.importedDocs).toBe(1);
+    const roundtripped = await snapshotSpace();
+    expect(roundtripped.docs[0].content).toBe(editedSnapshot.docs[0].content);
+  });
+
   it('unwraps docs/ and content/docs/ ZIP wrappers, ignores __MACOSX/.DS_Store, and preserves single-folder spaces', async () => {
     process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
     await resetDbForTests({ dataDir: 'memory://' });

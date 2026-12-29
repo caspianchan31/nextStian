@@ -13,7 +13,12 @@ import { rehypeCode } from 'fumadocs-core/mdx-plugins/rehype-code';
 import type { TOCItemType } from 'fumadocs-core/toc';
 import katex from 'katex';
 import { getMDXComponents } from '@/components/mdx';
-import { MAX_MATH_EXPRESSIONS, remarkStrictMath } from './math-plugin';
+import {
+  MAX_MATH_EXPRESSIONS,
+  normalizeUnpairedDoubleDollarDelimiters,
+  remarkStrictMath,
+  restoreUnpairedDoubleDollarDelimiters,
+} from './math-plugin';
 import { MAX_OPENAPI_BLOCKS_PER_DOC } from './openapi';
 import { ALLOWED_COMPONENTS, isSafeUrl } from './validate';
 
@@ -346,10 +351,12 @@ export interface Rendered {
  */
 export async function renderMarkdown(source: string, format: 'md' | 'mdx'): Promise<Rendered> {
   const mathHandlers = createMathHandlers();
+  const normalizedSource = normalizeUnpairedDoubleDollarDelimiters(source);
   let parser: any = unified().use(remarkParse).use(remarkGfm).use(remarkStrictMath);
   if (format === 'mdx') parser = parser.use(remarkMdx);
   const processor: any = parser
-    .use(remarkPromoteSingleLineDisplayMath(source))
+    .use(remarkPromoteSingleLineDisplayMath(normalizedSource))
+    .use(() => (tree: AnyNode) => restoreUnpairedDoubleDollarDelimiters(tree))
     .use(remarkHeading)
     .use(remarkRehype, {
       handlers: {
@@ -367,7 +374,7 @@ export async function renderMarkdown(source: string, format: 'md' | 'mdx'): Prom
     .use(rehypeOpenApiBlocks)
     .use(rehypeCode, { fallbackLanguage: 'text' });
 
-  const vfile = new VFile({ value: source });
+  const vfile = new VFile({ value: normalizedSource });
   const tree = await processor.run(processor.parse(vfile), vfile);
   const toc = ((vfile.data as { toc?: TOCItemType[] }).toc ?? []).map((item) => ({ ...item }));
   const body = toJsxRuntime(tree, {

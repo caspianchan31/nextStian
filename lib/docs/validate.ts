@@ -7,7 +7,9 @@ import { DocsError } from '../errors';
 import {
   MAX_MATH_EXPRESSIONS,
   assertBalancedDoubleDollarDelimiters,
+  normalizeUnpairedDoubleDollarDelimiters,
   remarkStrictMath,
+  restoreUnpairedDoubleDollarDelimiters,
 } from './math-plugin';
 import {
   MAX_OPENAPI_BLOCKS_PER_DOC,
@@ -138,8 +140,11 @@ const isOnlyComments = (html: string) => html.replace(/<!--(?!-?>)(?:(?!--!>)[\s
 
 export function parseBody(body: string, format: 'md' | 'mdx'): MdNode {
   const parser = format === 'mdx' ? mdxParser : mdParser;
+  const normalizedBody = normalizeUnpairedDoubleDollarDelimiters(body);
   try {
-    return parser.parse(body) as unknown as MdNode;
+    const tree = parser.parse(normalizedBody) as unknown as MdNode;
+    restoreUnpairedDoubleDollarDelimiters(tree);
+    return tree;
   } catch (error) {
     const message = (error as { reason?: string; message: string }).reason ?? (error as Error).message;
     throw new DocsError(
