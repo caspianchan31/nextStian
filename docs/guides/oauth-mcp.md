@@ -60,3 +60,19 @@ curl -sS https://<你的域名>/.well-known/oauth-authorization-server
 在 `/keys` 页面点击活跃 Key 的“编辑权限”，可以原地修改名称、scope、路径范围、授权空间和写入模式。保存不会重新签发密钥，原来的 Key、`id` 和 Agent 配置继续有效。
 
 HTTP 客户端可以调用 `PUT /api/admin/keys`，请求体需要包含 `id`、`name`、`scopes`、`pathPrefixes` 和 `spaceIds`，`writeMode` 可选为 `direct` 或 `propose`。服务端仍会执行成员角色、空间管理权和路径范围校验。
+
+## 当前权限交集
+
+API Key 的有效权限在每个请求边界重新计算，结果同时受以下条件限制：空间可见性、`spaceIds`、`pathPrefixes`、创建人的当前空间角色、页面 ACL、Key 自身 scope、`allow_mcp_write` 和 `writeMode`。Key 的 `admin` scope 只表示能力上限，不能绕过空间、页面或路径边界。
+
+当前空间角色到能力域的映射为：
+
+| 空间角色 | 能力域 |
+| --- | --- |
+| `viewer` | `read` |
+| `editor` | `read`、`write`、`tree`、`delete` |
+| `admin`、`owner` | `read`、`write`、`tree`、`delete`、`admin` |
+
+`writeMode` 默认为 `direct`。`propose` 只允许经 MCP 提交文档编辑类提案，`move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`、REST 文档写入和附件上传不会进入审批队列，直接返回 `403`。空间关闭 `allow_mcp_write` 后，API Key 在该空间只保留 `read`。
+
+权限变更、Key 吊销、成员移除、角色降级和 `allow_mcp_write` 变更会影响下一次请求。已建立的 Streamable HTTP 连接不会缓存旧的授权结果。

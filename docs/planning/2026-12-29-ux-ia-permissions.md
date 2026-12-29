@@ -211,3 +211,11 @@ Space、目录路径、页面、子页面和页面 ACL 已经存在，但用户�
 - 页面树中找回最近页面的时间，以及搜索后打开正确页面的比例。
 - 权限面板中“为什么我看不到/不能编辑”的自助解决率。
 - 移动端新建、页面树展开、复制链接和分享操作的失败率。
+
+## 八、当前已实现的权限迭代（2026-12-29）
+
+- 空间角色的能力域上限已固定为 `viewer=read`、`editor=read/write/tree/delete`、`admin/owner=read/write/tree/delete/admin`。API Key 仍需同时通过 `spaceIds`、`pathPrefixes`、页面 ACL 和空间可见性检查。
+- Key 管理页支持原地二次编辑。`PUT /api/admin/keys` 只更新名称、scope、路径、授权空间和 `writeMode`，保留 Key ID、哈希和原连接配置。普通成员不能编辑他人的 Key，非 Owner 管理员只能编辑自己可管理空间内的 Key。
+- `writeMode=direct` 是默认值。`propose` 只覆盖文档编辑类 MCP 动作，结构、删除、恢复和 REST 写入仍按 `403` 拦截。
+- 重命名接口支持 `syncTitle=true`。路径移动和 frontmatter 标题更新在同一事务中产生连续修订，取消同步时只改路径，原标题保持不变。
+- 角色撤权、Key 吊销和 `allow_mcp_write` 变更在下一次请求重新计算，不依赖长连接中的旧授权缓存。

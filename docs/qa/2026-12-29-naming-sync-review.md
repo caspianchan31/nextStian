@@ -6,8 +6,8 @@
 
 - 编辑器新建面板同时要求填写“文档路径”和“文档标题”。路径字段允许 `guide/getting-started.mdx`，标题字段单独写 frontmatter `title`。
 - 后端 `createDoc` 接收 `path` 和 `title` 两个独立字段，数据库也分别保存 `documents.path` 与 `documents.title`。
-- 页面重命名当前调用 `PATCH /api/admin/doc`，底层 `moveDoc` 只修改路径，原页面标题保持不变。
-- 当前工作树已加入 `syncTitle` 选项。重命名界面默认勾选“同步更新页面标题和文件名”，路由会先移动再更新 frontmatter title。该改动需要通过完整测试和部署后再作为已上线功能对外说明。
+- 页面重命名调用 `PATCH /api/admin/doc`。`syncTitle=true` 时，底层 `moveDoc` 在同一事务中先记录路径移动修订，再记录 frontmatter 标题修订，返回最终版本号。
+- 重命名界面默认勾选“同步更新页面标题和文件名”。取消勾选时只移动路径，原页面标题保持不变。
 
 ## 用户体验判断
 
@@ -31,3 +31,4 @@
 - 标题独立编辑不会改变 URL、收藏、最近打开记录和父子层级。
 - `.md` 与 `.mdx` 扩展名保留，路径安全校验和版本冲突仍然生效。
 - API/MCP 的显式 `title` 与 `path` 继续可用，旧客户端行为不变。
+- 同步重命名失败时整笔事务回滚，不留下“路径已改、标题未改”的半完成状态。

@@ -13,7 +13,7 @@ import { GET as adminProposalDetailGet } from '@/app/api/admin/proposals/[id]/ro
 import { POST as adminProposalApprovePost } from '@/app/api/admin/proposals/[id]/approve/route';
 import { POST as adminProposalRejectPost } from '@/app/api/admin/proposals/[id]/reject/route';
 import { GET as statsGet } from '@/app/api/stats/route';
-import { issueKey, listKeys, verifyToken } from '@/lib/auth/keys';
+import { issueKey, listKeys, revokeKey, verifyToken } from '@/lib/auth/keys';
 import * as principalMod from '@/lib/auth/principal';
 import {
   ANONYMOUS_PRINCIPAL,
@@ -327,6 +327,59 @@ describe('API Key second-pass permission editing', () => {
     expect(after?.scopes).toEqual(['read', 'write']);
     expect(after?.writeMode).toBe('propose');
   });
+
+  it('keeps ordinary members from editing another owner key', async () => {
+    const issued = await issueKey(ownerUser, {
+      name: 'Owner-only key',
+      scopes: ['read'],
+      pathPrefixes: ['*'],
+    });
+
+    await withMockedUser(editorUser, async () => {
+      const response = await adminKeysPut(
+        makeTrustedRequest('http://127.0.0.1:3000/api/admin/keys', {
+          method: 'PUT',
+          body: {
+            id: issued.key.id,
+            name: 'Hijack attempt',
+            scopes: ['read', 'write'],
+            pathPrefixes: ['*'],
+          },
+        }),
+      );
+      expect(response.status).toBe(403);
+      expect((await response.json()).error).toBe('forbidden');
+    });
+
+    const unchanged = await verifyToken(issued.token);
+    expect(unchanged?.keyId).toBe(issued.key.id);
+    expect(unchanged?.scopes).toEqual(['read']);
+  });
+
+  it('does not update a key that was revoked before the write reached the database', async () => {
+    const issued = await issueKey(ownerUser, {
+      name: 'Revocation race key',
+      scopes: ['read'],
+      pathPrefixes: ['*'],
+    });
+    await revokeKey(ownerUser, issued.key.id);
+
+    await withMockedUser(ownerUser, async () => {
+      const response = await adminKeysPut(
+        makeTrustedRequest('http://127.0.0.1:3000/api/admin/keys', {
+          method: 'PUT',
+          body: {
+            id: issued.key.id,
+            name: 'Should stay revoked',
+            scopes: ['read'],
+            pathPrefixes: ['*'],
+          },
+        }),
+      );
+      expect(response.status).toBe(404);
+      expect((await response.json()).error).toBe('not_found');
+    });
+  });
 });
 
 describe('v0.6 page action HTTP contract', () => {
@@ -365,7 +418,9 @@ describe('v0.6 page action HTTP contract', () => {
       }),
     );
     expect(renamed.status).toBe(200);
-    expect((await renamed.json()).path).toBe('qa/renamed-page.mdx');
+    const renamedBody = (await renamed.json()) as { path: string; version: number };
+    expect(renamedBody.path).toBe('qa/renamed-page.mdx');
+    expect(renamedBody.version).toBe(3);
     const renamedDoc = await docs.readDoc(ownerUser, 'qa/renamed-page.mdx', 'main');
     expect(renamedDoc.title).toBe('renamed-page');
 
@@ -383,6 +438,30 @@ describe('v0.6 page action HTTP contract', () => {
     );
     expect(stale.status).toBe(409);
     expect((await stale.json()).error).toBe('version_conflict');
+
+    await docs.createDoc(ownerUser, {
+      space: 'main',
+      path: 'qa/keep-human-title.mdx',
+      title: 'Human title stays',
+      content: docContent('Human title stays', 'Keep the existing title.'),
+    });
+    const movedWithoutSync = await adminDocPatch(
+      makeTrustedRequest('http://127.0.0.1:3000/api/admin/doc', {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${ownerKey.token}` },
+        body: {
+          space: 'main',
+          from: 'qa/keep-human-title.mdx',
+          to: 'qa/path-only-name.mdx',
+          expectedVersion: 1,
+        },
+      }),
+    );
+    expect(movedWithoutSync.status).toBe(200);
+    const movedWithoutSyncBody = (await movedWithoutSync.json()) as { version: number };
+    expect(movedWithoutSyncBody.version).toBe(2);
+    const pathOnlyDoc = await docs.readDoc(ownerUser, 'qa/path-only-name.mdx', 'main');
+    expect(pathOnlyDoc.title).toBe('Human title stays');
 
     const viewer = await adminDocPatch(
       makeTrustedRequest('http://127.0.0.1:3000/api/admin/doc', {

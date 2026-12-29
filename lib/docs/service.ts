@@ -1833,11 +1833,23 @@ export async function updateFrontmatter(
 
 export async function moveDoc(
   principal: Principal,
-  input: { from: string; to: string; space?: string; expectedVersion?: number; viaMcp?: boolean },
+  input: {
+    from: string;
+    to: string;
+    space?: string;
+    expectedVersion?: number;
+    viaMcp?: boolean;
+    syncTitle?: string;
+  },
   options?: WriteOptions,
 ): Promise<WriteResult> {
   assertNotProposeOnlyKey(principal);
   assertNoNul(input.space, 'Space');
+  assertNoNul(input.syncTitle, 'Title');
+  const synchronizedTitle = input.syncTitle?.trim();
+  if (input.syncTitle !== undefined && !synchronizedTitle) {
+    throw new DocsError('bad_request', 'Missing title for synchronized rename');
+  }
   const db = await ensureDbReady();
   const viaMcp = options?.viaMcp ?? input.viaMcp;
   const sourceAuth = await authorizeDoc(db, principal, 'tree', input.from, {
@@ -2101,6 +2113,59 @@ export async function moveDoc(
       await ensureListedTx(tx, targetAuth.space.id, targetAuth.docPath, now, lockedMeta);
     }
 
+    let resultVersion = nextVersion;
+    if (synchronizedTitle) {
+      const { yaml, body } = splitFrontmatter(row.content);
+      const document = parseDocument(yaml);
+      document.set('title', synchronizedTitle);
+      const nextContent = `---\n${document.toString()}---\n${body.startsWith('\n') ? '' : '\n'}${body}`;
+      const { data: fm } = validateDocument(nextContent, formatOf(targetAuth.docPath));
+      const description = typeof fm.description === 'string' ? fm.description : '';
+      const contentHash = hashContent(nextContent);
+      const titleVersion = nextVersion + 1;
+      const updated = await tx
+        .update(schema.documents)
+        .set({
+          title: fm.title,
+          description,
+          content: nextContent,
+          frontmatter: fm,
+          contentHash,
+          version: titleVersion,
+          updatedByType: principal.actor.type,
+          updatedById: principal.actor.id,
+          updatedByName: principal.actor.name,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(schema.documents.id, row.id),
+            eq(schema.documents.version, nextVersion),
+            isNull(schema.documents.deletedAt),
+          ),
+        )
+        .returning({ id: schema.documents.id });
+      if (updated.length === 0) {
+        throw new DocsError('version_conflict', `Version conflict on ${targetAuth.docPath}`);
+      }
+      await insertRevisionTx(tx, {
+        spaceId: targetAuth.space.id,
+        documentId: row.id,
+        path: targetAuth.docPath,
+        title: fm.title,
+        description,
+        content: nextContent,
+        frontmatter: fm,
+        contentHash,
+        version: titleVersion,
+        action: 'update_frontmatter',
+        summary: `同步重命名标题为 ${fm.title}`,
+        actor: principal.actor,
+        createdAt: now,
+      });
+      resultVersion = titleVersion;
+    }
+
     const spaceIds = [...new Set([sourceAuth.space.id, targetAuth.space.id])].sort();
     for (const spaceId of spaceIds) {
       await bumpSpaceStatsTx(tx, spaceId, now);
@@ -2110,11 +2175,11 @@ export async function moveDoc(
       result: {
         path: targetAuth.docPath,
         url: spaceDocUrl(targetAuth.docPath, targetAuth.space.slug),
-        version: nextVersion,
+        version: resultVersion,
         docId: row.id,
       },
       fromPath: row.path,
-      title: row.title,
+      title: synchronizedTitle || row.title,
     };
   });
 

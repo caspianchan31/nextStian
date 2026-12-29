@@ -3,7 +3,7 @@ import { assertTrustedRequest } from '@/lib/auth/network';
 import { cacheControlFor, requireAuthenticated } from '@/lib/auth/principal';
 import type { Principal } from '@/lib/auth/types';
 import { DEFAULT_SPACE_SLUG } from '@/lib/docs/paths';
-import { createDoc, deleteDoc, listDeleted, moveDoc, readDoc, replaceDoc, summaries, updateFrontmatter } from '@/lib/docs/service';
+import { createDoc, deleteDoc, listDeleted, moveDoc, readDoc, replaceDoc, summaries } from '@/lib/docs/service';
 import { DocsError } from '@/lib/errors';
 
 export const dynamic = 'force-dynamic';
@@ -117,31 +117,21 @@ export async function PATCH(request: Request) {
     const principal = await requireAuthenticated(request);
     assertRestWriteAllowed(principal);
     const body = await readBody(request);
+    const syncTitle = body.syncTitle === true;
+    let synchronizedTitle: string | undefined;
+    if (syncTitle) {
+      const explicitTitle = typeof body.title === 'string' ? str(body, 'title').trim() : '';
+      const fallbackTitle = str(body, 'to').split('/').pop()?.replace(/\.mdx?$/i, '') ?? '';
+      synchronizedTitle = explicitTitle || fallbackTitle;
+      if (!synchronizedTitle) throw new DocsError('bad_request', 'Missing title for synchronized rename');
+    }
     const result = await moveDoc(principal, {
       from: str(body, 'from'),
       to: str(body, 'to'),
       space: optionalSpaceField(body),
       expectedVersion: body.expectedVersion === undefined ? undefined : int(body, 'expectedVersion'),
+      ...(synchronizedTitle ? { syncTitle: synchronizedTitle } : {}),
     });
-    const syncTitle = body.syncTitle === true;
-    if (syncTitle) {
-      const explicitTitle = typeof body.title === 'string' ? str(body, 'title').trim() : '';
-      const fallbackTitle = result.path.split('/').pop()?.replace(/\.mdx?$/i, '') ?? '';
-      const title = explicitTitle || fallbackTitle;
-      if (!title) throw new DocsError('bad_request', 'Missing title for synchronized rename');
-      const renamed = await updateFrontmatter(principal, {
-        path: result.path,
-        space: optionalSpaceField(body),
-        set: { title },
-        expectedVersion: result.version,
-      });
-      return Response.json(renamed, {
-        headers: {
-          'Cache-Control': cacheControlFor(principal),
-          Vary: 'Authorization, Cookie',
-        },
-      });
-    }
     return Response.json(result, {
       headers: {
         'Cache-Control': cacheControlFor(principal),

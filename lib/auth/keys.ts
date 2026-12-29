@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
 import { DEFAULT_SPACE_ID, ensureDbReady, schema, type AppDbOrTx } from '@/lib/db';
 import type { ApiKeyRow } from '@/lib/db/schema';
 import { normalizePathPrefix } from '../docs/paths';
@@ -507,8 +507,9 @@ export async function updateKey(actor: UserPrincipal, input: UpdateKeyInput): Pr
       spaceIds: grant.spaceIds,
       writeMode: grant.writeMode,
     })
-    .where(eq(schema.apiKeys.id, input.id))
+    .where(and(eq(schema.apiKeys.id, input.id), isNull(schema.apiKeys.revokedAt)))
     .returning();
+  if (!updated) throw new DocsError('not_found', 'Unknown key');
   return toPublicKey(updated, found.userName ?? undefined, grant.spaceSlugById);
 }
 
