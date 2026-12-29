@@ -23,7 +23,7 @@ Better Auth 继续负责用户登录、会话和外部 OIDC 登录。它当前�
 - `oauth_clients` 保存 client ID、可选的 client secret 哈希、精确 redirect URI 列表、允许的 grant 类型和允许 scope。公共客户端不得使用 client secret，必须使用 PKCE。
 - `oauth_authorization_codes` 只保存 code 哈希、client、用户、redirect URI、scope、code challenge、创建/过期/消费时间。明文 code 只在一次重定向中出现。
 - Refresh Token 使用轮换和哈希保存。每次使用都撤销旧 token，检测到重放时撤销整个 token family。
-- OAuth access token 通过现有 Key 签发逻辑创建，授权 scope、space IDs、path prefixes 和 write mode 都是授权确认时的上限。用户被停用、空间成员关系变化或 Key 被吊销后立即失效。
+- OAuth access token 通过现有 Key principal 语义创建，授权 scope、space IDs、path prefixes 和 write mode 都是授权确认时的上限。用户被停用或 refresh family 被吊销后立即失效，空间成员关系、角色和 `allow_mcp_write` 会在每次请求重新求交集并实时收窄。
 - redirect URI 必须完整字符串匹配，禁止通配符、片段和不安全的生产回调。开发环境允许 localhost 端口以外不放宽校验。
 - 授权码有效期不超过 60 秒且只能消费一次。访问令牌默认短时有效，服务端日志、错误响应和审计事件不记录 token、code、verifier 或 client secret。
 
@@ -40,6 +40,6 @@ Better Auth 继续负责用户登录、会话和外部 OIDC 登录。它当前�
 - `GET/POST /api/oauth/authorize` 使用登录态、精确 redirect URI 和 PKCE S256。页面显示授权确认，拒绝会原样返回 state。
 - `POST /api/oauth/token` 支持 authorization_code 和 refresh_token。access token 默认 1 小时，refresh token 默认 30 天，每次刷新轮换，检测重放会撤销整个 token family。
 - `/api/mcp` 的 401 现在返回 `resource_metadata`，同时继续接受现有 `sk_doc_` Key。OAuth access token 复用 API Key principal 结构，但页面 ACL 身份绑定到授权用户，因此空间、页面、路径前缀、角色和 `allow_mcp_write` 仍沿用原有门禁。
-- OAuth 令牌、授权码和 refresh token 只保存 SHA-256 哈希。用户停用、refresh family 重放或令牌过期会立即阻止访问。
+- OAuth 令牌、授权码和 refresh token 只保存 SHA-256 哈希。用户停用、refresh family 重放或令牌过期会立即阻止访问，成员关系变化会在下一次请求按当前角色和空间可见性收窄权限。
 
 验证覆盖 OAuth discovery、localhost redirect 白名单、PKCE 交换、授权码一次性消费、refresh rotation、重放撤销、scope 必须包含 read、页面 ACL 用户授权继承和非法 HTTP 回调。动态注册只接受公共 localhost 客户端，不开放任意 HTTPS 回调。

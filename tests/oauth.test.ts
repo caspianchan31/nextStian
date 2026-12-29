@@ -85,6 +85,39 @@ describe('OAuth 2.1 API authorization for MCP', () => {
     expect(await verifyOAuthAccessToken(second.access_token)).toBeNull();
   });
 
+  it('allows at most one concurrent refresh and revokes the family after replay', async () => {
+    const client = await registerOAuthClient({ name: 'Concurrent Refresh', redirectUris: ['http://localhost:43127/callback'] });
+    const user = createUserPrincipal({ id: 'oauth-user', email: 'oauth@example.com', name: 'OAuth Owner', role: 'owner' });
+    const verifier = 'v-' + 'd'.repeat(50);
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const code = await createAuthorizationCode({ clientId: client.clientId, user, redirectUri: client.redirectUris[0], codeChallenge: challenge, scopes: ['read'] });
+    const initial = await redeemAuthorizationCode({ code, clientId: client.clientId, redirectUri: client.redirectUris[0], codeVerifier: verifier });
+    const results = await Promise.all(Array.from({ length: 8 }, () => refreshOAuthToken({ refreshToken: initial.refresh_token, clientId: client.clientId }).then(
+      (tokens) => ({ ok: true as const, tokens }),
+      (error) => ({ ok: false as const, error }),
+    )));
+    const successes = results.filter((result) => result.ok);
+    expect(successes.length).toBeLessThanOrEqual(1);
+    expect(results.filter((result) => !result.ok).every((result) => result.error instanceof Error && result.error.message.includes('replay'))).toBe(true);
+    if (successes.length === 1) expect(await verifyOAuthAccessToken(successes[0].tokens.access_token)).toBeNull();
+  });
+
+  it('requires a secret when a confidential client exchanges an authorization code', async () => {
+    const client = await registerOAuthClient({
+      name: 'Confidential MCP',
+      redirectUris: ['http://localhost:43126/callback'],
+      createdBy: 'oauth-user',
+    });
+    expect(client.clientSecret).toMatch(/^secret_/);
+    const user = createUserPrincipal({ id: 'oauth-user', email: 'oauth@example.com', name: 'OAuth Owner', role: 'owner' });
+    const verifier = 'v-' + 'c'.repeat(50);
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const code = await createAuthorizationCode({ clientId: client.clientId, user, redirectUri: client.redirectUris[0], codeChallenge: challenge, scopes: ['read'] });
+    await expect(redeemAuthorizationCode({ code, clientId: client.clientId, redirectUri: client.redirectUris[0], codeVerifier: verifier })).rejects.toThrow('Invalid OAuth client');
+    const tokens = await redeemAuthorizationCode({ code, clientId: client.clientId, clientSecret: client.clientSecret, redirectUri: client.redirectUris[0], codeVerifier: verifier });
+    expect(tokens.access_token).toMatch(/^nt_oat_/);
+  });
+
   it('rejects non-local HTTP redirects and invalid scopes', async () => {
     await expect(registerOAuthClient({ name: 'Bad', redirectUris: ['http://evil.example/callback'] })).rejects.toThrow('localhost');
     expect(() => parseOAuthScopes('write')).toThrow('include read');

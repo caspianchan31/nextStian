@@ -21,7 +21,7 @@ export async function POST(request: Request) {
       const redirectUri = String(form.get('redirect_uri') ?? '');
       const codeVerifier = String(form.get('code_verifier') ?? '');
       if (!code || !redirectUri || !codeVerifier) throw new OAuthError('invalid_request', 'code, redirect_uri and code_verifier are required');
-      return Response.json(await redeemAuthorizationCode({ code, clientId, redirectUri, codeVerifier }), { headers: { 'Cache-Control': 'no-store' } });
+      return Response.json(await redeemAuthorizationCode({ code, clientId, clientSecret: secret, redirectUri, codeVerifier }), { headers: { 'Cache-Control': 'no-store' } });
     }
     if (grantType === 'refresh_token') {
       const refreshToken = String(form.get('refresh_token') ?? '');

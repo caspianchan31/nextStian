@@ -136,7 +136,7 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
 - **安全技术排版（Mermaid、KaTeX 与内联 OpenAPI）**：服务端通过 Pandoc 严格模式 `remark-math` + KaTeX（`trust: false`）渲染行内与块级数学公式；客户端以 `securityLevel: 'strict'`、`htmlLabels: false` 安全渲染 Mermaid 架构图（支持双模主题联动与缩放灯箱）；支持使用 ```` ```openapi ```` 围栏代码块内联渲染原生交互式 OpenAPI 3.0/3.1 接口参考卡（零远程 `$ref` 拉取防 SSRF、防 YAML 别名炸弹、一键复制 `curl`）。
 - **高开放度 Streamable HTTP MCP 服务（`/api/mcp`）**：基于 `@modelcontextprotocol/server`，一次性开放 **20 个读写工具**（含单事务原子批写 `batch_write`）、**`nextstian://<space>/<path>` MCP Resources**、**3 个内置协作 Prompts**（`review_document`、`draft_section_patch`、`summarize_space_overview`）与加固版 Path Guard。
 - **数据库事务 + 章节级/目录级乐观锁**：每次写入在同一 PostgreSQL 事务内原子更新正文、修订历史与空间计数。`patch_section`、`replace_doc` 与 `reorder_tree` 支持 `expectedVersion` 乐观锁校验，多人或多 Agent 并发修改时返回 `version_conflict` 而不静默覆盖。
-- **归属到人的 SHA-256 Scoped API Key**：API Key（`sk_doc_...`）绑定创建人 `user_id`，服务端仅保存 SHA-256 哈希，实际生效权限严格按 `Key 授权 ∩ 创建人权限` 与路径前缀白名单求交集，吊销或降权即时生效。
+- **OAuth 2.1 Agent 接入 + 归属到人的 Scoped API Key**：支持 Protected Resource Metadata、动态注册公共 localhost 客户端、Authorization Code + PKCE、refresh token 轮换和 MCP 自动浏览器授权。OAuth token 与 `sk_doc_...` 共用 scope、空间、页面 ACL、路径前缀、角色和 `allow_mcp_write` 交集，空间成员或角色变化会在下一次请求实时收窄权限。服务端只保存授权码、access token 和 refresh token 的 SHA-256 哈希，动态注册客户端不发 client secret。
 - **零大模型依赖与纯本地多语言检索**：完整提供 `/llms.txt`、`/llms-full.txt`、`/docs/main/<slug>.md` 以及同 URL `Accept: text/markdown` 内容协商；Ask AI 与 `/api/search` 使用基于数据库读取的 Fumadocs **zbsearch** 本地多语言全文检索（按空间版本号自动刷新缓存），无需外部大模型 API Key，也不强依赖 `pgvector`。
 - **Fumadocs 极简骨架 × Apple Liquid Glass 质感**：暖浅灰/黑曜石无框侧栏 + 纯净单页阅读画布 + 顶部液态玻璃悬浮导航岛（`motion` 弹簧滑块）、`@number-flow/react` 实时遥测卡、`cmdk` 命令面板与 `sonner` 通知。
 
@@ -303,6 +303,23 @@ docker compose exec -T postgres psql -U "${POSTGRES_USER:-nextstian}" -d "${POST
 ---
 
 ## 接入 Claude Code 与 Cursor
+
+### OAuth 模式（推荐给支持 MCP OAuth 的 Agent）
+
+支持 Protected Resource Metadata 和 OAuth 2.1 Authorization Code + PKCE 的 Agent 只需要配置 MCP URL。首次连接会自动发现授权服务器并打开浏览器登录，之后由 refresh token 自动续期，不需要反复退出或粘贴 API Key。
+
+```json
+{
+  "mcpServers": {
+    "nextstian": {
+      "type": "http",
+      "url": "https://<你的域名>/api/mcp"
+    }
+  }
+}
+```
+
+公共动态注册客户端使用 `token_endpoint_auth_method=none`，必须使用 PKCE。授权范围至少包含 `read`，可按需申请 `write`、`tree`、`delete`、`admin` 和 `offline_access`。服务端仍会按当前账号、空间成员关系、页面 ACL、路径前缀和 `allow_mcp_write` 取交集。完整端点、scope 和手工验证步骤见 [`docs/guides/oauth-mcp.md`](docs/guides/oauth-mcp.md)。
 
 ### Claude Code（命令行）
 

@@ -10,14 +10,27 @@ NextStian 的 HTTP MCP 端点支持 OAuth 2.1 Authorization Code + PKCE。MCP �
 
 ## 客户端流程
 
-1. 客户端向 `POST /api/oauth/register` 注册 localhost 回调地址。
-2. 生成 PKCE `code_verifier` 和 `S256` `code_challenge`。
-3. 打开 `/api/oauth/authorize`，带上 `client_id`、精确 `redirect_uri`、`scope=read write`、`state` 和 PKCE 参数。
-4. 用户在 NextStian 登录态中确认授权。
-5. 客户端向 `/api/oauth/token` 交换 `authorization_code`，得到短时 `access_token` 和 `refresh_token`。
-6. access token 过期后使用 `grant_type=refresh_token` 轮换。旧 refresh token 不能再次使用，重放会撤销整个 token family。
+1. 用户先在 NextStian 浏览器中完成登录，并确保账号对至少一个空间有 `read` 可见权限。
+2. 客户端向 `POST /api/oauth/register` 注册 localhost 回调地址。
+3. 生成 PKCE `code_verifier` 和 `S256` `code_challenge`。
+4. 打开 `/api/oauth/authorize`，带上 `client_id`、精确 `redirect_uri`、`scope=read write`、`state` 和 PKCE 参数。
+5. 用户在 NextStian 登录态中确认授权。
+6. 客户端向 `/api/oauth/token` 交换 `authorization_code`，得到短时 `access_token` 和 `refresh_token`。
+7. access token 过期后使用 `grant_type=refresh_token` 轮换。旧 refresh token 不能再次使用，重放会撤销整个 token family。
 
-OAuth access token 和 API Key 使用同一个权限交集模型。用户角色、空间角色、页面 ACL、路径前缀和 `allow_mcp_write` 都继续生效。服务端只保存授权码和令牌哈希。
+动态注册只创建公共客户端，响应中的 `token_endpoint_auth_method` 固定为 `none`，不会返回 client secret。生产 HTTPS 回调只能使用管理员配置在 `NEXTSTIAN_OAUTH_ALLOWED_REDIRECT_URIS` 中的精确地址。
+
+OAuth access token 和 API Key 使用同一个权限交集模型。用户角色、空间角色、页面 ACL、路径前缀和 `allow_mcp_write` 都继续生效。服务端只保存授权码、access token 和 refresh token 的 SHA-256 哈希，不保存这些值的明文。
+
+### 动态注册示例
+
+```bash
+curl -sS -X POST https://<你的域名>/api/oauth/register \
+  -H 'Content-Type: application/json' \
+  -d '{"client_name":"My MCP Agent","redirect_uris":["http://127.0.0.1:43123/callback"],"scope":"read write offline_access"}'
+```
+
+响应会返回 `client_id`、规范化后的 `redirect_uris`、允许 scope 和 `token_endpoint_auth_method: "none"`。`read` 是必选 scope，其他 scope 只能在客户端允许范围内申请。
 
 ## Agent 接入方式
 
@@ -36,7 +49,7 @@ OAuth access token 和 API Key 使用同一个权限交集模型。用户角色�
 }
 ```
 
-把 `<你的域名>` 换成 `nextstian.hedgly.si` 或自托管实例域名。首次连接时，Agent 应在浏览器打开授权页。登录后选择允许访问，回调完成后 Agent 会保存 refresh token，后续自动续期。
+把 `<你的域名>` 换成 `nextstian.hedgly.si` 或自托管实例域名。首次连接时，Agent 应在浏览器打开授权页。登录后选择允许访问，回调完成后 Agent 会保存 refresh token，后续自动续期。Agent 需要支持 Protected Resource Metadata、Authorization Code + PKCE 和 refresh token。
 
 ### Claude Code、Cursor 和 Codex
 
@@ -75,4 +88,4 @@ API Key 的有效权限在每个请求边界重新计算，结果同时受以下
 
 `writeMode` 默认为 `direct`。`propose` 只允许经 MCP 提交文档编辑类提案，`move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`、REST 文档写入和附件上传不会进入审批队列，直接返回 `403`。空间关闭 `allow_mcp_write` 后，API Key 在该空间只保留 `read`。
 
-权限变更、Key 吊销、成员移除、角色降级和 `allow_mcp_write` 变更会影响下一次请求。已建立的 Streamable HTTP 连接不会缓存旧的授权结果。
+权限变更、Key 吊销、成员移除、角色降级和 `allow_mcp_write` 变更会影响下一次请求。成员关系变化会按当前空间可见性和角色重新收窄权限，令牌本身不会因为每一次成员变化而重签发。已建立的 Streamable HTTP 连接不会缓存旧的授权结果。

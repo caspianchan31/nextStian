@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { and, eq, inArray, isNotNull, isNull } from 'drizzle-orm';
 import { ensureDbReady, schema } from '@/lib/db';
+import type { AppDbOrTx } from '@/lib/db/types';
 import { normalizePathPrefix } from '@/lib/docs/paths';
 import { DocsError } from '@/lib/errors';
 import {
@@ -204,7 +205,7 @@ function verifyPkce(codeVerifier: string, challenge: string): boolean {
   return computed === challenge;
 }
 
-async function issueTokenPair(input: {
+async function issueTokenPair(db: AppDbOrTx, input: {
   clientId: string;
   userId: string;
   scopes: string[];
@@ -213,7 +214,6 @@ async function issueTokenPair(input: {
   writeMode: ApiKeyWriteMode;
   familyId?: string;
 }) {
-  const db = await ensureDbReady();
   const now = new Date();
   const accessToken = randomToken('nt_oat_');
   const refreshToken = randomToken('nt_ort_');
@@ -254,60 +254,103 @@ async function issueTokenPair(input: {
   };
 }
 
+function assertClientCredentials(
+  client: { id: string; clientSecretHash: string | null },
+  clientId: string,
+  clientSecret?: string,
+): void {
+  if (client.id !== clientId) throw new OAuthError('invalid_client', 'Invalid OAuth client');
+  if (client.clientSecretHash && (!clientSecret || !constantTimeHexEqual(client.clientSecretHash, digestHex(clientSecret)))) {
+    throw new OAuthError('invalid_client', 'Invalid OAuth client');
+  }
+}
+
 export async function redeemAuthorizationCode(input: {
   code: string;
   clientId: string;
   redirectUri: string;
   codeVerifier: string;
+  clientSecret?: string;
 }) {
   const db = await ensureDbReady();
-  const [row] = await db
-    .select()
-    .from(schema.oauthAuthorizationCodes)
-    .where(eq(schema.oauthAuthorizationCodes.codeHash, digestHex(input.code)))
-    .limit(1);
-  if (!row || !constantTimeHexEqual(row.codeHash, digestHex(input.code))) throw new OAuthError('invalid_grant', 'Invalid authorization code');
-  if (row.clientId !== input.clientId || row.redirectUri !== input.redirectUri) {
-    throw new OAuthError('invalid_grant', 'Authorization code is invalid or expired');
-  }
-  if (row.consumedAt) throw new OAuthError('invalid_grant', 'Authorization code was already consumed');
-  if (row.expiresAt.getTime() <= Date.now()) throw new OAuthError('invalid_grant', 'Authorization code is invalid or expired');
-  if (!verifyPkce(input.codeVerifier, row.codeChallenge)) throw new OAuthError('invalid_grant', 'PKCE verification failed');
-  const [consumed] = await db
-    .update(schema.oauthAuthorizationCodes)
-    .set({ consumedAt: new Date() })
-    .where(and(eq(schema.oauthAuthorizationCodes.id, row.id), isNull(schema.oauthAuthorizationCodes.consumedAt)))
-    .returning();
-  if (!consumed) throw new OAuthError('invalid_grant', 'Authorization code was already consumed');
-  return issueTokenPair({
-    clientId: row.clientId,
-    userId: row.userId,
-    scopes: row.scopes,
-    spaceIds: row.spaceIds,
-    pathPrefixes: row.pathPrefixes,
-    writeMode: row.writeMode ?? 'direct',
+  return db.transaction(async (tx) => {
+    const [client] = await tx
+      .select({ id: schema.oauthClients.id, clientSecretHash: schema.oauthClients.clientSecretHash })
+      .from(schema.oauthClients)
+      .where(and(eq(schema.oauthClients.id, input.clientId), isNull(schema.oauthClients.revokedAt)))
+      .limit(1);
+    if (!client) throw new OAuthError('invalid_client', 'Invalid OAuth client');
+    assertClientCredentials(client, input.clientId, input.clientSecret);
+
+    const codeHash = digestHex(input.code);
+    const [row] = await tx
+      .select()
+      .from(schema.oauthAuthorizationCodes)
+      .where(eq(schema.oauthAuthorizationCodes.codeHash, codeHash))
+      .limit(1);
+    if (!row || !constantTimeHexEqual(row.codeHash, codeHash)) throw new OAuthError('invalid_grant', 'Invalid authorization code');
+    if (row.clientId !== input.clientId || row.redirectUri !== input.redirectUri) {
+      throw new OAuthError('invalid_grant', 'Authorization code is invalid or expired');
+    }
+    if (row.consumedAt) throw new OAuthError('invalid_grant', 'Authorization code was already consumed');
+    if (row.expiresAt.getTime() <= Date.now()) throw new OAuthError('invalid_grant', 'Authorization code is invalid or expired');
+    if (!verifyPkce(input.codeVerifier, row.codeChallenge)) throw new OAuthError('invalid_grant', 'PKCE verification failed');
+    const [consumed] = await tx
+      .update(schema.oauthAuthorizationCodes)
+      .set({ consumedAt: new Date() })
+      .where(and(eq(schema.oauthAuthorizationCodes.id, row.id), isNull(schema.oauthAuthorizationCodes.consumedAt)))
+      .returning();
+    if (!consumed) throw new OAuthError('invalid_grant', 'Authorization code was already consumed');
+    return issueTokenPair(tx, {
+      clientId: row.clientId,
+      userId: row.userId,
+      scopes: row.scopes,
+      spaceIds: row.spaceIds,
+      pathPrefixes: row.pathPrefixes,
+      writeMode: row.writeMode ?? 'direct',
+    });
   });
 }
 
 export async function refreshOAuthToken(input: { refreshToken: string; clientId: string; clientSecret?: string }) {
   const db = await ensureDbReady();
-  const [row] = await db
-    .select()
-    .from(schema.oauthRefreshTokens)
-    .where(eq(schema.oauthRefreshTokens.tokenHash, digestHex(input.refreshToken)))
-    .limit(1);
-  if (!row || !constantTimeHexEqual(row.tokenHash, digestHex(input.refreshToken))) throw new OAuthError('invalid_grant', 'Invalid refresh token');
-  const client = await getOAuthClient(input.clientId);
-  if (!client || client.id !== row.clientId || (client.clientSecretHash && (!input.clientSecret || !constantTimeHexEqual(client.clientSecretHash, digestHex(input.clientSecret))))) {
-    throw new OAuthError('invalid_client', 'Invalid OAuth client');
-  }
-  if (row.revokedAt || row.expiresAt.getTime() <= Date.now()) throw new OAuthError('invalid_grant', 'Refresh token is expired or revoked');
-  if (row.usedAt) {
-    await db.update(schema.oauthRefreshTokens).set({ revokedAt: new Date() }).where(eq(schema.oauthRefreshTokens.familyId, row.familyId));
+  const result = await db.transaction(async (tx) => {
+    const [client] = await tx
+      .select({ id: schema.oauthClients.id, clientSecretHash: schema.oauthClients.clientSecretHash })
+      .from(schema.oauthClients)
+      .where(and(eq(schema.oauthClients.id, input.clientId), isNull(schema.oauthClients.revokedAt)))
+      .limit(1);
+    if (!client) throw new OAuthError('invalid_client', 'Invalid OAuth client');
+    assertClientCredentials(client, input.clientId, input.clientSecret);
+
+    const tokenHash = digestHex(input.refreshToken);
+    const [row] = await tx
+      .select()
+      .from(schema.oauthRefreshTokens)
+      .where(eq(schema.oauthRefreshTokens.tokenHash, tokenHash))
+      .limit(1);
+    if (!row || !constantTimeHexEqual(row.tokenHash, tokenHash)) throw new OAuthError('invalid_grant', 'Invalid refresh token');
+    if (row.clientId !== input.clientId) throw new OAuthError('invalid_client', 'Invalid OAuth client');
+    if (row.revokedAt || row.expiresAt.getTime() <= Date.now()) throw new OAuthError('invalid_grant', 'Refresh token is expired or revoked');
+    if (row.usedAt) {
+      return { replayFamilyId: row.familyId } as const;
+    }
+    const [used] = await tx
+      .update(schema.oauthRefreshTokens)
+      .set({ usedAt: new Date() })
+      .where(and(eq(schema.oauthRefreshTokens.id, row.id), isNull(schema.oauthRefreshTokens.usedAt)))
+      .returning();
+    if (!used) {
+      return { replayFamilyId: row.familyId } as const;
+    }
+    return { tokens: await issueTokenPair(tx, { clientId: row.clientId, userId: row.userId, scopes: row.scopes, spaceIds: row.spaceIds, pathPrefixes: row.pathPrefixes, writeMode: row.writeMode ?? 'direct', familyId: row.familyId }) } as const;
+  });
+  if ('replayFamilyId' in result) {
+    const replayFamilyId = result.replayFamilyId as string;
+    await db.update(schema.oauthRefreshTokens).set({ revokedAt: new Date() }).where(eq(schema.oauthRefreshTokens.familyId, replayFamilyId));
     throw new OAuthError('invalid_grant', 'Refresh token replay detected');
   }
-  await db.update(schema.oauthRefreshTokens).set({ usedAt: new Date() }).where(and(eq(schema.oauthRefreshTokens.id, row.id), isNull(schema.oauthRefreshTokens.usedAt)));
-  return issueTokenPair({ clientId: row.clientId, userId: row.userId, scopes: row.scopes, spaceIds: row.spaceIds, pathPrefixes: row.pathPrefixes, writeMode: row.writeMode ?? 'direct', familyId: row.familyId });
+  return result.tokens;
 }
 
 export async function verifyOAuthAccessToken(token: string): Promise<ApiKeyPrincipal | null> {
