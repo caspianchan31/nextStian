@@ -45,6 +45,7 @@ interface DocInfo {
   title: string;
   description?: string;
   docId?: string;
+  parentId?: string | null;
   version: number;
 }
 interface DeletedDoc {
@@ -617,9 +618,33 @@ export function Editor({
   const [createContent, setCreateContent] = useState('');
   const [createPathTouched, setCreatePathTouched] = useState(false);
   const [createAdvanced, setCreateAdvanced] = useState(false);
+  const [createParentId, setCreateParentId] = useState(parentId ?? '');
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { open: assetsOpen } = useAssetDrawerState();
+
+  const createParentOptions = useMemo(() => {
+    const byParent = new Map<string, DocInfo[]>();
+    for (const item of docs) {
+      const key = item.parentId ?? '';
+      const bucket = byParent.get(key) ?? [];
+      bucket.push(item);
+      byParent.set(key, bucket);
+    }
+    for (const bucket of byParent.values()) bucket.sort((a, b) => a.path.localeCompare(b.path));
+
+    const result: Array<{ item: DocInfo; depth: number }> = [];
+    const visit = (parent: string, depth: number, seen: Set<string>) => {
+      for (const item of byParent.get(parent) ?? []) {
+        if (!item.docId || seen.has(item.docId)) continue;
+        const nextSeen = new Set(seen).add(item.docId);
+        result.push({ item, depth });
+        visit(item.docId, depth + 1, nextSeen);
+      }
+    };
+    visit('', 0, new Set());
+    return result;
+  }, [docs]);
 
   const insertAtCursor = useCallback((markdown: string) => {
     const textarea = textareaRef.current;
@@ -694,6 +719,7 @@ export function Editor({
       setCreateContent('');
       setCreatePathTouched(false);
       setCreateAdvanced(false);
+      setCreateParentId(parentId ?? '');
       setCreateOpen(true);
     },
     [],
@@ -767,6 +793,7 @@ export function Editor({
     if (createBusy) return;
     const relPath = normalizeEditorDocPath(createPath);
     const title = createTitle.trim();
+    const selectedParentId = createParentId.trim();
     if (!title) {
       toast.error('请输入页面名称');
       return;
@@ -781,7 +808,7 @@ export function Editor({
       const result = await api<{ path: string; version: number }>('/api/admin/doc', 'POST', {
         space: spaceSlug,
         path: relPath,
-        ...(parentId ? { parentId } : {}),
+        ...(selectedParentId ? { parentId: selectedParentId } : {}),
         title,
         ...(createDescription.trim() ? { description: createDescription.trim() } : {}),
         content: createContent,
@@ -860,12 +887,32 @@ export function Editor({
         <div className="mx-auto flex w-full max-w-4xl flex-col gap-4">
           <div>
             <h2 className="text-[15px] font-semibold text-[var(--lg-text)]">
-              {parentId ? '新建子页面' : docs.length === 0 ? '创建空间的第一篇文档' : '新建文档'}
+              {createParentId ? '新建子页面' : docs.length === 0 ? '创建空间的第一篇文档' : '新建文档'}
             </h2>
             <p className="mt-1 text-[12.5px] text-[var(--lg-text-2)]">
-              {parentId ? '创建后会继承当前父页面的层级和可见性。' : null} 输入一次页面名称，系统会自动生成标题、路径和 URL。正文可在创建后继续编辑。
+              {createParentId ? '创建后会继承父页面的层级和可见性。' : null} 输入一次页面名称，系统会自动生成标题、路径和 URL。正文可在创建后继续编辑。
             </p>
           </div>
+
+          <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text-2)]" htmlFor="new-doc-parent">
+            父页面（可选）
+            <select
+              id="new-doc-parent"
+              className="lg-input"
+              value={createParentId}
+              onChange={(event) => setCreateParentId(event.target.value)}
+            >
+              <option value="">空间根目录</option>
+              {createParentOptions.map(({ item, depth }) => (
+                <option key={item.docId ?? item.path} value={item.docId ?? ''}>
+                  {'　'.repeat(depth)}{item.title || item.path}
+                </option>
+              ))}
+            </select>
+            <span className="text-[11px] font-normal text-[var(--lg-text-3)]">
+              选择父页面后，新文档会出现在左侧目录的对应层级下。
+            </span>
+          </label>
 
           <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text-2)]" htmlFor="new-doc-title">
             页面名称
