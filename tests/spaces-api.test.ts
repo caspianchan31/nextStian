@@ -95,37 +95,29 @@ function slugContext(slug: string) {
 
 async function waitForSpaceLockWaiters(
   executor: AppDbOrTx,
+  holderTransactionId: number,
   expected: number,
 ): Promise<void> {
-  // PostgreSQL exposes a row-lock waiter as an ungranted transactionid lock. A second waiter can
-  // wait on the first waiter transaction rather than the original holder, so count the backends
-  // whose blocked backend is waiting on a lock instead of filtering to one transaction ID. The
-  // holder transaction is the only lock owner created by this test while the barrier is active.
+  // PostgreSQL exposes a row-lock waiter as an ungranted transactionid lock. Bind the probe to the
+  // holder transaction so unrelated locks in the shared CI database cannot satisfy the barrier.
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
     const result = await executor.execute(sql`
-      SELECT
-        (
-          SELECT count(DISTINCT waiting.pid)::int
-          FROM pg_locks AS waiting
-          WHERE waiting.granted = false
-            AND waiting.locktype = 'transactionid'
-        ) AS transactionid_waiters,
-        (
-          SELECT count(*)::int
-          FROM pg_stat_activity AS backend
-          WHERE backend.wait_event_type = 'Lock'
-        ) AS blocked_backends
+      SELECT count(DISTINCT waiting.pid)::int AS transactionid_waiters
+      FROM pg_locks AS waiting
+      INNER JOIN pg_stat_activity AS backend ON backend.pid = waiting.pid
+      WHERE waiting.granted = false
+        AND waiting.locktype = 'transactionid'
+        AND waiting.transactionid = ${holderTransactionId}
+        AND backend.wait_event_type = 'Lock'
+        AND backend.wait_event = 'transactionid'
     `);
-    const rows = (result as unknown as {
-      rows?: Array<{ transactionid_waiters?: number | string; blocked_backends?: number | string }>;
-    }).rows ?? [];
-    const transactionidWaiters = Number(rows[0]?.transactionid_waiters ?? 0);
-    const blockedBackends = Number(rows[0]?.blocked_backends ?? 0);
-    if (transactionidWaiters >= 1 && blockedBackends >= expected) return;
+    const rows = (result as unknown as { rows?: Array<{ transactionid_waiters?: number | string }> })
+      .rows ?? [];
+    if (Number(rows[0]?.transactionid_waiters ?? 0) >= expected) return;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  throw new Error(`Timed out waiting for ${expected} blocked spaces backend(s)`);
+  throw new Error(`Timed out waiting for ${expected} holder transactionid waiter(s)`);
 }
 
 async function setupOwner() {
@@ -1607,12 +1599,20 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       const removeStarted = makeGate();
       const removeQueued = makeGate();
       const addStarted = makeGate();
+      const addPrecheckComplete = makeGate();
+      let addPrecheckDidComplete = false;
       let rejectHolderFailure!: (error: unknown) => void;
       const holderFailure = new Promise<never>((_, reject) => {
         rejectHolderFailure = reject;
       });
       const lockHolder = db.transaction(async (tx) => {
         try {
+          const holderResult = await tx.execute(sql`SELECT txid_current() AS xid`);
+          const holderRows = (holderResult as unknown as { rows: Array<{ xid: number | string }> }).rows;
+          const holderTransactionId = Number(holderRows[0]?.xid);
+          if (!Number.isSafeInteger(holderTransactionId)) {
+            throw new Error('Could not read the PostgreSQL holder transaction ID');
+          }
           await tx
             .select({ id: schema.spaces.id })
             .from(schema.spaces)
@@ -1620,7 +1620,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
             .for('no key update');
           spaceLockReady.resolve();
           await removeStarted.promise;
-          await waitForSpaceLockWaiters(tx, 1);
+          await waitForSpaceLockWaiters(tx, holderTransactionId, 1);
           removeQueued.resolve();
           await addStarted.promise;
           await releaseSpaceLock.promise;
@@ -1638,8 +1638,15 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
         addPromise = addSpaceMember(coOwnerPrincipal, 'race-vault', {
           userId: nominee.user.id,
           role: 'owner',
-        });
+        }, {
+          onPrecheckComplete: () => {
+            addPrecheckDidComplete = true;
+            addPrecheckComplete.resolve();
+          },
+        }).finally(() => addPrecheckComplete.resolve());
         addStarted.resolve();
+        await Promise.race([addPrecheckComplete.promise, holderFailure]);
+        expect(addPrecheckDidComplete).toBe(true);
       } finally {
         releaseSpaceLock.resolve();
         await lockHolder.catch(() => undefined);

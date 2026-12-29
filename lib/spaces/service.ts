@@ -91,6 +91,11 @@ export interface AddSpaceMemberInput {
   role: SpaceRole;
 }
 
+/** Internal synchronization hook used by the PostgreSQL lock regression test. */
+export interface AddSpaceMemberTestHooks {
+  onPrecheckComplete?: () => void;
+}
+
 const ROLE_ORDER: Record<SpaceRole, number> = {
   owner: 0,
   admin: 1,
@@ -916,6 +921,7 @@ export async function addSpaceMember(
   actor: UserPrincipal,
   slug: string,
   input: AddSpaceMemberInput,
+  testHooks?: AddSpaceMemberTestHooks,
 ): Promise<SpaceMemberItem> {
   const db = await ensureDbReady();
 
@@ -944,6 +950,8 @@ export async function addSpaceMember(
       'Only space or site owners can assign "owner" or "admin" space roles',
     );
   }
+
+  testHooks?.onPrecheckComplete?.();
 
   const now = new Date();
 
