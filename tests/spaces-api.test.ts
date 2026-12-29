@@ -104,14 +104,18 @@ async function waitForSpaceLockWaiters(
   while (Date.now() < deadline) {
     const result = await executor.execute(sql`
       SELECT
-        count(DISTINCT backend.pid) FILTER (WHERE waiting.locktype = 'transactionid')::int
-          AS transactionid_waiters,
-        count(DISTINCT backend.pid)::int AS blocked_backends
-      FROM pg_locks AS waiting
-      INNER JOIN pg_stat_activity AS backend ON backend.pid = waiting.pid
-      WHERE waiting.granted = false
-        AND backend.wait_event_type = 'Lock'
-        AND backend.query LIKE '%"spaces"%'
+        (
+          SELECT count(DISTINCT waiting.pid)::int
+          FROM pg_locks AS waiting
+          WHERE waiting.granted = false
+            AND waiting.locktype = 'transactionid'
+        ) AS transactionid_waiters,
+        (
+          SELECT count(*)::int
+          FROM pg_stat_activity AS backend
+          WHERE backend.wait_event_type = 'Lock'
+            AND backend.query LIKE '%"spaces"%'
+        ) AS blocked_backends
     `);
     const rows = (result as unknown as {
       rows?: Array<{ transactionid_waiters?: number | string; blocked_backends?: number | string }>;
