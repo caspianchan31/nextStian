@@ -142,7 +142,7 @@ This release makes the human knowledge-base workflow predictable while preservin
 - Preserve API and MCP compatibility. Existing `path + title + content` calls continue to work, while `title + parentId + content` calls may let the server generate the path. Responses continue to return `path` and also expose `url`, `title`, and `generatedPath`.
 - Keep the current MDX, revision, ACL, import/export, REST, and MCP contracts as the source of truth. This release does not introduce a block editor or a storage rewrite.
 
-**Known gap:** mobile page move parent selection is not complete（移动页面选择父页面尚未完成）. Until that P0 follow-up ships, moving a page still requires the existing path-based flow and must not be presented as a complete parent-picker experience.
+**Known gap:** moving a page still requires typing a path, and choosing a parent page is not implemented（移动页面时仍需手填路径，尚不能选择父页面）. Until that P0 follow-up ships, moving a page must not be presented as a complete parent-picker experience.
 
 Exit criteria and acceptance metrics require the following.
 
@@ -152,7 +152,7 @@ Exit criteria and acceptance metrics require the following.
 - Empty and populated spaces support root and child page creation, automatic slug/path generation, direct editor entry, stable breadcrumbs, and refresh persistence.
 - Page tree, search, direct links, exports, attachments, proposals, and MCP uniformly filter hidden pages and descendants. Viewer and read-only principals do not see write controls.
 - The permission matrix covers rename, subtree move, delete, restore, page ACL, and version conflicts. Existing MCP, REST, import/export, and revision tests remain green.
-- Browser coverage includes desktop and mobile creation and page-tree flows, with the mobile parent-selection gap recorded until it is implemented.
+- Browser coverage includes desktop and mobile browser flows for creation and page-tree workflows. The missing parent-page selection when moving a page is recorded separately.
 
 ### v1.2 — Collaboration and Review
 
