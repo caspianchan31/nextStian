@@ -25,3 +25,9 @@
 - 动态注册客户端目前没有公开撤销端点，后续应增加管理员撤销与清理能力。
 - PKCE challenge 比较仍可进一步统一为常量时间比较。
 - `path_prefix` 在授权时会绑定到用户可读空间集合，后续可增加显式空间选择以减少多空间授权时的歧义。
+
+## r11 部署与浏览器冒烟补充
+
+- r11 已部署到 test/formal，镜像为 `nextstian:1.0.0-oauth-20261229-r11`，镜像 ID 为 `sha256:b98909223b35f1251f4c51cd6e2ad7822ca8b2cac41a3d5840b208611dc76139`。
+- 两个环境的 live、ready、OAuth AS metadata、Protected Resource metadata 均 200，无凭据 MCP 均 401。首页 307 和未登录授权回登录页属于预期门禁行为。
+- 正式站浏览器冒烟确认 Key 管理页、深层页面树、MCP 分组和刷新后的 Key 复制入口正常。没有在正式环境代替用户提交 OAuth 同意，因此没有签发正式 token。完整记录见 `docs/qa/2026-12-29-r11-browser-audit.md`。
