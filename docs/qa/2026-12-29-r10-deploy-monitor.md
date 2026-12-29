@@ -2,7 +2,7 @@
 
 ## r10 构建监控
 
-- 远程目标 `root@155.94.132.105`。
+- 远程部署主机（地址不写入项目记录）。
 - 初次构建因 Docker 清理回收了历史基础镜像 `nextstian:0.5.0-keys-localstorage-20261228`，Docker 返回 `pull access denied`。
 - 部署侧将临时 Dockerfile 的基础镜像切换为当前健康的 `nextstian:1.0.0-oauth-20261229-r9`，没有改动业务数据库卷。
 - r10 最终构建成功，镜像 ID `294f06b2c9ae`，标签 `nextstian:1.0.0-oauth-20261229-r10`。

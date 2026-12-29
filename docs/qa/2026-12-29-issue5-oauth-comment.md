@@ -2,6 +2,8 @@
 
 已发布到 [GitHub issue #5](https://github.com/caspianchan31/nextStian/issues/5#issuecomment-8172558389)。
 
+r11 部署与正式站浏览器冒烟已追加到 [最新评论](https://github.com/caspianchan31/nextStian/issues/5#issuecomment-8172922008)。
+
 本轮已完成 OAuth 2.1 Authorization Code + PKCE、动态注册、refresh token rotation，以及 MCP Bearer 接入的本地构建和真实环境回归。
 
 ### 本地验证
