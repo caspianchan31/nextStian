@@ -143,12 +143,19 @@ describe('v0.4 KaTeX math validation & SSR rendering', () => {
     expect(() => validateDocument(page('Text $x <br/> y$'), 'mdx')).toThrow();
   });
 
-  it('rejects unclosed or cross-component bare $$ outside code fences and inline code', () => {
-    const badCases = [
+  it('keeps unpaired $$ as text while rejecting cross-component paired math', async () => {
+    const legacyCases = [
       'Unclosed block:\n\n$$\nx^2 + 1',
       'Odd delimiters:\n\n$$\na = 1\n$$\n\n$$\nb = 2',
       'Unclosed inline $$100 per seat',
       'Split across blank line $$100\n\nNext paragraph $$200',
+    ];
+
+    for (const body of legacyCases) {
+      expect(() => validateDocument(page(body), 'mdx')).not.toThrow();
+    }
+
+    const badCases = [
       '$$\na + b\n<Callout title="x">\nc + d\n$$\n</Callout>',
       '<Callout title="x">\n$$\na + b\n</Callout>\n$$',
       'From $$a <Callout title="x">to$$b</Callout>',
@@ -166,6 +173,12 @@ describe('v0.4 KaTeX math validation & SSR rendering', () => {
       expect((caught as DocsError).status).toBe(400);
       expect((caught as DocsError).message).toBe(UNCLOSED_OR_CROSS_COMPONENT_MATH_MESSAGE);
     }
+
+    const legacyWithHeading = 'Legacy marker:\n\n$$\n\n## Following section\n\nText remains in the next section.';
+    expect(() => validateDocument(page(legacyWithHeading), 'mdx')).not.toThrow();
+    const rendered = await renderMarkdown(legacyWithHeading, 'mdx');
+    expect(rendered.toc.map((item) => item.title)).toContain('Following section');
+    expect(renderToStaticMarkup(rendered.body)).toContain('Following section');
 
     // Bare $$ inside fenced code blocks, tilde fences, inline backticks, escaped \$, or cleanly inside <Callout> must pass
     const validCases = [
