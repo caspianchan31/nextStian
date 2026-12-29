@@ -1289,17 +1289,19 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               >
                 接入
               </button>
-              {visibleTokenCache[key.id] && (
-                <button
-                  type="button"
-                  className="lg-btn lg-btn-sm shrink-0 whitespace-nowrap"
-                  onClick={() => void copyCachedKey(key)}
-                  title="在当前浏览器本机重复复制这把 Key"
-                >
-                  {copiedKeyId === key.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                  {copiedKeyId === key.id ? '已复制' : '复制 Key'}
-                </button>
-              )}
+              <button
+                type="button"
+                className="lg-btn lg-btn-sm shrink-0 whitespace-nowrap"
+                onClick={() => void copyCachedKey(key)}
+                title={
+                  visibleTokenCache[key.id]
+                    ? '在当前浏览器本机重复复制这把 Key'
+                    : '这把 Key 未保存在当前浏览器，无法恢复明文'
+                }
+              >
+                {copiedKeyId === key.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedKeyId === key.id ? '已复制' : '复制 Key'}
+              </button>
               <button
                 type="button"
                 className="lg-btn-destructive shrink-0 whitespace-nowrap"
@@ -1563,7 +1565,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-[11.5px] text-[var(--lg-text-3)]">
-            Key 明文会保存在此浏览器本机，刷新页面后仍可重复复制。服务端仍只保存哈希，更换浏览器后需要重新签发。
+            新签发的 Key 明文会保存在此浏览器本机，刷新页面后仍可重复复制。服务端仍只保存哈希，未在本机保存的旧 Key 无法恢复明文，需要重新签发。
           </p>
           {Object.keys(visibleTokenCache).length > 0 && (
             <button type="button" className="lg-btn lg-btn-sm" onClick={clearPersistentKeys}>

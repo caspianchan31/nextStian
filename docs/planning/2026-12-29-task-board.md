@@ -4,11 +4,11 @@
 
 | 编号 | 负责人 | 状态 | 输入 | 独立输出 / 验收 |
 |---|---|---|---|---|
-| T1 | `/root/ux_creation_flow` | running | 当前文档创建和编辑流程 | `docs/planning/2026-12-29-ux-creation-flow.md`，给出命名/标题统一方案和验收标准 |
-| T2 | `/root/ux_ia_permissions` | running | 知识库层级、页面权限和 Notion 对齐需求 | `docs/planning/2026-12-29-ux-ia-permissions.md`，给出 IA、权限 UI 和分期路线 |
-| T3 | `/root/roadmap_open_source` | running | 1.0 后续目标、OAuth/MCP 和开源复用偏好 | `docs/planning/2026-12-29-roadmap-open-source.md`，给出可复用项目、优先级和风险 |
-| T4 | root | running | OAuth r2 镜像构建 | 155 测试环境重新部署，验证公开 discovery origin |
-| T5 | root | queued | 测试/正式环境浏览器回归 | 真实浏览器检查登录回跳、授权页、MCP 401 metadata |
+| T1 | `/root/ux_creation_flow` | succeeded | 当前文档创建和编辑流程 | `docs/planning/2026-12-29-ux-creation-flow.md`，给出命名/标题统一方案和验收标准 |
+| T2 | `/root/ux_ia_permissions` | succeeded | 知识库层级、页面权限和 Notion 对齐需求 | `docs/planning/2026-12-29-ux-ia-permissions.md`，给出 IA、权限 UI 和分期路线 |
+| T3 | `/root/roadmap_open_source` | succeeded | 1.0 后续目标、OAuth/MCP 和开源复用偏好 | `docs/planning/2026-12-29-roadmap-open-source.md`，给出可复用项目、优先级和风险 |
+| T4 | root | succeeded | OAuth r2 镜像构建 | 155 测试环境重新部署，验证公开 discovery origin |
+| T5 | root | running | 测试/正式环境浏览器回归 | 真实浏览器检查登录回跳、授权页、MCP 401 metadata |
 | T6 | root | queued | 规划稿串行合并 | 更新 `ROADMAP.md`、决策记录和 issue #5，列明已确认/建议项 |
 
 ### 并发批次
