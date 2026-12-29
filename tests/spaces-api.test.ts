@@ -95,9 +95,11 @@ function slugContext(slug: string) {
 
 async function waitForSpaceLockWaiters(
   executor: AppDbOrTx,
-  holderTransactionId: number,
   expected: number,
 ): Promise<void> {
+  // PostgreSQL exposes a row-lock waiter as an ungranted transactionid lock. A second waiter can
+  // wait on the first waiter transaction rather than the original holder, so count the backends
+  // whose blocked query is the spaces-row lock query instead of filtering to one transaction ID.
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
     const result = await executor.execute(sql`
@@ -106,7 +108,7 @@ async function waitForSpaceLockWaiters(
       INNER JOIN pg_stat_activity AS backend ON backend.pid = waiting.pid
       WHERE waiting.granted = false
         AND waiting.locktype = 'transactionid'
-        AND waiting.transactionid = ${holderTransactionId}
+        AND waiting.transactionid IS NOT NULL
         AND backend.wait_event_type = 'Lock'
         AND backend.wait_event = 'transactionid'
         AND backend.query LIKE '%"spaces"%'
@@ -115,7 +117,7 @@ async function waitForSpaceLockWaiters(
     if (Number(rows[0]?.count ?? 0) >= expected) return;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  throw new Error(`Timed out waiting for ${expected} spaces-row lock waiter(s)`);
+  throw new Error(`Timed out waiting for ${expected} spaces transactionid waiter(s)`);
 }
 
 async function setupOwner() {
@@ -1589,8 +1591,8 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       return { promise, resolve };
     };
 
-    let addPromise: Promise<Awaited<ReturnType<typeof addSpaceMember>>>;
-    let removePromise: Promise<Awaited<ReturnType<typeof removeSpaceMember>>>;
+    let addPromise!: Promise<Awaited<ReturnType<typeof addSpaceMember>>>;
+    let removePromise!: Promise<Awaited<ReturnType<typeof removeSpaceMember>>>;
     if (getDbDriver() === 'postgres') {
       const releaseSpaceLock = makeGate();
       const spaceLockReady = makeGate();
@@ -1604,12 +1606,6 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       });
       const lockHolder = db.transaction(async (tx) => {
         try {
-          const xidResult = await tx.execute(sql`SELECT txid_current() AS xid`);
-          const xidRows = (xidResult as unknown as { rows: Array<{ xid: number | string }> }).rows;
-          const holderTransactionId = Number(xidRows[0]?.xid);
-          if (!Number.isSafeInteger(holderTransactionId)) {
-            throw new Error('Could not read the PostgreSQL holder transaction ID');
-          }
           await tx
             .select({ id: schema.spaces.id })
             .from(schema.spaces)
@@ -1617,10 +1613,10 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
             .for('no key update');
           spaceLockReady.resolve();
           await removeStarted.promise;
-          await waitForSpaceLockWaiters(tx, holderTransactionId, 1);
+          await waitForSpaceLockWaiters(tx, 1);
           removeQueued.resolve();
           await addStarted.promise;
-          await waitForSpaceLockWaiters(tx, holderTransactionId, 2);
+          await waitForSpaceLockWaiters(tx, 2);
           addQueued.resolve();
           await releaseSpaceLock.promise;
         } catch (error) {
@@ -1643,6 +1639,10 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       } finally {
         releaseSpaceLock.resolve();
         await lockHolder.catch(() => undefined);
+        const pendingPromises: Promise<unknown>[] = [];
+        if (removePromise) pendingPromises.push(removePromise);
+        if (addPromise) pendingPromises.push(addPromise);
+        await Promise.allSettled(pendingPromises);
       }
     } else {
       // PGlite serializes transaction work through one embedded connection, so it cannot expose
