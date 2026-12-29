@@ -6,8 +6,8 @@
 
 - `npx next build --webpack` 构建成功，TypeScript、静态页生成和全部 OAuth 路由产物通过。默认 Turbopack 在受限沙箱中因内部端口绑定失败，未作为代码失败统计。
 - `npm run types:check` 通过。
-- OAuth 定向测试 7/7 通过，覆盖 discovery、localhost public client、PKCE 授权码交换、授权码一次性消费、机密客户端 secret 校验、refresh rotation/replay、并发 refresh、防非法 redirect/scope 和同源 consent token。
-- 完整测试套件在允许本机监听后通过，共 31 个测试文件、365 个测试。首次沙箱运行的 3 个 webhook 失败来自 `listen EPERM` 环境限制，放宽本机监听后重跑通过。
+- OAuth 定向测试 9/9 通过，覆盖 discovery、localhost public client、PKCE 授权码交换、授权码一次性消费、机密客户端 secret 校验、refresh rotation/replay、并发 refresh、停用账号续期拒绝、客户端撤销即时失效、防非法 redirect/scope 和同源 consent token。
+- 完整测试套件在允许本机监听后通过，共 31 个测试文件、367 个测试。首次沙箱运行的 3 个 webhook 失败来自 `listen EPERM` 环境限制，放宽本机监听后重跑通过。
 
 ### test/formal 回归
 

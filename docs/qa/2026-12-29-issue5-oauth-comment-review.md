@@ -6,8 +6,8 @@
 
 现有草稿可以发布，但需要修正两处事实。
 
-- 本轮新增机密客户端和并发 refresh 测试后，全量测试数应写为 **31 个测试文件、365 个测试**，不能继续写 363。
-- 定向 OAuth 测试当前为 **7 个测试**。评论可以保留覆盖清单，也可以写明 7/7。
+- 本轮新增机密客户端、并发 refresh、停用账号和客户端撤销测试后，全量测试数应写为 **31 个测试文件、367 个测试**，不能继续写 363。
+- 定向 OAuth 测试当前为 **9 个测试**。评论可以保留覆盖清单，也可以写明 9/9。
 
 建议在本地构建项中补充说明。默认 Turbopack 在受限沙箱中因内部端口绑定失败，使用同版本 `npx next build --webpack` 完成成功的生产构建。受控环境最终重跑的完整测试为 31/365 全绿。不要把沙箱 EPERM 写成代码缺陷。
 
@@ -25,7 +25,7 @@
 - `npx next build --webpack` 构建成功，TypeScript、静态页生成和全部 OAuth 路由产物通过。默认 Turbopack 在受限沙箱中因内部端口绑定失败，未作为代码失败统计。
 - `npm run types:check` 通过。
 - OAuth 定向测试 7/7 通过，覆盖 discovery、localhost public client、PKCE 授权码交换、授权码一次性消费、机密客户端 secret 校验、refresh rotation/replay、并发 refresh、防非法 redirect/scope 和同源 consent token。
-- 完整测试套件在允许本机监听后通过，共 31 个测试文件、365 个测试。首次沙箱运行的 3 个 webhook 失败来自 `listen EPERM` 环境限制，放宽本机监听后重跑通过。
+- 完整测试套件在允许本机监听后通过，共 31 个测试文件、367 个测试。首次沙箱运行的 3 个 webhook 失败来自 `listen EPERM` 环境限制，放宽本机监听后重跑通过。
 
 ### test/formal 回归
 

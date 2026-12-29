@@ -1,6 +1,7 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { closeDb, resetDbForTests, schema } from '@/lib/db';
+import { eq } from 'drizzle-orm';
+import { closeDb, ensureDbReady, resetDbForTests, schema } from '@/lib/db';
 import { createUserPrincipal } from '@/lib/auth/types';
 import {
   createAuthorizationCode,
@@ -116,6 +117,37 @@ describe('OAuth 2.1 API authorization for MCP', () => {
     await expect(redeemAuthorizationCode({ code, clientId: client.clientId, redirectUri: client.redirectUris[0], codeVerifier: verifier })).rejects.toThrow('Invalid OAuth client');
     const tokens = await redeemAuthorizationCode({ code, clientId: client.clientId, clientSecret: client.clientSecret, redirectUri: client.redirectUris[0], codeVerifier: verifier });
     expect(tokens.access_token).toMatch(/^nt_oat_/);
+  });
+
+  it('rejects short PKCE verifiers and revokes refresh family when the owner is disabled', async () => {
+    const client = await registerOAuthClient({ name: 'Disabled Owner', redirectUris: ['http://localhost:43128/callback'] });
+    const user = createUserPrincipal({ id: 'oauth-user', email: 'oauth@example.com', name: 'OAuth Owner', role: 'owner' });
+    const shortVerifier = 'too-short';
+    const shortChallenge = createHash('sha256').update(shortVerifier).digest('base64url');
+    const shortCode = await createAuthorizationCode({ clientId: client.clientId, user, redirectUri: client.redirectUris[0], codeChallenge: shortChallenge, scopes: ['read'] });
+    await expect(redeemAuthorizationCode({ code: shortCode, clientId: client.clientId, redirectUri: client.redirectUris[0], codeVerifier: shortVerifier })).rejects.toThrow('PKCE verification failed');
+
+    const verifier = 'v-' + 'e'.repeat(50);
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const code = await createAuthorizationCode({ clientId: client.clientId, user, redirectUri: client.redirectUris[0], codeChallenge: challenge, scopes: ['read', 'offline_access'] });
+    const tokens = await redeemAuthorizationCode({ code, clientId: client.clientId, redirectUri: client.redirectUris[0], codeVerifier: verifier });
+    const db = await ensureDbReady();
+    await db.update(schema.user).set({ disabledAt: new Date() }).where(eq(schema.user.id, 'oauth-user'));
+    await expect(refreshOAuthToken({ refreshToken: tokens.refresh_token, clientId: client.clientId })).rejects.toThrow('OAuth user is disabled');
+    expect(await verifyOAuthAccessToken(tokens.access_token)).toBeNull();
+  });
+
+  it('invalidates existing access tokens when the OAuth client is revoked', async () => {
+    const client = await registerOAuthClient({ name: 'Revoked Client', redirectUris: ['http://localhost:43129/callback'] });
+    const user = createUserPrincipal({ id: 'oauth-user', email: 'oauth@example.com', name: 'OAuth Owner', role: 'owner' });
+    const verifier = 'v-' + 'f'.repeat(50);
+    const challenge = createHash('sha256').update(verifier).digest('base64url');
+    const code = await createAuthorizationCode({ clientId: client.clientId, user, redirectUri: client.redirectUris[0], codeChallenge: challenge, scopes: ['read'] });
+    const tokens = await redeemAuthorizationCode({ code, clientId: client.clientId, redirectUri: client.redirectUris[0], codeVerifier: verifier });
+    expect(await verifyOAuthAccessToken(tokens.access_token)).not.toBeNull();
+    const db = await ensureDbReady();
+    await db.update(schema.oauthClients).set({ revokedAt: new Date() }).where(eq(schema.oauthClients.id, client.clientId));
+    expect(await verifyOAuthAccessToken(tokens.access_token)).toBeNull();
   });
 
   it('rejects non-local HTTP redirects and invalid scopes', async () => {

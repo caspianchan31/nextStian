@@ -201,6 +201,7 @@ export async function createAuthorizationCode(input: {
 }
 
 function verifyPkce(codeVerifier: string, challenge: string): boolean {
+  if (!/^[A-Za-z0-9._~-]{43,128}$/.test(codeVerifier)) return false;
   const computed = createHash('sha256').update(codeVerifier, 'utf8').digest('base64url');
   return computed === challenge;
 }
@@ -331,9 +332,17 @@ export async function refreshOAuthToken(input: { refreshToken: string; clientId:
       .limit(1);
     if (!row || !constantTimeHexEqual(row.tokenHash, tokenHash)) throw new OAuthError('invalid_grant', 'Invalid refresh token');
     if (row.clientId !== input.clientId) throw new OAuthError('invalid_client', 'Invalid OAuth client');
+    const [owner] = await tx
+      .select({ disabledAt: schema.user.disabledAt })
+      .from(schema.user)
+      .where(eq(schema.user.id, row.userId))
+      .limit(1);
+    if (!owner || owner.disabledAt !== null) {
+      return { revokeFamilyId: row.familyId, revokeMessage: 'OAuth user is disabled' } as const;
+    }
     if (row.revokedAt || row.expiresAt.getTime() <= Date.now()) throw new OAuthError('invalid_grant', 'Refresh token is expired or revoked');
     if (row.usedAt) {
-      return { replayFamilyId: row.familyId } as const;
+      return { revokeFamilyId: row.familyId, revokeMessage: 'Refresh token replay detected' } as const;
     }
     const [used] = await tx
       .update(schema.oauthRefreshTokens)
@@ -341,14 +350,14 @@ export async function refreshOAuthToken(input: { refreshToken: string; clientId:
       .where(and(eq(schema.oauthRefreshTokens.id, row.id), isNull(schema.oauthRefreshTokens.usedAt)))
       .returning();
     if (!used) {
-      return { replayFamilyId: row.familyId } as const;
+      return { revokeFamilyId: row.familyId, revokeMessage: 'Refresh token replay detected' } as const;
     }
     return { tokens: await issueTokenPair(tx, { clientId: row.clientId, userId: row.userId, scopes: row.scopes, spaceIds: row.spaceIds, pathPrefixes: row.pathPrefixes, writeMode: row.writeMode ?? 'direct', familyId: row.familyId }) } as const;
   });
-  if ('replayFamilyId' in result) {
-    const replayFamilyId = result.replayFamilyId as string;
-    await db.update(schema.oauthRefreshTokens).set({ revokedAt: new Date() }).where(eq(schema.oauthRefreshTokens.familyId, replayFamilyId));
-    throw new OAuthError('invalid_grant', 'Refresh token replay detected');
+  if ('revokeFamilyId' in result) {
+    const revokeFamilyId = result.revokeFamilyId as string;
+    await db.update(schema.oauthRefreshTokens).set({ revokedAt: new Date() }).where(eq(schema.oauthRefreshTokens.familyId, revokeFamilyId));
+    throw new OAuthError('invalid_grant', result.revokeMessage as string);
   }
   return result.tokens;
 }
@@ -358,12 +367,13 @@ export async function verifyOAuthAccessToken(token: string): Promise<ApiKeyPrinc
   const db = await ensureDbReady();
   const hash = digestHex(token);
   const [row] = await db
-    .select({ token: schema.oauthAccessTokens, userId: schema.user.id, userRole: schema.user.role, disabledAt: schema.user.disabledAt })
+    .select({ token: schema.oauthAccessTokens, userId: schema.user.id, userRole: schema.user.role, disabledAt: schema.user.disabledAt, clientRevokedAt: schema.oauthClients.revokedAt })
     .from(schema.oauthAccessTokens)
     .innerJoin(schema.user, eq(schema.oauthAccessTokens.userId, schema.user.id))
+    .innerJoin(schema.oauthClients, eq(schema.oauthAccessTokens.clientId, schema.oauthClients.id))
     .where(eq(schema.oauthAccessTokens.tokenHash, hash))
     .limit(1);
-  if (!row || !constantTimeHexEqual(row.token.tokenHash, hash) || row.token.revokedAt || row.disabledAt !== null || row.token.expiresAt.getTime() <= Date.now()) return null;
+  if (!row || !constantTimeHexEqual(row.token.tokenHash, hash) || row.token.revokedAt || row.clientRevokedAt !== null || row.disabledAt !== null || row.token.expiresAt.getTime() <= Date.now()) return null;
   const [revokedFamily] = await db
     .select({ id: schema.oauthRefreshTokens.id })
     .from(schema.oauthRefreshTokens)

@@ -18,7 +18,7 @@
 - `npx next build --webpack` 构建成功，TypeScript、静态页生成和全部 OAuth 路由产物通过。
 - `npm run types:check` 通过。
 - OAuth 定向测试通过，覆盖 discovery、localhost public client、PKCE 授权码交换、授权码一次性消费、refresh rotation/replay、非法 redirect/scope 和同源 consent token。
-- 完整测试套件在允许本机监听后通过，共 31 个测试文件、365 个测试。首次沙箱运行的 3 个 webhook 失败来自 `listen EPERM` 环境限制，放宽本机监听后重跑通过。
+- 完整测试套件在允许本机监听后通过，共 31 个测试文件、367 个测试。首次沙箱运行的 3 个 webhook 失败来自 `listen EPERM` 环境限制，放宽本机监听后重跑通过。
 
 ### test/formal 回归
 
