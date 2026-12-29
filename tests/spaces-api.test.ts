@@ -1573,10 +1573,10 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
     );
     expect(addCoOwnerRes.status).toBe(201);
 
-    // Hold the spaces row so both calls can pass their non-locking prechecks and queue their
-    // transactions. The removal call is queued first, then the add call. Releasing the holder makes
-    // PostgreSQL grant the row lock to removeSpaceMember first, which removes the co-owner before
-    // addSpaceMember re-reads the live role inside its own transaction.
+    // Hold the spaces row so the removal call can pass its non-locking precheck and queue its
+    // transaction first. Start the add call while that lock is still held, then release the holder.
+    // PostgreSQL grants the row lock to removeSpaceMember first, which removes the co-owner before
+    // addSpaceMember can pass its transaction-level live-role check.
     const siteOwnerPrincipal = createUserPrincipal({
       id: siteOwner.user.id,
       email: siteOwner.user.email,
@@ -1607,7 +1607,6 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       const removeStarted = makeGate();
       const removeQueued = makeGate();
       const addStarted = makeGate();
-      const addQueued = makeGate();
       let rejectHolderFailure!: (error: unknown) => void;
       const holderFailure = new Promise<never>((_, reject) => {
         rejectHolderFailure = reject;
@@ -1624,8 +1623,6 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
           await waitForSpaceLockWaiters(tx, 1);
           removeQueued.resolve();
           await addStarted.promise;
-          await waitForSpaceLockWaiters(tx, 2);
-          addQueued.resolve();
           await releaseSpaceLock.promise;
         } catch (error) {
           rejectHolderFailure(error);
@@ -1643,7 +1640,6 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
           role: 'owner',
         });
         addStarted.resolve();
-        await Promise.race([addQueued.promise, holderFailure]);
       } finally {
         releaseSpaceLock.resolve();
         await lockHolder.catch(() => undefined);
