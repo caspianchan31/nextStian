@@ -660,6 +660,46 @@ describe('v0.5 OpenAPI security adversarial tests', () => {
     expect(html).toContain('data-openapi-fallback="true"');
   });
 
+  it('rejects shared properties self-reference after the schema node budget in parse, validation, and rendering', async () => {
+    const sharedProperties = Array.from(
+      { length: 16 },
+      (_, index) =>
+        `                field${index}:\n                  type: object\n                  properties: *properties`,
+    ).join('\n');
+    const selfReferentialProperties = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Shared Properties Loop API',
+      'paths:',
+      '  /loop:',
+      '    post:',
+      '      requestBody:',
+      '        required: true',
+      '        content:',
+      '          application/json:',
+      '            schema:',
+      '              type: object',
+      '              properties: &properties',
+      sharedProperties,
+      '      responses:',
+      "        '200':",
+      '          description: OK',
+    ].join('\n');
+
+    const startedAt = performance.now();
+    expect(() => parseOpenApiSpec(selfReferentialProperties)).toThrow(
+      /schema traversal exceeds maximum node budget/i,
+    );
+    expect(performance.now() - startedAt).toBeLessThan(500);
+
+    const document = page(['```openapi', selfReferentialProperties, '```'].join('\n'));
+    expect(() => validateDocument(document, 'mdx')).toThrow(
+      /schema traversal exceeds maximum node budget/i,
+    );
+    const html = await renderHtml(['```openapi', selfReferentialProperties, '```'].join('\n'), 'mdx');
+    expect(html).toContain('data-openapi-fallback="true"');
+  });
+
   it.each([
     'http://169.254.169.254/latest/meta-data/',
     'https://evil.example.com/secret.yaml',

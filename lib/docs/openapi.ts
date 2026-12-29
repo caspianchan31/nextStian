@@ -6,6 +6,7 @@ export const MAX_OPENAPI_BLOCKS_PER_DOC = 10;
 export const MAX_OPENAPI_OPERATIONS = 100;
 export const MAX_OPENAPI_REF_DEPTH = 16;
 export const MAX_OPENAPI_ALIAS_COUNT = 25;
+export const MAX_OPENAPI_SCHEMA_NODES = 4096;
 
 const MAX_REF_RESOLUTIONS = 2000;
 const MAX_SCHEMA_FIELDS = 80;
@@ -204,6 +205,18 @@ function assertNoExternalRefs(root: unknown): void {
 interface RefContext {
   root: Record<string, unknown>;
   resolutions: number;
+  schemaNodes: number;
+}
+
+function consumeSchemaNode(ctx: RefContext): void {
+  ctx.schemaNodes += 1;
+  if (ctx.schemaNodes > MAX_OPENAPI_SCHEMA_NODES) {
+    throw new DocsError(
+      'invalid_content',
+      `OpenAPI schema traversal exceeds maximum node budget of ${MAX_OPENAPI_SCHEMA_NODES}`,
+      { reason: 'limit', limit: MAX_OPENAPI_SCHEMA_NODES },
+    );
+  }
 }
 
 function lookupJsonPointer(root: Record<string, unknown>, ref: string): unknown {
@@ -301,6 +314,7 @@ function formatSchemaType(
   if (!isPlainObject(rawSchema)) return 'any';
   if (depth > MAX_OPENAPI_REF_DEPTH) return 'object';
   if (visitedObjects.has(rawSchema)) return 'object';
+  consumeSchemaNode(ctx);
 
   const refStr =
     typeof rawSchema.$ref === 'string' && rawSchema.$ref.startsWith('#/')
@@ -394,6 +408,7 @@ function extractSchemaFields(
 ): NormalizedSchemaField[] {
   if (!isPlainObject(rawSchema) || depth > MAX_OPENAPI_REF_DEPTH) return [];
   if (visitedObjects.has(rawSchema)) return [];
+  consumeSchemaNode(ctx);
 
   const nextActive = new Set(activeRefs);
   if (typeof rawSchema.$ref === 'string') {
@@ -417,6 +432,7 @@ function extractSchemaFields(
     curVisited: Set<object>,
   ) => {
     if (curDepth > MAX_OPENAPI_REF_DEPTH) return;
+    consumeSchemaNode(ctx);
 
     if (Array.isArray(obj.allOf)) {
       for (const branch of obj.allOf) {
@@ -492,6 +508,7 @@ function synthesizeExample(
     return undefined;
   }
   if (visitedObjects.has(rawSchema)) return {};
+  consumeSchemaNode(ctx);
 
   const nextActive = new Set(activeRefs);
   if (typeof rawSchema.$ref === 'string') {
@@ -1080,7 +1097,7 @@ export function parseOpenApiSpec(raw: string): NormalizedOpenApiSpec {
     };
   }
 
-  const ctx: RefContext = { root: parsed, resolutions: 0 };
+  const ctx: RefContext = { root: parsed, resolutions: 0, schemaNodes: 0 };
   const operations: NormalizedOpenApiOperation[] = [];
   const defaultBaseUrl = servers[0]?.url;
 
