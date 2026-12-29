@@ -195,6 +195,55 @@ describe('v0.4 KaTeX math validation & SSR rendering', () => {
     }
   });
 
+  it('keeps unpaired $$ in quotes and list containers as text without losing headings', async () => {
+    const body = [
+      '- $$ list marker',
+      '> $$ quote marker',
+      '1. $$ ordered marker',
+      '- parent item',
+      '  - $$ nested marker',
+      '> - $$ quoted list',
+      '',
+      '<Tabs items="tab-1">',
+      '<Tab value="tab-1">',
+      '- $$ tab list',
+      '</Tab>',
+      '</Tabs>',
+      '',
+      '## Following container section',
+      '',
+      'The following section remains reachable.',
+    ].join('\n');
+
+    expect(() => validateDocument(page(body), 'mdx')).not.toThrow();
+    const html = await renderHtml(body, 'mdx');
+    expect(html).toContain('$$ list marker');
+    expect(html).toContain('$$ quote marker');
+    expect(html).toContain('$$ ordered marker');
+    expect(html).toContain('$$ nested marker');
+    expect(html).toContain('$$ quoted list');
+    expect(html).toContain('$$ tab list');
+    expect(html).not.toContain('nextstian-math-block');
+    const rendered = await renderMarkdown(body, 'mdx');
+    expect(rendered.toc.map((item) => item.title)).toContain('Following container section');
+  });
+
+  it('keeps valid paired $$ math blocks inside list and quote containers', async () => {
+    const body = [
+      '- $$',
+      '  x + y',
+      '  $$',
+      '',
+      '> $$',
+      '> a + b',
+      '> $$',
+    ].join('\n');
+
+    expect(() => validateDocument(page(body), 'mdx')).not.toThrow();
+    const html = await renderHtml(body, 'mdx');
+    expect((html.match(/nextstian-math-block/g) ?? []).length).toBe(2);
+  });
+
   it('renders legacy >250 math docs without 500 and allows saving once trimmed to <=250', async () => {
     const legacy260 = Array.from({ length: 260 }, (_, i) => `$y_{${i}}$`).join(' ');
     expect(() => validateDocument(page(legacy260), 'mdx')).toThrow(DocsError);

@@ -264,6 +264,8 @@ interface DollarCandidate {
   offset: number;
   length: number;
   lineIndex: number;
+  blockquoteDepth: number;
+  listMarker: boolean;
 }
 
 function isHeadingLine(line: string): boolean {
@@ -274,6 +276,26 @@ function isValidFenceOpen(line: string): { char: '`' | '~'; len: number } | null
   const match = /^(?:[ ]{0,3}>)*[ ]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
   if (!match || (match[1][0] === '`' && match[2].includes('`'))) return null;
   return { char: match[1][0] as '`' | '~', len: match[1].length };
+}
+
+function findContainerDollarRun(line: string): {
+  offset: number;
+  run: string;
+  blockquoteDepth: number;
+  listMarker: boolean;
+} | null {
+  const match = /^(?:(?:[ ]{0,3}>[ \t]?)|(?:[ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+))*[ ]{0,3}(\${2,})/.exec(
+    line,
+  );
+  if (!match || match.index === undefined) return null;
+  const offset = match[0].length - match[1].length;
+  const prefix = line.slice(0, offset);
+  return {
+    offset,
+    run: match[1],
+    blockquoteDepth: (prefix.match(/>/g) ?? []).length,
+    listMarker: /(?:^|[ \t>])(?:[-+*]|\d{1,9}[.)])[ \t]+$/.test(prefix),
+  };
 }
 
 /**
@@ -318,18 +340,20 @@ export function normalizeUnpairedDoubleDollarDelimiters(body: string): string {
       continue;
     }
 
-    // A line-start run is the only form that remark-math can promote to a
-    // flow block. Runs in inline code and ordinary prose are left alone.
-    const match = /^(?:[ ]{0,3}>)*[ ]{0,3}(\${2,})/.exec(line);
-    if (match && match.index !== undefined) {
-      const runOffset = match[0].length - match[1].length;
-      const run = match[1];
+    // A container-start run can become a remark-math flow block. This covers
+    // block quotes, ordered/unordered list items, and their nested forms.
+    const containerRun = findContainerDollarRun(line);
+    if (containerRun) {
+      const runOffset = containerRun.offset;
+      const run = containerRun.run;
       const sameLineClose = new RegExp(`\\${run}(?!\\$)`).test(line.slice(runOffset + run.length));
       if (!sameLineClose) {
         candidates.push({
           offset: offset + runOffset,
           length: run.length,
           lineIndex: li,
+          blockquoteDepth: containerRun.blockquoteDepth,
+          listMarker: containerRun.listMarker,
         });
       }
     }
@@ -341,7 +365,12 @@ export function normalizeUnpairedDoubleDollarDelimiters(body: string): string {
     const current = candidates[i];
     const next = candidates[i + 1];
     let paired = false;
-    if (next && next.length >= current.length) {
+    if (
+      next &&
+      next.length >= current.length &&
+      next.blockquoteDepth === current.blockquoteDepth &&
+      (!current.listMarker || !next.listMarker)
+    ) {
       const between = lines.slice(current.lineIndex + 1, next.lineIndex);
       // Do not allow a legacy opener to absorb a subsequent Markdown heading.
       paired = !between.some(isHeadingLine);
