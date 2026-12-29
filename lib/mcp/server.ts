@@ -488,7 +488,7 @@ export function createDocsMcpServer(principal: Principal) {
                 path,
                 set: z.record(z.string(), frontmatterValue).optional(),
                 unset: z.array(z.string()).optional(),
-                expectedVersion: optionalVersion,
+                expectedVersion: version.describe('The version you read; required for atomic batch updates'),
                 summary: z.string().max(240).optional(),
               }),
             ]),

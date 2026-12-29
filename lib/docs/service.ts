@@ -3119,12 +3119,17 @@ export type BatchWriteOperation =
       path: string;
       set?: Record<string, unknown>;
       unset?: string[];
-      expectedVersion?: number;
+      expectedVersion: number;
       summary?: string;
     };
 
 function batchActionRequiresExpectedVersion(action: BatchWriteOperation['action']): boolean {
-  return action === 'patch_section' || action === 'replace_doc' || action === 'replace';
+  return (
+    action === 'patch_section' ||
+    action === 'replace_doc' ||
+    action === 'replace' ||
+    action === 'update_frontmatter'
+  );
 }
 
 export interface BatchWriteInput {

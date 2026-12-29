@@ -606,6 +606,12 @@ describe('v0.5 20th MCP Tool: atomic batch_write (direct rollback, direct commit
       title: 'Version Required',
       content: '## Section One\n\nOriginal content.',
     });
+    await docs.createDoc(ownerUser, {
+      space: 'eng',
+      path: 'single-frontmatter.mdx',
+      title: 'Single Frontmatter',
+      content: '## Section One\n\nSingle tool content.',
+    });
 
     const directKey = createApiKeyPrincipal({
       keyId: 'key_batch_required_version',
@@ -619,6 +625,14 @@ describe('v0.5 20th MCP Tool: atomic batch_write (direct rollback, direct commit
     });
 
     await withMcpClient(directKey, async (client) => {
+      const singleUpdate = await callMcpTool<{ error?: string }>(client, 'update_frontmatter', {
+        space: 'eng',
+        path: 'single-frontmatter.mdx',
+        set: { description: 'Optional single-tool version' },
+      });
+      expect(singleUpdate.isError).toBe(false);
+      expect(await docs.readDoc(ownerUser, 'single-frontmatter.mdx', 'eng')).toMatchObject({ version: 2 });
+
       const missingPatch = await callMcpTool<{ error?: string }>(client, 'batch_write', {
         space: 'eng',
         operations: [
@@ -639,6 +653,28 @@ describe('v0.5 20th MCP Tool: atomic batch_write (direct rollback, direct commit
       });
       expect(missingReplace.isError).toBe(true);
       await expectDocsError(docs.readDoc(ownerUser, 'must-not-exist-replace.mdx', 'eng'), 'not_found');
+      expect(await docs.readDoc(ownerUser, 'version-required.mdx', 'eng')).toMatchObject({ version: 1 });
+
+      const missingFrontmatter = await callMcpTool<{ error?: string }>(client, 'batch_write', {
+        space: 'eng',
+        operations: [
+          { action: 'create_doc', path: 'must-not-exist-frontmatter.mdx', title: 'No Partial Frontmatter', content: '## Draft\n\nDraft.' },
+          { action: 'update_frontmatter', path: 'version-required.mdx', set: { description: 'Missing version.' } },
+        ],
+      });
+      expect(missingFrontmatter.isError).toBe(true);
+      await expectDocsError(docs.readDoc(ownerUser, 'must-not-exist-frontmatter.mdx', 'eng'), 'not_found');
+      expect(await docs.readDoc(ownerUser, 'version-required.mdx', 'eng')).toMatchObject({ version: 1 });
+
+      const staleFrontmatter = await callMcpTool<{ error?: string }>(client, 'batch_write', {
+        space: 'eng',
+        operations: [
+          { action: 'create_doc', path: 'must-not-exist-stale-frontmatter.mdx', title: 'No Partial Stale Frontmatter', content: '## Draft\n\nDraft.' },
+          { action: 'update_frontmatter', path: 'version-required.mdx', set: { description: 'Stale version.' }, expectedVersion: 99 },
+        ],
+      });
+      expect(staleFrontmatter.isError).toBe(true);
+      await expectDocsError(docs.readDoc(ownerUser, 'must-not-exist-stale-frontmatter.mdx', 'eng'), 'not_found');
       expect(await docs.readDoc(ownerUser, 'version-required.mdx', 'eng')).toMatchObject({ version: 1 });
     });
   });

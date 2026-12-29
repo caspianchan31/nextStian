@@ -34,7 +34,7 @@ flowchart LR
 
 ## 章节级乐观锁 Patch
 
-调用 `patch_section`、`replace_doc` 或 `batch_write` 修改已有文档时，可携带 `expectedVersion`（`patch_section` 与 `replace_doc` 强制校验）。若期间已被人类或其他 Agent 更新，服务端会在事务内拒绝覆盖并返回 `version_conflict` 及最新版本号。
+For existing-document writes, `patch_section` and `replace_doc` require `expectedVersion`; every mutating operation inside `batch_write` (`patch_section`, `replace_doc`, `replace`, and `update_frontmatter`) requires it as well. The standalone `update_frontmatter` tool keeps its optional version check. A stale value is rejected in the transaction with `version_conflict` and the entire batch rolls back.
 
 ## 主流客户端接入配置
 
@@ -95,6 +95,6 @@ claude mcp add --transport http nextstian http://127.0.0.1:3000/api/mcp \
 
 ## v1.0 API compatibility notice
 
-This user-approved breaking change makes `expectedVersion` required for existing-document `patch_section`, `replace_doc`, and `batch_write` `patch_section` / `replace_doc` / `replace` operations. The server validates every operation before the transaction starts, so a missing value rejects the whole batch with no partial write. A stale value returns `version_conflict` and rolls back the batch.
+This user-approved breaking change makes `expectedVersion` required for existing-document `patch_section`, `replace_doc`, and `batch_write` `patch_section` / `replace_doc` / `replace` / `update_frontmatter` operations. The server validates every operation before the transaction starts, so a missing value rejects the whole batch with no partial write. A stale value returns `version_conflict` and rolls back the batch.
 
-Migration requires reading with `read_doc` or `get_doc_outline`, copying the returned `version` into each existing-document operation's `expectedVersion`, and re-reading before retrying after a conflict. `create_doc` / `create` do not need a version.
+Migration requires reading with `read_doc` or `get_doc_outline`, copying the returned `version` into each existing-document operation's `expectedVersion`, and re-reading before retrying after a conflict. `create_doc` / `create` do not need a version. The standalone `update_frontmatter` tool remains optional.
