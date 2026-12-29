@@ -103,21 +103,25 @@ async function waitForSpaceLockWaiters(
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
     const result = await executor.execute(sql`
-      SELECT count(*)::int AS count
+      SELECT
+        count(DISTINCT backend.pid) FILTER (WHERE waiting.locktype = 'transactionid')::int
+          AS transactionid_waiters,
+        count(DISTINCT backend.pid)::int AS blocked_backends
       FROM pg_locks AS waiting
       INNER JOIN pg_stat_activity AS backend ON backend.pid = waiting.pid
       WHERE waiting.granted = false
-        AND waiting.locktype = 'transactionid'
-        AND waiting.transactionid IS NOT NULL
         AND backend.wait_event_type = 'Lock'
-        AND backend.wait_event = 'transactionid'
         AND backend.query LIKE '%"spaces"%'
     `);
-    const rows = (result as unknown as { rows?: Array<{ count?: number | string }> }).rows ?? [];
-    if (Number(rows[0]?.count ?? 0) >= expected) return;
+    const rows = (result as unknown as {
+      rows?: Array<{ transactionid_waiters?: number | string; blocked_backends?: number | string }>;
+    }).rows ?? [];
+    const transactionidWaiters = Number(rows[0]?.transactionid_waiters ?? 0);
+    const blockedBackends = Number(rows[0]?.blocked_backends ?? 0);
+    if (transactionidWaiters >= 1 && blockedBackends >= expected) return;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  throw new Error(`Timed out waiting for ${expected} spaces transactionid waiter(s)`);
+  throw new Error(`Timed out waiting for ${expected} blocked spaces backend(s)`);
 }
 
 async function setupOwner() {
