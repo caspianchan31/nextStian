@@ -6,7 +6,7 @@ import { useTheme } from 'fumadocs-ui/provider/base';
 
 const quickLinks = [
   {
-    href: '/docs/main',
+    href: '/docs',
     label: '文档阅读',
     description: '返回知识库首页',
     icon: BookOpen,
@@ -18,7 +18,7 @@ const quickLinks = [
     icon: KeyRound,
   },
   {
-    href: '/spaces/main',
+    href: '/spaces',
     label: '空间设置',
     description: '管理成员、权限和审计',
     icon: LayoutGrid,

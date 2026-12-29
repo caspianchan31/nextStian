@@ -582,6 +582,16 @@ export function buildEditorDocQuery(
   return params.toString();
 }
 
+export function buildEditorDocumentPath(spaceSlug: string, relPath: string): string {
+  const space = encodeURIComponent(spaceSlug.trim().replace(/^\/+|\/+$/g, ''));
+  const segments = normalizeEditorDocPath(relPath)
+    .replace(/\.(?:md|mdx)$/i, '')
+    .split('/')
+    .filter(Boolean)
+    .map(encodeURIComponent);
+  return `/edit/${space}${segments.length > 0 ? `/${segments.join('/')}` : ''}`;
+}
+
 export function Editor({
   initialUrl,
   startCreate = false,
@@ -645,6 +655,20 @@ export function Editor({
     visit('', 0, new Set());
     return result;
   }, [docs]);
+
+  const createParentTrail = useMemo(() => {
+    if (!createParentId) return [];
+    const byId = new Map(docs.filter((item) => item.docId).map((item) => [item.docId!, item]));
+    const trail: string[] = [];
+    const seen = new Set<string>();
+    let current = byId.get(createParentId);
+    while (current?.docId && !seen.has(current.docId)) {
+      seen.add(current.docId);
+      trail.unshift(current.title || current.path);
+      current = current.parentId ? byId.get(current.parentId) : undefined;
+    }
+    return trail;
+  }, [createParentId, docs]);
 
   const insertAtCursor = useCallback((markdown: string) => {
     const textarea = textareaRef.current;
@@ -722,7 +746,7 @@ export function Editor({
       setCreateParentId(parentId ?? '');
       setCreateOpen(true);
     },
-    [],
+    [parentId],
   );
 
   const loadList = useCallback(async () => {
@@ -815,6 +839,7 @@ export function Editor({
       });
       setCreateOpen(false);
       await afterWrite(result.path);
+      router.replace(buildEditorDocumentPath(spaceSlug, result.path));
       toast.success('文档创建成功', { description: `${spaceSlug}/${result.path}` });
     } catch (error) {
       fail(error);
@@ -910,7 +935,9 @@ export function Editor({
               ))}
             </select>
             <span className="text-[11px] font-normal text-[var(--lg-text-3)]">
-              选择父页面后，新文档会出现在左侧目录的对应层级下。
+              {createParentTrail.length > 0
+                ? `当前位置：${createParentTrail.join(' / ')} / 新页面`
+                : '当前位置：空间根目录 / 新页面'}
             </span>
           </label>
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildEditorDocQuery,
+  buildEditorDocumentPath,
   normalizeEditorDocPath,
   slugifyDocumentName,
   suggestCreateDocPath,
@@ -83,6 +84,13 @@ describe('editor explicit-space relative path helpers', () => {
     expect(withVersion.get('space')).toBe('guide');
     expect(withVersion.get('path')).toBe('guide/intro.mdx');
     expect(withVersion.get('version')).toBe('3');
+  });
+
+  it('routes to a newly created page so the tree and editor stay in sync', () => {
+    expect(buildEditorDocumentPath('engineering-wiki', 'guides/OAuth 接入.mdx')).toBe(
+      '/edit/engineering-wiki/guides/OAuth%20%E6%8E%A5%E5%85%A5',
+    );
+    expect(buildEditorDocumentPath('main', 'index.mdx')).toBe('/edit/main/index');
   });
 });
 
