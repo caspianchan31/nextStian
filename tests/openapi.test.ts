@@ -10,9 +10,12 @@ import { validateFolderMeta } from '@/lib/docs/meta-schema';
 import {
   MAX_OPENAPI_BLOCK_BYTES,
   MAX_OPENAPI_BLOCKS_PER_DOC,
+  MAX_OPENAPI_DOCUMENT_LINES,
   MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES,
   MAX_OPENAPI_OPERATIONS,
   MAX_OPENAPI_OUTPUT_BYTES,
+  MAX_OPENAPI_PARAMETERS_PER_OPERATION,
+  MAX_OPENAPI_PATH_LENGTH,
   MAX_OPENAPI_RESPONSES_PER_OPERATION,
   MAX_OPENAPI_SCHEMA_NODES,
   MAX_OPENAPI_SERVERS,
@@ -1006,6 +1009,127 @@ describe('v0.5 OpenAPI round-four regressions', () => {
     expect(() => validateDocument(page(tenNoisyBlocks), 'mdx')).toThrow(/document rendered output.*byte budget/i);
     expect(MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES).toBe(8 * 1024 * 1024);
   });
+
+  it('enforces operation parameters, document lines, path length, and cyclic YAML limits quickly', () => {
+    const parameters = Array.from({ length: MAX_OPENAPI_PARAMETERS_PER_OPERATION + 1 }, (_, index) => ({
+      name: `query-${index}`,
+      in: 'query',
+      schema: { type: 'string' },
+    }));
+    const oversizedParameters = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Parameter cap' },
+      paths: { '/params': { get: { parameters, responses: { '200': { description: 'OK' } } } } },
+    });
+    expect(() => parseOpenApiSpec(oversizedParameters)).toThrow(/maximum of 100 parameters/i);
+
+    const lineOverflow = ['openapi: 3.1.0', 'info:', '  title: Line cap', 'paths: {}', ...Array.from(
+      { length: MAX_OPENAPI_DOCUMENT_LINES },
+      () => '#',
+    )].join('\n');
+    expect(new TextEncoder().encode(lineOverflow).byteLength).toBeLessThan(MAX_OPENAPI_BLOCK_BYTES);
+    expect(() => parseOpenApiSpec(lineOverflow)).toThrow(/maximum of 20000 lines/i);
+
+    const longPath = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Path cap' },
+      paths: { [`/${'p'.repeat(MAX_OPENAPI_PATH_LENGTH)}`]: { get: { responses: { '200': { description: 'OK' } } } } },
+    });
+    expect(() => parseOpenApiSpec(longPath)).toThrow(/maximum length of 8192/i);
+
+    const cyclicYaml = [
+      'openapi: 3.1.0',
+      'info: { title: Cycle }',
+      'x-cycle: &cycle',
+      '  self: *cycle',
+      'paths: {}',
+    ].join('\n');
+    const startedAt = performance.now();
+    expect(() => parseOpenApiSpec(cyclicYaml)).toThrow(/Cyclic YAML aliases/i);
+    expect(performance.now() - startedAt).toBeLessThan(500);
+  });
+
+  it('rebuilds curl from the selected global server and keeps client budget snapshots immutable', async () => {
+    const spec = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Server switch' },
+      servers: [{ url: 'https://prod.example.com' }, { url: 'https://sandbox.example.com' }],
+      paths: {
+        '/users/{id}': {
+          get: {
+            parameters: [{ name: 'id', in: 'path', required: true, example: '42', schema: { type: 'string' } }],
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    });
+    const parsed = parseOpenApiSpec(spec);
+    const operation = parsed.operations[0];
+    expect(operation.serverSelectable).toBe(true);
+    const prodCurl = buildCurlCommand(operation, parsed.servers[0].url);
+    const sandboxCurl = buildCurlCommand(operation, parsed.servers[1].url);
+    expect(prodCurl).toContain('https://prod.example.com/users/42');
+    expect(sandboxCurl).toContain('https://sandbox.example.com/users/42');
+    expect(prodCurl).not.toBe(sandboxCurl);
+
+    const pathTemplate = {
+      method: 'GET' as const,
+      path: '/x/{{id}}',
+      parameters: [{ name: 'id', in: 'path' as const, required: true, type: 'string', example: '42' }],
+      requestBody: null,
+    };
+    expect(buildCurlCommand(pathTemplate, 'https://api.example.com')).toContain('/x/{{id}}');
+    expect(buildCurlCommand({ ...pathTemplate, path: '/x/{a{id}' }, 'https://api.example.com')).toContain(
+      '/x/{a{id}',
+    );
+
+    const pathOverride = parseOpenApiSpec(JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Path server override' },
+      servers: [{ url: 'https://global.example.com' }],
+      paths: {
+        '/items': {
+          servers: [{ url: 'https://path.example.com' }],
+          get: { responses: { '200': { description: 'OK' } } },
+        },
+      },
+    }));
+    expect(pathOverride.operations[0].curl).toContain('https://path.example.com/items');
+
+    const tenTinyBlocks = Array.from({ length: MAX_OPENAPI_BLOCKS_PER_DOC }, () =>
+      ['```openapi', 'openapi: 3.1.0\ninfo:\n  title: Tiny\npaths: {}', '```'].join('\n'),
+    ).join('\n\n');
+    const html = await renderHtml(tenTinyBlocks, 'mdx');
+    expect(html).not.toContain('data-openapi-fallback="true"');
+    expect(html).toContain('data-openapi-block="true"');
+  });
+
+  it('charges actual HTML-escaped output and accepts normal multi-block documents', async () => {
+    const description = 'x'.repeat(10_000);
+    const block = [
+      '```openapi',
+      [
+        'openapi: 3.1.0',
+        'info:',
+        '  title: Actual HTML budget',
+        `  description: &description "${description}"`,
+        'paths:',
+        ...Array.from({ length: 20 }, (_, index) => [
+          `  /budget-${index}:`,
+          '    get:',
+          '      responses:',
+          "        '200':",
+          '          description: *description',
+        ].join('\n')),
+      ].join('\n'),
+      '```',
+    ].join('\n');
+    const document = Array.from({ length: MAX_OPENAPI_BLOCKS_PER_DOC }, () => block).join('\n\n');
+    expect(() => validateDocument(page(document), 'mdx')).not.toThrow();
+    const html = await renderHtml(document, 'mdx');
+    expect(html).not.toContain('data-openapi-fallback="true"');
+    expect(html).toContain('data-openapi-block="true"');
+  });
 });
 
 describe('v0.5 OpenAPI markdown/MDX rendering & component integration', () => {
@@ -1124,7 +1248,7 @@ describe('v0.5 OpenAPI security adversarial tests', () => {
     expect(html).toContain('data-openapi-fallback="true"');
   });
 
-  it('rejects shared properties self-reference after the schema node budget in parse, validation, and rendering', async () => {
+  it('rejects shared properties self-reference as a cyclic YAML alias in parse, validation, and rendering', async () => {
     const sharedProperties = Array.from(
       { length: 16 },
       (_, index) =>

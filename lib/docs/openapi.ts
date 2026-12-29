@@ -216,9 +216,19 @@ function assertNoExternalRefs(root: unknown): void {
 
 /** Reject actual YAML alias cycles before any normalization traversals run. */
 function assertNoCyclicYaml(root: unknown): void {
+  // Use an explicit DFS stack so deeply nested input cannot overflow the JS
+  // call stack before the normal document-line limit is reached.
+  const visited = new WeakSet<object>();
   const active = new WeakSet<object>();
-  const walk = (node: unknown): void => {
-    if (node === null || typeof node !== 'object') return;
+  const stack: Array<{ node: unknown; exiting: boolean }> = [{ node: root, exiting: false }];
+  while (stack.length > 0) {
+    const entry = stack.pop()!;
+    const node = entry.node;
+    if (node === null || typeof node !== 'object') continue;
+    if (entry.exiting) {
+      active.delete(node);
+      continue;
+    }
     if (active.has(node)) {
       throw new DocsError(
         'invalid_content',
@@ -226,15 +236,17 @@ function assertNoCyclicYaml(root: unknown): void {
         { reason: 'limit' },
       );
     }
+    if (visited.has(node)) continue;
+    visited.add(node);
     active.add(node);
-    if (Array.isArray(node)) {
-      for (const item of node) walk(item);
-    } else {
-      for (const value of Object.values(node as Record<string, unknown>)) walk(value);
+    stack.push({ node, exiting: true });
+    const children = Array.isArray(node)
+      ? node
+      : Object.values(node as Record<string, unknown>);
+    for (let index = children.length - 1; index >= 0; index -= 1) {
+      stack.push({ node: children[index], exiting: false });
     }
-    active.delete(node);
-  };
-  walk(root);
+  }
 }
 
 export interface OpenApiOutputBudget {
@@ -261,7 +273,7 @@ function htmlEscapedBytes(value: string): number {
     if (character === '&') bytes += 5; // &amp;
     else if (character === '<' || character === '>') bytes += 4; // &lt; / &gt;
     else if (character === '"') bytes += 6; // &quot;
-    else if (character === "'") bytes += 5; // &#x27;
+    else if (character === "'") bytes += 6; // &#x27;
     else bytes += outputStringBytes(character);
   }
   return bytes;
@@ -612,10 +624,14 @@ function safeJsonStringify(value: unknown, ctx?: RefContext): string | null {
 function stringifyScalar(value: unknown, ctx?: RefContext): string | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value === 'string') {
-    if (ctx) consumeOutputBytes(ctx, outputStringBytes(value));
+    if (ctx) consumeOutputText(ctx, value);
     return value;
   }
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    const rendered = String(value);
+    if (ctx) consumeOutputText(ctx, rendered);
+    return rendered;
+  }
   try {
     const estimatedBytes = estimateJsonOutputBytes(value, new Set(), 0, false);
     if (estimatedBytes === null) return undefined;
@@ -1009,14 +1025,23 @@ export function buildCurlCommand(
   if (ctx) ensureOutputBytes(ctx, outputStringBytes(normalizedPath));
   let renderedPath = normalizedPath;
   let projectedPathBytes = outputStringBytes(normalizedPath);
-  for (const [name, encodedValue] of pathParamMap) {
-    const token = `{${name}}`;
-    const occurrences = countOccurrences(renderedPath, token);
-    const delta = occurrences * (outputStringBytes(encodedValue) - outputStringBytes(token));
+  let scannedPath = 0;
+  let unmatchedOpeningBraces = 0;
+  renderedPath = renderedPath.replace(/\{([^{}]+)\}/g, (token, name: string, offset: number) => {
+    while (scannedPath < offset) {
+      if (renderedPath[scannedPath] === '{') unmatchedOpeningBraces += 1;
+      else if (renderedPath[scannedPath] === '}' && unmatchedOpeningBraces > 0) unmatchedOpeningBraces -= 1;
+      scannedPath += 1;
+    }
+    scannedPath = offset + token.length;
+    if (unmatchedOpeningBraces > 0) return token;
+    const encodedValue = pathParamMap.get(name);
+    if (encodedValue === undefined) return token;
+    const delta = outputStringBytes(encodedValue) - outputStringBytes(token);
     projectedPathBytes += delta;
     if (ctx) ensureOutputBytes(ctx, projectedPathBytes);
-    renderedPath = renderedPath.replaceAll(token, encodedValue);
-  }
+    return encodedValue;
+  });
 
   // Append query parameters (required ones or those carrying examples/defaults).
   const queryPairs: string[] = [];
@@ -1150,7 +1175,7 @@ function normalizeServers(rawSpec: Record<string, unknown>, ctx: RefContext): No
       const url = expandServerUrl(entry, ctx);
       if (url) {
         const description = asTrimmedString(entry.description);
-        if (description) consumeOutputBytes(ctx, outputStringBytes(description));
+        if (description) consumeOutputText(ctx, description);
         servers.push({ url, description });
       }
     }
