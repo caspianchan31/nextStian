@@ -52,6 +52,10 @@ export interface IssueInput {
   writeMode?: ApiKeyWriteMode;
 }
 
+export interface UpdateKeyInput extends IssueInput {
+  id: string;
+}
+
 const digestHex = (token: string) => createHash('sha256').update(token, 'utf8').digest('hex');
 
 function extractSpaceIds(row: ApiKeyRow): string[] {
@@ -302,6 +306,106 @@ function dedupeCleanStrings(values: readonly string[], fieldName: string): strin
   return result;
 }
 
+interface PreparedKeyGrant {
+  name: string;
+  scopes: Scope[];
+  writeMode: ApiKeyWriteMode;
+  spaceIds: string[];
+  boundPathPrefixes: string[];
+  spaceSlugById: Map<string, string>;
+}
+
+/** Validate and resolve a key grant before either creating or updating a key. */
+async function prepareKeyGrant(
+  actor: UserPrincipal,
+  input: IssueInput,
+  options: { requireManageableSpaces?: boolean } = {},
+): Promise<PreparedKeyGrant> {
+  if (typeof input.name !== 'string' || input.name.includes('\0')) {
+    throw new DocsError('bad_request', 'Key name must be 1 to 60 printable characters');
+  }
+  const name = input.name.trim();
+  if (name.length < 1 || name.length > 60 || /[\u0000-\u001f]/.test(name)) {
+    throw new DocsError('bad_request', 'Key name must be 1 to 60 printable characters');
+  }
+  const scopes = SCOPES.filter((scope) => input.scopes.includes(scope));
+  if (scopes.length === 0 || input.scopes.some((scope) => !isValidScope(scope))) {
+    throw new DocsError('bad_request', `Pick scopes from: ${SCOPES.join(', ')}`);
+  }
+  const writeMode: ApiKeyWriteMode = input.writeMode === undefined ? 'direct' : input.writeMode;
+  if (!isValidApiKeyWriteMode(writeMode)) {
+    throw new DocsError('bad_request', 'Invalid "writeMode": expected "direct" or "propose"');
+  }
+  for (const scope of scopes) {
+    if (!hasScope(actor, scope)) {
+      throw new DocsError('forbidden', `Your role (${actor.role}) cannot issue keys with "${scope}" scope`);
+    }
+  }
+  if (input.pathPrefixes.length === 0 || input.pathPrefixes.length > 20) {
+    throw new DocsError('bad_request', 'Give 1 to 20 path prefixes, e.g. content/docs/* or main/mcp/*');
+  }
+  for (const prefix of input.pathPrefixes) {
+    if (typeof prefix !== 'string' || prefix.includes('\0') || prefix.trim() === '') {
+      throw new DocsError('bad_request', 'A path prefix cannot be blank or contain NUL bytes');
+    }
+  }
+
+  const db = await ensureDbReady();
+  const requestedIds: string[] = [];
+  if (input.spaceIds !== undefined) requestedIds.push(...dedupeCleanStrings(input.spaceIds, 'spaceIds'));
+  if (input.spaceSlugs !== undefined) {
+    const cleanedSlugs = dedupeCleanStrings(input.spaceSlugs, 'spaceSlugs').map((s) => s.toLowerCase());
+    const slugRows = await db
+      .select({ id: schema.spaces.id, slug: schema.spaces.slug })
+      .from(schema.spaces)
+      .where(inArray(schema.spaces.slug, cleanedSlugs));
+    const bySlug = new Map(slugRows.map((row) => [row.slug, row]));
+    for (const slug of cleanedSlugs) {
+      const found = bySlug.get(slug);
+      if (!found) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      requestedIds.push(found.id);
+    }
+  }
+  const spaceIds =
+    input.spaceIds === undefined && input.spaceSlugs === undefined
+      ? [DEFAULT_SPACE_ID]
+      : Array.from(new Set(requestedIds));
+  if (spaceIds.length === 0 || spaceIds.length > MAX_SPACES_PER_KEY) {
+    throw new DocsError('bad_request', '"spaceIds" must contain 1 to 50 spaces');
+  }
+  const targetSpaces = await db
+    .select({ id: schema.spaces.id, slug: schema.spaces.slug, visibility: schema.spaces.visibility })
+    .from(schema.spaces)
+    .where(inArray(schema.spaces.id, spaceIds));
+  const spaceById = new Map(targetSpaces.map((space) => [space.id, space]));
+  const membershipRows = await db
+    .select({ spaceId: schema.spaceMembers.spaceId, role: schema.spaceMembers.role })
+    .from(schema.spaceMembers)
+    .where(and(eq(schema.spaceMembers.userId, actor.userId), inArray(schema.spaceMembers.spaceId, spaceIds)));
+  const memberRoleBySpaceId = new Map<string, SpaceRole>(membershipRows.map((row) => [row.spaceId, row.role]));
+  const orderedTargetSpaces: SpaceMeta[] = [];
+  const spaceSlugById = new Map<string, string>();
+  for (const spaceId of spaceIds) {
+    const space = spaceById.get(spaceId);
+    if (!space) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    const memberRole = memberRoleBySpaceId.get(space.id) ?? null;
+    if (!canReadSpaceWithRole(actor, space, memberRole)) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    if (options.requireManageableSpaces && !isOwnerRole(actor.role) && !canManageSpace(actor, memberRole)) {
+      throw new DocsError('forbidden', 'You can only edit API keys within spaces you manage');
+    }
+    spaceSlugById.set(space.id, space.slug);
+    orderedTargetSpaces.push(space);
+  }
+  return {
+    name,
+    scopes,
+    writeMode,
+    spaceIds,
+    boundPathPrefixes: bindPathPrefixes(input.pathPrefixes, orderedTargetSpaces),
+    spaceSlugById,
+  };
+}
+
 export async function listKeys(user?: UserPrincipal): Promise<PublicKey[]> {
   const db = await ensureDbReady();
   const baseQuery = db
@@ -345,149 +449,67 @@ export async function issueKey(
   creator: UserPrincipal,
   input: IssueInput,
 ): Promise<{ token: string; key: PublicKey }> {
-  if (typeof input.name !== 'string' || input.name.includes('\0')) {
-    throw new DocsError('bad_request', 'Key name must be 1 to 60 printable characters');
-  }
-  const name = input.name.trim();
-  if (name.length < 1 || name.length > 60 || /[\u0000-\u001f]/.test(name)) {
-    throw new DocsError('bad_request', 'Key name must be 1 to 60 printable characters');
-  }
-  const scopes = SCOPES.filter((scope) => input.scopes.includes(scope));
-  if (scopes.length === 0 || input.scopes.some((scope) => !isValidScope(scope))) {
-    throw new DocsError('bad_request', `Pick scopes from: ${SCOPES.join(', ')}`);
-  }
-
-  const writeMode: ApiKeyWriteMode = input.writeMode === undefined ? 'direct' : input.writeMode;
-  if (!isValidApiKeyWriteMode(writeMode)) {
-    throw new DocsError('bad_request', 'Invalid "writeMode": expected "direct" or "propose"');
-  }
-
-  // Enforce role ceiling at issuance time (effective intersection is also enforced on verifyToken).
-  for (const scope of scopes) {
-    if (!hasScope(creator, scope)) {
-      throw new DocsError('forbidden', `Your role (${creator.role}) cannot issue keys with "${scope}" scope`);
-    }
-  }
-
-  if (input.pathPrefixes.length === 0 || input.pathPrefixes.length > 20) {
-    throw new DocsError('bad_request', 'Give 1 to 20 path prefixes, e.g. content/docs/* or main/mcp/*');
-  }
-  for (const prefix of input.pathPrefixes) {
-    if (typeof prefix !== 'string' || prefix.includes('\0') || prefix.trim() === '') {
-      throw new DocsError('bad_request', 'A path prefix cannot be blank or contain NUL bytes');
-    }
-  }
-
+  const grant = await prepareKeyGrant(creator, input);
   const db = await ensureDbReady();
-
-  // Resolve and authorize target spaces. Default strictly to ['space_main'].
-  const requestedIds: string[] = [];
-  if (input.spaceIds !== undefined) {
-    requestedIds.push(...dedupeCleanStrings(input.spaceIds, 'spaceIds'));
-  }
-
-  const slugMap = new Map<string, string>();
-  if (input.spaceSlugs !== undefined) {
-    const cleanedSlugs = dedupeCleanStrings(input.spaceSlugs, 'spaceSlugs').map((s) => s.toLowerCase());
-    const slugRows = await db
-      .select({
-        id: schema.spaces.id,
-        slug: schema.spaces.slug,
-        visibility: schema.spaces.visibility,
-      })
-      .from(schema.spaces)
-      .where(inArray(schema.spaces.slug, cleanedSlugs));
-
-    const bySlug = new Map(slugRows.map((row) => [row.slug, row]));
-    for (const slug of cleanedSlugs) {
-      const found = bySlug.get(slug);
-      if (!found) {
-        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
-      }
-      requestedIds.push(found.id);
-      slugMap.set(found.id, found.slug);
-    }
-  }
-
-  const dedupedSpaceIds =
-    input.spaceIds === undefined && input.spaceSlugs === undefined
-      ? [DEFAULT_SPACE_ID]
-      : Array.from(new Set(requestedIds));
-
-  if (dedupedSpaceIds.length === 0 || dedupedSpaceIds.length > MAX_SPACES_PER_KEY) {
-    throw new DocsError('bad_request', '"spaceIds" must contain 1 to 50 spaces');
-  }
-
-  const targetSpaces = await db
-    .select({
-      id: schema.spaces.id,
-      slug: schema.spaces.slug,
-      visibility: schema.spaces.visibility,
-    })
-    .from(schema.spaces)
-    .where(inArray(schema.spaces.id, dedupedSpaceIds));
-
-  const spaceById = new Map(targetSpaces.map((space) => [space.id, space]));
-
-  const membershipRows = await db
-    .select({
-      spaceId: schema.spaceMembers.spaceId,
-      role: schema.spaceMembers.role,
-    })
-    .from(schema.spaceMembers)
-    .where(
-      and(
-        eq(schema.spaceMembers.userId, creator.userId),
-        inArray(schema.spaceMembers.spaceId, dedupedSpaceIds),
-      ),
-    );
-  const memberRoleBySpaceId = new Map<string, SpaceRole>(
-    membershipRows.map((row) => [row.spaceId, row.role]),
-  );
-
-  const orderedTargetSpaces: SpaceMeta[] = [];
-  for (const spaceId of dedupedSpaceIds) {
-    const space = spaceById.get(spaceId);
-    if (!space) {
-      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
-    }
-    const memberRole = memberRoleBySpaceId.get(space.id) ?? null;
-    if (!canReadSpaceWithRole(creator, space, memberRole)) {
-      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
-    }
-    slugMap.set(space.id, space.slug);
-    orderedTargetSpaces.push(space);
-  }
-
-  // Immutably bind all pathPrefixes to `space:<spaceId>:<relPrefix>` at issuance time.
-  const boundPathPrefixes = bindPathPrefixes(input.pathPrefixes, orderedTargetSpaces);
-
   const token = `sk_doc_${randomBytes(32).toString('base64url')}`;
   const id = `key_${randomBytes(6).toString('hex')}`;
-  const keyPrefix = token.slice(0, 11);
-  const keyHash = digestHex(token);
   const now = new Date();
-
   const [inserted] = await db
     .insert(schema.apiKeys)
     .values({
       id,
       userId: creator.userId,
-      name,
-      keyPrefix,
-      keyHash,
-      scopes,
-      pathPrefixes: boundPathPrefixes,
-      spaceIds: dedupedSpaceIds,
-      writeMode,
+      name: grant.name,
+      keyPrefix: token.slice(0, 11),
+      keyHash: digestHex(token),
+      scopes: grant.scopes,
+      pathPrefixes: grant.boundPathPrefixes,
+      spaceIds: grant.spaceIds,
+      writeMode: grant.writeMode,
       createdAt: now,
     })
     .returning();
+  return { token, key: toPublicKey(inserted, creator.name, grant.spaceSlugById) };
+}
 
-  return {
-    token,
-    key: toPublicKey(inserted, creator.name, slugMap),
-  };
+/** Update a key's grant in place. The opaque secret and key id remain unchanged. */
+export async function updateKey(actor: UserPrincipal, input: UpdateKeyInput): Promise<PublicKey> {
+  const db = await ensureDbReady();
+  const rows = await db
+    .select({ key: schema.apiKeys, userName: schema.user.name })
+    .from(schema.apiKeys)
+    .leftJoin(schema.user, eq(schema.apiKeys.userId, schema.user.id))
+    .where(eq(schema.apiKeys.id, input.id))
+    .limit(1);
+  const found = rows[0];
+  if (!found || found.key.revokedAt) throw new DocsError('not_found', 'Unknown key');
+
+  const referencedSpaceIds = [...extractSpaceIds(found.key), ...extractBoundPrefixSpaceIds(found.key.pathPrefixes)];
+  const existingSpaces = await resolveSpaceMetaMap(db, referencedSpaceIds);
+  const memberRoleBySpaceId = isAdminRole(actor.role)
+    ? await loadMemberRolesForUser(db, actor.userId)
+    : new Map<string, SpaceRole>();
+  const access = evaluateAdminKeyAccess(actor, found.key, existingSpaces, memberRoleBySpaceId);
+  if (!access.canRevoke) {
+    if (access.denyReason === 'not_found') throw new DocsError('not_found', 'Unknown key');
+    throw new DocsError('forbidden', 'You do not have permission to edit this API key');
+  }
+
+  const grant = await prepareKeyGrant(actor, input, {
+    requireManageableSpaces: found.key.userId !== actor.userId,
+  });
+  const [updated] = await db
+    .update(schema.apiKeys)
+    .set({
+      name: grant.name,
+      scopes: grant.scopes,
+      pathPrefixes: grant.boundPathPrefixes,
+      spaceIds: grant.spaceIds,
+      writeMode: grant.writeMode,
+    })
+    .where(eq(schema.apiKeys.id, input.id))
+    .returning();
+  return toPublicKey(updated, found.userName ?? undefined, grant.spaceSlugById);
 }
 
 export async function revokeKey(actor: UserPrincipal, id: string): Promise<PublicKey> {

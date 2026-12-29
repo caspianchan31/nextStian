@@ -500,6 +500,7 @@ function PageActionDialog({
   onCompleted: (nextPath?: string) => void;
 }) {
   const [targetPath, setTargetPath] = useState(node.path);
+  const [syncTitle, setSyncTitle] = useState(action === 'rename');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const structural = action === 'rename' || action === 'move';
@@ -524,6 +525,7 @@ function PageActionDialog({
           space,
           from: node.path,
           to: cleanTarget,
+          ...(action === 'rename' && syncTitle ? { syncTitle: true } : {}),
           ...(expectedVersion === undefined ? {} : { expectedVersion }),
         });
         nextPath = result.path ?? cleanTarget;
@@ -561,6 +563,17 @@ function PageActionDialog({
             <span className="text-[11.5px] font-normal text-[var(--lg-text-3)]">
               路径相对当前空间，重命名或移动会保留原文件扩展名。
             </span>
+            {action === 'rename' && (
+              <label className="mt-2 inline-flex items-center gap-2 text-[12px] font-normal text-[var(--lg-text-2)]">
+                <input
+                  type="checkbox"
+                  checked={syncTitle}
+                  onChange={(event) => setSyncTitle(event.target.checked)}
+                  className="h-3.5 w-3.5 accent-[var(--lg-ink)]"
+                />
+                同步更新页面标题和文件名
+              </label>
+            )}
           </label>
         ) : (
           <p className="rounded-[10px] bg-[var(--lg-red-soft)] px-3 py-2.5 text-[12.5px] text-[var(--lg-red)]">

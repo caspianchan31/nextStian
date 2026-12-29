@@ -27,3 +27,11 @@
 - 继续补充登录态下的多角色旅程，包括 viewer、editor、space admin 和 site owner。
 - 在接入配置卡片中根据客户端能力区分 OAuth 自动发现和 API Key 兼容模式，避免用户误以为所有 Agent 都自动支持 OAuth。
 - 将 P95 首屏响应时间纳入每次发布验收，目标保持在 2.5 秒以内。
+
+### r9 收口与新增体验反馈
+
+- r9 已部署测试和正式环境。两套 `/api/health/ready`、OAuth discovery 和 Protected Resource metadata 返回 200，MCP 未带凭据返回 401。
+- `/favicon.ico` 已由 r9 修复，真实请求返回 `200 image/x-icon`，此前的浏览器控制台 404 已关闭。
+- 用户提出 Key 权限需要二次编辑。新增 `PUT /api/admin/keys`，在原 Key 上更新名称、scope、路径、授权空间和写入模式，保留原始 Key 明文、`id` 和哈希。页面新增“编辑权限”入口，保存后原连接配置继续有效。
+- 用户提出重命名时标题和文件名应同步。页面重命名默认勾选“同步更新页面标题和文件名”，接口支持 `syncTitle: true`，同时更新路径与 frontmatter 标题，并保留可取消的独立路径改名选项。
+- Key 二次编辑和同步改名的定向回归均已通过。登录态多角色旅程仍列为后续补测项。

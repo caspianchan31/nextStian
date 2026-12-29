@@ -54,3 +54,9 @@ curl -sS https://<你的域名>/.well-known/oauth-authorization-server
 看到 `authorization_endpoint`、`token_endpoint` 和 `code_challenge_methods_supported: ["S256"]` 后，说明服务端已准备好 OAuth 接入。手工授权仍需由 MCP 客户端生成 PKCE verifier、保存 state，并监听注册时使用的 localhost 回调端口。
 
 生产 HTTPS 回调地址需要配置在 `NEXTSTIAN_OAUTH_ALLOWED_REDIRECT_URIS`。HTTP 回调只允许 localhost、127.0.0.1 和 ::1，避免开放重定向。
+
+## API Key 二次编辑
+
+在 `/keys` 页面点击活跃 Key 的“编辑权限”，可以原地修改名称、scope、路径范围、授权空间和写入模式。保存不会重新签发密钥，原来的 Key、`id` 和 Agent 配置继续有效。
+
+HTTP 客户端可以调用 `PUT /api/admin/keys`，请求体需要包含 `id`、`name`、`scopes`、`pathPrefixes` 和 `spaceIds`，`writeMode` 可选为 `direct` 或 `propose`。服务端仍会执行成员角色、空间管理权和路径范围校验。

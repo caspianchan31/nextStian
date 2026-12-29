@@ -32,6 +32,7 @@ import {
   KeyRound,
   Link2,
   MoreHorizontal,
+  Pencil,
   Plus,
   RefreshCw,
   ShieldBan,
@@ -1021,6 +1022,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
   const [tokenCacheOwner, setTokenCacheOwner] = useState<string | null>(null);
   const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
   const [sorting, setSorting] = useState<SortingState>([{ id: 'createdAt', desc: true }]);
   const [busy, setBusy] = useState(false);
@@ -1086,6 +1088,25 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
   }, [spaces]);
 
   const current = keys.find((key) => key.id === selected && !key.revokedAt);
+  const editingKey = keys.find((key) => key.id === editingId && !key.revokedAt);
+
+  const beginEditKey = useCallback((key: Key) => {
+    setEditingId(key.id);
+    setName(key.name);
+    setScopes(key.scopes);
+    setWriteMode(key.writeMode === 'propose' ? 'propose' : 'direct');
+    setPrefixes(key.pathPrefixes.map(showPrefix).join(', '));
+    setSelectedSpaceIds(key.spaceIds && key.spaceIds.length > 0 ? key.spaceIds : ['space_main']);
+    window.setTimeout(() => document.getElementById('key-name')?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 0);
+  }, []);
+
+  const cancelEditKey = useCallback(() => {
+    setEditingId(null);
+    setName('Claude Code');
+    setScopes(['read']);
+    setWriteMode('direct');
+    setPrefixes('*');
+  }, []);
 
   const copyCachedKey = useCallback(async (key: Key) => {
     const token = visibleTokenCache[key.id];
@@ -1314,6 +1335,15 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               </button>
               <button
                 type="button"
+                className="lg-btn lg-btn-sm shrink-0 whitespace-nowrap"
+                onClick={() => beginEditKey(key)}
+                title="二次编辑这把 Key 的权限、路径和授权空间"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+                编辑权限
+              </button>
+              <button
+                type="button"
                 className="lg-btn-destructive shrink-0 whitespace-nowrap"
                 data-confirming={confirming === key.id ? 'true' : 'false'}
                 onClick={() => void revokeKey(key)}
@@ -1326,7 +1356,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
         },
       }),
     ],
-    [confirming, copyCachedKey, copiedKeyId, revokeKey, selected, spaceSlugById, visibleTokenCache],
+    [beginEditKey, confirming, copyCachedKey, copiedKeyId, revokeKey, selected, spaceSlugById, visibleTokenCache],
   );
 
   const table = useReactTable({
@@ -1347,7 +1377,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
           event.preventDefault();
           setBusy(true);
           try {
-            const result = await api<{ token: string; key: Key }>('/api/admin/keys', 'POST', {
+            const payload = {
               name,
               scopes,
               writeMode,
@@ -1356,16 +1386,24 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                 .split(/[\n,，]/)
                 .map((item) => item.trim())
                 .filter(Boolean),
-            });
-            setIssued(result);
-            setTokenCache((prev) => {
-              const next = { ...prev, [result.key.id]: result.token };
-              if (currentUser?.id) writeStoredKeyTokens(currentUser.id, next);
-              return next;
-            });
-            setSelected(result.key.id);
+            };
+            if (editingId) {
+              const result = await api<{ key: Key }>('/api/admin/keys', 'PUT', { id: editingId, ...payload });
+              setEditingId(null);
+              setSelected(result.key.id);
+              toast.success('Key 权限已更新', { description: `${result.key.name}（原 Key 继续有效）` });
+            } else {
+              const result = await api<{ token: string; key: Key }>('/api/admin/keys', 'POST', payload);
+              setIssued(result);
+              setTokenCache((prev) => {
+                const next = { ...prev, [result.key.id]: result.token };
+                if (currentUser?.id) writeStoredKeyTokens(currentUser.id, next);
+                return next;
+              });
+              setSelected(result.key.id);
+              toast.success('API Key 已签发', { description: `${result.key.name}（${result.key.scopes.join(', ')}）` });
+            }
             await Promise.all([load(), refreshStats()]);
-            toast.success('API Key 已签发', { description: `${result.key.name}（${result.key.scopes.join(', ')}）` });
           } catch (error) {
             toast.error((error as Error).message);
           } finally {
@@ -1373,6 +1411,23 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
           }
         }}
       >
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <div className="text-[13px] font-semibold text-[var(--lg-text)]">
+              {editingKey ? `编辑 ${editingKey.name} 的权限` : '签发新的 API Key'}
+            </div>
+            {editingKey && (
+              <p className="mt-0.5 text-[11.5px] text-[var(--lg-text-3)]">
+                只更新权限配置，Key 明文和连接配置保持不变。
+              </p>
+            )}
+          </div>
+          {editingKey && (
+            <button type="button" className="lg-btn lg-btn-sm" onClick={cancelEditKey}>
+              取消编辑
+            </button>
+          )}
+        </div>
         <div className="grid gap-3.5 md:grid-cols-2">
           <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
             Agent 名称
@@ -1495,8 +1550,8 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
             loading={busy}
             disabled={!name.trim() || scopes.length === 0 || selectedSpaceIds.length === 0}
           >
-            <Plus className="h-3.5 w-3.5" strokeWidth={2.3} />
-            <span>签发新 Key</span>
+            {editingKey ? <Check className="h-3.5 w-3.5" strokeWidth={2.3} /> : <Plus className="h-3.5 w-3.5" strokeWidth={2.3} />}
+            <span>{editingKey ? '保存权限修改' : '签发新 Key'}</span>
           </PrimaryActionButton>
         </div>
       </form>

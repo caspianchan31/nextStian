@@ -7,7 +7,7 @@ import {
   POST as adminDocPost,
   PUT as adminDocPut,
 } from '@/app/api/admin/doc/route';
-import { GET as adminKeysGet, POST as adminKeysPost } from '@/app/api/admin/keys/route';
+import { GET as adminKeysGet, POST as adminKeysPost, PUT as adminKeysPut } from '@/app/api/admin/keys/route';
 import { GET as adminProposalsGet } from '@/app/api/admin/proposals/route';
 import { GET as adminProposalDetailGet } from '@/app/api/admin/proposals/[id]/route';
 import { POST as adminProposalApprovePost } from '@/app/api/admin/proposals/[id]/approve/route';
@@ -289,6 +289,46 @@ describe('API Key writeMode persistence and HTTP validation', () => {
   });
 });
 
+describe('API Key second-pass permission editing', () => {
+  it('updates the grant in place while preserving the original secret', async () => {
+    const issued = await issueKey(ownerUser, {
+      name: 'Editable Agent',
+      scopes: ['read'],
+      pathPrefixes: ['*'],
+    });
+    const before = await verifyToken(issued.token);
+    expect(before?.keyId).toBe(issued.key.id);
+    expect(before?.scopes).toEqual(['read']);
+
+    await withMockedUser(ownerUser, async () => {
+      const response = await adminKeysPut(
+        makeTrustedRequest('http://127.0.0.1:3000/api/admin/keys', {
+          method: 'PUT',
+          body: {
+            id: issued.key.id,
+            name: 'Editable Agent Updated',
+            scopes: ['read', 'write'],
+            pathPrefixes: ['main/engineering/*'],
+            spaceIds: [DEFAULT_SPACE_ID],
+            writeMode: 'propose',
+          },
+        }),
+      );
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { key: { id: string; name: string; scopes: string[]; writeMode: string } };
+      expect(body.key.id).toBe(issued.key.id);
+      expect(body.key.name).toBe('Editable Agent Updated');
+      expect(body.key.scopes).toEqual(['read', 'write']);
+      expect(body.key.writeMode).toBe('propose');
+    });
+
+    const after = await verifyToken(issued.token);
+    expect(after?.keyId).toBe(issued.key.id);
+    expect(after?.scopes).toEqual(['read', 'write']);
+    expect(after?.writeMode).toBe('propose');
+  });
+});
+
 describe('v0.6 page action HTTP contract', () => {
   it('supports rename and move through PATCH, preserves the extension, and rejects stale or read-only writes', async () => {
     const created = await docs.createDoc(ownerUser, {
@@ -319,12 +359,15 @@ describe('v0.6 page action HTTP contract', () => {
           space: 'main',
           from: 'qa/mobile-page.mdx',
           to: 'qa/renamed-page',
+          syncTitle: true,
           expectedVersion: 1,
         },
       }),
     );
     expect(renamed.status).toBe(200);
     expect((await renamed.json()).path).toBe('qa/renamed-page.mdx');
+    const renamedDoc = await docs.readDoc(ownerUser, 'qa/renamed-page.mdx', 'main');
+    expect(renamedDoc.title).toBe('renamed-page');
 
     const stale = await adminDocPatch(
       makeTrustedRequest('http://127.0.0.1:3000/api/admin/doc', {
@@ -360,7 +403,7 @@ describe('v0.6 page action HTTP contract', () => {
       makeTrustedRequest('http://127.0.0.1:3000/api/admin/doc', {
         method: 'DELETE',
         headers: { authorization: `Bearer ${ownerKey.token}` },
-        body: { space: 'main', path: 'qa/renamed-page.mdx', expectedVersion: 2 },
+        body: { space: 'main', path: 'qa/renamed-page.mdx', expectedVersion: 3 },
       }),
     );
     expect(deleted.status).toBe(200);
