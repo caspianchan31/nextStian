@@ -136,6 +136,14 @@ export function buildPlaygroundTemplate(
           content: '## 概览\n\n通过 batch_write 原子创建。',
         },
         {
+          action: 'patch_section',
+          path: 'sandbox/batch-demo.mdx',
+          heading: '\u6982\u89c8',
+          mode: 'append',
+          content: '\nContinued from Playground.',
+          expectedVersion: 1,
+        },
+        {
           action: 'update_frontmatter',
           path,
           set: { description: '通过 batch_write 原子更新描述' },
