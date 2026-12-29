@@ -35,13 +35,16 @@ export interface PagePermissionGrant {
 export type PagePermissionAction = 'read' | 'edit' | 'manage';
 
 function spaceAdmin(principal: Principal, memberRole: SpaceRole | null): boolean {
-  if (principal.kind !== 'user') return false;
-  return isAdminRole(principal.role) || effectiveSpaceRole(principal.role, memberRole) === 'owner' || effectiveSpaceRole(principal.role, memberRole) === 'admin';
+  if (principal.kind === 'user') {
+    return isAdminRole(principal.role) || effectiveSpaceRole(principal.role, memberRole) === 'owner' || effectiveSpaceRole(principal.role, memberRole) === 'admin';
+  }
+  if (principal.kind !== 'api_key' || principal.pagePermissionSubject.type !== 'user') return false;
+  return isAdminRole(principal.userRole) || effectiveSpaceRole(principal.userRole, memberRole) === 'owner' || effectiveSpaceRole(principal.userRole, memberRole) === 'admin';
 }
 
 function matchingGrant(principal: Principal, grants: readonly PagePermissionGrant[]): PageRole | null {
-  const subjectType: PagePermissionSubjectType = principal.kind === 'api_key' ? 'api_key' : 'user';
-  const subjectId = principal.kind === 'api_key' ? principal.keyId : principal.kind === 'user' ? principal.userId : null;
+  const subjectType: PagePermissionSubjectType = principal.kind === 'api_key' ? principal.pagePermissionSubject.type : 'user';
+  const subjectId = principal.kind === 'api_key' ? principal.pagePermissionSubject.id : principal.kind === 'user' ? principal.userId : null;
   if (!subjectId) return null;
   return grants.find((grant) => grant.subjectType === subjectType && grant.subjectId === subjectId)?.role ?? null;
 }

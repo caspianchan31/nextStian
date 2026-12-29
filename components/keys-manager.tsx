@@ -131,7 +131,7 @@ const showPrefix = (prefix: string) => (prefix ? `${prefix}/*` : '*');
 
 function Connect({ name, token }: { name: string; token?: string }) {
   const [origin, setOrigin] = useState('http://127.0.0.1:3000');
-  const [tab, setTab] = useState<'cli' | 'mcp' | 'cursor'>('cli');
+  const [tab, setTab] = useState<'cli' | 'mcp' | 'cursor' | 'oauth'>('cli');
   const [copied, setCopied] = useState(false);
 
   useEffect(() => setOrigin(window.location.origin), []);
@@ -150,6 +150,10 @@ function Connect({ name, token }: { name: string; token?: string }) {
     cursor: {
       label: 'Cursor',
       code: config({ url, headers: { Authorization: `Bearer ${token ?? '${env:NEXTSTIAN_API_KEY}'}` } }),
+    },
+    oauth: {
+      label: 'MCP OAuth',
+      code: config({ type: 'http', url }),
     },
   };
 
@@ -174,6 +178,7 @@ function Connect({ name, token }: { name: string; token?: string }) {
               { id: 'cli', label: 'Claude CLI' },
               { id: 'mcp', label: '.mcp.json' },
               { id: 'cursor', label: 'Cursor' },
+              { id: 'oauth', label: 'MCP OAuth' },
             ]}
           />
           <button
@@ -200,6 +205,11 @@ function Connect({ name, token }: { name: string; token?: string }) {
         <p className="text-[12px] text-[var(--lg-text-2)]">
           明文仅在签发时展示一次。请将占位符替换为已保存的密钥或配置环境变量{' '}
           <code className="lg-mono">NEXTSTIAN_API_KEY</code>。
+        </p>
+      )}
+      {tab === 'oauth' && (
+        <p className="text-[12px] text-[var(--lg-text-2)]">
+          适用于支持 MCP OAuth 2.1 + PKCE 的 Agent。首次连接会打开浏览器登录，客户端会自动保存 refresh token，不需要把 API Key 写进配置文件。
         </p>
       )}
       <pre className="lg-code !bg-[var(--lg-sheet)]">{active.code}</pre>

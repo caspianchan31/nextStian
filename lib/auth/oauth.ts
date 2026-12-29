@@ -328,7 +328,17 @@ export async function verifyOAuthAccessToken(token: string): Promise<ApiKeyPrinc
     .limit(1);
   if (revokedFamily) return null;
   const role = isValidUserRole(row.userRole) ? row.userRole : 'member';
-  const principal = createApiKeyPrincipal({ keyId: row.token.id, keyName: `OAuth · ${row.token.clientId}`, userId: row.userId, userRole: role, scopes: row.token.scopes.filter(isValidScope) as Scope[], pathPrefixes: row.token.pathPrefixes, spaceIds: row.token.spaceIds, writeMode: row.token.writeMode ?? 'direct' });
+  const principal = createApiKeyPrincipal({
+    keyId: row.token.id,
+    keyName: `OAuth · ${row.token.clientId}`,
+    userId: row.userId,
+    userRole: role,
+    pagePermissionSubject: { type: 'user', id: row.userId },
+    scopes: row.token.scopes.filter(isValidScope) as Scope[],
+    pathPrefixes: row.token.pathPrefixes,
+    spaceIds: row.token.spaceIds,
+    writeMode: row.token.writeMode ?? 'direct',
+  });
   if (!principal.scopes.length || !principal.spaceIds.length) return null;
   if (!row.token.lastUsedAt || Date.now() - row.token.lastUsedAt.getTime() > 60_000) await db.update(schema.oauthAccessTokens).set({ lastUsedAt: new Date() }).where(eq(schema.oauthAccessTokens.id, row.token.id)).catch(() => undefined);
   return principal;

@@ -128,6 +128,23 @@ describe('page ACL evaluation', () => {
     expect(canEditPage(key, publicSpace, 'editor', page, grant, 'blocked/page')).toBe(false);
   });
 
+  it('lets an OAuth principal inherit the logged-in user page grant while keeping key bounds', () => {
+    const oauth = createApiKeyPrincipal({
+      keyId: 'oauth_access_acl',
+      keyName: 'OAuth · MCP',
+      userId: 'u_oauth',
+      userRole: 'member',
+      pagePermissionSubject: { type: 'user', id: 'u_oauth' },
+      scopes: ['read', 'write'],
+      pathPrefixes: ['allowed'],
+      spaceIds: [DEFAULT_SPACE_ID],
+    });
+    const grant: PagePermissionGrant[] = [{ subjectType: 'user', subjectId: 'u_oauth', role: 'editor' }];
+    expect(canReadPage(oauth, publicSpace, 'editor', page, grant, 'allowed/page')).toBe(true);
+    expect(canEditPage(oauth, publicSpace, 'editor', page, grant, 'allowed/page')).toBe(true);
+    expect(canEditPage(oauth, publicSpace, 'editor', page, grant, 'blocked/page')).toBe(false);
+  });
+
   it('allows inherited pages through the existing space permission model', () => {
     const inherited = { ...page, accessMode: 'inherit' as const };
     const member = user('u_member');

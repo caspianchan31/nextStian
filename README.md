@@ -304,6 +304,23 @@ docker compose exec -T postgres psql -U "${POSTGRES_USER:-nextstian}" -d "${POST
 
 ## Connect Claude Code & Cursor
 
+### OAuth 模式（推荐给支持 MCP OAuth 的 Agent）
+
+支持 Protected Resource Metadata 和 OAuth 2.1 Authorization Code + PKCE 的 Agent 只需要配置 MCP URL。首次连接会自动发现授权服务器并打开浏览器登录，之后使用 refresh token 续期。
+
+```json
+{
+  "mcpServers": {
+    "nextstian": {
+      "type": "http",
+      "url": "https://<你的域名>/api/mcp"
+    }
+  }
+}
+```
+
+详细流程和不支持 OAuth 时的 API Key 兼容方案见 [`docs/guides/oauth-mcp.md`](docs/guides/oauth-mcp.md)。
+
 ### Claude Code (CLI)
 
 ```bash

@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { closeDb, resetDbForTests, schema } from '@/lib/db';
 import { createUserPrincipal } from '@/lib/auth/types';
@@ -13,6 +13,8 @@ import {
 } from '@/lib/auth/oauth';
 import { GET as metadataGET } from '@/app/.well-known/oauth-authorization-server/route';
 import { GET as resourceGET } from '@/app/.well-known/oauth-protected-resource/route';
+import { GET as authorizeGET, POST as authorizePOST } from '@/app/api/oauth/authorize/route';
+import * as principalModule from '@/lib/auth/principal';
 
 describe('OAuth 2.1 API authorization for MCP', () => {
   beforeEach(async () => {
@@ -60,7 +62,12 @@ describe('OAuth 2.1 API authorization for MCP', () => {
     expect(tokens.access_token).toMatch(/^nt_oat_/);
     expect(tokens.refresh_token).toMatch(/^nt_ort_/);
     const principal = await verifyOAuthAccessToken(tokens.access_token);
-    expect(principal).toMatchObject({ kind: 'api_key', userId: 'oauth-user', spaceIds: ['space_main'] });
+    expect(principal).toMatchObject({
+      kind: 'api_key',
+      userId: 'oauth-user',
+      spaceIds: ['space_main'],
+      pagePermissionSubject: { type: 'user', id: 'oauth-user' },
+    });
     expect(principal?.scopes).toContain('read');
     await expect(redeemAuthorizationCode({ code, clientId: client.clientId, redirectUri: client.redirectUris[0], codeVerifier: verifier })).rejects.toThrow('already consumed');
   });
@@ -81,5 +88,67 @@ describe('OAuth 2.1 API authorization for MCP', () => {
   it('rejects non-local HTTP redirects and invalid scopes', async () => {
     await expect(registerOAuthClient({ name: 'Bad', redirectUris: ['http://evil.example/callback'] })).rejects.toThrow('localhost');
     expect(() => parseOAuthScopes('write')).toThrow('include read');
+  });
+
+  it('requires a same-origin consent token before issuing an authorization code', async () => {
+    const client = await registerOAuthClient({ name: 'Consent Check', redirectUris: ['http://127.0.0.1:43125/callback'] });
+    const user = createUserPrincipal({ id: 'oauth-user', email: 'oauth@example.com', name: 'OAuth Owner', role: 'owner' });
+    const requireUser = vi.spyOn(principalModule, 'requireUser').mockResolvedValue(user);
+    try {
+      const query = new URLSearchParams({
+        client_id: client.clientId,
+        redirect_uri: client.redirectUris[0],
+        response_type: 'code',
+        code_challenge: createHash('sha256').update('consent-verifier-' + 'x'.repeat(40)).digest('base64url'),
+        code_challenge_method: 'S256',
+        scope: 'read',
+        state: 'consent-state',
+      });
+      const url = `http://127.0.0.1:3000/api/oauth/authorize?${query}`;
+      const consentPage = await authorizeGET(new Request(url, { headers: { host: '127.0.0.1:3000' } }));
+      expect(consentPage.status).toBe(200);
+      const html = await consentPage.text();
+      const consentToken = html.match(/name="consent_token" value="([^"]+)"/)?.[1];
+      const cookie = consentPage.headers.get('set-cookie')?.split(';', 1)[0];
+      expect(consentToken).toBeTruthy();
+      expect(cookie).toContain('nextstian_oauth_consent=');
+
+      const approved = new URLSearchParams({
+        client_id: client.clientId,
+        redirect_uri: client.redirectUris[0],
+        response_type: 'code',
+        code_challenge: query.get('code_challenge')!,
+        code_challenge_method: 'S256',
+        scope: 'read',
+        state: 'consent-state',
+        consent_token: consentToken!,
+        decision: 'approve',
+      });
+      const response = await authorizePOST(new Request(url, {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+          cookie: cookie!,
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        body: approved,
+      }));
+      expect(response.status).toBe(302);
+      expect(new URL(response.headers.get('location')!).searchParams.get('state')).toBe('consent-state');
+
+      const forged = await authorizePOST(new Request(url, {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'https://evil.example.com',
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        body: approved,
+      }));
+      expect(forged.status).toBe(400);
+    } finally {
+      requireUser.mockRestore();
+    }
   });
 });

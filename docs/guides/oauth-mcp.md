@@ -19,4 +19,38 @@ NextStian 的 HTTP MCP 端点支持 OAuth 2.1 Authorization Code + PKCE。MCP �
 
 OAuth access token 和 API Key 使用同一个权限交集模型。用户角色、空间角色、页面 ACL、路径前缀和 `allow_mcp_write` 都继续生效。服务端只保存授权码和令牌哈希。
 
+## Agent 接入方式
+
+支持 MCP Protected Resource Metadata 和 OAuth 2.1 Authorization Code + PKCE 的 Agent 只需要配置 MCP URL。首次连接会自动发现授权服务器并打开浏览器登录，之后使用 refresh token 续期。
+
+### 通用 Streamable HTTP 配置
+
+```json
+{
+  "mcpServers": {
+    "nextstian": {
+      "type": "http",
+      "url": "https://<你的域名>/api/mcp"
+    }
+  }
+}
+```
+
+把 `<你的域名>` 换成 `nextstian.hedgly.si` 或自托管实例域名。首次连接时，Agent 应在浏览器打开授权页。登录后选择允许访问，回调完成后 Agent 会保存 refresh token，后续自动续期。
+
+### Claude Code、Cursor 和 Codex
+
+- Claude Code 使用项目 `.mcp.json` 中的通用配置。若当前版本不自动处理 OAuth，可继续使用 API Key 作为兼容方式，命令见仓库 README 的接入章节。
+- Cursor 使用 `.cursor/mcp.json` 中的同一 URL。选择支持 OAuth 的 HTTP MCP 客户端模式后首次连接会打开浏览器授权。
+- Codex 或其他 MCP Agent 使用同一个 `/api/mcp` URL。客户端需要支持 MCP Protected Resource Metadata、OAuth 2.1 Authorization Code + PKCE 和 refresh token。支持这些协议的客户端不需要手工填写 client secret。
+
+### 手工验证 OAuth 端点
+
+```bash
+curl -sS https://<你的域名>/.well-known/oauth-protected-resource
+curl -sS https://<你的域名>/.well-known/oauth-authorization-server
+```
+
+看到 `authorization_endpoint`、`token_endpoint` 和 `code_challenge_methods_supported: ["S256"]` 后，说明服务端已准备好 OAuth 接入。手工授权仍需由 MCP 客户端生成 PKCE verifier、保存 state，并监听注册时使用的 localhost 回调端口。
+
 生产 HTTPS 回调地址需要配置在 `NEXTSTIAN_OAUTH_ALLOWED_REDIRECT_URIS`。HTTP 回调只允许 localhost、127.0.0.1 和 ::1，避免开放重定向。

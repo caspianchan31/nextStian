@@ -80,6 +80,8 @@ export interface ApiKeyPrincipal {
   keyName: string;
   userId: string;
   userRole: UserRole;
+  /** Page ACL identity. Normal API keys use their own id, OAuth delegates use the logged-in user. */
+  pagePermissionSubject: { type: PagePermissionSubjectType; id: string };
   actor: { type: 'api_key'; id: string; name: string; keyId: string };
   scopes: readonly Scope[];
   pathPrefixes: readonly string[];
@@ -218,6 +220,7 @@ export function createApiKeyPrincipal(input: {
   keyName: string;
   userId: string;
   userRole: UserRole;
+  pagePermissionSubject?: { type: PagePermissionSubjectType; id: string };
   scopes: readonly Scope[];
   pathPrefixes: readonly string[];
   spaceIds?: readonly string[];
@@ -229,6 +232,7 @@ export function createApiKeyPrincipal(input: {
     keyName: input.keyName,
     userId: input.userId,
     userRole: input.userRole,
+    pagePermissionSubject: input.pagePermissionSubject ?? { type: 'api_key', id: input.keyId },
     actor: { type: 'api_key', id: input.keyId, name: input.keyName, keyId: input.keyId },
     scopes: intersectScopes(input.scopes, input.userRole),
     pathPrefixes: [...input.pathPrefixes],
