@@ -118,8 +118,9 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: nextstian:ci-smoke
+          # Only main writes the cache. Pull request entries are scoped to one PR and fill the 10 GB quota.
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}
 
       - name: Boot container against PostgreSQL 19 and verify health
         run: |
