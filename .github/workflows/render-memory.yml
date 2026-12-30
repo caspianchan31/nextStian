@@ -6,7 +6,6 @@ on:
     paths:
       - lib/docs/openapi.ts
       - lib/docs/render.tsx
-      - lib/docs/render-limit.ts
       - components/openapi-block.tsx
       - scripts/render-memory-check.mjs
       - .github/workflows/render-memory.yml

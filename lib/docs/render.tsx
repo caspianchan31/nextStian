@@ -27,7 +27,6 @@ import {
   safeParseOpenApiSpec,
 } from './openapi';
 import { READ_PARSE_BUDGET_MS, withParseBudget } from './parse-budget';
-import { limitRender } from './render-limit';
 import { ALLOWED_COMPONENTS, MAX_MATH_LENGTH, assertRenderSize, isSafeUrl } from './validate';
 
 interface AnyNode {
@@ -403,11 +402,7 @@ export interface Rendered {
  * expressions and ESM are dropped, raw HTML is ignored, math is rendered via KaTeX
  * (`trust: false`), and Mermaid fences render via `<MermaidBlock />` (`securityLevel: 'strict'`).
  */
-export function renderMarkdown(source: string, format: 'md' | 'mdx'): Promise<Rendered> {
-  return limitRender(() => runPipeline(source, format));
-}
-
-async function runPipeline(source: string, format: 'md' | 'mdx'): Promise<Rendered> {
+export async function renderMarkdown(source: string, format: 'md' | 'mdx'): Promise<Rendered> {
   const mathHandlers = createMathHandlers();
   const normalizedSource = normalizeUnpairedDoubleDollarDelimiters(source);
   let parser: any = unified().use(remarkParse).use(remarkGfm).use(remarkStrictMath);
