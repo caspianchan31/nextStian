@@ -19,7 +19,6 @@ import {
 import { Check, ChevronRight, Copy, FileCode2, Image as ImageIcon, Menu, MoreHorizontal, PanelLeft, Sparkles } from 'lucide-react';
 import { NotificationBell } from '@/components/collab/notification-bell';
 import { copyPageMarkdown } from '@/components/doc-actions';
-import { docSlug } from '@/components/top-island';
 import { DEFAULT_SPACE_SLUG, extractDocSubpath } from '@/lib/client/spaces';
 import { useStats } from '@/lib/client/stats';
 
@@ -97,7 +96,7 @@ export function SkyTopBar({
   const section = pathname.split('/')[1] || 'docs';
   const isDocs = section === 'docs';
   const isPage = isDocs || section === 'edit';
-  const hasPage = isPage && breadcrumbs.length > 0 && docSlug(pathname) !== '';
+  const hasPage = isPage && breadcrumbs.length > 0;
   const subpath = extractDocSubpath(pathname, knownSpaces);
   const space = encodeURIComponent(activeSpace);
   const llmsHref = activeSpace === DEFAULT_SPACE_SLUG ? '/llms.txt' : `/llms.txt?space=${space}`;
