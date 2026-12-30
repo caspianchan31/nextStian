@@ -19,7 +19,13 @@ import {
   remarkStrictMath,
   restoreUnpairedDoubleDollarDelimiters,
 } from './math-plugin';
-import { MAX_OPENAPI_BLOCKS_PER_DOC, createOpenApiOutputBudget, safeParseOpenApiSpec } from './openapi';
+import {
+  MAX_OPENAPI_BLOCKS_PER_DOC,
+  createOpenApiOutputBudget,
+  createOpenApiServerRenderBudget,
+  planOpenApiServerRender,
+  safeParseOpenApiSpec,
+} from './openapi';
 import { ALLOWED_COMPONENTS, isSafeUrl } from './validate';
 
 interface AnyNode {
@@ -215,16 +221,22 @@ function rehypeMermaidBlocks() {
 /**
  * Intercepts fenced ` ```openapi ` blocks and `<OpenAPI>` wrappers before Shiki runs
  * and maps them to `<OpenAPIBlock />` (capped at `MAX_OPENAPI_BLOCKS_PER_DOC` per document).
+ * Large blocks are only partly server-rendered so concurrent reads stay within the heap.
  */
 function rehypeOpenApiBlocks() {
   return (tree: AnyNode) => {
     let blockCount = 0;
     const outputBudget = createOpenApiOutputBudget();
-    const makeOpenApiProps = (spec: string, extra: Record<string, unknown> = {}) => {
+    const serverBudget = createOpenApiServerRenderBudget();
+    const makeOpenApiProps = (spec: string, extra: { title?: string; defaultExpanded?: boolean } = {}) => {
       const parsed = safeParseOpenApiSpec(spec, outputBudget);
+      const serverOperations = parsed.ok
+        ? planOpenApiServerRender(parsed.spec, extra.defaultExpanded, serverBudget)
+        : undefined;
       return {
         spec,
         ...(parsed.ok ? {} : { parseError: parsed.error }),
+        ...(serverOperations === undefined ? {} : { serverOperations }),
         ...extra,
       };
     };
@@ -257,6 +269,18 @@ function rehypeOpenApiBlocks() {
                   ...(title !== undefined ? { title } : {}),
                   ...(defaultExpanded !== undefined ? { defaultExpanded } : {}),
                 }),
+                children: [],
+              };
+            } else {
+              parent.children[i] = {
+                type: 'element',
+                tagName: 'OpenAPIBlock',
+                properties: {
+                  spec: node.properties.spec,
+                  serverOperations: 0,
+                  ...(title !== undefined ? { title } : {}),
+                  ...(defaultExpanded !== undefined ? { defaultExpanded } : {}),
+                },
                 children: [],
               };
             }

@@ -1,10 +1,12 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('server-only', () => ({}));
 
+import { OpenAPIBlock } from '@/components/openapi-block';
 import { DocsError } from '@/lib/errors';
 import { validateFolderMeta } from '@/lib/docs/meta-schema';
 import {
@@ -20,9 +22,12 @@ import {
   MAX_OPENAPI_RESPONSES_PER_OPERATION,
   MAX_OPENAPI_SCHEMA_BRANCHES,
   MAX_OPENAPI_SCHEMA_NODES,
+  MAX_OPENAPI_SERVER_HTML_BYTES,
   MAX_OPENAPI_SERVERS,
   buildCurlCommand,
+  createOpenApiServerRenderBudget,
   parseOpenApiSpec,
+  planOpenApiServerRender,
   safeParseOpenApiSpec,
 } from '@/lib/docs/openapi';
 import { renderMarkdown } from '@/lib/docs/render';
@@ -1188,6 +1193,97 @@ describe('v0.5 OpenAPI round-four regressions', () => {
     const noisy = ['```openapi', sharedItemSpec(100, 1, 79, { type: 'string', description: '"'.repeat(90) }), '```'].join('\n');
     const html = await renderHtml(Array.from({ length: MAX_OPENAPI_BLOCKS_PER_DOC }, () => noisy).join('\n\n'), 'mdx');
     expect(html).toContain('data-openapi-fallback="true"');
+  });
+});
+
+const METHODS = ['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'];
+const fence = (spec: string) => ['```openapi', spec, '```'].join('\n');
+
+function wideSpec(parameters: number, paths: number): string {
+  const item = {
+    parameters: Array.from({ length: parameters }, (_, index) => ({ name: `c${index}`, in: 'cookie' })),
+    ...Object.fromEntries(METHODS.map((method) => [method, {}])),
+  };
+  return JSON.stringify({
+    openapi: '3.1.0',
+    info: { title: 'Wide' },
+    paths: Object.fromEntries(Array.from({ length: paths }, (_, index) => [`/wide-${index}`, item])),
+  });
+}
+
+const count = (html: string, needle: string) => html.split(needle).length - 1;
+
+describe('OpenAPI server rendering is bounded per document', () => {
+  it('server-renders a normal multi-block document in full', async () => {
+    const body = Array.from(
+      { length: 4 },
+      () => `<OpenAPI defaultExpanded="true">\n\n${fence(wideSpec(8, 6))}\n\n</OpenAPI>`,
+    ).join('\n\n');
+    const html = await renderHtml(body);
+    expect(count(html, 'data-openapi-operation="true"')).toBe(4 * 6 * METHODS.length);
+    expect(html).not.toContain('data-openapi-deferred');
+  });
+
+  it('accepts a large document and server-renders only what fits the budget', async () => {
+    const body = Array.from(
+      { length: MAX_OPENAPI_BLOCKS_PER_DOC },
+      () => `<OpenAPI defaultExpanded="true">\n\n${fence(wideSpec(MAX_OPENAPI_PARAMETERS_PER_OPERATION, 1))}\n\n</OpenAPI>`,
+    ).join('\n\n');
+    expect(() => validateDocument(page(body), 'mdx')).not.toThrow();
+    const html = await renderHtml(body);
+    const rendered = count(html, 'data-openapi-operation="true"');
+    const total = MAX_OPENAPI_BLOCKS_PER_DOC * METHODS.length;
+    expect(rendered).toBeGreaterThan(0);
+    expect(rendered).toBeLessThan(total);
+    expect(count(html, 'data-openapi-block="true"')).toBe(MAX_OPENAPI_BLOCKS_PER_DOC);
+    expect(html).not.toContain('data-openapi-fallback');
+    expect(html).toContain('内容较大');
+    expect(Buffer.byteLength(html)).toBeLessThan(MAX_OPENAPI_SERVER_HTML_BYTES * 1.25);
+  });
+
+  it('does not undercount the markup it budgets for', () => {
+    const item = {
+      type: 'object',
+      properties: Object.fromEntries(
+        Array.from({ length: 8 }, (_, index) => [`field${index}`, { type: 'string', description: `Field ${index}`, enum: ['a', 'b'] }]),
+      ),
+    };
+    const media = { content: { 'application/json': { schema: item } } };
+    const shapes = [
+      wideSpec(40, 1),
+      JSON.stringify({ openapi: '3.1.0', info: { title: 'Bodies' }, paths: { '/r': { post: { summary: 'Create', requestBody: media, responses: { '200': { description: 'OK', ...media } } } } } }),
+      JSON.stringify({ openapi: '3.1.0', info: { title: 'Escapes' }, paths: { '/q': { parameters: [{ name: 'c', in: 'cookie', description: `'"<>&`.repeat(100) }], get: {} } } }),
+      JSON.stringify({ openapi: '3.1.0', info: { title: 'Segments' }, paths: { [`/x${'{a}'.repeat(50)}`]: { get: {}, put: {} } } }),
+    ];
+    for (const spec of shapes) {
+      for (const defaultExpanded of [true, false]) {
+        const budget = { remaining: Number.MAX_SAFE_INTEGER };
+        planOpenApiServerRender(parseOpenApiSpec(spec), defaultExpanded, budget);
+        const markup = renderToStaticMarkup(createElement(OpenAPIBlock, { spec, defaultExpanded }));
+        expect(Buffer.byteLength(markup)).toBeLessThan((Number.MAX_SAFE_INTEGER - budget.remaining) * 1.1);
+      }
+    }
+  });
+
+  it('renders a placeholder for a block that is left entirely to the browser', () => {
+    const markup = renderToStaticMarkup(
+      createElement(OpenAPIBlock, { spec: wideSpec(1, 1), title: 'Later', serverOperations: 0 }),
+    );
+    expect(markup).toContain('data-openapi-deferred="true"');
+    expect(markup).toContain('Later');
+    expect(markup).not.toContain('data-openapi-operation');
+  });
+
+  it('plans a whole block, a leading slice, or nothing, and stays exhausted afterwards', () => {
+    const spec = parseOpenApiSpec(wideSpec(100, 2));
+    expect(planOpenApiServerRender(spec, true, createOpenApiServerRenderBudget())).toBeUndefined();
+
+    const budget = { remaining: 200_000 };
+    const fitting = planOpenApiServerRender(spec, true, budget)!;
+    expect(fitting).toBeGreaterThan(0);
+    expect(fitting).toBeLessThan(spec.operations.length);
+    expect(budget.remaining).toBe(0);
+    expect(planOpenApiServerRender(spec, false, budget)).toBe(0);
   });
 });
 
