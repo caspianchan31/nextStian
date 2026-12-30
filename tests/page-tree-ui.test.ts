@@ -4,6 +4,7 @@ import {
   findPageBreadcrumbs,
   MOVE_TO_ROOT,
   nestPageChildren,
+  pageAfterDelete,
   pageLink,
   resolveMoveChoice,
   splitPageLink,
@@ -88,5 +89,30 @@ describe('page links', () => {
     expect(splitPageLink('a/b/c.md')).toEqual({ folder: 'a/b', slug: 'c' });
     expect(splitPageLink('guides/index.mdx')).toEqual({ folder: '', slug: 'guides' });
     expect(splitPageLink('index.mdx')).toBeNull();
+  });
+});
+describe('page to show after deleting the open page', () => {
+  const home: PageTreeNode = { ...page('home', null, 'Home', 'index.mdx'), url: '/docs/main' } as PageTreeNode;
+  const guides = page('guides', null, 'Guides', 'guides.mdx');
+  const intro = page('intro', null, 'Intro', 'guides/intro.mdx');
+  const child = page('child', 'intro', 'Child', 'elsewhere/child.mdx');
+  const tree: PageTreeNode[] = [home, guides, { type: 'folder', name: 'guides', children: [intro, child] }];
+  const after = (target: PageTreeNode, nodes = tree) =>
+    target.type === 'page' ? pageAfterDelete(nodes, 'main', target) : '';
+
+  it('prefers the parent page, then the directory page, then the space home', () => {
+    expect(after(child)).toBe('/docs/main/guides/intro');
+    expect(after(intro)).toBe('/docs/main/guides');
+    expect(after(guides)).toBe('/docs/main');
+  });
+
+  it('uses a directory home page that the tree only lists as a folder', () => {
+    const folder: PageTreeNode = { type: 'folder', name: 'Guides', indexUrl: '/docs/main/guides', children: [intro] };
+    expect(after(intro, [home, folder])).toBe('/docs/main/guides');
+  });
+
+  it('falls back to another page, or the editor for an empty space', () => {
+    expect(after(home, [home, intro])).toBe('/docs/main/guides/intro');
+    expect(after(home, [home])).toBe('/edit/main');
   });
 });
