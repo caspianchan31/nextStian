@@ -4,6 +4,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { get } from 'node:http';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -93,19 +94,21 @@ async function stopServer() {
   await closed;
 }
 
-async function readPage(urlPath, auth) {
+/** `node:http` rather than `fetch`, whose built-in 300 s header timeout is shorter than a queued read. */
+function readPage(urlPath, auth) {
   const started = performance.now();
-  try {
-    const response = await fetch(base + urlPath, {
-      headers: auth ? { Cookie: cookie } : {},
-      signal: AbortSignal.timeout(900_000),
-    });
-    let bytes = 0;
-    for await (const chunk of response.body) bytes += chunk.length;
-    return { status: response.status, bytes, ms: Math.round(performance.now() - started) };
-  } catch (error) {
-    return { status: error.cause?.code ?? error.name, bytes: 0, ms: Math.round(performance.now() - started) };
-  }
+  return new Promise((resolve) => {
+    const done = (status, bytes = 0) => resolve({ status, bytes, ms: Math.round(performance.now() - started) });
+    const fail = (error) => done(error.code ?? error.name);
+    get(base + urlPath, { headers: auth ? { Cookie: cookie } : {}, signal: AbortSignal.timeout(1_800_000) }, (response) => {
+      let bytes = 0;
+      response.on('data', (chunk) => {
+        bytes += chunk.length;
+      });
+      response.on('end', () => done(response.statusCode, bytes));
+      response.on('error', fail);
+    }).on('error', fail);
+  });
 }
 
 const heapPeakMB = () =>
@@ -186,7 +189,11 @@ async function browserCheck(urlPath, operations) {
     const closed = new Promise((resolve) => chrome.once('exit', resolve));
     chrome.kill('SIGKILL');
     await closed;
-    rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+    try {
+      rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
+    } catch {
+      // Chrome's child processes may still be writing; the runner is thrown away anyway.
+    }
   }
 }
 
@@ -204,6 +211,7 @@ try {
 
   for (const [index, item] of cases.entries()) {
     const docPath = `render-check/${shard}-${index}`;
+    if (!alive()) await startServer();
     const created = await fetch(`${base}/api/admin/doc`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: base },
