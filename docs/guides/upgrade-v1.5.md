@@ -1,15 +1,16 @@
 # 升级到 v1.5（从 v1.4.0）
 
-v1.5 增加类型化客户端、webhook 信封版本 1、三个扩展接口和可选的 OpenTelemetry 导出。它没有数据库迁移，也没有删除或改名任何已有接口。
+v1.5 增加类型化客户端、webhook 信封版本 1、三个扩展接口、可选的 OpenTelemetry 导出，并让 API Key 可以在任何浏览器里复制。它只有一个数据库迁移 `0015`（`api_keys` 加一个可空列），没有删除或改名任何已有接口。
 
 从更早的版本升级，还要先看中间版本的说明：[v1.3.0](../releases/2026-12-30-v1.3.0-release.md)（搜索索引会在后台重建）和 [v1.4.0](../releases/2026-12-30-v1.4.0-release.md)（迁移 `0014`，由 `npm run db:migrate` 执行）。
 
 ## 步骤
 
 1. 按平时的方式备份数据库和附件。
-2. 换上新版本并启动。从源码部署要先 `npm ci`，因为新增了运行时依赖（OpenTelemetry JS、`standardwebhooks`）。`npm run db:migrate` 照常执行，v1.5 没有新增 SQL。
+2. 换上新版本并启动。从源码部署要先 `npm ci`，因为新增了运行时依赖（OpenTelemetry JS、`standardwebhooks`）。`npm run db:migrate` 照常执行，会加上 `0015`。
 3. 检查 `GET /api/health/ready` 和 `GET /api/v1/meta`。后者的 `capabilities` 应包含 `page_actions` 和 `webhook_envelope_v1`。
 4. 如果有 webhook 接收端，按下面的“Webhook”一节检查。
+5. 旧 Key 的明文只存在签发它的那个浏览器里。在那个浏览器打开一次 Key 页，它会补传到服务端，之后任何浏览器都能复制。
 
 回滚时换回上一版即可。v1.4.0 及更早版本能继续处理 v1.5 写入的重试队列行，但它们发出的请求没有 `id` 字段，按 `id` 去重的接收端要能处理缺失。
 
@@ -25,7 +26,8 @@ v1.5 增加类型化客户端、webhook 信封版本 1、三个扩展接口和�
 | Webhook 信封 | `version: "1"` | 请求体增加 `version`、`id`、`occurredAt`；请求头增加 `X-NextStian-Event-Id`、`X-NextStian-Webhook-Version` | 见下节 |
 | Webhook 签名 | `X-NextStian-Signature-256` 和 [Standard Webhooks](https://www.standardwebhooks.com/) | 原签名不变；增加 `webhook-id`、`webhook-timestamp`、`webhook-signature` 头 | 无。新接收端可直接用现成库验签 |
 | 导入导出格式 | Markdown/MDX + `meta.json` | 不变 | 无 |
-| 数据库迁移 | `0000`–`0014` | 不变 | 无 |
+| 数据库迁移 | `0000`–`0015` | `0015` 给 `api_keys` 加可空列 `secret_ciphertext` | 无。旧版本忽略这一列 |
+| API Key | 哈希校验不变 | 服务端另存一份用 `BETTER_AUTH_SECRET` 派生密钥加密的明文，只有创建者登录后能取回 | 数据库备份和 `BETTER_AUTH_SECRET` 分开保存 |
 | 协作接口 `/api/collab/*` | 无版本 | 不在版本化契约内 | 不要在外部集成里依赖它 |
 | 类型化客户端 | `packages/client` | 新增，不发布到 npm | 见 [sdk.md](sdk.md) |
 | Prometheus 指标 | `/api/admin/metrics` | 增加搜索、MCP、webhook 直方图和丢弃 span 计数器 | 无 |
