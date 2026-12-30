@@ -755,6 +755,7 @@ export function SpaceSettingsView({
   const [savingMeta, setSavingMeta] = useState(false);
   const [updatingVisibility, setUpdatingVisibility] = useState(false);
   const [updatingMcp, setUpdatingMcp] = useState(false);
+  const [updatingBlockEditor, setUpdatingBlockEditor] = useState(false);
   const [busyMemberId, setBusyMemberId] = useState<string | null>(null);
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [removeTarget, setRemoveTarget] = useState<SpaceMemberItem | null>(null);
@@ -883,6 +884,28 @@ export function SpaceSettingsView({
       toast.error((error as Error).message || '更新 MCP 写入策略失败');
     } finally {
       setUpdatingMcp(false);
+    }
+  }
+
+  async function handleBlockEditorToggle(next: boolean) {
+    if (!space.canManage || updatingBlockEditor || space.blockEditor === next) return;
+    const previous = space.blockEditor;
+    setSpace((prev) => ({ ...prev, blockEditor: next }));
+    setUpdatingBlockEditor(true);
+    try {
+      const updated = await updateSpace(space.slug, { blockEditor: next });
+      setSpace(updated);
+      toast.success(next ? '已开启块编辑' : '已关闭块编辑', {
+        description: next
+          ? `${space.slug} 的页面可在编辑页选用块编辑`
+          : `${space.slug} 仅使用源码编辑，页面内容保持不变`,
+      });
+      router.refresh();
+    } catch (error) {
+      setSpace((prev) => ({ ...prev, blockEditor: previous }));
+      toast.error((error as Error).message || '更新块编辑设置失败');
+    } finally {
+      setUpdatingBlockEditor(false);
     }
   }
 
@@ -1314,6 +1337,23 @@ export function SpaceSettingsView({
             </span>
           </div>
         </div>
+      </section>
+
+      <section className="flex items-center justify-between gap-4 rounded-[16px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] p-5 shadow-[var(--lg-shadow-xs)]">
+        <div className="min-w-0">
+          <h2 className="text-[14px] font-semibold tracking-[-0.015em] text-[var(--lg-text)]">
+            块编辑（可选）
+          </h2>
+          <p className="mt-1 text-[12px] leading-relaxed text-[var(--lg-text-2)]">
+            开启后，编辑页可以切换到块编辑。页面仍以 MDX 源码保存，可随时关闭。无法原样往返的页面只能用源码编辑。
+          </p>
+        </div>
+        <IOSSwitch
+          checked={space.blockEditor}
+          disabled={!space.canManage || updatingBlockEditor}
+          onChange={(next) => void handleBlockEditorToggle(next)}
+          label="块编辑（可选）"
+        />
       </section>
 
       {/* Section 2: Member Role Matrix Table (Screen B lower card) */}

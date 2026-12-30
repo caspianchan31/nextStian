@@ -36,6 +36,7 @@ export interface SpaceNavItem {
 }
 
 export interface SpaceSummary extends SpaceNavItem {
+  blockEditor: boolean;
   createdBy?: string | null;
   version: number;
   docCount: number;
@@ -78,6 +79,7 @@ export interface UpdateSpacePayload {
   description?: string;
   visibility?: SpaceVisibility;
   allowMcpWrite?: boolean;
+  blockEditor?: boolean;
 }
 
 export const VISIBILITY_META: Record<

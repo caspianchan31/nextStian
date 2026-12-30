@@ -12,6 +12,7 @@ const LABELS: Record<string, string> = {
   'member.added': '添加成员',
   'member.role_changed': '修改成员角色/到期',
   'member.removed': '移除成员',
+  'editor.block_saved': '块编辑保存',
   'member.revoked': '组同步撤销成员',
   'page.access_changed': '修改页面权限',
   'user.site_role_changed': '修改站点角色',

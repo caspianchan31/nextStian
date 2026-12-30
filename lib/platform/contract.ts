@@ -47,6 +47,7 @@ export const PLATFORM_MIGRATIONS = [
   '0014_collaboration',
   '0015_api_key_recovery',
   '0016_governance',
+  '0017_block_editor',
 ] as const;
 
 export function platformContractPayload(origin: string) {

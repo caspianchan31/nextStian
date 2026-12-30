@@ -102,6 +102,7 @@ async function loadSpacePageData(rawSlug: string) {
       description: space.description,
       visibility: space.visibility,
       allowMcpWrite: space.allowMcpWrite,
+      blockEditor: space.blockEditor,
       createdBy: space.createdBy ?? null,
       version: space.version,
       docCount: docCountRow?.count ?? 0,
