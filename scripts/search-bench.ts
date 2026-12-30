@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url';
 import { eq, sql } from 'drizzle-orm';
 import { ANONYMOUS_PRINCIPAL } from '../lib/auth/types';
 import { closeDb, ensureDbReady, getDbDriver, schema } from '../lib/db';
-import { searchReadableSpaces } from '../lib/docs/source';
+import { buildSource, searchReadableSpaces } from '../lib/docs/source';
 
 const SIZE = Number(process.env.SIZE ?? 300);
 const LABEL = process.env.LABEL ?? 'local';
@@ -157,14 +157,29 @@ async function main() {
   report.coldMs = coldMs;
 
   const warm: number[] = [];
+  const byQuery: Record<string, number[]> = {};
   for (let round = 0; round < 3; round += 1) {
     for (const item of PLANTED) {
       const [, elapsed] = await timed(() => search(item.query, 21));
       warm.push(elapsed);
+      (byQuery[item.query] ??= []).push(elapsed);
     }
   }
   report.warmP50Ms = percentile(warm, 0.5);
   report.warmP95Ms = percentile(warm, 0.95);
+  report.warmByQueryMs = Object.fromEntries(
+    Object.entries(byQuery).map(([query, values]) => [query, percentile(values, 0.5)]),
+  );
+
+  const [, sourceMs] = await timed(async () => {
+    for (const slug of SPACES) await buildSource(ANONYMOUS_PRINCIPAL, slug);
+  });
+  report.buildSourceWithContentMs = sourceMs;
+  if (existsSync(indexerPath)) {
+    const indexer = await import(pathToFileURL(indexerPath).href);
+    const [, staleMs] = await timed(() => indexer.ensureSearchIndex(db, SPACES.map((slug) => `space_${slug}`)));
+    report.staleCheckMs = staleMs;
+  }
 
   const [broad, broadMs] = await timed(() => search('我们可以管理页面', 21));
   report.broadQueryMs = broadMs;

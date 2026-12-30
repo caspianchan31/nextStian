@@ -8,6 +8,11 @@ import { normalizeSearchText, type SearchTerms } from './tokenize';
 /** Same per-page cap as the in-memory search: the page itself plus seven sections. */
 const MAX_SECTION_HITS = 7;
 const PAGE_BATCH = 20;
+/**
+ * Only this many top candidates have their full text read for the exact-phrase boost. Fixed, so
+ * the order stays the same whichever result page is requested.
+ */
+const PHRASE_WINDOW = 200;
 
 export interface IndexedPage {
   url: string;
@@ -34,23 +39,35 @@ async function rankPages(db: AppDb, terms: SearchTerms, pages: ReadonlyMap<strin
   const all = sql`${terms.allQuery}::tsquery`;
   const any = sql`${terms.anyQuery}::tsquery`;
   const result = await db.execute(sql`
-    SELECT ${documents.id} AS id
-    FROM ${index}
-    INNER JOIN ${documents} ON ${documents.id} = ${index.documentId}
-    WHERE ${index.tsv} @@ ${any}
-      AND ${documents.deletedAt} IS NULL
-      AND ${index.sourceHash} = ${sourceHashSql()}
-      AND ${documents.id} IN (SELECT jsonb_array_elements_text(${JSON.stringify([...pages.keys()])}::jsonb))
+    WITH matched AS (
+      SELECT
+        ${documents.id} AS id,
+        strpos(${folded(documents.title)}, ${terms.phrase}) > 0 AS title_hit,
+        ${index.tsv} @@ ${all} AS all_hit,
+        ts_rank(${index.tsv}, ${any}) AS rank,
+        ${documents.updatedAt} AS updated_at
+      FROM ${index}
+      INNER JOIN ${documents} ON ${documents.id} = ${index.documentId}
+      WHERE ${index.tsv} @@ ${any}
+        AND ${documents.deletedAt} IS NULL
+        AND ${index.sourceHash} = ${sourceHashSql()}
+        AND ${documents.id} IN (SELECT jsonb_array_elements_text(${JSON.stringify([...pages.keys()])}::jsonb))
+    ), ordered AS (
+      SELECT *, row_number() OVER (ORDER BY title_hit DESC, all_hit DESC, rank DESC, updated_at DESC, id) AS position
+      FROM matched
+    )
+    SELECT ordered.id AS id
+    FROM ordered
+    INNER JOIN ${documents} ON ${documents.id} = ordered.id
     ORDER BY
-      (strpos(${folded(documents.title)}, ${terms.phrase}) > 0) DESC,
+      ordered.title_hit DESC,
+      ordered.all_hit DESC,
       CASE
-        WHEN NOT ${index.tsv} @@ ${all} THEN 0
-        WHEN strpos(${folded(documents.content)}, ${terms.phrase}) > 0 THEN 2
-        ELSE 1
+        WHEN ordered.all_hit AND ordered.position <= ${PHRASE_WINDOW}
+        THEN strpos(${folded(documents.content)}, ${terms.phrase}) > 0
+        ELSE false
       END DESC,
-      ts_rank(${index.tsv}, ${any}) DESC,
-      ${documents.updatedAt} DESC,
-      ${documents.id}
+      ordered.position
     LIMIT ${limit}
   `);
   return (result as unknown as { rows: Array<{ id: string }> }).rows.map((row) => row.id);
