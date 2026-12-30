@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { parse as parseYaml } from 'yaml';
-import { api, copyText, formatTime } from '@/lib/client/api';
+import { api, ApiError, copyText, formatTime } from '@/lib/client/api';
 import {
   registerAssetInsertHandler,
   setAssetDrawerDocumentId,
@@ -39,6 +39,7 @@ import { DEFAULT_SPACE_SLUG, extractSpaceFromPathname, fetchSpace } from '@/lib/
 import { refreshStats, useStats } from '@/lib/client/stats';
 import { useUnsavedGuard } from '@/lib/client/unsaved-guard';
 import type { BlockEditorHandle } from './block-editor';
+import { ConflictDialog } from './collab/conflict-dialog';
 import { DiffViewer } from './diff-viewer';
 import {
   APPLE_SPRING,
@@ -716,6 +717,13 @@ export function Editor({
   const [preview, setPreview] = useState<{ version: number; content: string } | null>(null);
   const [mode, setMode] = useState<ViewMode>('split');
   const [confirmVersion, setConfirmVersion] = useState<number | null>(null);
+  const [conflict, setConflict] = useState<{
+    operation: 'save' | 'restore';
+    documentId: string;
+    baseVersion: number;
+    /** The write was answered `not_found` rather than `version_conflict`. */
+    refusedAsMissing?: boolean;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   /* The server's page next to the writer's draft. `stored`: the draft is only in storage so far. */
   const [compare, setCompare] = useState<{ latest: Doc; mine: EditorDraft; stored: boolean } | null>(null);
@@ -1129,13 +1137,15 @@ export function Editor({
       await afterWrite(relPath);
       toast.success('保存成功', { description: `${spaceSlug}/${relPath} 已写入 v${result.version}` });
     } catch (error) {
-      const failure = describeSaveFailure(error);
-      if (failure.kind === 'conflict') {
-        toast.error(`版本冲突：当前已是 v${failure.currentVersion}`, {
-          description: '没有覆盖任何内容。请对照两边的改动后决定。',
+      // A moved or deleted page answers `not_found` to a save by path.
+      if (doc.docId && error instanceof ApiError && ['version_conflict', 'not_found'].includes(error.body.error ?? '')) {
+        setConflict({
+          operation: 'save',
+          documentId: doc.docId,
+          baseVersion: doc.version,
+          refusedAsMissing: error.body.error === 'not_found',
         });
-        await openCompare({ baseVersion: doc.version, content, title: pageTitle, description: pageDescription });
-      } else if (failure.kind === 'blocks_disabled') {
+      } else if (describeSaveFailure(error).kind === 'blocks_disabled') {
         blockOutput.current = null;
         setBlockSpace(false);
         setMode('edit');
@@ -1184,7 +1194,15 @@ export function Editor({
         description: `${spaceSlug}/${relPath} 恢复自 v${version}，记录为 v${result.version}`,
       });
     } catch (error) {
-      reportRefusal(error);
+      if (error instanceof ApiError && error.body.error === 'version_conflict') {
+        if (doc?.docId && normalizeEditorDocPath(doc.path) === normalizeEditorDocPath(path)) {
+          setConflict({ operation: 'restore', documentId: doc.docId, baseVersion: expectedVersion });
+        } else {
+          // A page restored from the deleted list has no open version to compare with.
+          fail(error);
+          await loadList().catch(fail);
+        }
+      } else reportRefusal(error);
     } finally {
       setBusy(false);
       setConfirmVersion(null);
@@ -1794,6 +1812,24 @@ export function Editor({
             </ol>
           </aside>
         </div>
+      )}
+
+      {conflict && (
+        <ConflictDialog
+          {...conflict}
+          draft={dirty ? contentForSave : undefined}
+          onLoadLatest={(path) => {
+            setConflict(null);
+            discardDraft();
+            if (path === doc.path) void Promise.all([loadList(), open(path)]).catch(fail);
+            else router.replace(buildEditorDocumentPath(spaceSlug, path));
+          }}
+          onClose={() => {
+            setConflict(null);
+            // Refreshes the page list, including deleted pages, without touching the draft.
+            void loadList().catch(fail);
+          }}
+        />
       )}
     </div>
   );

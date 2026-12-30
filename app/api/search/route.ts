@@ -5,6 +5,7 @@ import {
   resolvePrincipal,
 } from '@/lib/auth/principal';
 import { searchReadableSpaces, searchReadableSpacesPaged } from '@/lib/docs/source';
+import { parseSearchFilters } from '@/lib/search/facets';
 
 export const dynamic = 'force-dynamic';
 
@@ -26,6 +27,7 @@ export async function GET(request: Request) {
         : undefined;
     const tag = url.searchParams.get('tag')?.split(',').filter(Boolean);
     const locale = url.searchParams.get('locale') ?? undefined;
+    const filters = parseSearchFilters(url.searchParams);
 
     const format = url.searchParams.get('format')?.trim().toLowerCase();
     const rawPage = url.searchParams.get('page');
@@ -39,6 +41,8 @@ export async function GET(request: Request) {
         pageSize: parsedPageSize,
         tag: tag && tag.length > 0 ? tag : undefined,
         locale,
+        filters,
+        facets: url.searchParams.get('facets') === '1',
       });
       return Response.json(result, {
         status: 200,
@@ -53,6 +57,7 @@ export async function GET(request: Request) {
       limit,
       tag: tag && tag.length > 0 ? tag : undefined,
       locale,
+      filters,
     });
 
     return Response.json(results, {

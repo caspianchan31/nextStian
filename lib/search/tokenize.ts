@@ -76,30 +76,46 @@ export interface SearchTerms {
   phrase: string;
   /** Substrings a matching heading or paragraph may contain. */
   needles: string[];
+  /** One `tsquery` literal per needle, in the same order. */
+  termQueries: string[];
   allQuery: string;
+  /** What a page must match to be listed at all. */
   anyQuery: string;
 }
 
 export function parseSearchQuery(query: string): SearchTerms | null {
   const terms = new Map<string, string>();
-  for (const run of runs(query)) {
-    const chars = [...run.value];
-    if (!run.cjk) terms.set(run.value, `'${run.value}':*`);
-    else if (chars.length === 1) terms.set(run.value, `'${run.value}':*`);
-    else {
-      for (let index = 0; index + 1 < chars.length; index += 1) {
-        const bigram = chars[index] + chars[index + 1];
-        terms.set(bigram, `'${bigram}'`);
+  const groups = new Set<string>();
+  for (const word of normalizeSearchText(query).split(/\s+/)) {
+    const own = new Map<string, string>();
+    for (const run of runs(word)) {
+      const chars = [...run.value];
+      if (!run.cjk || chars.length === 1) own.set(run.value, `'${run.value}':*`);
+      else {
+        for (let index = 0; index + 1 < chars.length; index += 1) {
+          const bigram = chars[index] + chars[index + 1];
+          own.set(bigram, `'${bigram}'`);
+        }
       }
     }
+    const kept: string[] = [];
+    for (const [needle, tsTerm] of own) {
+      if (!terms.has(needle) && terms.size >= MAX_QUERY_TERMS) continue;
+      terms.set(needle, tsTerm);
+      kept.push(tsTerm);
+    }
+    // Partial matches count for CJK text, where bigrams overlap. Other words need every part, or
+    // an identifier like `FOO_TOKEN` would match any page mentioning a token.
+    if (kept.length) groups.add(hasCjk(word) ? kept.join(' | ') : `(${kept.join(' & ')})`);
   }
-  const entries = [...terms].slice(0, MAX_QUERY_TERMS);
+  const entries = [...terms];
   if (entries.length === 0) return null;
   const tsTerms = entries.map(([, tsTerm]) => tsTerm);
   return {
     phrase: normalizeSearchText(query.trim()),
     needles: entries.map(([needle]) => needle),
+    termQueries: tsTerms,
     allQuery: tsTerms.join(' & '),
-    anyQuery: tsTerms.join(' | '),
+    anyQuery: [...groups].join(' | '),
   };
 }

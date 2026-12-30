@@ -5,7 +5,7 @@ import remarkMdx from 'remark-mdx';
 import remarkStringify from 'remark-stringify';
 import { remarkStrictMath } from '../docs/math-plugin';
 import type { MdNode } from '../docs/validate';
-import { isLiteralLink, markKey, unixLines, type Block, type Inline, type Mark } from './canonical';
+import { markKey, unixLines, type Block, type Inline, type Mark } from './canonical';
 
 export type BlockFormat = 'md' | 'mdx';
 
@@ -107,6 +107,16 @@ function calloutAttributes(node: SourceNode): { title: string | null; type: stri
   return attrs;
 }
 
+/** A heading or a table cell is one line of Markdown, so a break in it cannot be written back. */
+function singleLine(nodes: SourceNode[] = []): SourceNode[] {
+  const visit = (node: SourceNode) => {
+    if (node.type === 'break') unsupported();
+    node.children?.forEach(visit);
+  };
+  nodes.forEach(visit);
+  return nodes;
+}
+
 function toJson(node: SourceNode, source: string, top: boolean): JSONContent {
   const blocks = (): JSONContent[] => {
     const content = (node.children ?? []).map((child) => toJson(child, source, false));
@@ -117,7 +127,7 @@ function toJson(node: SourceNode, source: string, top: boolean): JSONContent {
     case 'paragraph':
       return paragraph(inlineToJson(node.children ?? [], source));
     case 'heading': {
-      const content = inlineToJson(node.children ?? [], source);
+      const content = inlineToJson(singleLine(node.children), source);
       return { type: 'heading', attrs: { level: node.depth }, ...(content.length ? { content } : {}) };
     }
     case 'thematicBreak':
@@ -161,7 +171,7 @@ function toJson(node: SourceNode, source: string, top: boolean): JSONContent {
           content: row.children!.map((cell, column) => ({
             type: rowIndex === 0 ? 'tableHeader' : 'tableCell',
             attrs: { align: node.align?.[column] ?? null },
-            content: [paragraph(inlineToJson(cell.children ?? [], source))],
+            content: [paragraph(inlineToJson(singleLine(cell.children), source))],
           })),
         })),
       };
@@ -212,12 +222,8 @@ function inlineToMdast(items: Inline[], applied: ReadonlySet<string> = new Set()
     const { mark, end } = best!;
     const children = inlineToMdast(items.slice(index, end), new Set([...applied, markKey(mark)]));
     if (mark.type === 'link') {
-      const only = children.length === 1 && children[0].type === 'text' ? children[0].value! : undefined;
-      out.push(
-        only !== undefined && isLiteralLink(only, mark)
-          ? { type: 'text', value: only }
-          : { type: 'link', url: mark.href, title: mark.title ?? null, children },
-      );
+      /* Always `[text](url)`: a bare URL would take in the punctuation and text that follow it. */
+      out.push({ type: 'link', url: mark.href, title: mark.title ?? null, children });
     } else {
       const type = mark.type === 'bold' ? 'strong' : mark.type === 'italic' ? 'emphasis' : 'delete';
       out.push({ type, children });
@@ -227,7 +233,7 @@ function inlineToMdast(items: Inline[], applied: ReadonlySet<string> = new Set()
   return out;
 }
 
-function toMdast(block: Block, bulletSpread = false): SourceNode {
+function toMdast(block: Block): SourceNode {
   const attrs = block.attrs ?? {};
   const blocks = () => (block.blocks ?? []).map((child) => toMdast(child));
   switch (block.type) {
@@ -249,17 +255,17 @@ function toMdast(block: Block, bulletSpread = false): SourceNode {
     case 'bulletList':
     case 'orderedList':
     case 'taskList': {
+      const loose = attrs.spread === true;
       const items = (block.blocks ?? []).map((item) => {
         const children = (item.blocks ?? []).map((child) => toMdast(child));
-        const spread = bulletSpread || children.filter((child) => child.type !== 'list').length > 1;
         const checked = item.type === 'taskItem' ? item.attrs?.checked === true : null;
-        return { type: 'listItem', spread, checked, children };
+        return { type: 'listItem', spread: loose, checked, children };
       });
       return {
         type: 'list',
         ordered: block.type === 'orderedList',
         start: block.type === 'orderedList' ? ((attrs.start as number) ?? 1) : null,
-        spread: bulletSpread || items.some((item) => item.spread),
+        spread: loose,
         children: items,
       };
     }
@@ -293,10 +299,19 @@ function toMdast(block: Block, bulletSpread = false): SourceNode {
 const VERBATIM = /((?:https?:\/\/|www\.)[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]+|\[#[\p{L}\p{N}_-]+\](?=\s*$))/u;
 
 interface TextState {
+  stack: string[];
   safe: (value: string, info: Record<string, unknown>) => string;
 }
 
+const unescapeIntraword = (value: string) =>
+  value.replace(/(\p{L}|\p{N})\\_(?=\p{L}|\p{N})/gu, '$1_').replace(/([+\-.\w])\\@(?=[\-.\w])/g, '$1@');
+
+/* A literal non-breaking space would be invisible in the source editor. */
+const showNonBreaking = (value: string) => value.replace(/\u00a0/g, '&nbsp;');
+
 function textHandler(node: SourceNode, _parent: unknown, state: TextState, info: Record<string, unknown>): string {
+  /* Nothing links itself inside `[...]`, so a label is escaped like any other text. */
+  if (state.stack.includes('label')) return showNonBreaking(unescapeIntraword(state.safe(node.value ?? '', info)));
   const parts = (node.value ?? '').split(VERBATIM);
   return parts
     .map((part, index) => {
@@ -304,13 +319,10 @@ function textHandler(node: SourceNode, _parent: unknown, state: TextState, info:
       if (index % 2) return part;
       const before = parts.slice(0, index).join('').slice(-1) || (info.before as string);
       const after = parts.slice(index + 1).join('').slice(0, 1) || (info.after as string);
-      const escaped = state
-        .safe(part, { ...info, before, after })
-        .replace(/(\p{L}|\p{N})\\_(?=\p{L}|\p{N})/gu, '$1_')
-        .replace(/([+\-.\w])\\@(?=[\-.\w])/g, '$1@');
+      const escaped = unescapeIntraword(state.safe(part, { ...info, before, after }));
       /* A bare URL swallows what follows it, so a backslash there would become part of the address. */
       const followsUrl = index > 0 && !parts[index - 1].startsWith('[#') && !/^\s/.test(part);
-      return followsUrl ? escaped.replace(/^\\/, '') : escaped;
+      return showNonBreaking(followsUrl ? escaped.replace(/^\\/, '') : escaped);
     })
     .join('');
 }
@@ -341,12 +353,12 @@ const stringifiers: Partial<Record<BlockFormat, ReturnType<typeof createStringif
 export function blockToMarkdown(
   block: Block,
   format: BlockFormat,
-  options: { bullet?: '-' | '*'; delimiter?: '.' | ')'; spread?: boolean } = {},
+  options: { bullet?: '-' | '*'; delimiter?: '.' | ')' } = {},
 ): string {
   if (block.type === 'opaqueBlock') return block.text ?? '';
   if (block.type === 'paragraph' && !block.inline?.length) return '';
   const processor = (stringifiers[format] ??= createStringifier(format));
-  let output = String(processor.stringify({ type: 'root', children: [toMdast(block, options.spread)] } as never))
+  let output = String(processor.stringify({ type: 'root', children: [toMdast(block)] } as never))
     .replace(/\n+$/, '');
   if (options.bullet === '*' && /List$/.test(block.type)) output = output.replace(/^- /gm, '* ');
   if (options.delimiter === ')' && block.type === 'orderedList') output = output.replace(/^(\d+)\. /gm, '$1) ');

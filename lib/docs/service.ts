@@ -30,7 +30,7 @@ import {
 import type { DocumentRow, FolderMetaRow, SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
 import { createProposal } from '../proposals/service';
-import { prepareBlockSaveTx } from '../editor/conversion';
+import { notifyProposalChange } from '../collab/events';
 import {
   emitSpaceWebhookEvent,
   emitSpaceWebhookEvents,
@@ -1743,6 +1743,36 @@ export async function replaceDoc(
     });
   }
 
+  /* The block editor is loaded and run only for its own saves, outside the write transaction. */
+  let checkedContent: string | undefined;
+  if (input.editor === 'blocks') {
+    const [row] = await db
+      .select()
+      .from(schema.documents)
+      .where(
+        and(
+          eq(schema.documents.spaceId, space.id),
+          sql`lower(${schema.documents.path}) = lower(${docPath})`,
+          isNull(schema.documents.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (!row) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    assertWithinSpacePrefixes(space, row.path, principal);
+    await assertPageAccess(db, principal, space, pageMemberRole, row, 'edit', row.path);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
+    const { assertBlockSaveAllowed } = await import('../editor/conversion');
+    await assertBlockSaveAllowed(db, {
+      spaceId: space.id,
+      before: row.content,
+      after: input.content,
+      format: formatOf(row.path),
+    });
+    checkedContent = row.content;
+  }
+
   const replaced = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
@@ -1763,13 +1793,9 @@ export async function replaceDoc(
     assertWithinSpacePrefixes(space, row.path, principal);
     await assertPageAccess(tx, principal, space, pageMemberRole, row, 'edit', row.path);
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
-    if (input.editor === 'blocks') {
-      await prepareBlockSaveTx(tx, {
-        principal,
-        row,
-        content: input.content,
-        format: formatOf(row.path),
-      });
+    if (checkedContent !== undefined) {
+      const { recordBlockSaveTx } = await import('../editor/conversion');
+      await recordBlockSaveTx(tx, { principal, row, checked: checkedContent });
     }
 
     const now = new Date();
@@ -4517,6 +4543,9 @@ export async function batchWriteDocs(
 
     if (postCommitEvents.length > 0) {
       void emitSpaceWebhookEvents(postCommitEvents);
+    }
+    for (const event of postCommitEvents) {
+      if (event.event === 'proposal.created') await notifyProposalChange(String(event.data.proposalId));
     }
 
     return result;

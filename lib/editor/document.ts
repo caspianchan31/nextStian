@@ -1,7 +1,16 @@
 import type { JSONContent } from '@tiptap/core';
 import type { Node as ProseNode, Schema } from '@tiptap/pm/model';
 import { parseBody, splitFrontmatter } from '../docs/validate';
-import { canonicalBlock, canonicalDocument, unixLines, type Block } from './canonical';
+import {
+  canonicalBlock,
+  canonicalDocument,
+  comparable,
+  isBlank,
+  linkTargets,
+  trimBlank,
+  unixLines,
+  type Block,
+} from './canonical';
 import { blockToJson, blockToMarkdown, opaqueLabel, type BlockFormat, type SourceNode } from './markdown';
 import { blockSchema } from './schema';
 
@@ -10,6 +19,10 @@ export type { BlockFormat };
 /** Opening parses the page twice on the main thread, in the browser and again when saving. */
 export const BLOCK_EDITOR_MAX_BYTES = 128 * 1024;
 export const BLOCK_EDITOR_MAX_BLOCKS = 1000;
+/** Rewriting grows faster than the page does, so dense formatting needs its own limit. */
+export const BLOCK_EDITOR_MAX_NODES = 6000;
+/** Link and footnote definitions make Markdown parsing grow faster than the page does. */
+export const BLOCK_EDITOR_MAX_DEFINITIONS = 100;
 
 export interface BlockDocument {
   source: string;
@@ -52,35 +65,62 @@ function segmentBody(body: string, format: BlockFormat): Segment[] | null {
     let end = node.position?.end.offset;
     if (start === undefined || end === undefined) return null;
     const lineStart = body.lastIndexOf('\n', start - 1) + 1;
-    if (body.slice(lineStart, start).trim() === '') start = Math.max(lineStart, previousEnd);
-    while (end > start && /\s/.test(body[end - 1])) end -= 1;
-    if (start < previousEnd || body.slice(previousEnd, start).trim() !== '') return null;
+    if (isBlank(body.slice(lineStart, start))) start = Math.max(lineStart, previousEnd);
+    while (end > start && isBlank(body[end - 1])) end -= 1;
+    if (start < previousEnd || !isBlank(body.slice(previousEnd, start))) return null;
     segments.push({ start, end, node });
     previousEnd = end;
   }
-  return body.slice(previousEnd).trim() === '' ? segments : null;
+  return isBlank(body.slice(previousEnd)) ? segments : null;
 }
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
+/** Whether `written` reads as `expected`, with every link still leading where it led. */
+function readsAs(written: Block, expected: Block): boolean {
+  if (!same(comparable(written), comparable(expected))) return false;
+  const found = linkTargets(written);
+  let from = 0;
+  return linkTargets(expected).every((target) => (from = found.indexOf(target, from) + 1) > 0);
+}
+
+/** Stand-ins for the definitions one block refers to, so its references resolve on their own. */
+function definitionsFor(node: SourceNode, out = new Set<string>()): Set<string> {
+  const label = (node as { label?: string; identifier?: string }).label ?? (node as { identifier?: string }).identifier;
+  if (node.type === 'linkReference' || node.type === 'imageReference') out.add(`[${label}]: #`);
+  if (node.type === 'footnoteReference') out.add(`[^${label}]: x`);
+  node.children?.forEach((child) => definitionsFor(child, out));
+  return out;
+}
+
+function measure(nodes: SourceNode[], out = { nodes: 0, definitions: 0 }) {
+  for (const node of nodes) {
+    out.nodes += 1;
+    if (node.type === 'definition' || node.type === 'footnoteDefinition') out.definitions += 1;
+    measure(node.children ?? [], out);
+  }
+  return out;
+}
+
 /**
  * Whether writing one block back from the editor's own data reads as the same block. Only used to
- * find the culprit when the whole page check fails. Reference definitions are appended so that
- * links and footnotes resolve as they do on the page.
+ * find the culprit when the whole page check fails.
  */
-function survivesRewrite(json: JSONContent, definitions: string, format: BlockFormat): boolean {
+function survivesRewrite(json: JSONContent, node: SourceNode, format: BlockFormat): boolean {
   const block = canonicalBlock(json);
   if (!block) return false;
   try {
     const written = blockToMarkdown(block, format);
+    const definitions = [...definitionsFor(node)].join('\n\n');
     const body = definitions ? `${written}\n\n${definitions}` : written;
     const root = parseBody(body, format) as SourceNode;
     const reread = (root.children ?? []).filter(
-      (node) => !node.position || node.position.start.offset! < written.length,
+      (child) => !child.position || child.position.start.offset! < written.length,
     );
     if (reread.length !== 1) return false;
     const again = blockToJson(reread[0], body);
-    return again !== null && same(canonicalBlock(again), block);
+    const result = again && canonicalBlock(again);
+    return !!result && readsAs(result, block);
   } catch {
     return false;
   }
@@ -104,11 +144,13 @@ export function openBlockDocument(source: string, format: BlockFormat): OpenResu
   if (segments.length > BLOCK_EDITOR_MAX_BLOCKS) {
     return refuse(`页面超过 ${BLOCK_EDITOR_MAX_BLOCKS} 个内容块，请用源码模式编辑。`);
   }
-
-  const definitions = segments
-    .filter(({ node }) => node.type === 'definition' || node.type === 'footnoteDefinition')
-    .map(({ start, end }) => body.slice(start, end))
-    .join('\n\n');
+  const size = measure(segments.map(({ node }) => node));
+  if (size.nodes > BLOCK_EDITOR_MAX_NODES) {
+    return refuse('页面里的格式过于密集，请用源码模式编辑。');
+  }
+  if (size.definitions > BLOCK_EDITOR_MAX_DEFINITIONS) {
+    return refuse(`页面里的链接引用和脚注定义超过 ${BLOCK_EDITOR_MAX_DEFINITIONS} 条，请用源码模式编辑。`);
+  }
 
   const raws = segments.map(({ start, end }) => body.slice(start, end));
   const gaps = segments.slice(1).map(({ start }, index) => body.slice(segments[index].end, start));
@@ -144,7 +186,9 @@ export function openBlockDocument(source: string, format: BlockFormat): OpenResu
     doc.check();
     if (!rewritesCleanly(document, doc)) {
       content.forEach((json, index) => {
-        if (json.type !== 'opaqueBlock' && !survivesRewrite(json, definitions, format)) content[index] = opaqueBlock(index);
+        if (json.type !== 'opaqueBlock' && !survivesRewrite(json, segments[index].node, format)) {
+          content[index] = opaqueBlock(index);
+        }
       });
       document = build();
       doc = document.schema.nodeFromJSON(document.content);
@@ -169,9 +213,10 @@ function mismatch(source: string, format: BlockFormat, expected: Block[]): numbe
   const index = expected.findIndex((block, position) => {
     const segment = segments[position];
     if (!segment) return true;
-    if (block.type === 'opaqueBlock') return unixLines(body.slice(segment.start, segment.end)).trim() !== block.text;
+    if (block.type === 'opaqueBlock') return trimBlank(unixLines(body.slice(segment.start, segment.end))) !== block.text;
     const json = blockToJson(segment.node, body);
-    return !json || !same(canonicalBlock(json), block);
+    const reread = json && canonicalBlock(json);
+    return !reread || !readsAs(reread, block);
   });
   if (index >= 0) return index;
   return segments.length === expected.length ? -1 : expected.length;
@@ -196,12 +241,11 @@ export function serializeBlockDocument(document: BlockDocument, doc: ProseNode):
     let raw = index === undefined ? markdown.get(node) : raws[index];
     if (raw === undefined) {
       const block = canonicalBlock(node.toJSON() as JSONContent);
-      const spread = node.attrs.spread === true;
       raw =
         node.type.name === 'opaqueBlock'
           ? String(node.attrs.raw)
           : block
-            ? blockToMarkdown(block, format, { spread }).replace(/\r?\n/g, eol)
+            ? blockToMarkdown(block, format).replace(/\r?\n/g, eol)
             : '';
       markdown.set(node, raw);
     }
@@ -214,7 +258,6 @@ export function serializeBlockDocument(document: BlockDocument, doc: ProseNode):
       const block = canonicalBlock(node.toJSON() as JSONContent);
       if (block && /List$/.test(block.type)) {
         raw = blockToMarkdown(block, format, {
-          spread: node.attrs.spread === true,
           bullet: previous[1] === '-' ? '*' : '-',
           delimiter: previous[2] === '.' ? ')' : '.',
         }).replace(/\r?\n/g, eol);

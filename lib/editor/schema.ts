@@ -2,6 +2,7 @@ import { Extension, Node, getSchema, mergeAttributes, type Extensions } from '@t
 import { Code } from '@tiptap/extension-code';
 import { TaskItem, TaskList } from '@tiptap/extension-list';
 import { TableCell, TableHeader, TableKit } from '@tiptap/extension-table';
+import { Plugin } from '@tiptap/pm/state';
 import StarterKit from '@tiptap/starter-kit';
 
 const dataAttribute = (name: string, fallback: string | boolean | null) => ({
@@ -84,6 +85,48 @@ const MarkdownAttributes = Extension.create({
   ],
 });
 
+const SINGLE_LINE = new Set(['heading', 'tableCell', 'tableHeader']);
+
+/** Turns a line break that reaches a heading or a table cell into a space, as soon as it arrives. */
+export const flattenLineBreaks = () =>
+  new Plugin({
+    appendTransaction: (transactions, _before, state) => {
+      if (!transactions.some((transaction) => transaction.docChanged)) return null;
+      const breaks: number[] = [];
+      state.doc.descendants((node, position) => {
+        if (!SINGLE_LINE.has(node.type.name)) return true;
+        node.descendants((child, offset) => {
+          if (child.type.name === 'hardBreak') breaks.push(position + 1 + offset);
+        });
+        return false;
+      });
+      if (!breaks.length) return null;
+      const tr = state.tr;
+      for (const position of breaks.reverse()) tr.replaceWith(position, position + 1, state.schema.text(' '));
+      return tr;
+    },
+  });
+
+/**
+ * A heading or a table cell is one line of Markdown. Line breaks cannot be typed there, and the
+ * editor shows the space that would be saved for one that arrives by paste or block conversion.
+ */
+const SingleLineText = Extension.create({
+  name: 'singleLineText',
+  priority: 1000,
+  addKeyboardShortcuts() {
+    const swallow = () => {
+      const { $from } = this.editor.state.selection;
+      for (let depth = $from.depth; depth > 0; depth -= 1) {
+        if (SINGLE_LINE.has($from.node(depth).type.name)) return true;
+      }
+      return false;
+    };
+    return { 'Shift-Enter': swallow, 'Mod-Enter': swallow };
+  },
+  addProseMirrorPlugins: () => [flattenLineBreaks()],
+});
+
 const cellContent = { content: 'paragraph' };
 
 export function blockExtensions(): Extensions {
@@ -106,6 +149,7 @@ export function blockExtensions(): Extensions {
     OpaqueBlock,
     OpaqueInline,
     MarkdownAttributes,
+    SingleLineText,
   ];
 }
 

@@ -1,13 +1,27 @@
 import { and, asc, eq } from 'drizzle-orm';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PUT as adminDocPut } from '@/app/api/admin/doc/route';
 import { issueKey } from '@/lib/auth/keys';
 import { createUserPrincipal, type UserPrincipal } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, ensureDbReady, resetDbForTests, schema } from '@/lib/db';
 import { updatePageAccess } from '@/lib/docs/page-permissions';
 import { createDoc, deleteDoc, readDoc, replaceDoc } from '@/lib/docs/service';
+import { recordBlockSaveTx } from '@/lib/editor/conversion';
 import { rollbackBlockEditor } from '@/lib/editor/rollback';
 import { getSpaceForPrincipal, updateSpace } from '@/lib/spaces/service';
+
+const order = vi.hoisted(() => [] as string[]);
+
+vi.mock('@/lib/editor/document', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/lib/editor/document')>();
+  return {
+    ...original,
+    openBlockDocument: (...args: Parameters<typeof original.openBlockDocument>) => {
+      order.push('parse');
+      return original.openBlockDocument(...args);
+    },
+  };
+});
 
 const person = (key: string, role: 'owner' | 'member') =>
   createUserPrincipal({ id: `blocks-${key}`, email: `blocks-${key}@example.com`, name: key, role });
@@ -113,6 +127,35 @@ describe('per-space opt-in', () => {
 });
 
 describe('block save', () => {
+  it('parses both versions before the write transaction takes any lock', async () => {
+    await enable();
+    const { docId } = await page('order.mdx');
+    const db = await ensureDbReady();
+    const transaction = db.transaction.bind(db);
+    const spy = vi.spyOn(db, 'transaction').mockImplementation(((...args: Parameters<typeof transaction>) => {
+      order.push('transaction');
+      return transaction(...args);
+    }) as typeof db.transaction);
+    order.length = 0;
+
+    await blockSave(docId, '新段落。');
+
+    spy.mockRestore();
+    expect(order).toEqual(['parse', 'parse', 'transaction']);
+  });
+
+  it('refuses to record a save checked against content that has since changed', async () => {
+    await enable();
+    const { docId } = await page('changed.mdx');
+    const db = await ensureDbReady();
+    const current = await row(docId);
+
+    await expect(
+      db.transaction((tx) => recordBlockSaveTx(tx, { principal: editor, row: current, checked: '别的内容' })),
+    ).rejects.toMatchObject({ code: 'version_conflict' });
+    await expectUntouched(docId, current);
+  });
+
   it('is refused while the space has block editing off, without affecting source saves', async () => {
     const { docId } = await page('off.mdx');
     const before = await row(docId);

@@ -103,7 +103,14 @@
     {
       "idx": 14,
       "version": "7",
-      "when": 1798629300000,
+      "when": 1798618500000,
+      "tag": "0014_collaboration",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1798700000000,
       "tag": "0017_block_editor",
       "breakpoints": true
     }

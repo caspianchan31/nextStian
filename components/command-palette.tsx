@@ -19,7 +19,61 @@ import {
 import { toast } from 'sonner';
 import { copyText } from '@/lib/client/api';
 import { useStats } from '@/lib/client/stats';
-import { useSearch } from './use-search';
+import {
+  highlighted,
+  highlightUrl,
+  useSearchState,
+  type ContentType,
+  type SearchFilters,
+  type UpdatedRange,
+} from './use-search';
+
+type Choice = { value: string; label: string; count?: number };
+type FilterName = keyof SearchFilters;
+
+const UPDATED_LABELS: Record<UpdatedRange, string> = { '7d': '近 7 天', '30d': '近 30 天', '365d': '近一年' };
+const TYPE_LABELS: Record<ContentType, string> = {
+  openapi: 'OpenAPI',
+  mermaid: 'Mermaid 图',
+  math: '公式',
+  code: '代码',
+  text: '纯文本',
+};
+
+function FilterSelect({
+  label,
+  all,
+  selected,
+  options,
+  onChange,
+}: {
+  label: string;
+  all: string;
+  selected?: Choice;
+  options: Choice[];
+  onChange: (choice?: Choice) => void;
+}) {
+  const list =
+    selected && !options.some((option) => option.value === selected.value) ? [selected, ...options] : options;
+  return (
+    <select
+      aria-label={label}
+      className="lg-input min-w-0 !px-2 !py-1 !text-[12px]"
+      value={selected?.value ?? ''}
+      onChange={(event) => {
+        const choice = list.find((option) => option.value === event.target.value);
+        onChange(choice && { value: choice.value, label: choice.label });
+      }}
+    >
+      <option value="">{all}</option>
+      {list.map((option) => (
+        <option key={option.value} value={option.value}>
+          {option.count === undefined ? option.label : `${option.label} (${option.count})`}
+        </option>
+      ))}
+    </select>
+  );
+}
 
 export function CommandPalette({
   open,
@@ -34,10 +88,22 @@ export function CommandPalette({
   const stats = useStats();
   const { resolvedTheme, setTheme } = useTheme();
   const [query, setQuery] = useState('');
-  const hits = useSearch(open ? query : '');
+  const [selected, setSelected] = useState<Partial<Record<FilterName, Choice>>>({});
+  const { hits, facets, loading, failed } = useSearchState(
+    open ? query : '',
+    {
+      space: selected.space?.value,
+      ancestor: selected.ancestor?.value,
+      author: selected.author?.value,
+      updated: selected.updated?.value as UpdatedRange | undefined,
+      contentType: selected.contentType?.value,
+    },
+    true,
+  );
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (event.target instanceof HTMLSelectElement) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         onOpenChange(!open);
@@ -48,7 +114,10 @@ export function CommandPalette({
   }, [open, onOpenChange]);
 
   useEffect(() => {
-    if (!open) setQuery('');
+    if (!open) {
+      setQuery('');
+      setSelected({});
+    }
   }, [open]);
 
   const run = (action: () => void) => () => {
@@ -84,6 +153,13 @@ export function CommandPalette({
   ].filter((item) => matches(`${item.label} ${item.hint}`));
 
   const pages = (stats?.docs ?? []).filter((doc) => matches(`${doc.title} ${doc.path}`));
+  const filtered = Object.values(selected).some(Boolean);
+  const choose = (name: FilterName) => (choice?: Choice) =>
+    setSelected((previous) => ({
+      ...previous,
+      [name]: choice,
+      ...(name === 'space' ? { ancestor: undefined } : {}),
+    }));
 
   return (
     <Command.Dialog
@@ -106,10 +182,83 @@ export function CommandPalette({
         <span className="lg-kbd pointer-events-none absolute right-4">Esc</span>
       </div>
 
-      <Command.List>
-        <Command.Empty>没有找到与「{query}」匹配的文档或指令</Command.Empty>
+      {needle && (
+        <div
+          className="grid grid-cols-2 gap-1.5 border-b border-[var(--lg-hairline)] px-3 py-2 sm:grid-cols-3"
+          onKeyDown={(event) => {
+            if (event.key !== 'Tab' && event.key !== 'Escape') event.stopPropagation();
+          }}
+        >
+          <FilterSelect
+            label="空间"
+            all="全部空间"
+            selected={selected.space}
+            options={facets?.space ?? []}
+            onChange={choose('space')}
+          />
+          <FilterSelect
+            label="页面范围"
+            all="全部页面"
+            selected={selected.ancestor}
+            options={(facets?.ancestor ?? []).map(({ value, label, space, count }) => ({
+              value,
+              label: `${label} · ${space}`,
+              count,
+            }))}
+            onChange={choose('ancestor')}
+          />
+          <FilterSelect
+            label="更新时间"
+            all="任意时间"
+            selected={selected.updated}
+            options={(facets?.updated ?? []).map(({ value, count }) => ({
+              value,
+              label: UPDATED_LABELS[value],
+              count,
+            }))}
+            onChange={choose('updated')}
+          />
+          <FilterSelect
+            label="内容类型"
+            all="全部类型"
+            selected={selected.contentType}
+            options={(facets?.contentType ?? []).map(({ value, count }) => ({
+              value,
+              label: TYPE_LABELS[value],
+              count,
+            }))}
+            onChange={choose('contentType')}
+          />
+          {facets?.author && (
+            <FilterSelect
+              label="作者"
+              all="全部作者"
+              selected={selected.author}
+              options={facets.author}
+              onChange={choose('author')}
+            />
+          )}
+          {filtered && (
+            <button type="button" className="lg-btn lg-btn-sm text-[12px]" onClick={() => setSelected({})}>
+              清除筛选
+            </button>
+          )}
+          {facets && !facets.complete && (
+            <span className="col-span-full text-[11px] text-[var(--lg-text-3)]">筛选计数基于部分结果</span>
+          )}
+        </div>
+      )}
 
-        {pages.length > 0 && (
+      <Command.List>
+        {failed ? (
+          <div role="alert" className="px-3 py-2 text-[12px] text-[var(--lg-red)]">
+            正文检索失败，请稍后重试
+          </div>
+        ) : (
+          <Command.Empty>{loading ? '正在检索…' : `没有找到与「${query}」匹配的文档或指令`}</Command.Empty>
+        )}
+
+        {pages.length > 0 && !(needle && filtered) && (
           <Command.Group heading="文档">
             {pages.map((doc) => (
               <Command.Item key={doc.path} value={`page:${doc.path}`} onSelect={run(() => router.push(doc.url))}>
@@ -126,13 +275,21 @@ export function CommandPalette({
         {hits.length > 0 && (
           <Command.Group heading="正文匹配">
             {hits.slice(0, 8).map((hit) => (
-              <Command.Item key={hit.id} value={`hit:${hit.id}`} onSelect={run(() => router.push(hit.url))}>
+              <Command.Item
+                key={hit.id}
+                value={`hit:${hit.id}`}
+                onSelect={run(() => router.push(highlightUrl(hit.url, query)))}
+              >
                 <span className="flex min-w-0 items-center gap-2.5">
                   <Hash className="h-3.5 w-3.5 shrink-0 opacity-55" strokeWidth={1.9} />
-                  <span className="truncate">{hit.text}</span>
-                </span>
-                <span className="lg-mono shrink-0 text-[11.5px] opacity-55">
-                  {hit.url.replace(/^\/docs\/?/, '') || 'index'}
+                  <span className="flex min-w-0 flex-col gap-0.5">
+                    <span className="truncate">{highlighted(hit, 16)}</span>
+                    <span className="line-clamp-2 break-all text-[11px] font-normal text-[var(--lg-text-3)]">
+                      {[hit.breadcrumbs?.join(' / '), hit.url.replace(/^\/docs\/?/, '') || 'index']
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  </span>
                 </span>
               </Command.Item>
             ))}

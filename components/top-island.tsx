@@ -18,6 +18,8 @@ import {
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useTheme } from 'fumadocs-ui/provider/base';
 import {
+  Bell,
+  ClipboardCheck,
   Image as ImageIcon,
   KeyRound,
   LogIn,
@@ -36,6 +38,7 @@ import { clearEditorDrafts } from '@/lib/client/editor-drafts';
 import { refreshSession, useSessionState, type SessionUser } from '@/lib/client/session';
 import { DEFAULT_SPACE_SLUG, extractDocSubpath } from '@/lib/client/spaces';
 import { APPLE_SPRING } from './ui/liquid-primitives';
+import { NotificationBell } from './collab/notification-bell';
 
 function roleBadgeTone(role: UserRole): 'green' | 'amber' | undefined {
   if (role === 'owner') return 'green';
@@ -129,6 +132,24 @@ function UserAccountMenu({
                 <div className="my-2 border-t border-[var(--lg-hairline)]" />
 
                 <div className="flex flex-col gap-0.5">
+                  <Link
+                    href="/inbox"
+                    onClick={() => setOpen(false)}
+                    className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
+                  >
+                    <Bell className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                    <span>通知</span>
+                  </Link>
+
+                  <Link
+                    href="/reviews"
+                    onClick={() => setOpen(false)}
+                    className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
+                  >
+                    <ClipboardCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                    <span>评审</span>
+                  </Link>
+
                   <Link
                     href="/keys"
                     onClick={() => setOpen(false)}
@@ -301,7 +322,7 @@ export function TopIsland({
             className={`flex items-center gap-1.5 sm:gap-2 ${sidebarCollapsed ? '' : 'lg:hidden'}`}
           >
             <span className="lg-orb !h-[18px] !w-[18px] sm:!h-5 sm:!w-5" />
-            <span className="text-[13.5px] font-semibold tracking-[-0.02em] text-[var(--lg-text)]">
+            <span className="text-[13.5px] font-semibold tracking-[-0.02em] text-[var(--lg-text)] max-[420px]:hidden">
               NextStian
             </span>
             <span className="lg-status-dot !h-1.5 !w-1.5" />
@@ -378,6 +399,8 @@ export function TopIsland({
             <Sparkles className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
             <span className="max-sm:hidden">Ask AI</span>
           </button>
+
+          {activeUser && <NotificationBell />}
 
           {activeUser ? (
             <UserAccountMenu user={activeUser} onSignOut={handleQuickSignOut} />

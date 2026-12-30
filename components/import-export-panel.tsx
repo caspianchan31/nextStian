@@ -276,7 +276,10 @@ export function ImportExportPanel({
             skippedDocs: data?.skippedDocs ?? 0,
             importedMeta: data?.importedMeta ?? 0,
             errors: Array.isArray(data?.errors) ? data.errors : [],
-            message: data?.message || `导入失败（HTTP ${response.status}）`,
+            message:
+              data?.error === 'version_conflict'
+                ? '导入时有页面刚被别人修改，没有写入任何内容。请刷新确认后重新导入。'
+                : data?.message || `导入失败（HTTP ${response.status}）`,
           };
           setResult(normalized);
           toast.error(normalized.message || '导入被安全策略拦截');

@@ -51,6 +51,8 @@ import {
 import { IOSSwitch, PrimaryActionButton } from './ui/liquid-primitives';
 import { WebhooksPanel } from './webhooks-panel';
 import { AuditPanel } from './audit-panel';
+import { SearchIndexPanel } from './search-index-panel';
+import { CollaborationSettingsPanel } from './collab/collaboration-settings-panel';
 
 const MODAL_SPRING = { type: 'spring' as const, stiffness: 420, damping: 32 };
 
@@ -1398,6 +1400,7 @@ export function SpaceSettingsView({
           {/* Section 3: Outbound Webhooks Panel (v0.5) */}
           <WebhooksPanel spaceSlug={space.slug} canManage={space.canManage} />
           <AuditPanel spaceSlug={space.slug} />
+          <CollaborationSettingsPanel spaceSlug={space.slug} />
         </>
       ) : (
         <section className="flex items-start gap-3.5 rounded-[16px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] p-5">
@@ -1419,6 +1422,8 @@ export function SpaceSettingsView({
           </div>
         </section>
       )}
+
+      <SearchIndexPanel siteRole={actorSiteRole} />
 
       {/* Modals */}
       <ConfirmPublicVisibilityModal

@@ -1,8 +1,8 @@
 import type { JSONContent } from '@tiptap/core';
 
 /**
- * The comparison form of a block document. Two editor states that read the same as Markdown
- * have equal canonical forms, so this is both the input of the serializer and the round-trip test.
+ * The canonical form of a block document: what the serializer writes. `comparable` additionally
+ * folds what reads the same either way, and is what the round-trip test looks at.
  */
 export interface Mark {
   type: 'link' | 'bold' | 'italic' | 'strike' | 'code';
@@ -32,6 +32,13 @@ const sameMarks = (a: Mark[], b: Mark[]) =>
 
 export const unixLines = (value: string) => value.replace(/\r\n?/g, '\n');
 
+/*
+ * Whitespace as CommonMark trims it. JavaScript's `\s` and `trim` also take full-width and
+ * non-breaking spaces, which are content.
+ */
+export const isBlank = (value: string) => /^[ \t\r\n]*$/.test(value);
+export const trimBlank = (value: string) => value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+
 /** GFM turns a bare URL into a link on its own, so such a link and plain text are the same content. */
 export function isLiteralLink(text: string, mark: Mark): boolean {
   if (mark.title || !mark.href) return false;
@@ -54,7 +61,61 @@ function readMarks(node: JSONContent): Mark[] {
 }
 
 const isSpace = (item: Inline) =>
-  item.kind === 'break' || (item.kind === 'text' && !item.marks.some((m) => m.type === 'code') && /^\s+$/.test(item.text));
+  item.kind === 'break' || (item.kind === 'text' && !item.marks.some((m) => m.type === 'code') && isBlank(item.text));
+
+const PUNCTUATION = /^[\p{P}\p{S}]+$/u;
+
+const isPunctuation = (item: Inline) =>
+  item.kind === 'text' && !item.marks.some((m) => m.type === 'code') && PUNCTUATION.test(item.text);
+
+const isWord = (item: Inline) =>
+  item.kind === 'text' && !item.marks.some((m) => m.type === 'code') && !isPunctuation(item) && !isSpace(item);
+
+/**
+ * `**注意：**内容` is not bold in CommonMark: a delimiter cannot close between punctuation and a
+ * letter, nor open between a letter and punctuation. Writing it anyway needs a character reference
+ * for the neighbouring letter, so the punctuation moves outside the emphasis, like edge spaces do.
+ */
+function movePunctuationOut(pieces: Inline[]): void {
+  for (const type of ['bold', 'italic', 'strike'] as const) {
+    const has = (item: Inline | undefined) => item?.marks.some((mark) => mark.type === type) === true;
+    /* `[**a.**](url)b` closes inside the link's brackets, which already keep it apart from `b`. */
+    const enclosedByLink = (index: number, outside: Inline) => {
+      const link = pieces[index].marks.find((mark) => mark.type === 'link');
+      if (!link || outside.marks.some((mark) => markKey(mark) === markKey(link))) return false;
+      let from = index;
+      let to = index;
+      while (has(pieces[from - 1])) from -= 1;
+      while (has(pieces[to + 1])) to += 1;
+      return pieces.slice(from, to + 1).every((item) => item.marks.some((mark) => markKey(mark) === markKey(link)));
+    };
+    for (const step of [1, -1]) {
+      for (let index = step > 0 ? 0 : pieces.length - 1; index >= 0 && index < pieces.length; index += step) {
+        const item = pieces[index];
+        const outside = pieces[index - step];
+        if (!has(item) || !outside || has(outside) || !isWord(outside) || !isPunctuation(item)) continue;
+        /* A delimiter in between would already separate the two. */
+        const own = new Set(item.marks.map(markKey));
+        if (!outside.marks.every((mark) => own.has(markKey(mark)))) continue;
+        if (enclosedByLink(index, outside)) continue;
+        pieces[index] = { ...item, marks: item.marks.filter((mark) => mark.type !== type) };
+      }
+    }
+  }
+}
+
+function mergeText(items: Inline[]): Inline[] {
+  const out: Inline[] = [];
+  for (const item of items) {
+    const last = out[out.length - 1];
+    if (item.kind === 'text' && last?.kind === 'text' && sameMarks(last.marks, item.marks)) {
+      out[out.length - 1] = { ...last, text: last.text + item.text };
+    } else {
+      out.push(item);
+    }
+  }
+  return out;
+}
 
 /**
  * Markdown cannot open or close emphasis next to whitespace, so whitespace keeps a mark only when
@@ -75,7 +136,7 @@ export function canonicalInline(content: JSONContent[] | undefined, singleLine: 
         if (text) pieces.push({ kind: 'text', text, marks });
         continue;
       }
-      for (const part of text.split(/(\s+)/)) {
+      for (const part of text.split(/([ \t\r\n]+|[\p{P}\p{S}]+)/u)) {
         if (part) pieces.push({ kind: 'text', text: part, marks });
       }
     }
@@ -89,31 +150,67 @@ export function canonicalInline(content: JSONContent[] | undefined, singleLine: 
     return pieces[index - 1]?.kind !== 'break' && pieces[index + 1]?.kind !== 'break';
   });
 
-  const out: Inline[] = [];
-  for (let index = 0; index < trimmed.length; index += 1) {
-    let item = trimmed[index];
-    if (isSpace(item)) {
-      const find = (step: number) => {
-        let cursor = index + step;
-        while (trimmed[cursor] && isSpace(trimmed[cursor])) cursor += step;
-        return trimmed[cursor]?.marks ?? [];
-      };
-      const before = new Set(find(-1).map(markKey));
-      const after = new Set(find(1).map(markKey));
-      item = { ...item, marks: item.marks.filter((m) => before.has(markKey(m)) && after.has(markKey(m))) };
-    }
-    if (item.kind === 'text') {
-      const link = item.marks.find((mark) => mark.type === 'link');
-      if (link && isLiteralLink(item.text, link)) item = { ...item, marks: item.marks.filter((m) => m !== link) };
-    }
-    const last = out[out.length - 1];
-    if (item.kind === 'text' && last?.kind === 'text' && sameMarks(last.marks, item.marks)) {
-      out[out.length - 1] = { ...last, text: last.text + item.text };
-    } else {
-      out.push(item);
-    }
+  const spaced = trimmed.map((item, index) => {
+    if (!isSpace(item)) return item;
+    const find = (step: number) => {
+      let cursor = index + step;
+      while (trimmed[cursor] && isSpace(trimmed[cursor])) cursor += step;
+      return trimmed[cursor]?.marks ?? [];
+    };
+    const before = new Set(find(-1).map(markKey));
+    const after = new Set(find(1).map(markKey));
+    return { ...item, marks: item.marks.filter((m) => before.has(markKey(m)) && after.has(markKey(m))) };
+  });
+  movePunctuationOut(spaced);
+  return mergeText(spaced);
+}
+
+/**
+ * GFM links a bare URL by itself, so a link whose text already is its address compares equal to
+ * plain text. Targets are checked separately with `linkTargets`.
+ */
+export function comparable(block: Block): Block {
+  return {
+    ...block,
+    ...(block.blocks ? { blocks: block.blocks.map(comparable) } : {}),
+    ...(block.inline
+      ? {
+          inline: mergeText(
+            block.inline.map((item) => {
+              const link = item.marks.find((mark) => mark.type === 'link');
+              return item.kind === 'text' && link && isLiteralLink(item.text, link)
+                ? { ...item, marks: item.marks.filter((mark) => mark !== link) }
+                : item;
+            }),
+          ),
+        }
+      : {}),
+  };
+}
+
+/** Where the links of a block lead, in reading order. */
+export function linkTargets(block: Block, out: string[] = []): string[] {
+  let open: string | undefined;
+  for (const item of block.inline ?? []) {
+    const link = item.marks.find((mark) => mark.type === 'link');
+    const key = link ? markKey(link) : undefined;
+    if (link && key !== open) out.push(link.href ?? '');
+    open = key;
   }
+  for (const child of block.blocks ?? []) linkTargets(child, out);
   return out;
+}
+
+/**
+ * Whether a block of a list item would be read as part of the one above without a blank line: a
+ * paragraph continues a paragraph, quote, list or table, and `---` turns a paragraph into a heading.
+ */
+function needsBlankLine(block: Block, index: number, blocks: Block[]): boolean {
+  if (index === 0) return false;
+  if (block.type === 'table' || block.type === 'horizontalRule') return true;
+  /* An ordered list may only interrupt a paragraph when it starts at 1. */
+  if (block.type === 'orderedList' && block.attrs?.start !== 1) return blocks[index - 1].type === 'paragraph';
+  return block.type === 'paragraph' && !['codeBlock', 'heading', 'horizontalRule'].includes(blocks[index - 1].type);
 }
 
 /** `null` for a node that carries no content, such as the empty line a writer leaves behind. */
@@ -141,7 +238,7 @@ export function canonicalBlock(node: JSONContent, keepEmpty = false): Block | nu
     case 'horizontalRule':
       return { type: 'horizontalRule' };
     case 'opaqueBlock':
-      return { type: 'opaqueBlock', text: unixLines(String(attrs.raw ?? '')).trim() };
+      return { type: 'opaqueBlock', text: trimBlank(unixLines(String(attrs.raw ?? ''))) };
     case 'callout':
       return {
         type: 'callout',
@@ -152,9 +249,18 @@ export function canonicalBlock(node: JSONContent, keepEmpty = false): Block | nu
       return { type: 'blockquote', blocks: children() };
     case 'bulletList':
     case 'taskList':
-      return { type: node.type, blocks: children() };
-    case 'orderedList':
-      return { type: 'orderedList', attrs: { start: attrs.start ?? 1 }, blocks: children() };
+    case 'orderedList': {
+      const items = children();
+      const flagged = attrs.spread === true || (node.content ?? []).some((item) => item.attrs?.spread === true);
+      const forced = items.some((item) => item.blocks?.some(needsBlankLine));
+      /* A single item holding a single block has nowhere to put the blank line. */
+      const spread = (flagged || forced) && (items.length > 1 || items.some((item) => (item.blocks?.length ?? 0) > 1));
+      return {
+        type: node.type,
+        attrs: { spread, ...(node.type === 'orderedList' ? { start: attrs.start ?? 1 } : {}) },
+        blocks: items,
+      };
+    }
     case 'listItem':
     case 'taskItem': {
       const blocks = (node.content ?? []).flatMap((child, index) => {
@@ -167,8 +273,21 @@ export function canonicalBlock(node: JSONContent, keepEmpty = false): Block | nu
         blocks,
       };
     }
-    case 'table':
-      return { type: 'table', blocks: children() };
+    case 'table': {
+      /* Alignment belongs to the column; a row added in the editor has none of its own. */
+      const rows = children();
+      const align = rows[0]?.blocks?.map((cell) => cell.attrs?.align ?? null) ?? [];
+      return {
+        type: 'table',
+        blocks: rows.map((row) => ({
+          ...row,
+          blocks: row.blocks?.map((cell, column) => ({
+            ...cell,
+            attrs: { ...cell.attrs, align: align[column] ?? null },
+          })),
+        })),
+      };
+    }
     case 'tableRow':
       return { type: 'tableRow', blocks: children() };
     case 'tableHeader':
