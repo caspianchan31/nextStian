@@ -3,7 +3,11 @@ export class ApiError extends Error {
     readonly status: number,
     readonly body: { error?: string; message?: string; currentVersion?: number; reasons?: string[] },
   ) {
-    super(body.message ?? `请求失败 (${status})`);
+    super(
+      body.error === 'version_conflict'
+        ? `内容刚刚被别人改过，这次操作没有生效${body.currentVersion ? `（现在是 v${body.currentVersion}）` : ''}。请刷新后重试。`
+        : (body.message ?? `请求失败 (${status})`),
+    );
   }
 }
 
