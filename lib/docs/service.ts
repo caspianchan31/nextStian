@@ -3407,7 +3407,8 @@ export async function getTree(
     });
   }
 
-  if (start !== '' && visiblePages.length === 0 && !metaByFolder.has(start)) {
+  // Folder metadata alone must not tell a hidden or emptied folder apart from one that never existed.
+  if (start !== '' && visiblePages.length === 0) {
     throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
 

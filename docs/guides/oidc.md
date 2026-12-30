@@ -2,15 +2,12 @@
 
 NextStian 支持接入一个由管理员配置的 OpenID Connect 身份提供方，流程为 Authorization Code + PKCE。密码登录和邀请制保持不变。防护设计见 [OIDC 威胁模型](../security/oidc-threat-model.md)，组同步的日常操作见[身份与治理手册](governance.md#oidc-组同步)。
 
-## 已知限制
-
-浏览器从身份提供方跳回时，如果把这次回调标记为跨站请求（`Sec-Fetch-Site: cross-site`，身份提供方与 NextStian 不在同一主域名时就是如此），当前版本会返回 403 `Cross site request rejected`，登录无法完成。上线前请用实际浏览器走一遍登录。
-
 ## 在身份提供方注册应用
 
 - 应用类型选机密客户端（有 client secret），授权类型选 Authorization Code，启用 PKCE（S256）。
 - 回调地址填 `<BETTER_AUTH_URL 的来源>/api/auth/callback/oidc`，例如 `https://docs.example.com/api/auth/callback/oidc`。
 - 身份提供方要提供 discovery 文档，其中包含 `issuer` 和 `jwks_uri`。
+- 换取令牌的响应里必须带 ID token，只返回访问令牌的身份提供方无法登录。
 - 让身份提供方返回 `sub`、`email`、`email_verified` 和 `name`。要做组映射时，还要返回组声明。
 
 ## 环境变量
@@ -71,4 +68,5 @@ NEXTSTIAN_OIDC_GROUP_SPACE_ROLES=engineering=docs:editor,readers=handbook:viewer
 | `state_mismatch` | 登录用了太久、换了浏览器，或 `BETTER_AUTH_URL` 与访问地址不一致 |
 | `issuer_mismatch`、`unable_to_get_user_info` | discovery 的 `issuer` 与令牌不一致、client ID 填错，或服务器时间偏差过大 |
 | `account_not_linked`、`signup_disabled` | 见“账号从哪里来” |
-| 403 `Cross site request rejected` | 见“已知限制” |
+| 403 `Cross site request rejected` | 回调不是浏览器的顶层跳转，例如登录页被嵌在 iframe 里，或反向代理改写了 `Sec-Fetch-Mode`、`Sec-Fetch-Dest` |
+| 身份验证通过后仍然报 `unable_to_get_user_info` | 令牌响应里没有 ID token，检查应用类型和 scope 是否包含 `openid` |

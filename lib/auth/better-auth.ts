@@ -71,6 +71,32 @@ export function createSanitizedAuthLogger() {
 
 const activeSignInReservations = new WeakMap<Request, RateLimitReservation>();
 
+/**
+ * Refuses an OIDC callback whose token response has no ID token. Without this the profile comes
+ * from the userinfo endpoint and issuer, audience and nonce are never checked. It is a plugin
+ * listed after genericOAuth so that it also covers a provider added by a discovery retry.
+ */
+function requireIdTokenPlugin(providerId: string) {
+  const guarded = new WeakSet<object>();
+  return {
+    id: 'nextstian-require-id-token',
+    hooks: {
+      before: [
+        {
+          matcher: (context: { path?: string }) => context.path === '/callback/:id',
+          handler: createAuthMiddleware(async (ctx) => {
+            const provider = ctx.context.socialProviders.find((item) => item.id === providerId);
+            if (!provider || guarded.has(provider)) return;
+            const getUserInfo = provider.getUserInfo.bind(provider);
+            provider.getUserInfo = async (tokens) => (tokens.idToken ? getUserInfo(tokens) : null);
+            guarded.add(provider);
+          }),
+        },
+      ],
+    },
+  };
+}
+
 export type OAuthProviderId = 'github' | 'google' | 'oidc';
 
 const MIN_SECRET_LENGTH = 32;
@@ -270,6 +296,7 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
               },
             ],
           }),
+          requireIdTokenPlugin(oidc.providerId),
         ]
       : undefined,
     account: {
@@ -323,6 +350,17 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
     },
     hooks: {
       before: createAuthMiddleware(async (ctx) => {
+        // The UI only uses the redirect flow. A client-submitted ID token skips state, PKCE and
+        // the server-issued nonce, so a captured token could be replayed to open a session.
+        if ((ctx.path === '/sign-in/social' || ctx.path === '/link-social') && ctx.body?.idToken !== undefined) {
+          throw new APIError('FORBIDDEN', { message: 'ID token sign-in is not supported' });
+        }
+
+        // Group claims are written by the identity provider callback only.
+        if (ctx.path === '/update-user' && ctx.body && Object.hasOwn(ctx.body, 'oidcGroups')) {
+          throw new APIError('BAD_REQUEST', { message: 'oidcGroups is not allowed to be set' });
+        }
+
         if (ctx.path === '/sign-in/email') {
           const rawEmail = typeof ctx.body?.email === 'string' ? ctx.body.email : '';
           const rawPassword = typeof ctx.body?.password === 'string' ? ctx.body.password : '';
@@ -428,14 +466,13 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
               email: userData.email,
               image: userData.image,
             });
-            const safeUserData =
-              context?.path === '/callback/:id'
-                ? userData
-                : Object.fromEntries(Object.entries(userData).filter(([key]) => key !== 'oidcGroups'));
             return {
               data: {
-                ...safeUserData,
+                ...userData,
                 ...normalized,
+                // Better Auth merges this result over the original input, so a field can only be
+                // dropped by overriding it with undefined.
+                ...(context?.path === '/callback/:id' ? {} : { oidcGroups: undefined }),
               },
             };
           },

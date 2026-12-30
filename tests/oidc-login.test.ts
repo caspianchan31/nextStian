@@ -73,7 +73,7 @@ async function startLogin() {
   return { authorizationUrl: url, stateCookie: cookiesOf(response) };
 }
 
-/** The browser coming back from the provider. Sends no fetch metadata; see the guide's known limitation. */
+/** The browser coming back from the provider. */
 async function finishLogin(query: Record<string, string>, cookie: string) {
   const response = await authGet(request(`/api/auth/callback/oidc?${new URLSearchParams(query)}`, { cookie }));
   const location = response.headers.get('location');

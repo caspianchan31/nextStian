@@ -19,7 +19,6 @@ import { notifyProposalChange } from '../collab/events';
 import type { ProposalRow } from '../db/schema';
 import { normalizeDocPath, normalizeSpaceSlug } from '../docs/paths';
 import {
-  assertPageAccess,
   canReadPageChain,
   listPagePermissionsForSpace,
   type PagePermissionDocument,
@@ -179,10 +178,6 @@ type ProposalAccessSpace = {
   allowMcpWrite: boolean;
 };
 
-type ProposalAccessDocument = PagePermissionDocument & {
-  deletedAt: Date | null;
-};
-
 async function filterProposalRowsByPageAccess(
   db: AppDbOrTx,
   principal: Principal,
@@ -200,11 +195,10 @@ async function filterProposalRowsByPageAccess(
       parentId: schema.documents.parentId,
       path: schema.documents.path,
       accessMode: schema.documents.accessMode,
-      deletedAt: schema.documents.deletedAt,
     })
     .from(schema.documents)
     .where(inArray(schema.documents.spaceId, spaceIds));
-  const documentsBySpace = new Map<string, Map<string, ProposalAccessDocument>>();
+  const documentsBySpace = new Map<string, Map<string, PagePermissionDocument>>();
   for (const spaceId of spaceIds) documentsBySpace.set(spaceId, new Map());
   for (const document of documents) {
     documentsBySpace.get(document.spaceId)?.set(document.id, document);
@@ -220,7 +214,7 @@ async function filterProposalRowsByPageAccess(
   return rows.filter((row) => {
     if (!row.documentId) return true;
     const document = documentsBySpace.get(row.spaceId)?.get(row.documentId);
-    if (!document || document.deletedAt) return true;
+    if (!document) return true;
     const space = spacesById.get(row.spaceId);
     if (!space) return false;
     return canReadPageChain(
@@ -244,25 +238,24 @@ async function assertProposalPageAccess(
   action: 'read' | 'edit',
 ): Promise<void> {
   if (!proposal.documentId) return;
-  const [document] = await db
+  // Soft-deleted rows stay in the chain: deleting a page must not lift its restrictions.
+  const documents = await db
     .select({
       id: schema.documents.id,
       spaceId: schema.documents.spaceId,
       parentId: schema.documents.parentId,
       path: schema.documents.path,
       accessMode: schema.documents.accessMode,
-      deletedAt: schema.documents.deletedAt,
     })
     .from(schema.documents)
-    .where(
-      and(
-        eq(schema.documents.id, proposal.documentId),
-        eq(schema.documents.spaceId, proposal.spaceId),
-      ),
-    )
-    .limit(1);
-  if (!document || document.deletedAt) return;
-  await assertPageAccess(db, principal, space, memberRole, document, action, proposal.path);
+    .where(eq(schema.documents.spaceId, proposal.spaceId));
+  const documentsById = new Map<string, PagePermissionDocument>(documents.map((row) => [row.id, row]));
+  const document = documentsById.get(proposal.documentId);
+  if (!document) return;
+  const grants = await listPagePermissionsForSpace(db, proposal.spaceId);
+  if (!canReadPageChain(principal, space, memberRole, document, grants, documentsById, proposal.path, action)) {
+    throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+  }
 }
 
 function normalizeStatusFilter(status?: ProposalStatus | 'all' | string): ProposalStatus | 'all' {
