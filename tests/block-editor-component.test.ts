@@ -762,10 +762,13 @@ describe('a paste that would leave a page which cannot be saved', () => {
     const { editor, save } = await mount('起点');
     newParagraph(editor);
     broken.refuse = noTables;
+    const told = vi.spyOn(toast, 'info');
     editor.view.pasteHTML('<table><tr><th>甲</th></tr><tr><td>乙</td></tr></table>');
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(noTables(editor.state.doc)).toBe(false);
     expect(save().replace(/\n+/g, ' ')).toBe('起点 甲 乙');
+    expect(told).toHaveBeenCalledWith('格式放不下，已只粘贴文字', expect.anything());
+    told.mockRestore();
   });
 
   it('is cancelled with a message when its words cannot be saved either', async () => {
@@ -778,5 +781,41 @@ describe('a paste that would leave a page which cannot be saved', () => {
     expect(editor.state.doc.textContent).toBe('起点');
     expect(error).toHaveBeenCalledWith('这里放不下粘贴的内容，已取消', expect.anything());
     error.mockRestore();
+  });
+});
+
+describe('a table the editor repairs as it goes in', () => {
+  const repaired = {
+    'a caption': '<table><caption>表名</caption><tr><th>甲</th></tr><tr><td>乙</td></tr></table>',
+    'a short row': '<table><tr><th>甲</th><th>丙</th></tr><tr><td>乙</td></tr></table>',
+    'an empty row': '<table><tr><th>甲</th></tr><tr></tr><tr><td>乙</td></tr></table>',
+  };
+  const tables = (editor: Editor) => editor.state.doc.content.content.filter((node) => node.type.name === 'table').length;
+
+  it.each(Object.entries(repaired))('is pasted as a table with %s, into an empty paragraph', async (_name, html) => {
+    const { editor, save } = await mount('起点');
+    newParagraph(editor);
+    const told = vi.spyOn(toast, 'info');
+    pasteEvent(editor, { 'text/plain': '甲\n乙', 'text/html': html });
+    expect(tables(editor)).toBeGreaterThan(0);
+    expect(save()).toContain('| 乙 |');
+    expect(told).not.toHaveBeenCalled();
+    told.mockRestore();
+  });
+
+  it('is pasted as a table from a selection running from a paragraph into it', async () => {
+    const values = await copyFrom('段落文字\n\n| 甲 | 丙 |\n| - | - |\n| 乙 | 丁 |', (editor) => span(editor, '文字', '甲'));
+    const { editor, save } = await mount('起点');
+    newParagraph(editor);
+    pasteEvent(editor, values);
+    expect(tables(editor)).toBeGreaterThan(0);
+    expect(save()).toContain('| 甲 |');
+  });
+
+  it.each(Object.entries(repaired))('is pasted as a table with %s, into an empty list item', async (_name, html) => {
+    for (const [body, type] of [['- 首项', 'listItem'], ['- [ ] 首项', 'taskItem']] as const) {
+      const source = await pasteIntoItem(body, type, { 'text/plain': '甲\n乙', 'text/html': html });
+      expect(source).toContain('| 乙 |');
+    }
   });
 });

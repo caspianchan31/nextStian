@@ -1,6 +1,6 @@
 import type { Editor, JSONContent } from '@tiptap/core';
 import { Fragment, type Node as ProseNode, type ResolvedPos, type Slice } from '@tiptap/pm/model';
-import { Selection, type Transaction } from '@tiptap/pm/state';
+import { Selection, type EditorState, type Transaction } from '@tiptap/pm/state';
 import { CellSelection, __pastedCells as pastedCells } from '@tiptap/pm/tables';
 import type { EditorView } from '@tiptap/pm/view';
 import { isSafeUrl, parseBody } from '../docs/validate';
@@ -156,6 +156,14 @@ function replaceItem(tr: Transaction, depth: number, blocks: ProseNode[]): boole
 }
 
 /**
+ * Whether the page can be saved once `tr` is applied. The editor repairs a table with a caption or a
+ * short row as it goes in, so the page is judged as it will be, not as `tr` leaves it.
+ */
+function savesAfter(state: EditorState, tr: Transaction, base: BlockDocument): boolean {
+  return verifyBlockDocument(base, state.applyTransaction(tr).state.doc).ok;
+}
+
+/**
  * Inserts the content only if the page can still be saved with it, and every callout or quote
  * around the cursor still holds it.
  */
@@ -182,7 +190,7 @@ export function insertInPlace(editor: Editor, base: BlockDocument, content: JSON
         const now = tr.doc.nodeAt(at);
         return now?.type === node.type && tr.selection.to <= at + now.nodeSize;
       });
-      const fits = kept && verifyBlockDocument(base, tr.doc).ok;
+      const fits = kept && savesAfter(editor.state, tr, base);
       if (!fits) tr.setMeta('preventDispatch', true);
       return fits;
     })
@@ -239,24 +247,36 @@ function pastedBlocks(view: EditorView, data: DataTransfer | null, slice: Slice)
   return blocks;
 }
 
+/** What the writer is told when a paste cannot go in as it was copied. */
+export interface PasteNotices {
+  refused: () => void;
+  wordsOnly: () => void;
+}
+
 /* Set while the words of a refused paste are pasted, so that they are not tried for ever. */
 let pastingWords = false;
+let refusedWords = false;
 
 /** Pastes the words of what could not be pasted as it was, or says that nothing was. */
-function pasteWords(view: EditorView, data: DataTransfer | null, slice: Slice, refused: () => void): boolean {
+function pasteWords(view: EditorView, data: DataTransfer | null, slice: Slice, notices: PasteNotices): boolean {
   if (!pastingWords) {
     const copied = data?.getData('text/plain') || slice.content.textBetween(0, slice.content.size, '\n');
     const text = copied.replace(/^[\r\n]+|[\r\n]+$/g, '');
     if (text) {
       pastingWords = true;
       try {
-        return view.pasteText(text);
+        const pasted = view.pasteText(text);
+        /* Refused again, the words were not pasted, and that has been said. */
+        if (pasted && !refusedWords) notices.wordsOnly();
+        return pasted;
       } finally {
         pastingWords = false;
+        refusedWords = false;
       }
     }
   }
-  refused();
+  refusedWords = pastingWords;
+  notices.refused();
   return true;
 }
 
@@ -270,14 +290,14 @@ export function pasteIntoEmptyItem(
   data: DataTransfer | null,
   slice: Slice,
   base: BlockDocument,
-  refused: () => void,
+  notices: PasteNotices,
 ): boolean {
   if (emptyItem(view.state.selection) === null) return false;
   const blocks = pastedBlocks(view, data, slice);
   if (!blocks) return false;
   if (insertInPlace(editor, base, blocks.map((node) => node.toJSON() as JSONContent))) return true;
   /* Words that can be saved are better than blocks that cannot, or that move what follows. */
-  return pasteWords(view, data, slice, refused);
+  return pasteWords(view, data, slice, notices);
 }
 
 /**
@@ -290,7 +310,7 @@ export function keepSaveable(
   data: DataTransfer | null,
   slice: Slice,
   base: BlockDocument,
-  refused: () => void,
+  notices: PasteNotices,
 ): boolean {
   const { state } = view;
   const { $from } = state.selection;
@@ -298,9 +318,9 @@ export function keepSaveable(
   const single =
     copiedCode(view, data) ??
     (slice.openStart === 0 && slice.openEnd === 0 && slice.content.childCount === 1 ? slice.content.firstChild : null);
-  const after = single ? state.tr.replaceSelectionWith(single) : state.tr.replaceSelection(slice);
-  if (verifyBlockDocument(base, after.doc).ok || !verifyBlockDocument(base, state.doc).ok) return false;
-  return pasteWords(view, data, slice, refused);
+  const tr = single ? state.tr.replaceSelectionWith(single) : state.tr.replaceSelection(slice);
+  if (savesAfter(state, tr, base) || !verifyBlockDocument(base, state.doc).ok) return false;
+  return pasteWords(view, data, slice, notices);
 }
 /**
  * Pastes plain text written in Markdown as the blocks it describes. Returns `false` to leave the
@@ -333,7 +353,7 @@ export function pasteProps(
   editor: () => Editor | null,
   base: () => BlockDocument,
   droppedImages: (count: number) => void,
-  refused: () => void,
+  notices: PasteNotices,
 ) {
   return {
     transformPastedHTML: (html: string) => {
@@ -347,8 +367,8 @@ export function pasteProps(
       const data = event.clipboardData;
       return (
         pasteMarkdown(current, view, data, base()) ||
-        pasteIntoEmptyItem(current, view, data, slice, base(), refused) ||
-        keepSaveable(view, data, slice, base(), refused)
+        pasteIntoEmptyItem(current, view, data, slice, base(), notices) ||
+        keepSaveable(view, data, slice, base(), notices)
       );
     },
   };
