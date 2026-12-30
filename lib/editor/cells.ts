@@ -1,5 +1,6 @@
 import type { ResolvedPos, Slice } from '@tiptap/pm/model';
 import { Plugin } from '@tiptap/pm/state';
+import type { EditorView } from '@tiptap/pm/view';
 
 /*
  * A cell holds one line. Text with several paragraphs pasted into one is turned into new cells by
@@ -13,18 +14,22 @@ const BLOCKS =
 
 export const oneLineText = (text: string) => text.replace(/^[\r\n]+|[\r\n]+$/g, '').replace(/[ \t]*[\r\n]+[ \t]*/g, ' ');
 
-/** Cells copied from a spreadsheet or a table, and nothing else, which paste cell by cell. */
-function onlyTables(body: HTMLElement): boolean {
+/**
+ * Whether this is one table and nothing else, as copied from a spreadsheet, which pastes cell by
+ * cell. Anything beside it, or a second table, would be left out by that.
+ */
+function onlyOneTable(body: HTMLElement): boolean {
+  const tables = [...body.querySelectorAll('table')].filter((table) => !table.parentElement!.closest('table'));
+  if (tables.length !== 1) return false;
   const rest = body.cloneNode(true) as HTMLElement;
-  rest.querySelectorAll('table,style,script,meta,title').forEach((element) => element.remove());
-  return body.querySelector('table') !== null && !rest.textContent!.trim() && !rest.querySelector('img,[data-opaque-inline]');
+  rest.querySelectorAll('table,style,script,meta,title,br.Apple-interchange-newline').forEach((element) => element.remove());
+  return !rest.textContent!.trim() && !rest.querySelector('img,hr,br,p,h1,h2,h3,h4,h5,h6,li,pre,[data-opaque-inline]');
 }
-
 /** The same content as one paragraph, keeping bold, links and the like. Needs a DOM. */
 export function oneLineHtml(html: string): string {
   const parsed = new DOMParser().parseFromString(html, 'text/html');
   const { body } = parsed;
-  if (onlyTables(body)) return html;
+  if (onlyOneTable(body)) return html;
   body.querySelectorAll('style,script').forEach((element) => element.remove());
   /* A read only block keeps its source as text rather than vanishing. */
   body.querySelectorAll('[data-opaque-block]').forEach((block) => block.replaceWith(` ${block.getAttribute('data-raw') ?? ''} `));
@@ -54,15 +59,29 @@ export const inTable = ($pos: ResolvedPos) => {
 const isOneRun = (slice: Slice) =>
   slice.content.childCount <= 1 && (!slice.content.firstChild || slice.content.firstChild.isInline || slice.content.firstChild.isTextblock);
 
-export const fitCells = () =>
-  new Plugin({
+export const fitCells = () => {
+  /* What is dropped is parsed like a paste, but goes where it lands rather than to the cursor. */
+  let dropAt: number | null = null;
+  const intoCell = (view: EditorView) =>
+    inTable(dropAt === null ? view.state.selection.$from : view.state.doc.resolve(dropAt));
+  return new Plugin({
     props: {
-      transformPastedText: (text, _plain, view) => (inTable(view.state.selection.$from) ? oneLineText(text) : text),
-      transformPastedHTML: (html, view) => (inTable(view.state.selection.$from) ? oneLineHtml(html) : html),
+      transformPastedText: (text, _plain, view) => (intoCell(view) ? oneLineText(text) : text),
+      transformPastedHTML: (html, view) => (intoCell(view) ? oneLineHtml(html) : html),
+      handleDOMEvents: {
+        /* Runs before the drop is parsed; the position holds only until it has been. */
+        drop: (view, event) => {
+          dropAt = view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos ?? null;
+          setTimeout(() => (dropAt = null));
+          return false;
+        },
+      },
       /* A drop is refused rather than fitted, so what is dragged stays where it was. */
       handleDrop: (view, event, slice) => {
         const target = view.posAtCoords({ left: event.clientX, top: event.clientY });
+        dropAt = null;
         return !!target && inTable(view.state.doc.resolve(target.pos)) && !isOneRun(slice);
       },
     },
   });
+};

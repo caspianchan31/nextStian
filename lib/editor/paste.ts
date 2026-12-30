@@ -1,5 +1,5 @@
 import type { Editor, JSONContent } from '@tiptap/core';
-import type { Node as ProseNode, ResolvedPos } from '@tiptap/pm/model';
+import type { Node as ProseNode, ResolvedPos, Slice } from '@tiptap/pm/model';
 import { Selection, type Transaction } from '@tiptap/pm/state';
 import type { EditorView } from '@tiptap/pm/view';
 import { isSafeUrl, parseBody } from '../docs/validate';
@@ -104,6 +104,9 @@ export function markdownToContent(text: string): JSONContent[] | null {
   }
 }
 
+/* The languages whose source is prose, not code to keep as code. */
+const PROSE = ['markdown', 'mdx', 'plaintext'];
+
 /** What an editor that copies source, such as VS Code, says the language of the copy is. */
 function copiedLanguage(data: DataTransfer): string {
   try {
@@ -140,7 +143,9 @@ function replaceItem(tr: Transaction, depth: number, blocks: ProseNode[]): void 
   const end = out.reduce((size, node) => size + node.nodeSize, $from.before(depth));
   /* The end of what was pasted, before the items that followed join it. */
   const tail = out.at(-1)!.type === list.type ? end - 1 : end;
-  if (after.childCount) add(list.copy(after));
+  /* The items that follow keep their numbers, should they end up in a list of their own. */
+  const start = list.type.name === 'orderedList' ? { start: (list.attrs.start as number) + $from.index(depth) + 1 } : null;
+  if (after.childCount) add(list.type.create({ ...list.attrs, ...start }, after));
   tr.replaceWith($from.before(depth), $from.after(depth), out);
   tr.setSelection(Selection.near(tr.doc.resolve(tail), -1));
 }
@@ -178,6 +183,43 @@ export function insertInPlace(editor: Editor, base: BlockDocument, content: JSON
     .run();
 }
 /**
+ * The blocks a paste would put down, or `null` when it is only words: paragraphs, or part of one
+ * copied from inside a block, which belong in the line the cursor is on.
+ */
+function pastedBlocks(view: EditorView, data: DataTransfer | null, slice: Slice): ProseNode[] | null {
+  const language = data ? copiedLanguage(data) : '';
+  if (data && language && !PROSE.includes(language)) {
+    const text = data.getData('text/plain').replace(/\r\n?/g, '\n');
+    return text ? [view.state.schema.nodes.codeBlock.create({ language }, view.state.schema.text(text))] : null;
+  }
+  const blocks = [...slice.content.content];
+  if (blocks.every((node) => node.isInline || node.type.name === 'paragraph')) return null;
+  if (blocks.some((node) => /^(?:listItem|taskItem|tableRow|tableCell|tableHeader)$/.test(node.type.name))) return null;
+  const partOfOne = slice.openStart > 0 && slice.openEnd > 0 && blocks.length === 1 && blocks[0].isTextblock;
+  return partOfOne && data?.getData('text/html').includes('data-pm-slice') ? null : blocks;
+}
+
+/**
+ * Pastes blocks into an empty list item. Put inside the item, code, a table or a heading leaves an
+ * item with no first line, which cannot be saved, and a list becomes its child.
+ */
+export function pasteIntoEmptyItem(
+  editor: Editor,
+  view: EditorView,
+  data: DataTransfer | null,
+  slice: Slice,
+  base: BlockDocument,
+): boolean {
+  if (emptyItem(view.state.selection) === null) return false;
+  const blocks = pastedBlocks(view, data, slice);
+  if (!blocks) return false;
+  if (insertInPlace(editor, base, blocks.map((node) => node.toJSON() as JSONContent))) return true;
+  /* Words that can be saved are better than blocks that cannot. */
+  const text = data?.getData('text/plain') ?? '';
+  return text !== '' && view.pasteText(text);
+}
+
+/**
  * Pastes plain text written in Markdown as the blocks it describes. Returns `false` to leave the
  * paste to the editor.
  */
@@ -185,10 +227,16 @@ export function pasteMarkdown(editor: Editor, view: EditorView, data: DataTransf
   const { $from } = view.state.selection;
   if (!data || $from.parent.type.spec.code) return false;
   const language = copiedLanguage(data);
-  const prose = ['markdown', 'mdx', 'plaintext'].includes(language);
+  const prose = PROSE.includes(language);
   /* Code copied from VS Code stays a code block; anything else that brings HTML is pasted as HTML. */
-  if (!prose && !(language && inTable($from)) && (language || data.types.includes('text/html'))) return false;
+  /* Safari lists `text/html`, empty, among the types of a plain text copy. */
+  if (!prose && !(language && inTable($from)) && (language || data.getData('text/html'))) return false;
   const text = data.getData('text/plain');
+  /*
+   * Nothing to do without text. `view.pasteText` comes back here with a clipboard of its own, which
+   * in Firefox exists and is empty: going on would paste it again, forever.
+   */
+  if (!text) return false;
   /* A cell takes one line of text. Code copied into one must not become a code block, which would cut the table. */
   if (inTable($from)) return view.pasteText(text);
   const content = markdownToContent(text);
@@ -209,9 +257,11 @@ export function pasteProps(
       if (cleaned.droppedImages) droppedImages(cleaned.droppedImages);
       return cleaned.html;
     },
-    handlePaste: (view: EditorView, event: ClipboardEvent) => {
+    handlePaste: (view: EditorView, event: ClipboardEvent, slice: Slice) => {
       const current = editor();
-      return current !== null && pasteMarkdown(current, view, event.clipboardData, base());
+      if (current === null) return false;
+      const data = event.clipboardData;
+      return pasteMarkdown(current, view, data, base()) || pasteIntoEmptyItem(current, view, data, slice, base());
     },
   };
 }
