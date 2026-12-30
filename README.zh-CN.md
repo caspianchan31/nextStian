@@ -308,6 +308,23 @@ docker compose exec -T postgres psql -U "${POSTGRES_USER:-nextstian}" -d "${POST
 
 ## 接入 Claude Code 与 Cursor
 
+### 一键接入与插件
+
+登录实例后打开 `/keys`，在「接入 AI 客户端」面板复制提示词交给你的 AI，或使用 Cursor、VS Code 一键安装链接。默认走 OAuth，提示词和链接里都没有密钥。授权页上先核对权限和回调地址；OAuth 写入直接生效，想走审批或登录失败时改用 API Key。Cursor 与 VS Code 的 OAuth 登录尚未在真机上验证。
+
+```bash
+# Claude Code：插件自带 MCP 配置和两个技能，安装后在会话里输入 /mcp 登录
+claude plugin marketplace add caspianchan31/nextStian
+claude plugin install nextstian@nextstian --config instance_url=https://docs.example.com
+
+# Codex：先添加服务器；插件（只含技能）可选
+codex mcp add nextstian --url https://docs.example.com/api/mcp
+codex plugin marketplace add caspianchan31/nextStian
+codex plugin add nextstian@nextstian
+```
+
+用 API Key 时改装 `nextstian-apikey`，再在 Claude Code 里运行 `/plugin configure nextstian-apikey@nextstian`。
+
 ### OAuth 模式（推荐给支持 MCP OAuth 的 Agent）
 
 支持 Protected Resource Metadata 和 OAuth 2.1 Authorization Code + PKCE 的 Agent 只需要配置 MCP URL。首次连接会自动发现授权服务器并打开浏览器登录，之后由 refresh token 自动续期，不需要反复退出或粘贴 API Key。

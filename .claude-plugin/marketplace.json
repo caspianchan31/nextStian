@@ -1,0 +1,17 @@
+{
+  "name": "nextstian",
+  "owner": { "name": "caspianchan31", "url": "https://github.com/caspianchan31" },
+  "description": "NextStian 文档库的 MCP 插件",
+  "plugins": [
+    {
+      "name": "nextstian",
+      "source": "./plugins/nextstian",
+      "description": "用 OAuth 连接你自托管的 NextStian 实例"
+    },
+    {
+      "name": "nextstian-apikey",
+      "source": "./plugins/nextstian-apikey",
+      "description": "用 API Key 连接（无法走 OAuth，或需要提案模式时使用）"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "nextstian",
+  "version": "0.1.0",
+  "description": "查 NextStian 文档并带引用回答、经确认或以提案方式修改文档。实例连接另用 codex mcp add 配置。",
+  "homepage": "https://github.com/caspianchan31/nextStian#readme",
+  "repository": "https://github.com/caspianchan31/nextStian",
+  "license": "AGPL-3.0-only",
+  "skills": "./skills/",
+  "mcpServers": {},
+  "interface": {
+    "displayName": "NextStian",
+    "shortDescription": "查文档带引用，改文档先确认",
+    "developerName": "NextStian",
+    "category": "Productivity"
+  }
+}

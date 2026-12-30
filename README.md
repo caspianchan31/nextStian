@@ -309,6 +309,23 @@ docker compose exec -T postgres psql -U "${POSTGRES_USER:-nextstian}" -d "${POST
 
 ## Connect Claude Code & Cursor
 
+### Plugins and one-step setup
+
+Sign in to your instance and open `/keys`. The "接入 AI 客户端" (Connect AI clients) panel has a copyable setup prompt for your AI, one-click install links for Cursor and VS Code, and commands for Claude Code and Codex. The default is OAuth, and neither the prompt nor the links contain a key. Check the permissions and callback address on the consent page: OAuth writes take effect immediately. Use an API key (propose mode) if you want review, or if OAuth sign-in fails. OAuth sign-in from Cursor and VS Code has not been verified in the editors themselves.
+
+```bash
+# Claude Code: the plugin brings the MCP server and two skills. Run /mcp in a session to sign in.
+claude plugin marketplace add caspianchan31/nextStian
+claude plugin install nextstian@nextstian --config instance_url=https://docs.example.com
+
+# Codex: add the server yourself; the plugin (skills only) is optional.
+codex mcp add nextstian --url https://docs.example.com/api/mcp
+codex plugin marketplace add caspianchan31/nextStian
+codex plugin add nextstian@nextstian
+```
+
+To use an API key, install `nextstian-apikey` instead and run `/plugin configure nextstian-apikey@nextstian` inside Claude Code.
+
 ### OAuth 模式（推荐给支持 MCP OAuth 的 Agent）
 
 支持 Protected Resource Metadata 和 OAuth 2.1 Authorization Code + PKCE 的 Agent 只需要配置 MCP URL。首次连接会自动发现授权服务器并打开浏览器登录，之后使用 refresh token 续期。
