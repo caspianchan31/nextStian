@@ -295,7 +295,7 @@ describe('leaving block editing', () => {
     expect(mayLeaveBlocks(afterRemoving(0), answer(false))).toBe(false);
     expect(mayLeaveBlocks(afterRemoving(0), answer(true))).toBe(true);
     expect(questions).toHaveLength(2);
-    expect(questions[0]).toContain('有 1 处只读内容已被删除（如：<Cards>）');
+    expect(questions[0]).toContain('有 1 处只读内容已删除或改动（如：<Cards>）');
   });
 
   it('asks nothing when no read only content is gone', () => {

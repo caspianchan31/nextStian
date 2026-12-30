@@ -58,6 +58,37 @@ export function opaqueLabel(node: SourceNode): string {
 
 type JsonMark = { type: string; attrs?: Record<string, unknown> };
 
+/** Where Chinese text goes on: sentence punctuation, or a bracket the address never opened. */
+function addressEnd(value: string): number {
+  const open: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const character = value[index];
+    if ('，。；：！？、…'.includes(character)) return index;
+    const closed = '）】》」』'.indexOf(character);
+    if (closed >= 0) {
+      if (open.pop() !== '（【《「『'[closed]) return index;
+    } else if ('（【《「『'.includes(character)) open.push(character);
+  }
+  return value.length;
+}
+
+/**
+ * GFM ends a bare address at a space only, so in Chinese text the punctuation and words after it
+ * are read as part of it. Full-width punctuation is where the address really ends.
+ */
+function splitBareAddress(node: SourceNode, source: string): { head: string; tail: string; href: string } | null {
+  const [text, ...rest] = node.children ?? [];
+  const start = node.position?.start.offset;
+  const end = node.position?.end.offset;
+  if (rest.length || text?.type !== 'text' || node.title || start === undefined || end === undefined) return null;
+  const value = text.value ?? '';
+  const url = node.url ?? '';
+  const at = addressEnd(value);
+  if (at <= 0 || at === value.length || source.slice(start, end) !== value || !url.endsWith(value)) return null;
+  const tail = value.slice(at);
+  return { head: value.slice(0, at), tail, href: url.slice(0, -tail.length) };
+}
+
 function inlineToJson(nodes: SourceNode[], source: string, marks: JsonMark[] = []): JSONContent[] {
   const withMarks = (node: JSONContent): JSONContent => (marks.length ? { ...node, marks } : node);
   return nodes.flatMap((node): JSONContent[] => {
@@ -77,8 +108,13 @@ function inlineToJson(nodes: SourceNode[], source: string, marks: JsonMark[] = [
       }
       case 'link': {
         if (!node.children?.length || marks.some((mark) => mark.type === 'link')) unsupported();
-        const link = { type: 'link', attrs: { href: node.url ?? '', title: node.title ?? null } };
-        return inlineToJson(node.children!, source, [...marks, link]);
+        const bare = splitBareAddress(node, source);
+        const link = { type: 'link', attrs: { href: bare?.href ?? node.url ?? '', title: node.title ?? null } };
+        if (!bare) return inlineToJson(node.children!, source, [...marks, link]);
+        return [
+          { type: 'text', text: bare.head, marks: [...marks, link] },
+          withMarks({ type: 'text', text: bare.tail }),
+        ];
       }
       default: {
         const label = OPAQUE_INLINE[node.type] ?? unsupported();

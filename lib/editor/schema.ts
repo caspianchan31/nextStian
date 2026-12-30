@@ -1,9 +1,11 @@
 import { Extension, Node, getSchema, mergeAttributes, type Extensions } from '@tiptap/core';
 import { Code } from '@tiptap/extension-code';
 import { TaskItem, TaskList } from '@tiptap/extension-list';
+import { Paragraph } from '@tiptap/extension-paragraph';
 import { TableCell, TableHeader, TableKit } from '@tiptap/extension-table';
 import { Plugin } from '@tiptap/pm/state';
 import StarterKit from '@tiptap/starter-kit';
+import { isSafeUrl } from '../docs/validate';
 
 const dataAttribute = (name: string, fallback: string | boolean | null) => ({
   default: fallback,
@@ -33,6 +35,8 @@ export const OpaqueBlock = Node.create({
   ],
 });
 
+const MARKDOWN_IMAGE = /^!\[((?:\\.|[^\\\]])*)\]\(\s*<?([^\s<>()]+)>?(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)$/;
+
 export const OpaqueInline = Node.create({
   name: 'opaqueInline',
   group: 'inline',
@@ -41,16 +45,21 @@ export const OpaqueInline = Node.create({
   selectable: true,
   addAttributes: () => ({ raw: dataAttribute('raw', ''), label: dataAttribute('label', '') }),
   parseHTML: () => [{ tag: 'span[data-opaque-inline]' }],
-  renderHTML: ({ node, HTMLAttributes }) => [
-    'span',
-    mergeAttributes(HTMLAttributes, {
-      'data-opaque-inline': '',
-      class: 'ns-opaque-inline',
-      contenteditable: 'false',
-      title: `${node.attrs.label}（只读）`,
-    }),
-    String(node.attrs.raw),
-  ],
+  renderHTML: ({ node, HTMLAttributes }) => {
+    const raw = String(node.attrs.raw);
+    const [, alt, src] = MARKDOWN_IMAGE.exec(raw) ?? [];
+    const image = src !== undefined && isSafeUrl(src);
+    return [
+      'span',
+      mergeAttributes(HTMLAttributes, {
+        'data-opaque-inline': '',
+        class: image ? 'ns-opaque-inline ns-opaque-image' : 'ns-opaque-inline',
+        contenteditable: 'false',
+        title: image ? `${node.attrs.label}（只读）：${raw}` : `${node.attrs.label}（只读）`,
+      }),
+      image ? ['img', { src, alt, draggable: 'false' }] : raw,
+    ];
+  },
 });
 
 export const Callout = Node.create({
@@ -135,9 +144,14 @@ export function blockExtensions(): Extensions {
       document: false,
       code: false,
       underline: false,
+      paragraph: false,
+      codeBlock: { enableTabIndentation: true },
       link: { openOnClick: false, autolink: false, linkOnPaste: true },
     }),
     Node.create({ name: 'doc', topNode: true, content: '(block | topBlock)+' }),
+    /* A soft line break is a newline in the text. Without this, re-reading the DOM after a keystroke
+       turns it into a hard break. */
+    Paragraph.extend({ whitespace: 'pre' }),
     /* Markdown allows bold or linked inline code; the stock mark excludes every other mark. */
     Code.extend({ excludes: '' }),
     TaskList,

@@ -16,5 +16,8 @@ export function describeSaveFailure(error: unknown): SaveFailure {
   if (error.status === 401) return { kind: 'blocked', message: '登录已失效，请在另一个标签页重新登录' };
   if (error.status === 403) return { kind: 'blocked', message: '你没有这项操作的权限，权限可能刚被收回' };
   if (error.status === 404) return { kind: 'blocked', message: '页面已删除，或你已经看不到它' };
+  if (error.status >= 500) {
+    return { kind: 'other', message: `服务器暂时出错（${error.status}），不确定这次操作是否生效。本标签页里未保存的内容还在，请稍后刷新确认。` };
+  }
   return { kind: 'other', message: error.message };
 }

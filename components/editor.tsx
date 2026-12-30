@@ -37,6 +37,7 @@ import { refreshStats, useStats } from '@/lib/client/stats';
 import { useUnsavedGuard } from '@/lib/client/unsaved-guard';
 import type { BlockEditorHandle } from './block-editor';
 import { mayLeaveBlocks, removedQuestion } from '@/lib/editor/leave';
+import { isSaveShortcut } from '@/lib/editor/shortcuts';
 import { ConflictDialog } from './collab/conflict-dialog';
 import { DiffViewer } from './diff-viewer';
 import {
@@ -83,6 +84,9 @@ interface Revision {
 }
 
 type ViewMode = 'edit' | 'blocks' | 'split' | 'preview';
+
+/* One id, so a later success can take the refusal away. */
+const SAVE_REFUSED_TOAST = 'editor-save-refused';
 
 type PreviewBlock =
   | { type: 'h1' | 'h2' | 'h3'; text: string }
@@ -743,12 +747,18 @@ export function Editor({
   const blockHandle = useRef<BlockEditorHandle | null>(null);
   /* The last source the block editor wrote; a save of exactly that text is still a block save. */
   const blockOutput = useRef<string | null>(null);
+  /* Once the source was edited by hand, the block editor counts removals from what it opened with. */
+  const handEdited = useRef(false);
 
   useEffect(() => {
     let active = true;
     setBlockSpace(false);
     fetchSpace(spaceSlug).then(
-      (space) => active && setBlockSpace(space.blockEditor === true),
+      (space) => {
+        if (!active) return;
+        setBlockSpace(space.blockEditor === true);
+        if (space.blockEditor !== true) setMode((current) => (current === 'blocks' ? 'edit' : current));
+      },
       () => undefined,
     );
     return () => {
@@ -926,6 +936,7 @@ export function Editor({
       setDoc(next);
       setDraft(next.content);
       blockOutput.current = null;
+      handEdited.current = false;
       const parsed = parseEditorFrontmatter(next.content);
       const title = next.title || parsed.title || '';
       const description = next.description ?? parsed.description ?? '';
@@ -943,6 +954,8 @@ export function Editor({
       if (kept.content === next.content && kept.title === title && kept.description === description) {
         removeEditorDraft(key);
       } else if (kept.baseVersion === next.version) {
+        if (kept.blocks) setMode('blocks');
+        handEdited.current = !kept.blocks;
         setDraft(kept.content);
         setPageTitle(kept.title);
         setPageDescription(kept.description);
@@ -999,6 +1012,7 @@ export function Editor({
       const kept = writeEditorDraft(key, {
         baseVersion: doc.version,
         content: draft,
+        ...(mode === 'blocks' ? { blocks: true } : {}),
         title: pageTitle,
         description: pageDescription,
       });
@@ -1007,7 +1021,7 @@ export function Editor({
       removeEditorDraft(key);
       writtenDraftKey.current = null;
     }
-  }, [compare, dirty, doc, draft, pageDescription, pageTitle, spaceSlug]);
+  }, [compare, dirty, doc, draft, mode, pageDescription, pageTitle, spaceSlug]);
 
   const discardDraft = () => {
     if (!doc) return;
@@ -1081,7 +1095,7 @@ export function Editor({
     if (!result.ok) {
       /* What the block editor cannot save may still be saved from source, as a source save. */
       blockOutput.current = null;
-      toast.error('无法保存为 MDX', { description: result.reason, duration: 10000 });
+      toast.error('无法保存为 MDX', { id: SAVE_REFUSED_TOAST, description: result.reason, duration: 10000 });
       return null;
     }
     const question = removedQuestion(result.removed, '确定保存？');
@@ -1106,9 +1120,26 @@ export function Editor({
 
   function reportRefusal(error: unknown) {
     const failure = describeSaveFailure(error);
+    if (failure.kind === 'other') return void toast.error(failure.message, { id: SAVE_REFUSED_TOAST });
     if (failure.kind !== 'blocked') return fail(error);
     setRefusal(failure.message);
-    toast.error(failure.message);
+    toast.error(failure.message, { id: SAVE_REFUSED_TOAST });
+  }
+
+  /** A refused write may mean access was withdrawn while the page was open. */
+  async function recheckAccess(error: unknown) {
+    const documentId = doc?.docId;
+    if (!documentId || !(error instanceof ApiError) || ![403, 404].includes(error.status)) return;
+    if (error.body.blockEditor === 'disabled') return;
+    const query = new URLSearchParams({ space: spaceSlug, documentId });
+    try {
+      const data = await api<{ effective: { viewer: { level: string } } }>(`/api/admin/doc/permissions?${query}`);
+      setPageAccess({ documentId, level: data.effective.viewer.level });
+    } catch (failed) {
+      if (failed instanceof ApiError && [403, 404].includes(failed.status)) {
+        setPageAccess({ documentId, level: 'none' });
+      }
+    }
   }
 
   /** Shows the server's current page next to `mine`; nothing is written until the writer decides. */
@@ -1170,11 +1201,12 @@ export function Editor({
         expectedVersion: doc.version,
         ...(fromBlocks ? { editor: 'blocks' } : {}),
       });
-      blockHandle.current?.saved();
+      toast.dismiss(SAVE_REFUSED_TOAST);
       discardDraft();
       await afterWrite(relPath);
       toast.success('保存成功', { description: `${spaceSlug}/${relPath} 已写入 v${result.version}` });
     } catch (error) {
+      void recheckAccess(error);
       // A moved or deleted page answers `not_found` to a save by path.
       if (error instanceof ApiError && error.body.error === 'invalid_content') blockOutput.current = null;
       if (doc.docId && error instanceof ApiError && ['version_conflict', 'not_found'].includes(error.body.error ?? '')) {
@@ -1203,7 +1235,7 @@ export function Editor({
   useEffect(() => {
     if (createOpen) return;
     const onKey = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's') return;
+      if (!isSaveShortcut(event)) return;
       event.preventDefault();
       if (event.isComposing) return;
       void saveRef.current();
@@ -1427,7 +1459,7 @@ export function Editor({
             <p className="max-w-md text-[12.5px] text-[var(--lg-text-2)]">
               现在可以直接在这里创建首篇文档，也可以通过 MCP <code className="lg-mono">create_doc</code> 或 ZIP 导入。
             </p>
-            <button type="button" className="lg-btn lg-btn-primary" onClick={() => beginCreate([])}>
+            <button type="button" className="lg-btn lg-btn-primary" onClick={() => leaveBlocks() && beginCreate([])}>
               <Plus className="h-3.5 w-3.5" />
               新建第一篇文档
             </button>
@@ -1513,7 +1545,7 @@ export function Editor({
           <button
             type="button"
             className="lg-btn lg-btn-sm !h-[32px]"
-            onClick={() => beginCreate(docs.map((item) => item.path))}
+            onClick={() => leaveBlocks() && beginCreate(docs.map((item) => item.path))}
           >
             <Plus className="h-3.5 w-3.5" strokeWidth={1.9} />
             <span>
@@ -1656,6 +1688,7 @@ export function Editor({
                   <BlockEditor
                     key={doc.docId ?? doc.path}
                     value={draft}
+                    saved={handEdited.current ? undefined : doc.content}
                     format={doc.path.endsWith('.md') ? 'md' : 'mdx'}
                     readOnly={busy || viewOnly}
                     onChange={(source) => {
@@ -1688,6 +1721,7 @@ export function Editor({
                       }}
                       onChange={(event) => {
                         const nextDraft = event.target.value;
+                        handEdited.current = true;
                         const before = parseEditorFrontmatter(draft);
                         const after = parseEditorFrontmatter(nextDraft);
                         setDraft(nextDraft);

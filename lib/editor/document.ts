@@ -458,6 +458,7 @@ function collectOpaque(node: JSONContent, out: string[] = []): string[] {
 }
 
 /** Read only content the writer has removed since opening, so a save can ask first. */
+
 export function removedOpaque(document: BlockDocument, doc: ProseNode): string[] {
   const kept = collectOpaque(doc.toJSON() as JSONContent);
   return collectOpaque(document.content).filter((raw) => {

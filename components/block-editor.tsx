@@ -2,6 +2,7 @@
 
 import {
   forwardRef,
+  useCallback,
   useEffect,
   useImperativeHandle,
   useMemo,
@@ -28,6 +29,15 @@ import {
   Trash2,
   Undo2,
 } from 'lucide-react';
+import { toast } from 'sonner';
+import {
+  BLOCK_TYPES,
+  applyBlockType,
+  deleteBlockTransaction,
+  deleteLabel,
+  insertableTypes,
+  type BlockType,
+} from '@/lib/editor/block-types';
 import { canonicalDocument } from '@/lib/editor/canonical';
 import { insertImageTransaction, moveBlockTransaction } from '@/lib/editor/commands';
 import type { BlockCheck } from '@/lib/editor/leave';
@@ -39,19 +49,21 @@ import {
   type BlockDocument,
   type BlockFormat,
 } from '@/lib/editor/document';
+import { cleanPastedHtml, markdownToContent } from '@/lib/editor/paste';
 import { blockExtensions } from '@/lib/editor/schema';
+import { normalizeLink } from '@/lib/editor/shortcuts';
 import { isSafeUrl } from '@/lib/docs/validate';
 
 export interface BlockEditorHandle {
-  /** The verified MDX, or why it cannot be written; `removed` lists read only content that is gone. */
+  /** The verified MDX, or why it cannot be written; `removed` lists saved read only content that is gone. */
   check: () => BlockCheck;
   insertImage: (markdown: string) => void;
-  /** The editor's content is now on the server, so later removals are counted from it. */
-  saved: () => void;
 }
 
 interface BlockEditorProps {
   value: string;
+  /** The page as the server has it. `value` may be a draft that already lacks some of it. */
+  saved?: string;
   format: BlockFormat;
   readOnly: boolean;
   onChange: (source: string) => void;
@@ -59,47 +71,12 @@ interface BlockEditorProps {
   handleRef: MutableRefObject<BlockEditorHandle | null>;
 }
 
-interface SlashItem {
-  id: string;
-  label: string;
-  keywords: string;
-  run: (editor: TiptapEditor) => void;
-}
-
 const chain = (editor: TiptapEditor) => editor.chain().focus();
 
-const BLOCK_TYPES: SlashItem[] = [
-  { id: 'paragraph', label: '正文', keywords: 'text zhengwen', run: (e) => chain(e).clearNodes().run() },
-  { id: 'h1', label: '标题 1', keywords: 'h1 heading biaoti', run: (e) => chain(e).clearNodes().setHeading({ level: 1 }).run() },
-  { id: 'h2', label: '标题 2', keywords: 'h2 heading biaoti', run: (e) => chain(e).clearNodes().setHeading({ level: 2 }).run() },
-  { id: 'h3', label: '标题 3', keywords: 'h3 heading biaoti', run: (e) => chain(e).clearNodes().setHeading({ level: 3 }).run() },
-  { id: 'bullet', label: '无序列表', keywords: 'ul list liebiao', run: (e) => chain(e).clearNodes().toggleBulletList().run() },
-  { id: 'ordered', label: '有序列表', keywords: 'ol list liebiao', run: (e) => chain(e).clearNodes().toggleOrderedList().run() },
-  { id: 'task', label: '任务列表', keywords: 'todo task renwu', run: (e) => chain(e).clearNodes().toggleTaskList().run() },
-  { id: 'quote', label: '引用', keywords: 'quote yinyong', run: (e) => chain(e).clearNodes().setBlockquote().run() },
-  { id: 'code', label: '代码块', keywords: 'code daima', run: (e) => chain(e).clearNodes().setCodeBlock().run() },
-  {
-    id: 'callout',
-    label: '提示框',
-    keywords: 'callout tishi',
-    run: (e) => chain(e).clearNodes().insertContent({ type: 'callout', content: [{ type: 'paragraph' }] }).run(),
-  },
-  {
-    id: 'table',
-    label: '表格',
-    keywords: 'table biaoge',
-    run: (e) => chain(e).insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(),
-  },
-  { id: 'rule', label: '分割线', keywords: 'hr divider fenge', run: (e) => chain(e).setHorizontalRule().run() },
-];
-
-/** Inside a callout, a list or a table only the blocks Markdown can nest there are offered. */
-function insertableTypes(editor: TiptapEditor): SlashItem[] {
-  const { $from } = editor.state.selection;
-  if ($from.depth <= 1) return BLOCK_TYPES;
-  return BLOCK_TYPES.filter((item) => item.id !== 'callout' && item.id !== 'table');
+function chooseBlockType(editor: TiptapEditor, id: string) {
+  const refused = applyBlockType(editor, id);
+  if (refused) toast.info(refused);
 }
-
 /**
  * A slash, or the `、` a Chinese input method types on the same key, alone in a paragraph. A
  * paragraph that also holds an image or other atom does not match, so choosing never deletes it.
@@ -116,7 +93,7 @@ interface SlashMenuHandle {
   onKeyDown: (event: KeyboardEvent) => boolean;
 }
 
-const SlashMenu = forwardRef<SlashMenuHandle, Pick<SuggestionProps<SlashItem>, 'items' | 'command'>>(function SlashMenu(
+const SlashMenu = forwardRef<SlashMenuHandle, Pick<SuggestionProps<BlockType>, 'items' | 'command'>>(function SlashMenu(
   { items, command },
   ref,
 ) {
@@ -161,18 +138,18 @@ const SlashCommands = Extension.create({
   name: 'slashCommands',
   addProseMirrorPlugins() {
     return [
-      Suggestion<SlashItem, SlashItem>({
+      Suggestion<BlockType, BlockType>({
         editor: this.editor,
         findSuggestionMatch: matchSlash,
         items: ({ editor, query }) => {
           const text = query.toLowerCase();
-          return insertableTypes(editor).filter(
+          return insertableTypes(editor.state).filter(
             (item) => item.label.replace(/\s/g, '').includes(text) || item.keywords.includes(text),
           );
         },
         command: ({ editor, range, props }) => {
           editor.chain().focus().deleteRange(range).run();
-          props.run(editor);
+          chooseBlockType(editor, props.id);
         },
         render: () => {
           let menu: ReactRenderer<SlashMenuHandle> | undefined;
@@ -206,22 +183,11 @@ function apply(editor: TiptapEditor, tr: Transaction | null) {
   editor.view.focus();
 }
 
-function deleteBlock(editor: TiptapEditor) {
-  const { state, view } = editor;
-  const index = state.selection.$from.index(0);
-  if (index >= state.doc.childCount) return;
-  let position = 0;
-  for (let i = 0; i < index; i += 1) position += state.doc.child(i).nodeSize;
-  const end = position + state.doc.child(index).nodeSize;
-  view.dispatch(state.tr.delete(position, end).scrollIntoView());
-  view.focus();
-}
-
 function setLink(editor: TiptapEditor) {
   const current = String(editor.getAttributes('link').href ?? '');
   const href = window.prompt('链接地址（留空则移除链接）', current);
   if (href === null) return;
-  const url = href.trim();
+  const url = href.trim() && normalizeLink(href);
   if (!url) {
     chain(editor).extendMarkRange('link').unsetLink().run();
     return;
@@ -278,6 +244,7 @@ function Toolbar({ editor }: { editor: TiptapEditor }) {
       strike: current.isActive('strike'),
       code: current.isActive('code'),
       link: current.isActive('link'),
+      deleteLabel: deleteLabel(current.state),
       table: current.isActive('table'),
       codeBlock: current.isActive('codeBlock'),
       callout: current.isActive('callout'),
@@ -304,10 +271,12 @@ function Toolbar({ editor }: { editor: TiptapEditor }) {
         <select
           aria-label="内容块类型"
           className="lg-input ns-tool-select"
-          value={known ? selectValue : ''}
-          onChange={(event) => BLOCK_TYPES.find((item) => item.id === event.target.value)?.run(editor)}
+          value={known && !state.table ? selectValue : ''}
+          disabled={state.table}
+          title={state.table ? '表格单元格里只能放文字' : undefined}
+          onChange={(event) => chooseBlockType(editor, event.target.value)}
         >
-          {!known && <option value="">当前内容块</option>}
+          {(!known || state.table) && <option value="">{state.table ? '单元格' : '当前内容块'}</option>}
           {BLOCK_TYPES.map((item) => (
             <option key={item.id} value={item.id}>
               {item.label}
@@ -335,7 +304,7 @@ function Toolbar({ editor }: { editor: TiptapEditor }) {
         <ToolButton label="下移内容块" onClick={() => apply(editor, moveBlockTransaction(editor.state, 1))}>
           <ArrowDown className="h-4 w-4" />
         </ToolButton>
-        <ToolButton label="删除内容块" onClick={() => deleteBlock(editor)}>
+        <ToolButton label={state.deleteLabel} onClick={() => apply(editor, deleteBlockTransaction(editor.state))}>
           <Trash2 className="h-4 w-4" />
         </ToolButton>
         <ToolButton label="撤销" disabled={!state.canUndo} onClick={() => chain(editor).undo().run()}>
@@ -411,6 +380,7 @@ function BlockSurface({
   readOnly,
   onChange,
   baseRef,
+  savedDocument,
   editorRef,
   handleRef,
 }: {
@@ -418,10 +388,12 @@ function BlockSurface({
   readOnly: boolean;
   onChange: (source: string) => void;
   baseRef: MutableRefObject<BlockDocument>;
+  savedDocument: () => BlockDocument | null;
   editorRef: MutableRefObject<TiptapEditor | null>;
   handleRef: MutableRefObject<BlockEditorHandle | null>;
 }) {
   const extensions = useMemo(() => [...blockExtensions(), SlashCommands], []);
+  const live = useRef<TiptapEditor | null>(null);
 
   const editor = useEditor({
     extensions,
@@ -430,6 +402,32 @@ function BlockSurface({
     immediatelyRender: false,
     editorProps: {
       attributes: { class: 'ns-prose', 'aria-label': '块编辑正文', spellcheck: 'false' },
+      /* With nothing to link, Ctrl+K stays the command palette. */
+      handleKeyDown: (_view, event) => {
+        const current = live.current;
+        if (!current || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k') return false;
+        if (current.state.selection.empty && !current.isActive('link')) return false;
+        event.preventDefault();
+        event.stopPropagation();
+        setLink(current);
+        return true;
+      },
+      transformPastedHTML: (html) => {
+        const cleaned = cleanPastedHtml(html);
+        if (cleaned.droppedImages) {
+          toast.warning(`有 ${cleaned.droppedImages} 张图片无法粘贴，请从附件库上传后插入。`);
+        }
+        return cleaned.html;
+      },
+      handlePaste: (view, event) => {
+        const data = event.clipboardData;
+        const { $from } = view.state.selection;
+        if (!data || data.types.includes('text/html') || $from.parent.type.spec.code || $from.depth !== 1) return false;
+        const content = markdownToContent(data.getData('text/plain'));
+        if (!content) return false;
+        live.current?.commands.insertContent(content);
+        return true;
+      },
     },
     onUpdate: ({ editor: current }) => {
       onChange(serializeBlockDocument(baseRef.current, current.state.doc));
@@ -437,23 +435,21 @@ function BlockSurface({
   });
 
   useEffect(() => {
+    live.current = editor;
     editorRef.current = editor;
     /* Only a page that opened has a handle, so a refused page still saves as plain source. */
     handleRef.current = editor && {
       check: () => ({
         ...verifyBlockDocument(baseRef.current, editor.state.doc),
-        removed: removedOpaque(baseRef.current, editor.state.doc),
+        removed: removedOpaque(savedDocument() ?? baseRef.current, editor.state.doc),
       }),
       insertImage: (markdown) => apply(editor, insertImageTransaction(editor.state, markdown)),
-      saved: () => {
-        baseRef.current = { ...baseRef.current, content: editor.getJSON() };
-      },
     };
     return () => {
       editorRef.current = null;
       handleRef.current = null;
     };
-  }, [baseRef, editor, editorRef, handleRef]);
+  }, [baseRef, editor, editorRef, handleRef, savedDocument]);
 
   useEffect(() => {
     editor?.setEditable(!readOnly, false);
@@ -479,13 +475,27 @@ function BlockSurface({
  * A block view over the page's MDX. The MDX string stays the only copy of the page: this reads it,
  * writes changed blocks back into it, and refuses pages it cannot reproduce exactly.
  */
-export function BlockEditor({ value, format, readOnly, onChange, onExit, handleRef }: BlockEditorProps) {
+export function BlockEditor({ value, saved, format, readOnly, onChange, onExit, handleRef }: BlockEditorProps) {
   const [session, setSession] = useState(() => ({ id: 0, opened: openBlockDocument(value, format) }));
   const emitted = useRef(value);
   const editorRef = useRef<TiptapEditor | null>(null);
   const baseRef = useRef<BlockDocument>(null as unknown as BlockDocument);
   const opened = session.opened;
   if (opened.ok && !baseRef.current) baseRef.current = opened.document;
+
+  /* Parsed only when asked, and once for each version of the page. */
+  const savedRef = useRef({ saved, format });
+  savedRef.current = { saved, format };
+  const parsedSaved = useRef<{ source: string; document: BlockDocument | null }>(undefined);
+  const savedDocument = useCallback(() => {
+    const current = savedRef.current;
+    if (current.saved === undefined) return null;
+    if (parsedSaved.current?.source !== current.saved) {
+      const result = openBlockDocument(current.saved, current.format);
+      parsedSaved.current = { source: current.saved, document: result.ok ? result.document : null };
+    }
+    return parsedSaved.current.document;
+  }, []);
 
   /* The page can change from outside: a restored draft, a rollback, or the server's copy after a save. */
   useEffect(() => {
@@ -534,6 +544,7 @@ export function BlockEditor({ value, format, readOnly, onChange, onExit, handleR
           onChange(source);
         }}
         baseRef={baseRef}
+        savedDocument={savedDocument}
         editorRef={editorRef}
         handleRef={handleRef}
       />

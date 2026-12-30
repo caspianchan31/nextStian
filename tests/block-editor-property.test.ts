@@ -28,9 +28,20 @@ interface Facts {
 /** What a reader gets, read with the page's own parser and independently of the editor's code. */
 function facts(source: string, format: BlockFormat): Facts {
   const out: Facts = { hrefs: [], text: '' };
+  const { body } = splitFrontmatter(source);
+  /*
+   * The one intended change of target: a bare address ends before the Chinese punctuation that
+   * GFM reads into it.
+   */
+  const target = (node: any): string => {
+    const text = node.children?.length === 1 ? String(node.children[0].value ?? '') : '';
+    const bare = node.type === 'link' && body.slice(node.position?.start.offset, node.position?.end.offset) === text;
+    const at = bare ? text.search(/[，。；：！？、…）】》」』]/) : -1;
+    return at > 0 ? node.url.slice(0, at - text.length) : node.url;
+  };
   const visit = (node: any) => {
     if (node.type === 'link' || node.type === 'definition' || node.type === 'image') {
-      out.hrefs.push(`${node.url}|${node.title ?? ''}`);
+      out.hrefs.push(`${target(node)}|${node.title ?? ''}`);
     }
     if (['text', 'inlineCode', 'code', 'math', 'inlineMath', 'html'].includes(node.type)) out.text += node.value;
     if (node.type === 'code') out.text += `${node.lang ?? ''}${node.meta ?? ''}`;
@@ -41,7 +52,7 @@ function facts(source: string, format: BlockFormat): Facts {
       .join();
     node.children?.forEach(visit);
   };
-  visit(parseBody(splitFrontmatter(source).body, format));
+  visit(parseBody(body, format));
   /* Only the whitespace Markdown itself trims; full-width and non-breaking spaces must survive. */
   out.text = out.text.replace(/[ \t\r\n]+/g, '');
   return out;
