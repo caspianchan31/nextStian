@@ -51,6 +51,7 @@ import {
 import { IOSSwitch, PrimaryActionButton } from './ui/liquid-primitives';
 import { WebhooksPanel } from './webhooks-panel';
 import { AuditPanel } from './audit-panel';
+import { SearchIndexPanel } from './search-index-panel';
 
 const MODAL_SPRING = { type: 'spring' as const, stiffness: 420, damping: 32 };
 
@@ -1379,6 +1380,8 @@ export function SpaceSettingsView({
           </div>
         </section>
       )}
+
+      <SearchIndexPanel siteRole={actorSiteRole} />
 
       {/* Modals */}
       <ConfirmPublicVisibilityModal

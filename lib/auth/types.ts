@@ -406,16 +406,26 @@ export function isPathAllowedInSpace(
   spaceId: string,
   relPath: string,
 ): boolean {
-  if (principal.kind !== 'api_key') return true;
-  if (!principal.spaceIds.includes(spaceId)) return false;
-  if (principal.pathPrefixes.length === 0) return true;
+  const prefixes = allowedPathPrefixes(principal, spaceId);
+  if (prefixes === null) return true;
 
   const normPath = relPath.normalize('NFC').replace(/^\/+|\/+$/g, '');
-  return principal.pathPrefixes.some((entry) => {
+  return prefixes.some((prefix) => matchesRelPrefix(normPath, prefix));
+}
+
+/**
+ * The space-relative prefixes `principal` is limited to: `null` when the space is not limited by
+ * path, an empty list when nothing in it is allowed. Queries use this to narrow what they read.
+ */
+export function allowedPathPrefixes(principal: Principal, spaceId: string): string[] | null {
+  if (principal.kind !== 'api_key') return null;
+  if (!principal.spaceIds.includes(spaceId)) return [];
+  if (principal.pathPrefixes.length === 0) return null;
+  const prefixes = principal.pathPrefixes.flatMap((entry) => {
     const prefix = resolveEntryPrefixForSpace(principal, spaceId, entry);
-    if (prefix === null) return false;
-    return matchesRelPrefix(normPath, prefix);
+    return prefix === null ? [] : [prefix];
   });
+  return prefixes.includes('') ? null : prefixes;
 }
 
 /**

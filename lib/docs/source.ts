@@ -6,14 +6,24 @@ import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { loader, llms, type MetaData, type PageData, type StaticSource } from 'fumadocs-core/source';
 import { createFromSource } from 'fumadocs-core/search/server';
 import { structure } from 'fumadocs-core/mdx-plugins/remark-structure';
-import type { Folder } from 'fumadocs-core/page-tree';
 import { hasScope, isPathAllowedInSpace, type Principal, type SpaceRole } from '../auth/types';
 import { DEFAULT_SPACE_SLUG, ensureDbReady, sanitizeDbErrorMessage, schema, type AppDbOrTx } from '../db';
 import type { SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
-import { ensureSearchIndex } from '../search/indexer';
-import { queryIndex, type IndexedHit, type IndexedPage } from '../search/query';
-import { hasCjk, parseSearchQuery } from '../search/tokenize';
+import {
+  computeFacets,
+  contentKinds,
+  hasFilters,
+  matchesFilters,
+  type FacetPage,
+  type SearchFacets,
+  type SearchFilters,
+} from '../search/facets';
+import { highlightRanges } from '../search/highlight';
+import { ensureSearchIndex, resetSearchFreshness } from '../search/indexer';
+import { describePages, type PageLink, type SearchScope } from '../search/pages';
+import { citationUrl, findPages, pageHits, type IndexedHit, type RankedPage } from '../search/query';
+import { parseSearchQuery } from '../search/tokenize';
 import { registerStarterDocsBootstrap } from './bootstrap';
 import { sanitizeFolderMeta } from './meta-schema';
 import { parseDocsRouteSlug, spaceDocUrl } from './paths';
@@ -45,6 +55,7 @@ type Source = StaticSource<{ pageData: DocPageData; metaData: MetaData }>;
 export interface SourceMeta {
   spaceId: string;
   spaceSlug: string;
+  spaceName: string;
   spaceVersion: number;
   principalScopeKey: string;
 }
@@ -233,6 +244,7 @@ export async function buildSource(
   sourceMetaMap.set(built, {
     spaceId: space.id,
     spaceSlug: space.slug,
+    spaceName: space.name,
     spaceVersion: space.version,
     principalScopeKey: principalScopeKey(principal, effectiveRole),
   });
@@ -385,6 +397,7 @@ const searchCache = (globalSearch.__nextstianSearch ??= new Map<string, SearchAp
 
 export function clearSearchCacheForTests() {
   searchCache.clear();
+  resetSearchFreshness();
 }
 
 /**
@@ -429,75 +442,105 @@ export interface SearchReadableOptions {
   limit?: number;
   tag?: string[];
   locale?: string;
+  filters?: SearchFilters;
+  /** Also count the matches per facet. */
+  facets?: boolean;
+}
+
+export type SearchHitItem = SearchResultItem & Pick<IndexedHit, 'pageId' | 'version' | 'citationUrl' | 'highlights'>;
+
+interface SearchOutcome {
+  hits: SearchHitItem[];
+  facets?: SearchFacets;
 }
 
 const DEFAULT_INDEX_LIMIT = 60;
+/** The in-memory engine filters after searching, so filtered searches ask it for this many. */
+const MEMORY_FILTER_LIMIT = 5_000;
 
 /** `NEXTSTIAN_SEARCH_ENGINE=memory` turns the database index off. */
-export function usesSearchIndex(query: string, tag?: string[]): boolean {
-  return process.env.NEXTSTIAN_SEARCH_ENGINE !== 'memory' && !tag?.length && hasCjk(query);
+export function usesSearchIndex(tag?: string[]): boolean {
+  return process.env.NEXTSTIAN_SEARCH_ENGINE !== 'memory' && !tag?.length;
 }
 
-/** Folder and separator names above each page, matching what the in-memory search returns. */
-function pageBreadcrumbs(source: Loader): Map<string, string[]> {
-  const out = new Map<string, string[]>();
-  const named = (name: unknown): name is string => typeof name === 'string' && name.length > 0;
-  const walk = (folder: ReturnType<Loader['getPageTree']> | Folder, parents: string[]) => {
-    const trail = named(folder.name) ? [...parents, folder.name] : parents;
-    if ('index' in folder && folder.index && !out.has(folder.index.url)) out.set(folder.index.url, trail);
-    let current = trail;
-    for (const node of folder.children) {
-      if (node.type === 'separator') current = named(node.name) ? [...trail, node.name] : trail;
-      else if (node.type === 'folder') walk(node, current);
-      else if (!out.has(node.url)) out.set(node.url, current);
-    }
-  };
-  walk(source.getPageTree(), []);
-  return out;
-}
-
-export interface IndexedSearch {
-  hits: IndexedHit[];
-  /** Readable pages of the searched spaces, keyed by URL. */
-  pages: Map<string, DocSummary>;
+export interface IndexedSearch extends SearchOutcome {
+  /** The pages behind the hits, keyed by URL. */
+  pages: Map<string, { spaceSlug: string; path: string; url: string; version: number }>;
   spaceIds: string[];
 }
 
+function facetPage(page: RankedPage, space: SpaceRow): FacetPage {
+  return {
+    id: page.id,
+    title: page.title,
+    spaceSlug: space.slug,
+    spaceName: space.name,
+    ancestors: page.ancestors,
+    authorId: page.updatedById,
+    authorName: page.updatedByName,
+    updatedAt: page.updatedAt,
+    kinds: page.kinds,
+  };
+}
+
 /**
- * Searches the database index. Pages come from the same permission-filtered source as the
- * reader, and only their IDs can be returned. Resolves to `null` when the index cannot
- * answer completely, so the caller falls back to the in-memory search.
+ * Searches the database index. Every returned or counted page has passed the same permission
+ * check as the reader, and only the matching pages and their ancestors are read. Resolves to
+ * `null` when the index cannot answer completely, so the caller falls back to the in-memory
+ * search.
  */
 export async function searchIndexedPages(
   principal: Principal,
   query: string,
-  targets: ReadonlyArray<{ slug: string; includes?: (path: string) => boolean }>,
-  limit?: number,
-  onePerUrl?: boolean,
+  targets: ReadonlyArray<{ slug: string; folder?: string }>,
+  options: Pick<SearchReadableOptions, 'limit' | 'filters' | 'facets'> & { onePerUrl?: boolean } = {},
 ): Promise<IndexedSearch | null> {
   const terms = parseSearchQuery(query);
   if (!terms) return null;
 
-  const readable = new Map<string, IndexedPage>();
-  const pages = new Map<string, DocSummary>();
-  const spaceIds: string[] = [];
+  const db = await ensureDbReady();
+  const scopes: SearchScope[] = [];
   for (const target of targets) {
-    const source = await buildSource(principal, target.slug, { withContent: false });
-    spaceIds.push(getSourceMeta(source)!.spaceId);
-    const breadcrumbs = pageBreadcrumbs(source);
-    for (const page of source.getPages()) {
-      const { summary, title } = page.data;
-      if (target.includes && !target.includes(summary.path)) continue;
-      readable.set(summary.docId!, { url: page.url, title, breadcrumbs: breadcrumbs.get(page.url) });
-      pages.set(page.url, summary);
-    }
+    const { space, memberRole } = await resolveAuthorizedSpaceWithRole(db, principal, target.slug, 'read');
+    scopes.push({ space, memberRole, folder: target.folder || undefined });
   }
+  const spaceIds = scopes.map((scope) => scope.space.id);
 
   try {
-    const db = await ensureDbReady();
     if (!(await ensureSearchIndex(db, spaceIds))) return null;
+    const { limit, filters, facets, onePerUrl } = options;
     const max = limit !== undefined && limit > 0 ? limit : DEFAULT_INDEX_LIMIT * targets.length;
-    return { hits: await queryIndex(db, terms, readable, max, onePerUrl), pages, spaceIds };
+    const found = await findPages(db, principal, terms, scopes, { limit: max, filters, facets });
+
+    const links = new Map<string, PageLink>();
+    for (const scope of scopes) {
+      const own = found.pages.filter((page) => page.spaceId === scope.space.id);
+      if (own.length === 0) continue;
+      for (const [id, link] of await describePages(db, principal, scope, own)) links.set(id, link);
+    }
+    const spaces = new Map(scopes.map((scope) => [scope.space.id, scope.space]));
+    const pages: IndexedSearch['pages'] = new Map();
+    const ordered = found.pages.flatMap((page) => {
+      const link = links.get(page.id);
+      if (!link) return [];
+      const { slug } = spaces.get(page.spaceId)!;
+      pages.set(link.url, { spaceSlug: slug, path: page.path, url: link.url, version: page.version });
+      return [{ pageId: page.id, title: page.title, ...link }];
+    });
+
+    return {
+      hits: await pageHits(db, terms, ordered, max, onePerUrl),
+      pages,
+      spaceIds,
+      ...(found.counted
+        ? {
+            facets: computeFacets(
+              found.counted.pages.map((page) => facetPage(page, spaces.get(page.spaceId)!)),
+              { includeAuthor: principal.kind !== 'anonymous', complete: found.counted.complete },
+            ),
+          }
+        : {}),
+    };
   } catch (error) {
     console.error(`[search] index query failed: ${sanitizeDbErrorMessage(error).slice(0, 300)}`);
     return null;
@@ -518,6 +561,7 @@ export interface SearchReadablePage {
   total: number;
   hasMore: boolean;
   totalIsExact: boolean;
+  facets?: SearchFacets;
 }
 
 const CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
@@ -574,65 +618,35 @@ async function searchWithCjkRecall(
     : merged;
 }
 
-/**
- * Searches either a single authorized space (throwing uniform 404 when invisible/missing)
- * or searches across all spaces readable by `principal`. CJK queries are ranked by the
- * PostgreSQL index; everything else, and CJK while the index is incomplete, uses the
- * per-space in-memory search.
- * Every result carries its space-qualified URL (`/docs/<space>/<slug>`).
- */
-export async function searchReadableSpaces(
-  principal: Principal,
-  query: string,
-  spaceSlug?: string,
-  options: SearchReadableOptions = {},
-): Promise<SearchResultItem[]> {
-  assertNoNul(query, 'Search query');
-  assertNoNul(spaceSlug, 'Space');
-
-  const trimmedSpace = spaceSlug?.trim();
-  const searchOpts = {
-    ...(options.limit !== undefined ? { limit: options.limit } : {}),
-    ...(options.tag !== undefined ? { tag: options.tag } : {}),
-    ...(options.locale !== undefined ? { locale: options.locale } : {}),
-  };
-
-  if (trimmedSpace) {
-    if (usesSearchIndex(query, options.tag)) {
-      const indexed = await searchIndexedPages(principal, query, [{ slug: trimmedSpace }], options.limit);
-      if (indexed) return indexed.hits;
-    }
-    const source = await buildSource(principal, trimmedSpace);
-    if (!query.trim()) return [];
-    return searchWithCjkRecall(searchServer(source), query, searchOpts);
-  }
-
-  if (!hasScope(principal, 'read')) {
-    throw new DocsError('forbidden', 'This key lacks the "read" scope', { requiredScope: 'read' });
-  }
-
-  const readableSpaces = await listReadableSpaces(principal);
-  if (!query.trim() || readableSpaces.length === 0) {
-    return [];
-  }
-
-  if (usesSearchIndex(query, options.tag)) {
-    const targets = readableSpaces.map((space) => ({ slug: space.slug }));
-    const indexed = await searchIndexedPages(principal, query, targets, options.limit);
-    if (indexed) return indexed.hits;
-  }
-
-  const bySpace: SearchResultItem[][] = [];
-  for (const space of readableSpaces) {
-    const source = await buildSource(principal, space.slug);
-    bySpace.push(await searchWithCjkRecall(searchServer(source), query, searchOpts));
-  }
-  const merged = interleaveByPage(bySpace);
-
-  if (options.limit !== undefined && options.limit > 0) {
-    return merged.slice(0, options.limit);
-  }
-  return merged;
+/** The readable pages of one source, described the way the facets and filters need them. */
+function sourceFacetPages(source: Loader): Map<string, FacetPage & { version: number }> {
+  const { spaceSlug, spaceName } = getSourceMeta(source)!;
+  const pages = source.getPages();
+  const byId = new Map(pages.map((page) => [page.data.summary.docId!, page.data.summary]));
+  return new Map(
+    pages.map((page) => {
+      const { summary } = page.data;
+      const ancestors: Array<{ id: string; title: string }> = [];
+      for (let parent = byId.get(summary.parentId ?? ''); parent; parent = byId.get(parent.parentId ?? '')) {
+        ancestors.unshift({ id: parent.docId!, title: parent.title });
+      }
+      return [
+        page.url,
+        {
+          id: summary.docId!,
+          title: summary.title,
+          version: summary.version,
+          spaceSlug,
+          spaceName,
+          ancestors,
+          authorId: summary.lastActor.id,
+          authorName: summary.lastActor.name,
+          updatedAt: new Date(summary.updatedAt),
+          kinds: contentKinds(page.data.body),
+        },
+      ];
+    }),
+  );
 }
 
 /** Takes one page (with its heading and text hits) from each space in turn, so no space is cut off by the limit. */
@@ -649,6 +663,104 @@ export function interleaveByPage<T extends { type: string }>(lists: readonly T[]
   return Array.from({ length: rounds }, (_, index) => queues.flatMap((pages) => pages[index] ?? [])).flat();
 }
 
+/** The per-space in-memory search, with the same filters, facets and citations as the index. */
+async function searchInMemory(
+  principal: Principal,
+  query: string,
+  slugs: readonly string[],
+  options: SearchReadableOptions,
+): Promise<SearchOutcome> {
+  const { filters = {}, facets } = options;
+  const filtering = hasFilters(filters) || facets;
+  const searchOpts = {
+    ...(options.limit !== undefined ? { limit: options.limit } : {}),
+    ...(options.tag !== undefined ? { tag: options.tag } : {}),
+    ...(options.locale !== undefined ? { locale: options.locale } : {}),
+    ...(filtering ? { limit: MEMORY_FILTER_LIMIT } : {}),
+  };
+  const needles = parseSearchQuery(query)?.needles ?? [];
+  const counted = new Map<string, FacetPage>();
+  const bySpace: SearchHitItem[][] = [];
+  for (const slug of slugs) {
+    const source = await buildSource(principal, slug);
+    if (!query.trim()) continue;
+    const pages = sourceFacetPages(source);
+    const results = await searchWithCjkRecall(searchServer(source), query, searchOpts);
+    bySpace.push(
+      results.flatMap((hit) => {
+        const [base, anchor] = hit.url.split('#');
+        const page = pages.get(base);
+        if (!page || !matchesFilters(page, filters)) return [];
+        counted.set(page.id, page);
+        return [
+          {
+            ...hit,
+            pageId: page.id,
+            version: page.version,
+            citationUrl: citationUrl(page.id, page.version, anchor),
+            highlights: highlightRanges(hit.content, needles),
+          },
+        ];
+      }),
+    );
+  }
+  const merged = bySpace.length === 1 ? bySpace[0] : interleaveByPage(bySpace);
+  const limit = options.limit !== undefined && options.limit > 0 ? options.limit : undefined;
+  return {
+    hits: limit ? merged.slice(0, limit) : merged,
+    ...(facets
+      ? { facets: computeFacets([...counted.values()], { includeAuthor: principal.kind !== 'anonymous', complete: true }) }
+      : {}),
+  };
+}
+
+/**
+ * Searches either a single authorized space (throwing uniform 404 when invisible/missing)
+ * or searches across all spaces readable by `principal`. Queries are answered by the
+ * PostgreSQL index; while it is incomplete, or for tag filters, by the per-space in-memory
+ * search.
+ * Every result carries its space-qualified URL (`/docs/<space>/<slug>`).
+ */
+async function runSearch(
+  principal: Principal,
+  query: string,
+  spaceSlug?: string,
+  options: SearchReadableOptions = {},
+): Promise<SearchOutcome> {
+  assertNoNul(query, 'Search query');
+  assertNoNul(spaceSlug, 'Space');
+  if (options.filters?.author !== undefined && principal.kind === 'anonymous') {
+    throw new DocsError('forbidden', 'Filtering by author requires signing in');
+  }
+
+  const trimmedSpace = spaceSlug?.trim();
+  let slugs: string[];
+  if (trimmedSpace) {
+    slugs = [trimmedSpace];
+  } else {
+    if (!hasScope(principal, 'read')) {
+      throw new DocsError('forbidden', 'This key lacks the "read" scope', { requiredScope: 'read' });
+    }
+    slugs = (await listReadableSpaces(principal)).map((space) => space.slug);
+    if (!query.trim() || slugs.length === 0) return { hits: [] };
+  }
+
+  if (usesSearchIndex(options.tag)) {
+    const indexed = await searchIndexedPages(principal, query, slugs.map((slug) => ({ slug })), options);
+    if (indexed) return indexed;
+  }
+  return searchInMemory(principal, query, slugs, options);
+}
+
+export async function searchReadableSpaces(
+  principal: Principal,
+  query: string,
+  spaceSlug?: string,
+  options: SearchReadableOptions = {},
+): Promise<SearchHitItem[]> {
+  return (await runSearch(principal, query, spaceSlug, options)).hits;
+}
+
 /** Paged Notion-style search over the same ACL-filtered index as the legacy array API. */
 export async function searchReadableSpacesPaged(
   principal: Principal,
@@ -662,7 +774,7 @@ export async function searchReadableSpacesPaged(
   const pageSize = Number.isInteger(rawPageSize) && rawPageSize > 0 ? Math.min(rawPageSize, 50) : 20;
   const start = (page - 1) * pageSize;
   const inspectionLimit = Math.min(5_000, start + pageSize + 1);
-  const hits = await searchReadableSpaces(principal, query, spaceSlug, {
+  const { hits, facets } = await runSearch(principal, query, spaceSlug, {
     ...options,
     limit: inspectionLimit,
   });
@@ -676,5 +788,6 @@ export async function searchReadableSpacesPaged(
     total: hits.length,
     hasMore,
     totalIsExact: !hasMore && hits.length < inspectionLimit,
+    ...(facets ? { facets } : {}),
   };
 }

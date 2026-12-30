@@ -6,7 +6,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { ArrowUpRight, Check, Copy, FileText, RotateCcw, Search, Send, Sparkles, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { copyText } from '@/lib/client/api';
-import { useSearchState } from './use-search';
+import { highlighted, highlightUrl, useSearchState } from './use-search';
 import { APPLE_SPRING } from './ui/liquid-primitives';
 
 const SUGGESTIONS = ['乐观锁', 'Scoped API Key', 'llms.txt', '回滚'];
@@ -16,7 +16,7 @@ export function AskAI({ open, onClose }: { open: boolean; onClose: () => void })
   const [input, setInput] = useState('');
   const [question, setQuestion] = useState('');
   const [copied, setCopied] = useState(false);
-  const { hits, loading } = useSearchState(question);
+  const { hits, loading, failed } = useSearchState(question);
 
   useEffect(() => {
     if (!open) return;
@@ -27,7 +27,7 @@ export function AskAI({ open, onClose }: { open: boolean; onClose: () => void })
 
   async function copyPrompt() {
     const origin = window.location.origin;
-    const passages = hits.slice(0, 6).map((hit) => `- ${hit.text} (${origin}${hit.url})`);
+    const passages = hits.slice(0, 6).map((hit) => `- ${hit.text} (${origin}${hit.citationUrl})`);
     const prompt = `请根据以下文档片段回答问题：${question}\n\n${passages.join('\n')}\n\n全文索引：${origin}/llms.txt`;
     try {
       await copyText(prompt);
@@ -153,7 +153,9 @@ export function AskAI({ open, onClose }: { open: boolean; onClose: () => void })
                           ? '正在检索本地文档…'
                           : hits.length > 0
                             ? `命中 ${Math.min(hits.length, 6)} 条相关片段`
-                            : '未找到匹配片段'}
+                            : failed
+                              ? '检索失败'
+                              : '未找到匹配片段'}
                       </span>
                       {!loading && hits.length > 0 && (
                         <button
@@ -171,18 +173,20 @@ export function AskAI({ open, onClose }: { open: boolean; onClose: () => void })
                       <p className="text-[12.5px] text-[var(--lg-text-3)]">正在扫描最新知识库索引…</p>
                     ) : hits.length === 0 ? (
                       <p className="text-[12.5px] text-[var(--lg-text-2)]">
-                        可以换一个关键词，例如「乐观锁」「MCP」或「llms.txt」。
+                        {failed ? '请清空后重试。' : '可以换一个关键词，例如「乐观锁」「MCP」或「llms.txt」。'}
                       </p>
                     ) : (
                       <div className="flex flex-col gap-2">
                         {hits.slice(0, 6).map((hit) => (
                           <Link
                             key={hit.id}
-                            href={hit.url}
+                            href={highlightUrl(hit.url, question)}
                             onClick={onClose}
                             className="group flex flex-col gap-1.5 rounded-[11px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] p-3 text-[12.5px] transition-all hover:border-[var(--lg-border-strong)] hover:shadow-[var(--lg-shadow-xs)]"
                           >
-                            <span className="line-clamp-3 leading-relaxed text-[var(--lg-text)]">{hit.text}</span>
+                            <span className="line-clamp-3 leading-relaxed text-[var(--lg-text)]">
+                              {highlighted(hit, 60)}
+                            </span>
                             <span className="inline-flex items-center justify-between gap-2">
                               <span className="lg-chip lg-mono !py-0.5 !text-[10.5px]">
                                 <FileText className="h-2.5 w-2.5" />

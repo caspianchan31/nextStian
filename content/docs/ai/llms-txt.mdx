@@ -35,10 +35,12 @@ curl -H "Accept: text/markdown" \
 一旦请求携带了登录 Cookie 或 `Authorization: Bearer` 凭据，或访问非 `public` 空间，响应均强制附加 `Cache-Control: private, no-store` 与 `Vary: Authorization, Cookie`，防止 CDN 或反向代理缓存私有语料。
 </Callout>
 
-## 零大模型本地多语言检索（zbsearch）
+## 零大模型本地多语言检索
 
-站内 `⌘K` Spotlight、悬浮 `Ask AI` 抽屉、`/api/search` 接口以及 MCP `search_docs` 工具均共用基于 Fumadocs `zbsearch` 的纯本地多语言全文检索：
+站内 `⌘K` Spotlight、悬浮 `Ask AI` 抽屉、`/api/search` 接口以及 MCP `search_docs` 工具共用本地 PostgreSQL 全文索引（PGlite 同样可用）。索引构建完成之前由 Fumadocs `zbsearch` 回答：
 
 - **零外部 API Key**：无需配置 OpenAI / Anthropic 密钥，也不外传任何内部文档内容。
-- **按空间版本号增量刷新**：每次文档事务提交会递增 `spaces.version`，检索索引仅在对应空间版本变化时按需重建，保证写入立即可搜且不同空间索引完全物理隔离。
-- **章节深链引用**：`Ask AI` 抽屉将命中结果直接定位到对应二级标题锚点，支持一键复制带上下文引用的 Prompt 交给你的本地 Coding Agent。
+- **增量更新**：改过的页面在下次搜索时更新索引，写入后立即可搜。
+- **权限一致**：只返回和统计你能阅读的页面。
+- **筛选**：空间、页面子树、作者（需登录）、更新时间、内容类型。
+- **引用链接**：每条结果带 `/cite/<pageId>/<version>`，页面改名或移动后仍然有效，页面有新版本时会提示。`Ask AI` 复制的 Prompt 使用这种链接。

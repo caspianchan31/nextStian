@@ -41,7 +41,7 @@ flowchart LR
   </Accordion>
   <Accordion title="零内置大模型锁定">
 
-网页端 `Ask AI` 与 `/api/search` 基于 Fumadocs 本地多语言引擎 `zbsearch` 运行，不强制绑定外部 LLM API Key，也不依赖 `pgvector`，把推理控制权完整交还给你偏好的 AI Agent。
+网页端 `Ask AI` 与 `/api/search` 基于本地 PostgreSQL 全文索引运行，不强制绑定外部 LLM API Key，也不依赖 `pgvector`，把推理控制权完整交还给你偏好的 AI Agent。
 
   </Accordion>
   <Accordion title="纵深防御优先">

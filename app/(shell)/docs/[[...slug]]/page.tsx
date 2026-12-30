@@ -5,6 +5,7 @@ import { ChevronRight, FilePlus2 } from 'lucide-react';
 import { flattenTree } from 'fumadocs-core/page-tree';
 import { DocActions } from '@/components/doc-actions';
 import { EmbeddedToc } from '@/components/embedded-toc';
+import { HighlightTerms } from '@/components/highlight-terms';
 import { resolvePrincipal } from '@/lib/auth/principal';
 import { canWriteSpaceWithRole, type Principal } from '@/lib/auth/types';
 import { ensureDbReady } from '@/lib/db';
@@ -192,7 +193,10 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
           <span className="text-[var(--lg-text-3)] max-sm:hidden">与 /llms.txt 同源</span>
         </div>
 
-        <div className="lg-prose prose">{content}</div>
+        {/* Keyed so that marks are redone when the text changes. */}
+        <HighlightTerms key={`${page.url}@${summary.version}`} className="lg-prose prose">
+          {content}
+        </HighlightTerms>
       </article>
 
       {/* Embedded right TOC & file metadata inside the same workspace sheet */}

@@ -1,9 +1,9 @@
 /**
  * Search latency, memory and recall on a generated Chinese corpus.
  *
- * Uses only APIs that exist both before and after the PostgreSQL search index, so CI can run
- * the same file against the base commit and the head commit. Set DATABASE_URL to measure
- * PostgreSQL, leave it empty for in-memory PGlite. Run with `tsx --expose-gc`.
+ * Calls only APIs that the previous release also has (it ignores the facet option), so CI can
+ * run the same file against it and the head commit. Set DATABASE_URL to measure PostgreSQL,
+ * leave it empty for in-memory PGlite. Run with `tsx --expose-gc`.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url';
 import { eq, sql } from 'drizzle-orm';
 import { ANONYMOUS_PRINCIPAL } from '../lib/auth/types';
 import { closeDb, ensureDbReady, getDbDriver, schema } from '../lib/db';
-import { buildSource, searchReadableSpaces } from '../lib/docs/source';
+import { buildSource, searchReadableSpaces, searchReadableSpacesPaged } from '../lib/docs/source';
 
 const SIZE = Number(process.env.SIZE ?? 300);
 const LABEL = process.env.LABEL ?? 'local';
@@ -171,6 +171,18 @@ async function main() {
     Object.entries(byQuery).map(([query, values]) => [query, percentile(values, 0.5)]),
   );
 
+  const english: number[] = [];
+  const faceted: number[] = [];
+  const facetOptions = { facets: true } as Parameters<typeof searchReadableSpacesPaged>[3];
+  for (let round = 0; round < 5; round += 1) {
+    english.push((await timed(() => search('export const retry', 21)))[1]);
+    faceted.push(
+      (await timed(() => searchReadableSpacesPaged(ANONYMOUS_PRINCIPAL, '量子纠缠', undefined, facetOptions)))[1],
+    );
+  }
+  report.englishWarmP50Ms = percentile(english, 0.5);
+  report.pagedWithFacetsP50Ms = percentile(faceted, 0.5);
+
   const [, sourceMs] = await timed(async () => {
     for (const slug of SPACES) await buildSource(ANONYMOUS_PRINCIPAL, slug);
   });
@@ -184,6 +196,17 @@ async function main() {
   const [broad, broadMs] = await timed(() => search('我们可以管理页面', 21));
   report.broadQueryMs = broadMs;
   report.broadQueryHits = broad.length;
+
+  const broadWarm: number[] = [];
+  const broadFaceted: number[] = [];
+  for (let round = 0; round < 5; round += 1) {
+    broadWarm.push((await timed(() => search('我们可以管理页面', 21)))[1]);
+    broadFaceted.push(
+      (await timed(() => searchReadableSpacesPaged(ANONYMOUS_PRINCIPAL, '我们可以管理页面', undefined, facetOptions)))[1],
+    );
+  }
+  report.broadWarmP50Ms = percentile(broadWarm, 0.5);
+  report.broadWithFacetsP50Ms = percentile(broadFaceted, 0.5);
 
   await db
     .update(schema.documents)
