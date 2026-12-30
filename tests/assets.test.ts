@@ -514,7 +514,7 @@ describe('HTTP asset routes, strict 404 cross-space isolation, security headers 
     resetAuthCache();
     resetRateLimitsForTests();
     await resetDbForTests({ dataDir: 'memory://' });
-  }, 20_000);
+  });
   it('enforces cross-space 404 isolation for identical sha256 PNGs and verifies security headers', async () => {
     const owner = await setupOwner();
     const outsider = await inviteUser(owner.cookie, {
@@ -833,7 +833,7 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
     resetAuthCache();
     resetRateLimitsForTests();
     await resetDbForTests({ dataDir: 'memory://' });
-  }, 20_000);
+  });
   it('issues hashed token, accepts PUT & POST multipart upload, and makes pre-allocated assetId immediately readable', async () => {
     const owner = await setupOwner();
     const { token: apiToken } = await issueKey(owner.principal, {
@@ -1447,7 +1447,7 @@ describe('page-bound asset ACL', () => {
     resetAuthCache();
     resetRateLimitsForTests();
     await resetDbForTests({ dataDir: 'memory://' });
-  }, 20_000);
+  });
 
   it('hides assets bound to descendants of an unreadable restricted page', async () => {
     const owner = await setupOwner();

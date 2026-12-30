@@ -2,8 +2,8 @@ import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 
-// Each test file boots PostgreSQL (PGlite/WASM) in its own fork. Vitest's default worker count on
-// many-core machines makes hooks time out; 3 workers is stable and matches the default on 4-core CI.
+// Each test file boots PostgreSQL (PGlite/WASM) in its own fork at about 0.5 GB, so Vitest's default
+// worker count on many-core machines oversubscribes CPU and memory. 3 is also the default on 4-core CI.
 const maxWorkers = Math.max(1, Math.min(3, availableParallelism() - 1));
 
 export default defineConfig({

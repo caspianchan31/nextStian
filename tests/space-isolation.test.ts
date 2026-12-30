@@ -250,7 +250,7 @@ afterEach(() => {
 
 afterAll(async () => {
   await closeDb();
-}, 20_000);
+});
 
 describe('v0.3 identity × outlet space isolation security matrix', () => {
   async function seedMatrixEnvironment() {
