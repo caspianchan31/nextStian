@@ -180,7 +180,7 @@ export function buildPlaygroundTemplate(
     get_doc_outline: { space, path },
     read_doc: { space, path },
     read_section: { space, path, heading },
-    search_docs: { space, query: '评审', limit: 5 },
+    search_docs: { space, query: '乐观锁', limit: 5 },
     list_pages: { space },
     get_page: { space, url: docUrl },
     list_revisions: { space, path },
