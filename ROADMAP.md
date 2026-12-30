@@ -122,14 +122,17 @@ Exit criteria require a recorded search-quality and latency baseline, no cross-s
 This release follows the completion of the previous milestones and establishes a stable upgrade contract.
 
 - Document and test the compatibility contract for the 20 MCP tools, Resources, Prompts, REST endpoints, import/export format, and database migrations.
-- Keep the typed client or SDK decision deferred to v1.4 until repeated integrations justify a generated surface.
-- Keep extension points deferred to v1.4 so ordinary integrations continue through the stable REST, MCP, and webhook contracts without a second plugin runtime.
+- Keep the typed client or SDK decision deferred to v1.5 until repeated integrations justify a generated surface.
+- Keep extension points deferred to v1.5 so ordinary integrations continue through the stable REST, MCP, and webhook contracts without a second plugin runtime.
 - Revisit block editing and slash commands only after the MDX workflow, search, and permission model have stable telemetry.
 - Complete an upgrade guide, security review, disaster-recovery rehearsal, and release checklist.
 - Add OAuth 2.1 authorization code + PKCE for MCP clients, with discovery metadata, short-lived access tokens, refresh rotation, and the existing space/page/path ACL intersection.
 
 **Post-1.0 product priority**：先收口人类工作区体验，再扩大协作和集成。默认新建页面只要求页面名称，系统生成 slug 和内部 `.mdx` 路径，路径移入高级设置；标题修改与 URL 重命名分开，页面树和权限面板以稳定 `document_id` 和可解释的继承链为主。完整版本顺序、API/MCP 兼容规则、开源复用和验收指标见 [`docs/planning/2026-12-29-post-1.0-product-plan.md`](docs/planning/2026-12-29-post-1.0-product-plan.md)。
 
+### v1.0.1 — Page Safety and OpenAPI Fixes *(Released)*
+
+Fixes orphaned child pages after deletion, unsafe page moves, and OpenAPI memory exhaustion and false refusals. See `docs/releases/2026-12-29-v1.0.1-release.md`. The order of later releases follows `docs/planning/2026-12-29-version-plan.md`.
 ### v1.1 — Human Workspace Experience
 
 This release makes the human knowledge-base workflow predictable while preserving the existing MDX storage model, stable `document_id` references, and page-level permission intersection.
@@ -142,7 +145,7 @@ This release makes the human knowledge-base workflow predictable while preservin
 - Preserve API and MCP compatibility. Existing `path + title + content` calls continue to work, while `title + parentId + content` calls may let the server generate the path. Responses continue to return `path` and also expose `url`, `title`, and `generatedPath`.
 - Keep the current MDX, revision, ACL, import/export, REST, and MCP contracts as the source of truth. This release does not introduce a block editor or a storage rewrite.
 
-**Known gap:** moving a page still requires typing a path, and choosing a parent page is not implemented（移动页面时仍需手填路径，尚不能选择父页面）. Until that P0 follow-up ships, moving a page must not be presented as a complete parent-picker experience.
+Moving a page with a parent picker shipped in v1.0.1.
 
 Exit criteria and acceptance metrics require the following.
 
@@ -154,20 +157,18 @@ Exit criteria and acceptance metrics require the following.
 - The permission matrix covers rename, subtree move, delete, restore, page ACL, and version conflicts. Existing MCP, REST, import/export, and revision tests remain green.
 - Browser coverage includes desktop and mobile browser flows for creation and page-tree workflows. The missing parent-page selection when moving a page is recorded separately.
 
-### v1.2 — Collaboration and Review
+### v1.2 — Reliability and Operations
 
-This release improves human collaboration around pages while keeping the current MDX and revision model as the source of truth.
+This release closes the known availability and operations gaps before collaboration features add load.
 
-- Add page-scoped comments, mentions, reviewer assignment, and review threads with the existing page ancestor ACL.
-- Add a personal notification inbox for mentions, review requests, proposal changes, and webhook failures. Delivery must be idempotent and revocable.
-- Add review bundles that group related page edits and proposals without changing the stable page ID or revision contract.
-- Add conflict explanations that show the competing revision and the safe next action instead of exposing raw `409` details.
-- Add retention and export controls for comments and review events, with the same space and page isolation as documents.
+- Bound memory use when large documents render concurrently. Measure first, then choose between render caching, concurrency limits, and tighter per-page totals.
+- Add request, database, render and memory metrics with alerts.
+- Let administrators list and revoke dynamically registered OAuth clients.
+- Rehearse backup and restore against a copy of production data.
+- Script build, backup, switch, health check and rollback for deployments.
+- Keep the full test suite free of timeouts at default concurrency.
 
-The release does not introduce real-time collaborative text editing, a second comment database, or a new authorization model. Comments and review events remain attached to stable page IDs and inherit the current page ACL.
-
-Exit criteria require comment, mention, review, notification, export, and deletion tests across owner, manager, editor, viewer, API Key, restricted ancestor, and cross-space cases. A retry must not duplicate a notification or review event. Browser coverage must include the page review flow on desktop and mobile.
-
+Exit criteria require the largest accepted document to survive concurrent reads on a 256 MB heap, a recorded restore drill, and one command each for deployment and rollback.
 ### v1.3 — Search and Knowledge Retrieval
 
 This release makes the local search experience predictable on multilingual knowledge bases.
@@ -182,7 +183,21 @@ The default installation remains local and does not upload document content or r
 
 Exit criteria require a recorded quality and latency baseline, no cross-space or cross-prefix leakage, a resumable rebuild that survives restart, and a documented fallback when the optional vector extension is unavailable.
 
-### v1.4 — SDK, Integrations and Observability
+### v1.4 — Collaboration and Review
+
+This release improves human collaboration around pages while keeping the current MDX and revision model as the source of truth.
+
+- Add page-scoped comments, mentions, reviewer assignment, and review threads with the existing page ancestor ACL.
+- Add a personal notification inbox for mentions, review requests, proposal changes, and webhook failures. Delivery must be idempotent and revocable.
+- Add review bundles that group related page edits and proposals without changing the stable page ID or revision contract.
+- Add conflict explanations that show the competing revision and the safe next action instead of exposing raw `409` details.
+- Add retention and export controls for comments and review events, with the same space and page isolation as documents.
+
+The release does not introduce real-time collaborative text editing, a second comment database, or a new authorization model. Comments and review events remain attached to stable page IDs and inherit the current page ACL.
+
+Exit criteria require comment, mention, review, notification, export, and deletion tests across owner, manager, editor, viewer, API Key, restricted ancestor, and cross-space cases. A retry must not duplicate a notification or review event. Browser coverage must include the page review flow on desktop and mobile.
+
+### v1.5 — SDK, Integrations and Observability
 
 This release makes stable integration easier without turning the server into a plugin marketplace.
 
@@ -196,7 +211,7 @@ The release does not permit arbitrary server-side plugins or bypass principal, s
 
 Exit criteria require generated clients to pass contract tests against the running server, webhook replay to be idempotent, trace fields to exclude secrets and document bodies, and an upgrade guide to cover every versioned surface.
 
-### v1.5 — Identity and Governance
+### v1.6 — Identity and Governance
 
 This release completes the organization lifecycle after the local and OIDC paths have proven stable.
 
@@ -258,6 +273,6 @@ Candidate projects are references for evaluation, not commitments to add depende
 | [Yjs](https://github.com/yjs/yjs) + [Hocuspocus](https://github.com/ueberdosis/hocuspocus) | Evaluate only after page review workflows | GitHub metadata does not provide a single SPDX result for Yjs in this review. Confirm repository and transitive licenses before adoption | Synchronization cannot replace PostgreSQL revisions or bypass ancestor ACL |
 | [pgvector](https://github.com/pgvector/pgvector) | Optional search adapter, never a default dependency | GitHub metadata does not provide a single SPDX result in this review. Confirm the upstream license and image contents | Embeddings stay local and behind a feature flag, with native search as the fallback |
 | [PGroonga](https://github.com/pgroonga/pgroonga) / [pg_bigm](https://github.com/pgbigm/pg_bigm) | Benchmark only | GitHub metadata does not provide a single SPDX result in this review. Both also need PostgreSQL image and PGlite compatibility checks | Extensions cannot become required until licensing, operations and dual-engine support are documented |
-| [openapi-typescript](https://github.com/openapi-ts/openapi-typescript) | Evaluate for a generated typed client in v1.4 | MIT metadata; generated output must pass the stable REST contract tests | Generated clients use versioned endpoints and the same auth scopes, never a privileged shortcut |
+| [openapi-typescript](https://github.com/openapi-ts/openapi-typescript) | Evaluate for a generated typed client in v1.5 | MIT metadata; generated output must pass the stable REST contract tests | Generated clients use versioned endpoints and the same auth scopes, never a privileged shortcut |
 
 The matrix is an evaluation record, not a dependency list. A future pull request that adopts one of these projects must attach the exact repository commit, license files, dependency scan, runtime compatibility result and a rollback plan.
