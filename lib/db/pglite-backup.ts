@@ -65,12 +65,26 @@ export async function restorePglite(
     if (hasData) {
       previous = `${dataDir}.before-restore-${stamp}`;
       renameSync(dataDir, previous);
-      rmSync(path.join(previous, PGLITE_LOCK_FILENAME), { force: true });
     } else {
       unlock();
       rmdirSync(dataDir);
     }
-    renameSync(staging, dataDir);
+    try {
+      if (previous) rmSync(path.join(previous, PGLITE_LOCK_FILENAME), { force: true });
+      renameSync(staging, dataDir);
+    } catch (error) {
+      if (previous) {
+        try {
+          renameSync(previous, dataDir);
+        } catch {
+          throw new Error(
+            `Restore failed and the old data could not be moved back. It is in "${previous}"; rename it to "${dataDir}" before starting the server.`,
+            { cause: error },
+          );
+        }
+      }
+      throw error;
+    }
     return previous;
   } finally {
     rmSync(staging, { recursive: true, force: true });

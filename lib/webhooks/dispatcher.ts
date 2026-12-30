@@ -27,6 +27,7 @@ export const WEBHOOK_MAX_DELIVERIES_PER_SPACE = 100;
 export const WEBHOOK_DISPATCH_CONCURRENCY = 5;
 export const WEBHOOK_OUTBOX_MAX_ATTEMPTS = 5;
 export const WEBHOOK_OUTBOX_BATCH_SIZE = 20;
+export const WEBHOOK_OUTBOX_MAX_AGE_MS = 24 * 3_600_000;
 export const WEBHOOK_WORKER_INTERVAL_MS = 5_000;
 export const WEBHOOK_USER_AGENT = 'NextStian-Webhook/0.5';
 export const WEBHOOK_REDIRECT_ERROR = 'Redirect responses are not allowed for webhooks';
@@ -176,7 +177,7 @@ function sanitizeValue(value: unknown, depth: number): unknown {
     return value;
   }
   if (typeof value === 'string') {
-    return value.replace(/\0/g, '').slice(0, 512);
+    return value.replace(/\0/g, '').slice(0, 512).replace(/\p{Surrogate}/gu, '');
   }
   if (depth >= 4) {
     return undefined;
@@ -689,6 +690,25 @@ async function deliverOutboxRow(
 }
 
 /**
+ * Closes rows that are too old to be worth sending, without delivering or notifying. This covers
+ * rows left behind by releases that had no built-in worker.
+ */
+async function expireWebhookOutbox(db: AppDb, now: Date): Promise<void> {
+  const expired = await db
+    .update(schema.webhookOutbox)
+    .set({ completedAt: now, lockedUntil: null, lastError: 'Expired: not delivered within 24 hours' })
+    .where(
+      and(
+        isNull(schema.webhookOutbox.completedAt),
+        lt(schema.webhookOutbox.createdAt, new Date(now.getTime() - WEBHOOK_OUTBOX_MAX_AGE_MS)),
+        or(isNull(schema.webhookOutbox.lockedUntil), lt(schema.webhookOutbox.lockedUntil, now)),
+      ),
+    )
+    .returning({ id: schema.webhookOutbox.id });
+  if (expired.length > 0) console.warn(`[webhooks] outbox_rows_expired count=${expired.length}`);
+}
+
+/**
  * Delivers one batch of due outbox rows: first attempts left behind by a stopped process
  * and retries. Rows are leased briefly so multiple workers can run safely.
  */
@@ -700,6 +720,7 @@ export async function processWebhookOutbox(
   const clock = () => new Date(Date.now() + offset);
   const now = clock();
   const limit = Math.max(1, Math.min(WEBHOOK_OUTBOX_BATCH_SIZE, Math.floor(options.limit ?? WEBHOOK_OUTBOX_BATCH_SIZE)));
+  await expireWebhookOutbox(db, now);
   const dueRows = await db
     .select({ id: schema.webhookOutbox.id })
     .from(schema.webhookOutbox)

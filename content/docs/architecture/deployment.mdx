@@ -113,6 +113,9 @@ npm run migrate:v01 -- --from /path/to/v01-nextstian --owner-email owner@example
 
 从 v0.2 及以后的版本升级，只需拉取新版镜像或代码后执行 `npm run db:migrate`（Docker 启动时自动执行）。升级前先备份数据库，并查看各版本发布说明里的“升级与回滚”。
 
+- 服务器上自行维护的旧 `docker-compose.yml` 不会随镜像更新。如果其中的健康检查仍请求 `/api/stats`，请改为 `/api/health/ready`。
+- 旧版本遗留的未完成 Webhook 投递记录中，事件产生超过 24 小时的会在升级后直接标记结束，不会补发，也不发通知。不超过 24 小时的照常重试。
+
 ## 数据库备份、恢复与 ZIP 容灾
 
 <Callout type="warn" title="BETTER_AUTH_SECRET 与数据库备份分开保管">

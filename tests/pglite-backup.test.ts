@@ -2,9 +2,22 @@ import { existsSync, readdirSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeDb, resetDbForTests, schema } from '../lib/db';
 import { backupPglite, restorePglite } from '../lib/db/pglite-backup';
+
+const rename = vi.hoisted(() => ({ fails: (_from: string): boolean => false }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    renameSync: (from: string, to: string) => {
+      if (rename.fails(from)) throw new Error('rename refused');
+      actual.renameSync(from, to);
+    },
+  };
+});
 
 describe('PGlite backup and restore drill', { timeout: 180_000 }, () => {
   let root = '';
@@ -32,6 +45,7 @@ describe('PGlite backup and restore drill', { timeout: 180_000 }, () => {
   });
 
   afterEach(async () => {
+    rename.fails = () => false;
     await closeDb();
     await rm(root, { recursive: true, force: true, maxRetries: 5 });
   });
@@ -54,6 +68,27 @@ describe('PGlite backup and restore drill', { timeout: 180_000 }, () => {
     const previous = await restorePglite(source, backup, { confirm: true });
     expect(await slugs(source)).toEqual(['kept', 'main']);
     expect(await slugs(previous!)).toEqual(['kept', 'later', 'main']);
+  });
+
+  it('puts the old directory back when the restored one cannot be moved into place', async () => {
+    await backupPglite(source, backup);
+    await addSpace(source, 'later');
+    rename.fails = (from) => from.includes('.restore-tmp-');
+
+    await expect(restorePglite(source, backup, { confirm: true })).rejects.toThrow('rename refused');
+
+    expect(await slugs(source)).toEqual(['kept', 'later', 'main']);
+    expect(readdirSync(root).filter((name) => name.includes('restore'))).toEqual([]);
+  });
+
+  it('names the kept directory when the old data cannot be put back', async () => {
+    await backupPglite(source, backup);
+    rename.fails = (from) => from.includes('.restore-tmp-') || from.includes('.before-restore-');
+
+    await expect(restorePglite(source, backup, { confirm: true })).rejects.toThrow('source.before-restore-');
+
+    const [previous] = readdirSync(root).filter((name) => name.includes('.before-restore-'));
+    expect(await slugs(path.join(root, previous!))).toEqual(['kept', 'main']);
   });
 
   it('refuses while the database is open', async () => {

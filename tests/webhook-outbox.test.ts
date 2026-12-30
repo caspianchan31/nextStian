@@ -135,6 +135,51 @@ describe('durable webhook outbox', () => {
     }
   });
 
+  it('keeps a write whose webhook data would be cut in the middle of a surrogate pair', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    await insertOwnerAndHook(db);
+    const sent = recordDeliveries();
+
+    await createDoc(owner, { space: 'main', path: 'queued.mdx', title: `${'a'.repeat(511)}😀`, content: 'Body.' });
+
+    await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 5_000 });
+    expect(JSON.parse(sent[0].body).data.title).toBe('a'.repeat(511));
+  });
+
+  it('closes leftover rows older than a day without delivering or notifying', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    await insertOwnerAndHook(db);
+    const row = (id: string, ageHours: number, attempts: number) => {
+      const createdAt = new Date(Date.now() - ageHours * 3_600_000);
+      return {
+        id,
+        webhookId: 'wh_queue',
+        spaceId: 'space_main',
+        spaceSlug: 'main',
+        event: 'doc.created',
+        actorType: 'system' as const,
+        actorName: 'system',
+        data: {},
+        attempts,
+        nextAttemptAt: createdAt,
+        createdAt,
+      };
+    };
+    await db.insert(schema.webhookOutbox).values([row('msg_old', 25, 1), row('msg_last', 72, 4), row('msg_recent', 23, 1)]);
+    const sent = recordDeliveries();
+
+    expect(await processWebhookOutbox()).toEqual({ claimed: 1, delivered: 1, retried: 0, deadLettered: 0 });
+
+    expect(sent.map((request) => JSON.parse(request.body).id)).toEqual(['msg_recent']);
+    const rows = await db.select().from(schema.webhookOutbox);
+    for (const id of ['msg_old', 'msg_last']) {
+      const closed = rows.find((entry) => entry.id === id);
+      expect(closed?.completedAt).toBeTruthy();
+      expect(closed?.lastError).toBe('Expired: not delivered within 24 hours');
+    }
+    expect(await db.select().from(schema.notifications)).toEqual([]);
+  });
+
   it('records a signing failure on the first due row and still processes the next one', async () => {
     const db = await resetDbForTests({ dataDir: 'memory://' });
     for (const id of ['wh_head', 'wh_next']) {
