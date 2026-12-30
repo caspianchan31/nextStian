@@ -101,13 +101,21 @@ const MarkdownAttributes = Extension.create({
 
 const SINGLE_LINE = new Set(['heading', 'tableCell', 'tableHeader']);
 
-/** Turns a line break that reaches a heading or a table cell into a space, as soon as it arrives. */
+/**
+ * Turns a line break that reaches a heading or a table cell into a space, as soon as it arrives.
+ * Only where this change touched: a heading written over several lines stays as it was.
+ */
 export const flattenLineBreaks = () =>
   new Plugin({
-    appendTransaction: (transactions, _before, state) => {
+    appendTransaction: (transactions, before, state) => {
       if (!transactions.some((transaction) => transaction.docChanged)) return null;
+      const from = before.doc.content.findDiffStart(state.doc.content);
+      if (from === null) return null;
+      const end = before.doc.content.findDiffEnd(state.doc.content)!;
+      /* The two ends can cross, when what was added repeats its neighbour. */
+      const to = Math.min(state.doc.content.size, Math.max(end.b, from + Math.max(0, from - Math.min(end.a, end.b))));
       const breaks: { at: number; node: ProseNode }[] = [];
-      state.doc.descendants((node, position) => {
+      state.doc.nodesBetween(from, to, (node, position) => {
         if (!SINGLE_LINE.has(node.type.name)) return true;
         node.descendants((child, offset) => {
           if (child.type.name === 'hardBreak' || child.text?.includes('\n')) {
@@ -125,7 +133,6 @@ export const flattenLineBreaks = () =>
       return tr;
     },
   });
-
 /**
  * A heading or a table cell is one line of Markdown. Line breaks cannot be typed there, and the
  * editor shows the space that would be saved for one that arrives by paste or block conversion.

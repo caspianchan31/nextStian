@@ -83,6 +83,11 @@ export const ReadOnlyBlocks = Extension.create({
           },
           compositionstart: (view) => (typeBelow(view), false),
           paste: (view) => (typeBelow(view), false),
+          /* An emoji picker or dictation sends no key. */
+          beforeinput: (view, event) => {
+            if (event.inputType.startsWith('insert')) typeBelow(view);
+            return false;
+          },
         },
       },
     }),

@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -145,8 +146,14 @@ const SlashCommands = Extension.create({
         editor: this.editor,
         pluginKey: slashKey,
         findSuggestionMatch: matchSlash,
-        /* `editor.state` is still the one before this change, so it says whether the menu is open. */
-        shouldShow: ({ editor, transaction }) => slashKey.getState(editor.state)?.active === true || typedSlash(transaction),
+        /*
+         * `editor.state` is still the one before this change, so it holds the open menu. An open menu
+         * stays with the command it opened for, and does not follow the cursor to other text.
+         */
+        shouldShow: ({ editor, range, transaction }) => {
+          const open = slashKey.getState(editor.state);
+          return open?.active ? range.from === transaction.mapping.map(open.range.from) : typedSlash(transaction);
+        },
         items: ({ editor, query }) => {
           const text = query.toLowerCase();
           return insertableTypes(editor.state).filter(
@@ -551,8 +558,12 @@ export function BlockEditor({ value, saved, format, readOnly, onChange, onExit, 
     return parsedSaved.current.document;
   }, []);
 
-  /* The page can change from outside: a restored draft, a rollback, or the server's copy after a save. */
-  useEffect(() => {
+  /*
+   * The page can change from outside: a restored draft, a rollback, or the server's copy after a save.
+   * A layout effect, so that nothing can be typed between a new value arriving and this comparing it
+   * with what was last typed. Run later, it took its own change for an outside one and lost the typing.
+   */
+  useLayoutEffect(() => {
     if (value === emitted.current) return;
     emitted.current = value;
     const next = openBlockDocument(value, format);

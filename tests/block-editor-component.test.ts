@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import type { Editor } from '@tiptap/core';
 import { NodeSelection, Plugin, TextSelection } from '@tiptap/pm/state';
-import { createElement } from 'react';
+import { createElement, useLayoutEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { toast } from 'sonner';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -393,6 +393,7 @@ describe('typing while a read only block is selected', () => {
     ['a letter', new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true })],
     ['an input method', new KeyboardEvent('keydown', { key: 'Process', keyCode: 229, bubbles: true, cancelable: true })],
     ['a paste', new Event('paste', { bubbles: true, cancelable: true })],
+    ['input without a key, as an emoji picker sends', new InputEvent('beforeinput', { inputType: 'insertText', data: '中', bubbles: true, cancelable: true })],
   ])('goes into a new paragraph below it for %s', async (_name, event) => {
     const { editor } = await mount(body);
     vi.spyOn(editor.view, 'hasFocus').mockReturnValue(false);
@@ -411,5 +412,248 @@ describe('typing while a read only block is selected', () => {
     editor.view.dom.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }));
     expect(editor.state.doc.childCount).toBeGreaterThan(0);
     expect(editor.state.doc.textContent).toBe('开头');
+  });
+});
+
+const transfer = (values: Record<string, string>) => ({
+  types: Object.keys(values),
+  getData: (kind: string) => values[kind] ?? '',
+  files: [],
+  items: [],
+});
+
+function pasteEvent(editor: Editor, values: Record<string, string>): void {
+  const event = new Event('paste', { bubbles: true, cancelable: true });
+  Object.defineProperty(event, 'clipboardData', { value: transfer(values) });
+  editor.view.dom.dispatchEvent(event);
+}
+
+const table = '| 甲 | 乙 | 丙 |\n| - | - | - |\n| 1 | 2 | 3 |';
+
+describe('where the browser builds its own empty clipboard, as Firefox does', () => {
+  it.each([
+    ['one line', 'x', '| 1x | 2 | 3 |'],
+    ['several lines', 'x\ny\n', '| 1x y | 2 | 3 |'],
+  ])('pastes %s of plain text into a cell', async (_name, text, row) => {
+    const { editor, save } = await mount(table);
+    vi.stubGlobal(
+      'ClipboardEvent',
+      class extends Event {
+        clipboardData = transfer({});
+      },
+    );
+    try {
+      after(editor, '1');
+      pasteEvent(editor, { 'text/plain': text });
+      expect(save().split('\n')[2]).toBe(row);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('pasting more than one table into a cell', () => {
+  const copied = '<table><tr><td>A</td><td>B</td></tr></table>';
+
+  it.each([
+    ['a table and an empty paragraph', `${copied}<p></p>`, 'A B'],
+    ['a table and a rule', `${copied}<hr>`, 'A B'],
+    ['two tables', `${copied}<table><tr><td>C</td></tr></table>`, 'A B C'],
+  ])('keeps every word of %s', async (_name, html, words) => {
+    const { editor, save } = await mount(table);
+    after(editor, '1');
+    editor.view.pasteHTML(html);
+    expect(save().split('\n')[2].replace(/&#x20;/g, ' ').replace(/ +/g, ' ')).toBe(`| 1${words} | 2 | 3 |`);
+  });
+
+  it('still pastes one table as cells, with the line break some browsers add after it', async () => {
+    const { editor, save } = await mount(table);
+    after(editor, '1');
+    editor.view.pasteHTML(`<meta charset="utf-8">${copied}<br class="Apple-interchange-newline">`);
+    expect(save().split('\n')[2]).toBe('| A | B | 3 |');
+  });
+});
+
+describe('dropping something from outside while the cursor is in a cell', () => {
+  it('keeps the blocks when it lands in the text', async () => {
+    const { editor, save } = await mount(`${table}\n\n正文`);
+    after(editor, '正文');
+    const target = editor.state.selection.from;
+    after(editor, '1');
+    vi.spyOn(editor.view, 'posAtCoords').mockReturnValue({ pos: target, inside: -1, affinity: 0 });
+    const event = new MouseEvent('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'dataTransfer', {
+      value: transfer({ 'text/html': '<h2>标题</h2><ul><li>项</li></ul>' }),
+    });
+    editor.view.dom.dispatchEvent(event);
+    /* The heading joins the paragraph it lands in; the list stays a list instead of becoming its text. */
+    expect(save()).toContain('正文标题\n\n- 项');
+    expect(save()).toContain('| 1 | 2 | 3 |');
+  });
+});
+
+describe('a heading of several lines that was not touched', () => {
+  it('stays as written when other text changes', async () => {
+    const { editor, save } = await mount('甲\n乙\n---\n\n正文');
+    after(editor, '正文');
+    editor.commands.insertContent('改');
+    expect(save()).toBe('甲\n乙\n---\n\n正文改');
+    expect(editor.state.doc.firstChild!.textContent).toBe('甲\n乙');
+  });
+});
+
+describe('pasting a heading into an empty item of a numbered list', () => {
+  it('leaves the items after it their numbers', async () => {
+    const { editor, save } = await mount('1. 首项\n2. 末项');
+    after(editor, '首项');
+    editor.commands.splitListItem('listItem');
+    pasteEvent(editor, { 'text/plain': '## 标题' });
+    expect(save()).toBe('1. 首项\n\n## 标题\n\n3. 末项');
+  });
+});
+
+describe('the open command menu', () => {
+  it('closes when the cursor goes to other text that looks like a command', async () => {
+    const { editor, save } = await mount('/list\n\n正文');
+    newParagraph(editor);
+    type(editor, '/');
+    await vi.waitFor(() => expect(document.querySelector('.ns-slash')).not.toBeNull());
+    after(editor, '/list');
+    await vi.waitFor(() => expect(document.querySelector('.ns-slash')).toBeNull());
+    expect(save()).toContain('/list');
+  });
+});
+
+describe('typing again before the page has taken in the last change', () => {
+  it('keeps what was typed and the editor that has the focus', async () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    roots.push({ root, container });
+    const handleRef: { current: BlockEditorHandle | null } = { current: null };
+    const current = () => (container.querySelector('.ns-prose') as unknown as { editor?: Editor } | null)?.editor;
+    let typedAgain = false;
+
+    /* The page around the editor. Its layout effect stands for a key that arrives right after the
+       new value is on screen, before the editor's deferred effects have run. */
+    function Page() {
+      const [value, setValue] = useState('正文');
+      useLayoutEffect(() => {
+        if (value === '正文一' && !typedAgain) {
+          typedAgain = true;
+          current()!.commands.insertContent('二');
+        }
+      }, [value]);
+      return createElement(BlockEditor, {
+        value,
+        format: 'mdx' as const,
+        readOnly: false,
+        onChange: setValue,
+        onExit: () => {},
+        handleRef,
+      });
+    }
+
+    root.render(createElement(Page));
+    const editor = await vi.waitFor(() => {
+      if (!current() || !handleRef.current) throw new Error('not mounted');
+      return current()!;
+    });
+    after(editor, '正文');
+    editor.commands.insertContent('一');
+    await vi.waitFor(() => expect(typedAgain).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(current()).toBe(editor);
+    expect(editor.state.doc.textContent).toBe('正文一二');
+  });
+});
+
+describe('a paste with an empty HTML entry, as Safari makes of plain text', () => {
+  it('is read as the Markdown it is', async () => {
+    const { editor, save } = await mount('- 首项');
+    after(editor, '首项');
+    editor.commands.splitListItem('listItem');
+    pasteEvent(editor, { 'text/plain': '- 甲项\r\n- 乙项', 'text/uri-list': '', 'text/html': '' });
+    expect(save()).toBe('- 首项\n- 甲项\n- 乙项');
+  });
+});
+
+describe('pasting blocks that are not plain Markdown into an empty list item', () => {
+  /* Where the empty item is: the body, the text of the item before it, and the kind of item. */
+  const places = {
+    'a bullet list': ['- 首项', '首项', 'listItem'],
+    'a numbered list': ['1. 首项', '首项', 'listItem'],
+    'a list in a callout': ['<Callout>\n  - 首项\n</Callout>', '首项', 'listItem'],
+    'a list in a quote': ['> - 首项', '首项', 'listItem'],
+    'a task list': ['- [ ] 首项', '首项', 'taskItem'],
+  } as const;
+
+  const code = { 'text/plain': 'const a = 1;\nconst b = 2;', 'text/html': '<div>x</div>', 'vscode-editor-data': '{"mode":"javascript"}' };
+
+  /** What this editor puts on the clipboard when the whole first block of `body` is copied. */
+  async function copied(body: string): Promise<Record<string, string>> {
+    const { editor } = await mount(body);
+    const slice = NodeSelection.create(editor.state.doc, 0).content();
+    const { dom, text } = editor.view.serializeForClipboard(slice);
+    return { 'text/plain': text, 'text/html': dom.innerHTML };
+  }
+
+  async function pasteIntoNewItem(place: keyof typeof places, values: Record<string, string>) {
+    const [body, needle, type] = places[place];
+    const mounted = await mount(body);
+    after(mounted.editor, needle);
+    mounted.editor.commands.splitListItem(type);
+    pasteEvent(mounted.editor, values);
+    return mounted.save();
+  }
+
+  it.each(Object.keys(places) as (keyof typeof places)[])('keeps code from another editor saveable in %s', async (place) => {
+    const source = await pasteIntoNewItem(place, code);
+    expect(source).toContain('```javascript');
+    expect(source).toContain('const b = 2;');
+    expect(source).not.toContain('&#x20;');
+  });
+
+  it.each([
+    ['a web table', { 'text/plain': 'x', 'text/html': '<table><tr><th>甲</th></tr><tr><td>乙</td></tr></table>' }, '| 甲 |'],
+    ['a web quote', { 'text/plain': 'x', 'text/html': '<blockquote><p>引文</p></blockquote>' }, '> 引文'],
+    ['a web heading', { 'text/plain': 'x', 'text/html': '<h2>标题</h2>' }, '## 标题'],
+    ['web code', { 'text/plain': 'x', 'text/html': '<pre><code>a\nb</code></pre>' }, '```\n'],
+  ])('keeps %s saveable in a bullet list and a task list', async (_name, values, expected) => {
+    for (const place of ['a bullet list', 'a task list'] as const) {
+      const source = await pasteIntoNewItem(place, values);
+      expect(source).toContain(expected);
+      expect(source).not.toContain('&#x20;');
+    }
+  });
+
+  it.each([
+    ['code', '```js\nx\ny\n```', '```js'],
+    ['a table', '| 甲 |\n| - |\n| 乙 |', '| 甲 |'],
+    ['a quote', '> 引文', '> 引文'],
+    ['a heading', '## 标题', '## 标题'],
+  ])('keeps a whole block of %s copied here saveable', async (_name, body, expected) => {
+    const values = await copied(body);
+    for (const place of ['a bullet list', 'a task list'] as const) {
+      const source = await pasteIntoNewItem(place, values);
+      expect(source).toContain(expected);
+      expect(source).not.toContain('&#x20;');
+    }
+  });
+
+  it('keeps the items of a web list at one level in a task list', async () => {
+    const source = await pasteIntoNewItem('a task list', {
+      'text/plain': 'x',
+      'text/html': '<ul><li>一</li><li>二</li><li>三</li></ul>',
+    });
+    expect(source).toBe('- [ ] 首项\n\n* 一\n* 二\n* 三');
+  });
+
+  it('puts words copied from inside a heading into the item', async () => {
+    const { editor } = await mount('## 标题文字');
+    after(editor, '标题');
+    const at = editor.state.selection.from;
+    const { dom, text } = editor.view.serializeForClipboard(editor.state.doc.slice(at - 2, at, true));
+    const source = await pasteIntoNewItem('a bullet list', { 'text/plain': text, 'text/html': dom.innerHTML });
+    expect(source).toBe('- 首项\n- 标题');
   });
 });
