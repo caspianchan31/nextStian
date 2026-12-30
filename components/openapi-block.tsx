@@ -16,20 +16,16 @@ import {
   isSafeOpenApiUrl,
   buildCurlCommand,
   safeParseOpenApiSpec,
-  type OpenApiOutputBudget,
   type HttpMethod,
   type NormalizedOpenApiOperation,
-  type NormalizedOpenApiSpec,
 } from '@/lib/docs/openapi';
 
 export interface OpenAPIBlockProps {
   spec: string;
-  outputBudget?: OpenApiOutputBudget;
   title?: string;
   defaultExpanded?: boolean;
   className?: string;
-  /** Server-side parse result. Passing this keeps client renders immutable and cheap. */
-  normalizedSpec?: NormalizedOpenApiSpec;
+  /** Set when the server-side document budget rejects this block. */
   parseError?: string;
 }
 
@@ -391,21 +387,14 @@ function OperationCard({
 
 export function OpenAPIBlock({
   spec,
-  outputBudget,
-  normalizedSpec,
   parseError,
   title,
   defaultExpanded,
   className,
 }: OpenAPIBlockProps): ReactElement {
   const parsed = useMemo(
-    () =>
-      normalizedSpec
-        ? { ok: true as const, spec: normalizedSpec }
-        : parseError
-          ? { ok: false as const, error: parseError }
-          : safeParseOpenApiSpec(spec, outputBudget ? { ...outputBudget } : undefined),
-    [spec, outputBudget, normalizedSpec, parseError],
+    () => (parseError ? { ok: false as const, error: parseError } : safeParseOpenApiSpec(spec)),
+    [spec, parseError],
   );
   const [selectedServerIdx, setSelectedServerIdx] = useState(0);
   const [copiedSource, setCopiedSource] = useState(false);

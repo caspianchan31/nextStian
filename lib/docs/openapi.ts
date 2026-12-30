@@ -7,16 +7,16 @@ export const MAX_OPENAPI_OPERATIONS = 100;
 export const MAX_OPENAPI_REF_DEPTH = 16;
 export const MAX_OPENAPI_ALIAS_COUNT = 25;
 export const MAX_OPENAPI_SCHEMA_NODES = 32768;
-export const MAX_OPENAPI_SCHEMA_BRANCHES = 512;
+export const MAX_OPENAPI_SCHEMA_BRANCHES = MAX_OPENAPI_SCHEMA_NODES;
 export const MAX_OPENAPI_OUTPUT_BYTES = 1024 * 1024;
-export const MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES = 8 * 1024 * 1024;
+export const MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES = 16 * 1024 * 1024;
 export const MAX_OPENAPI_RESPONSES_PER_OPERATION = 50;
 export const MAX_OPENAPI_SERVERS = 20;
 /** Hard limits for the amount of work the renderer can materialize. */
 export const MAX_OPENAPI_PARAMETERS_PER_OPERATION = 100;
 export const MAX_OPENAPI_DOCUMENT_LINES = 20_000;
 export const MAX_OPENAPI_PATH_LENGTH = 8_192;
-export const MAX_OPENAPI_DOCUMENT_ROWS = 20_000;
+export const MAX_OPENAPI_DOCUMENT_ROWS = MAX_OPENAPI_SCHEMA_NODES;
 
 const MAX_REF_RESOLUTIONS = 2000;
 const MAX_SCHEMA_FIELDS = 80;
@@ -612,6 +612,11 @@ function estimateJsonOutputBytes(
 
 function safeJsonStringify(value: unknown, ctx?: RefContext): string | null {
   try {
+    if (ctx) {
+      const estimatedBytes = estimateJsonOutputBytes(value);
+      if (estimatedBytes === null) return null;
+      ensureOutputBytes(ctx, estimatedBytes);
+    }
     const rendered = JSON.stringify(value, null, 2);
     if (rendered === undefined) return null;
     if (ctx) consumeOutputText(ctx, rendered);
@@ -1150,6 +1155,8 @@ function expandServerUrl(rawServer: Record<string, unknown>, ctx: RefContext): s
     for (const [varName, varDef] of Object.entries(rawServer.variables)) {
       if (isPlainObject(varDef) && typeof varDef.default === 'string') {
         const token = `{${varName}}`;
+        const delta = countOccurrences(expanded, token) * (outputStringBytes(varDef.default) - outputStringBytes(token));
+        if (delta > 0) ensureOutputBytes(ctx, outputStringBytes(expanded) + delta);
         expanded = expanded.replaceAll(token, () => varDef.default as string);
       }
     }
@@ -1262,6 +1269,18 @@ function normalizeParameter(
       enumValues,
     },
   };
+}
+
+function chargeRepeatedItem(
+  ctx: RefContext,
+  item: NormalizedOpenApiParameter | NormalizedSchemaField,
+): void {
+  reserveOutputString(ctx, item.name);
+  reserveOutputString(ctx, item.type);
+  reserveOptionalOutputString(ctx, item.description);
+  reserveOptionalOutputString(ctx, item.example);
+  reserveOptionalOutputString(ctx, item.defaultValue);
+  for (const value of item.enumValues ?? []) reserveOutputString(ctx, value);
 }
 
 function normalizeRequestBody(
@@ -1564,6 +1583,7 @@ export function parseOpenApiSpec(raw: string, outputBudget: OpenApiOutputBudget 
         }
       }
 
+      const firstOperationIndex = operations.length;
       for (const methodKey of HTTP_METHODS) {
         const rawOp = pathItem[methodKey];
         if (!isPlainObject(rawOp)) continue;
@@ -1627,6 +1647,16 @@ export function parseOpenApiSpec(raw: string, outputBudget: OpenApiOutputBudget 
           );
         }
         const requestBody = normalizeRequestBody(rawOp.requestBody, ctx) ?? opSwaggerBody;
+        if (operations.length > firstOperationIndex) {
+          for (const param of pathParams) {
+            if (paramMap.get(`${param.in}:${param.name}`) === param) chargeRepeatedItem(ctx, param);
+          }
+          if (requestBody && requestBody === pathSwaggerBody) {
+            reserveOptionalOutputString(ctx, requestBody.description);
+            reserveOptionalOutputString(ctx, requestBody.exampleJson ?? undefined);
+            for (const field of requestBody.fields) chargeRepeatedItem(ctx, field);
+          }
+        }
         const responses = normalizeResponses(rawOp.responses, ctx);
         consumeOutputRows(
           ctx,

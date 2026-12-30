@@ -224,8 +224,7 @@ function rehypeOpenApiBlocks() {
       const parsed = safeParseOpenApiSpec(spec, outputBudget);
       return {
         spec,
-        outputBudget: { ...outputBudget },
-        ...(parsed.ok ? { normalizedSpec: parsed.spec } : { parseError: parsed.error }),
+        ...(parsed.ok ? {} : { parseError: parsed.error }),
         ...extra,
       };
     };
