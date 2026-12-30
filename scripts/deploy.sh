@@ -24,7 +24,7 @@ main() {
     case "$1" in
       --image | --tag | --to | --health-timeout | --min-free-gb)
         (($# >= 2)) || usage
-        [[ "$2" =~ ^[A-Za-z0-9._:-]+$ ]] || { echo "参数值含不允许的字符: $1" >&2; exit 2; }
+        [[ "$2" =~ ^[A-Za-z0-9._:/-]+$ ]] || { echo "参数值含不允许的字符: $1" >&2; exit 2; }
         [[ "$1" == --image ]] && has_image=1
         passthrough+=("$1" "$2")
         shift 2

@@ -19,7 +19,12 @@ export NEXTSTIAN_DEPLOY_HOST=<user@host>
 scripts/deploy.sh deploy test                # 部署当前 HEAD 到测试站
 scripts/deploy.sh deploy test <提交>          # 部署指定提交
 scripts/deploy.sh deploy prod <提交> --confirm-prod
+scripts/deploy.sh deploy test --image ghcr.io/caspianchan31/nextstian:<版本>   # 部署 CI 发布的镜像
 ```
+
+镜像名写成 `nextstian:<tag>` 或 `<仓库>/nextstian:<tag>`。带仓库前缀的镜像本机没有时，脚本先拉取，拉取失败则站点不变。
+
+发布版本时直接用 CI 构建的 GHCR 镜像，不在服务器上构建。按提交部署只用于验证未发布的改动。
 
 只部署已提交的内容（`git archive`），未提交的改动不会上传。
 
@@ -36,12 +41,12 @@ scripts/deploy.sh deploy prod <提交> --confirm-prod
 
 | 参数 | 作用 |
 |---|---|
-| `--image nextstian:<tag>` | 部署服务器上已有的镜像，不上传不构建。适合把测试站验过的镜像发到正式站 |
+| `--image <镜像>` | 部署现成镜像，不上传不构建。适合把测试站验过的镜像发到正式站 |
 | `--tag nextstian:<tag>` | 指定构建出的镜像名。默认名已被别的方式构建占用时需要 |
 | `--health-timeout <秒>` | 健康检查等待时间 |
 | `--min-free-gb <GB>` | 构建前要求的最小剩余磁盘，默认 6 |
 
-推荐的上线流程：先 `deploy test <提交>`，验收后 `deploy prod --image <同一镜像> --confirm-prod`。
+推荐的上线流程：先 `deploy test --image <镜像>`，验收后 `deploy prod --image <同一镜像> --confirm-prod`。
 
 ## 回滚与状态
 

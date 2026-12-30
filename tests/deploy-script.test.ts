@@ -22,7 +22,8 @@ running="$(cat "$state/running")"
 case "$*" in
   "compose "*" ps -a -q nextstian") echo cid ;;
   "compose "*" up -d --no-deps nextstian")
-    sed -n 's/^[[:space:]]*image:[[:space:]]*\\(nextstian:.*\\)$/\\1/p' "$compose_file" >"$state/running" ;;
+    sed -nE 's#^[[:space:]]*image:[[:space:]]*(([^[:space:]]*/)?nextstian:[^[:space:]]*)$#\\1#p' "$compose_file" >"$state/running" ;;
+  "pull "*) echo "\${@: -1}" >>"$state/images" ;;
   "compose "*" config -q") ;;
   "compose "*pg_dump*) [[ -f "$state/dump-fail" ]] && exit 1; echo DUMPDATA ;;
   "compose "*pg_restore*) cat >/dev/null ;;
@@ -138,6 +139,28 @@ describe.skipIf(!enabled)('deploy scripts', { timeout: windows ? 240_000 : 45_00
     expect(await read('docker-compose.yml')).toBe(composeText('nextstian:old'));
     expect(await running()).toBe('nextstian:old');
     expect(await history()).toEqual([['deploy', 'reverted', 'nextstian:old', 'nextstian:new']]);
+  });
+
+  it('pulls a released registry image and rolls back between registry tags', async () => {
+    const registry = 'ghcr.io/caspianchan31/nextstian';
+    await setup();
+    await writeFile(path.join(site, 'docker-compose.yml'), composeText(`${registry}:1.1.0`));
+    await writeFile(path.join(state, 'running'), `${registry}:1.1.0\n`);
+    await writeFile(path.join(state, 'images'), `${registry}:1.1.0\n`);
+
+    const foreign = await remote('deploy', 'test', '--image', 'ghcr.io/caspianchan31/other:1.2.0');
+    expect(foreign.code, foreign.output).toBe(1);
+    expect(await read('docker-compose.yml')).toBe(composeText(`${registry}:1.1.0`));
+
+    const result = await remote('deploy', 'test', '--image', `${registry}:1.2.0`);
+    expect(result.code, result.output).toBe(0);
+    expect(await read('docker-compose.yml')).toBe(composeText(`${registry}:1.2.0`));
+    expect(await readFile(path.join(state, 'calls'), 'utf8')).toContain(`pull -q ${registry}:1.2.0`);
+    expect(await readdir(path.join(site, 'backups'))).toEqual([expect.stringMatching(/^nextstian-test-before-1\.2\.0-/)]);
+
+    const reverted = await remote('rollback', 'test');
+    expect(reverted.code, reverted.output).toBe(0);
+    expect(await running()).toBe(`${registry}:1.1.0`);
   });
 
   it('rolls back to the image recorded before the current deploy', async () => {

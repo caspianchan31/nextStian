@@ -4,6 +4,7 @@
 set -euo pipefail
 
 APP=nextstian
+IMAGE_RE='([a-z0-9._:-]+/)*nextstian:[A-Za-z0-9._-]+'
 HEALTH_TIMEOUT=180
 MIN_FREE_GB=6
 LOG=/dev/null
@@ -28,8 +29,8 @@ compose() {
 
 compose_image() {
   local images
-  images="$(sed -n 's/^[[:space:]]*image:[[:space:]]*\(nextstian:[A-Za-z0-9._-]*\)[[:space:]]*$/\1/p' "$DIR/docker-compose.yml")"
-  [[ -n "$images" && "$(wc -l <<<"$images")" -eq 1 ]] || die "$DIR/docker-compose.yml 里应当正好有一行 image: nextstian:<tag>"
+  images="$(sed -nE "s#^[[:space:]]*image:[[:space:]]*($IMAGE_RE)[[:space:]]*\$#\1#p" "$DIR/docker-compose.yml")"
+  [[ -n "$images" && "$(wc -l <<<"$images")" -eq 1 ]] || die "$DIR/docker-compose.yml 里应当正好有一行 image: [仓库/]nextstian:<tag>"
   printf '%s\n' "$images"
 }
 
@@ -96,7 +97,7 @@ record() {
 set_image() {
   local tmp="$STATE/docker-compose.next"
   cp -p "$DIR/docker-compose.yml" "$tmp"
-  sed "s|^\([[:space:]]*image:[[:space:]]*\)nextstian:[A-Za-z0-9._-]*[[:space:]]*\$|\1$1|" "$DIR/docker-compose.yml" >"$tmp"
+  sed -E "s#^([[:space:]]*image:[[:space:]]*)$IMAGE_RE[[:space:]]*\$#\1$1#" "$DIR/docker-compose.yml" >"$tmp"
   mv "$tmp" "$DIR/docker-compose.yml"
 }
 
@@ -134,7 +135,7 @@ on_exit() {
 backup() {
   local stamp label
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-  label="${NEW#nextstian:}"
+  label="${NEW##*:}"
   mkdir -p "$DIR/backups"
   DUMP="$DIR/backups/$PROJECT-before-$label-$stamp.dump"
   COMPOSE_BACKUP="$DIR/docker-compose.yml.before-$label-$stamp"
@@ -178,6 +179,13 @@ report_migrations() {
 
 image_exists() {
   docker image inspect "$1" >/dev/null 2>&1
+}
+
+ensure_image() {
+  image_exists "$1" && return 0
+  [[ "$1" == */* ]] || die "本机没有镜像 $1，可能已被清理"
+  log "拉取 $1"
+  docker pull -q "$1" </dev/null >>"$LOG" 2>&1 || die "拉取镜像失败，站点未改动: $1"
 }
 
 build_image() {
@@ -249,7 +257,7 @@ main() {
 
   local name
   for name in "$image" "$TAG" "$to"; do
-    [[ -z "$name" || "$name" =~ ^nextstian:[A-Za-z0-9._-]+$ ]] || die "镜像名必须是 nextstian:<tag>"
+    [[ -z "$name" || "$name" =~ ^${IMAGE_RE}$ ]] || die "镜像名必须是 [仓库/]nextstian:<tag>"
   done
   [[ "$HEALTH_TIMEOUT" =~ ^[0-9]+$ && "$MIN_FREE_GB" =~ ^[0-9]+$ ]] || die "超时和磁盘阈值必须是整数"
 
@@ -288,10 +296,10 @@ main() {
   if [[ "$ACTION" == rollback ]]; then
     NEW="${to:-$(previous_image "$OLD")}"
     [[ -n "$NEW" ]] || die "没有 $OLD 的部署记录，请用 --to 指定目标镜像"
-    image_exists "$NEW" || die "本机没有镜像 $NEW，可能已被清理"
+    ensure_image "$NEW"
   elif [[ -n "$image" ]]; then
     NEW="$image"
-    image_exists "$NEW" || die "本机没有镜像 $NEW"
+    ensure_image "$NEW"
   else
     [[ -n "$SOURCE" && "$REVISION" =~ ^[0-9a-f]{40}$ ]] || die "缺少源码目录或提交号"
     build_image
