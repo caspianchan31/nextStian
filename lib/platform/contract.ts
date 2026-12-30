@@ -42,6 +42,7 @@ export const PLATFORM_MIGRATIONS = [
   '0012_document_redirects',
   '0013_search_index',
   '0014_collaboration',
+  '0015_api_key_recovery',
 ] as const;
 
 export function platformContractPayload(origin: string) {

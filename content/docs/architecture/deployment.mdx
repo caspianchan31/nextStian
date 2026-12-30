@@ -115,6 +115,10 @@ npm run migrate:v01 -- --from /path/to/v01-nextstian --owner-email owner@example
 
 ## 数据库备份、恢复与 ZIP 容灾
 
+<Callout type="warn" title="BETTER_AUTH_SECRET 与数据库备份分开保管">
+`BETTER_AUTH_SECRET` 除了签名会话，还派生 API Key 加密副本的密钥。数据库与它同时泄露时，这些 Key 的明文可被解出。更换它之后，旧 Key 仍可鉴权，但无法再从 `/keys` 页面取回明文。
+</Callout>
+
 ```bash
 # 1. PostgreSQL 压缩自定义格式备份（推荐，包含文档、修订、空间、权限与 Webhooks）
 docker compose exec -T postgres \
