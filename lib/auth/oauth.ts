@@ -5,8 +5,11 @@ import type { AppDbOrTx } from '@/lib/db/types';
 import { normalizePathPrefix } from '@/lib/docs/paths';
 import { DocsError } from '@/lib/errors';
 import {
+  allowedPathPrefixes,
   canReadSpaceWithRole,
   createApiKeyPrincipal,
+  hasScope,
+  intersectSpaceKeyScopes,
   isValidApiKeyWriteMode,
   isValidScope,
   isValidUserRole,
@@ -158,28 +161,64 @@ async function buildUserGrant(user: UserPrincipal, pathPrefixes: string[] = ['*'
   for (const space of readable) {
     for (const prefix of normalized) boundPrefixes.push(`space:${space.id}:${prefix ?? ''}`);
   }
-  return { spaceIds: readable.map((space) => space.id), pathPrefixes: boundPrefixes };
+  return {
+    spaces: readable.map((space) => ({ space, memberRole: roles.get(space.id) ?? null })),
+    spaceIds: readable.map((space) => space.id),
+    pathPrefixes: boundPrefixes,
+  };
 }
 
-export async function createAuthorizationCode(input: {
+export interface AuthorizationRequest {
   clientId: string;
   user: UserPrincipal;
   redirectUri: string;
-  codeChallenge: string;
   scopes: string[];
   pathPrefixes?: string[];
   writeMode?: ApiKeyWriteMode;
-}): Promise<string> {
+}
+
+/** What approving a request would grant. The consent page and the issued code both come from here. */
+export async function resolveAuthorization(input: AuthorizationRequest) {
   const client = await getOAuthClient(input.clientId);
   if (!client) throw new DocsError('unauthorized', 'Unknown OAuth client');
   checkClientRedirect(client, input.redirectUri);
-  if (!input.codeChallenge || !/^[A-Za-z0-9._~-]{43,128}$/.test(input.codeChallenge)) {
-    throw new DocsError('bad_request', 'code_challenge must use PKCE S256');
-  }
   const scopes = normalizeScopes(input.scopes, client.allowedScopes);
   const grant = await buildUserGrant(input.user, input.pathPrefixes);
   const writeMode = input.writeMode ?? 'direct';
   if (!isValidApiKeyWriteMode(writeMode)) throw new DocsError('bad_request', 'Invalid write mode');
+  return { client, scopes, writeMode, ...grant };
+}
+
+/** What a token carrying `grant` can do with the user's current roles, using the request-time checks. */
+export function describeAuthorization(user: UserPrincipal, grant: Awaited<ReturnType<typeof resolveAuthorization>>) {
+  const principal = createApiKeyPrincipal({
+    keyId: 'oauth-consent',
+    keyName: 'oauth-consent',
+    userId: user.userId,
+    userRole: user.role,
+    scopes: grant.scopes.filter(isValidScope),
+    pathPrefixes: grant.pathPrefixes,
+    spaceIds: grant.spaceIds,
+    writeMode: grant.writeMode,
+  });
+  return {
+    writeMode: grant.writeMode,
+    scopes: SCOPES.filter((scope) => hasScope(principal, scope)),
+    spaces: grant.spaces.map(({ space, memberRole }) => ({
+      name: space.name,
+      slug: space.slug,
+      allowMcpWrite: space.allowMcpWrite,
+      scopes: intersectSpaceKeyScopes(principal, space, memberRole),
+      pathPrefixes: allowedPathPrefixes(principal, space.id),
+    })),
+  };
+}
+
+export async function createAuthorizationCode(input: AuthorizationRequest & { codeChallenge: string }): Promise<string> {
+  if (!input.codeChallenge || !/^[A-Za-z0-9._~-]{43,128}$/.test(input.codeChallenge)) {
+    throw new DocsError('bad_request', 'code_challenge must use PKCE S256');
+  }
+  const grant = await resolveAuthorization(input);
   const code = randomToken('code_');
   const now = new Date();
   const db = await ensureDbReady();
@@ -189,10 +228,10 @@ export async function createAuthorizationCode(input: {
     clientId: input.clientId,
     userId: input.user.userId,
     redirectUri: input.redirectUri,
-    scopes,
+    scopes: grant.scopes,
     spaceIds: grant.spaceIds,
     pathPrefixes: grant.pathPrefixes,
-    writeMode,
+    writeMode: grant.writeMode,
     codeChallenge: input.codeChallenge,
     createdAt: now,
     expiresAt: new Date(now.getTime() + AUTH_CODE_TTL_SECONDS * 1000),

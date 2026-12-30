@@ -67,14 +67,15 @@ export async function PUT(request: Request) {
     const body = await readBody(request);
     // Checked first, so subject validation cannot be used to probe who is in a space.
     await assertPageAccess(db, principal, space, memberRole, document, 'manage', document.path);
+    const accessMode = str(body, 'accessMode') as SetPageAccessInput['accessMode'];
     const grants = await checkGrantSubjects(
       db,
       document.spaceId,
-      Array.isArray(body.grants) ? body.grants : [],
+      accessMode === 'restricted' && Array.isArray(body.grants) ? body.grants : [],
       await listPagePermissions(db, document.spaceId, document.id),
     );
     const input: SetPageAccessInput = {
-      accessMode: str(body, 'accessMode') as SetPageAccessInput['accessMode'],
+      accessMode,
       grants,
     };
     const result = await updatePageAccess(db, principal, space, memberRole, document, input);

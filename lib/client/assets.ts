@@ -140,6 +140,17 @@ export async function uploadAssetFile(
   };
 }
 
+export interface AssetReferences {
+  pages: { title: string; url: string; spaceSlug: string }[];
+  hiddenCount: number;
+}
+
+export async function fetchAssetReferences(spaceSlug: string, id: string): Promise<AssetReferences> {
+  return api<AssetReferences>(
+    `/api/spaces/${encodeURIComponent(spaceSlug)}/assets/${encodeURIComponent(id)}/references`,
+  );
+}
+
 export async function deleteAssetItem(
   spaceSlug: string,
   id: string,
