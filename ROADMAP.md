@@ -133,6 +133,11 @@ This release follows the completion of the previous milestones and establishes a
 ### v1.0.1 — Page Safety and OpenAPI Fixes *(Released)*
 
 Fixes orphaned child pages after deletion, unsafe page moves, and OpenAPI memory exhaustion and false refusals. See `docs/releases/2026-12-29-v1.0.1-release.md`. The order of later releases follows `docs/planning/2026-12-29-version-plan.md`.
+
+### v1.0.2 — Drag to Reparent *(Released)*
+
+Adds drag and drop in the sidebar page tree to change a page's parent. See `docs/releases/2026-12-29-v1.0.2-release.md`.
+
 ### v1.1 — Human Workspace Experience
 
 This release makes the human knowledge-base workflow predictable while preserving the existing MDX storage model, stable `document_id` references, and page-level permission intersection.
