@@ -85,7 +85,7 @@ export function shouldWriteEnvFile(
 export { ensureEnvSecrets, loadEnvFileIntoProcess };
 
 function printHelp() {
-  console.log(`NextStian v1.1.0 Setup CLI
+  console.log(`NextStian v1.2.0 Setup CLI
 
 Usage:
   npm run setup -- --generate-env [--force] [--env-path .env.local]

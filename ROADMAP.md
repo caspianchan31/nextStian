@@ -162,7 +162,7 @@ Exit criteria and acceptance metrics require the following.
 - The permission matrix covers rename, subtree move, delete, restore, page ACL, and version conflicts. Existing MCP, REST, import/export, and revision tests remain green.
 - Browser coverage includes desktop and mobile browser flows for creation and page-tree workflows. The missing parent-page selection when moving a page is recorded separately.
 
-### v1.2 — Reliability and Operations
+### v1.2 — Reliability and Operations *(Released)*
 
 This release closes the known availability and operations gaps before collaboration features add load.
 
