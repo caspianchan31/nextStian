@@ -20,7 +20,7 @@ import { nestPageChildren } from '@/lib/client/page-tree';
 
 function serializeTree(
   nodes: PageTree.Node[],
-  pageByUrl: ReadonlyMap<string, { id: string; parentId?: string | null; path: string; version: number }>,
+  pageByUrl: ReadonlyMap<string, { id: string; parentId?: string | null; path: string; version: number; canEdit?: boolean }>,
 ): NavNode[] {
   const result: NavNode[] = [];
   for (const node of nodes) {
@@ -29,6 +29,7 @@ function serializeTree(
         type: 'page',
         id: pageByUrl.get(node.url)?.id,
         parentId: pageByUrl.get(node.url)?.parentId,
+        canEdit: pageByUrl.get(node.url)?.canEdit,
         name: typeof node.name === 'string' ? node.name : node.url,
         url: node.url,
         path: pageByUrl.get(node.url)?.path ?? (node.url.split('/').slice(3).join('/') || 'index.mdx'),
@@ -130,6 +131,7 @@ export default async function Layout({ children }: { children: ReactNode }) {
               parentId: page.data.summary.parentId,
               path: page.data.summary.path,
               version: page.data.summary.version,
+              canEdit: page.data.summary.canEdit,
             },
           ]),
         );

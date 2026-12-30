@@ -262,6 +262,12 @@ export async function updatePageAccess(
 
   const now = new Date();
   await db.transaction(async (tx) => {
+    // Same lock as document writes, so a move or create cannot validate against a stale ACL.
+    await tx
+      .select({ id: schema.spaces.id })
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, document.spaceId))
+      .for('no key update');
     await tx
       .update(schema.documents)
       .set({ accessMode: input.accessMode, updatedAt: now })

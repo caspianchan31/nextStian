@@ -521,12 +521,18 @@ export function createDocsMcpServer(principal: Principal) {
   mcp.registerTool(
     'move_doc',
     {
-      description: 'Move or rename a document within the same space',
+      description:
+        'Move or rename a document within the same space. Pass optional parentId for a parent-page move. Use null for the space root. With parentId, the destination path is generated from the parent page plus the moved page name and its subtree follows that directory. Legacy from/to path calls remain supported; self/descendant targets return 400 and missing or unauthorized pages return 404. A move that would let more people or API keys read the page fails with "confirmation_required"; ask the user, and only after they agree retry with confirmWiderAccess: true.',
       inputSchema: z.object({
         from: path,
         to: path,
+        parentId: z.string().trim().min(1).nullable().optional(),
         space: optionalSpace,
         expectedVersion: optionalVersion,
+        confirmWiderAccess: z
+          .boolean()
+          .optional()
+          .describe('Set true only after the user confirmed that more people or API keys may read the page'),
       }),
     },
     async (args) =>
@@ -553,7 +559,8 @@ export function createDocsMcpServer(principal: Principal) {
   mcp.registerTool(
     'delete_doc',
     {
-      description: 'Soft delete a document; restore_revision brings it back',
+      description:
+        'Soft delete a document; restore_revision brings it back. A page with child pages fails with "has_children"; move or delete the children first',
       inputSchema: z.object({ path, space: optionalSpace, expectedVersion: optionalVersion }),
     },
     async (args) =>
