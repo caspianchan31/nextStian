@@ -13,8 +13,8 @@ import {
   Terminal,
 } from 'lucide-react';
 import {
-  buildCurlCommand,
   isSafeOpenApiUrl,
+  buildCurlCommand,
   safeParseOpenApiSpec,
   type HttpMethod,
   type NormalizedOpenApiOperation,
@@ -25,6 +25,8 @@ export interface OpenAPIBlockProps {
   title?: string;
   defaultExpanded?: boolean;
   className?: string;
+  /** Set when the server-side document budget rejects this block. */
+  parseError?: string;
 }
 
 const METHOD_BADGE_CLASSES: Record<HttpMethod, string> = {
@@ -120,12 +122,12 @@ function buildParamRows(op: NormalizedOpenApiOperation): UnifiedParamRow[] {
 
 function OperationCard({
   operation,
-  baseUrl,
+  serverUrl,
   initialExpanded,
   singleEndpoint,
 }: {
   operation: NormalizedOpenApiOperation;
-  baseUrl?: string;
+  serverUrl?: string;
   initialExpanded: boolean;
   singleEndpoint: boolean;
 }): ReactElement {
@@ -134,8 +136,11 @@ function OperationCard({
   const [copiedCurl, setCopiedCurl] = useState(false);
 
   const curlCommand = useMemo(
-    () => (baseUrl ? buildCurlCommand(operation, baseUrl) : operation.curl),
-    [operation, baseUrl],
+    () =>
+      operation.serverSelectable && serverUrl
+        ? buildCurlCommand(operation, serverUrl)
+        : operation.curl,
+    [operation, serverUrl],
   );
 
   const paramRows = useMemo(() => buildParamRows(operation), [operation]);
@@ -382,11 +387,15 @@ function OperationCard({
 
 export function OpenAPIBlock({
   spec,
+  parseError,
   title,
   defaultExpanded,
   className,
 }: OpenAPIBlockProps): ReactElement {
-  const parsed = useMemo(() => safeParseOpenApiSpec(spec), [spec]);
+  const parsed = useMemo(
+    () => (parseError ? { ok: false as const, error: parseError } : safeParseOpenApiSpec(spec)),
+    [spec, parseError],
+  );
   const [selectedServerIdx, setSelectedServerIdx] = useState(0);
   const [copiedSource, setCopiedSource] = useState(false);
 
@@ -521,7 +530,7 @@ export function OpenAPIBlock({
             <OperationCard
               key={`${op.method}-${op.path}-${index}`}
               operation={op}
-              baseUrl={activeServer?.url}
+              serverUrl={op.serverSelectable ? activeServer?.url : undefined}
               initialExpanded={
                 defaultExpanded === true
                   ? true

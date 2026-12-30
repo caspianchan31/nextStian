@@ -19,7 +19,7 @@ import {
   remarkStrictMath,
   restoreUnpairedDoubleDollarDelimiters,
 } from './math-plugin';
-import { MAX_OPENAPI_BLOCKS_PER_DOC } from './openapi';
+import { MAX_OPENAPI_BLOCKS_PER_DOC, createOpenApiOutputBudget, safeParseOpenApiSpec } from './openapi';
 import { ALLOWED_COMPONENTS, isSafeUrl } from './validate';
 
 interface AnyNode {
@@ -219,6 +219,15 @@ function rehypeMermaidBlocks() {
 function rehypeOpenApiBlocks() {
   return (tree: AnyNode) => {
     let blockCount = 0;
+    const outputBudget = createOpenApiOutputBudget();
+    const makeOpenApiProps = (spec: string, extra: Record<string, unknown> = {}) => {
+      const parsed = safeParseOpenApiSpec(spec, outputBudget);
+      return {
+        spec,
+        ...(parsed.ok ? {} : { parseError: parsed.error }),
+        ...extra,
+      };
+    };
 
     const visit = (parent: AnyNode) => {
       if (!Array.isArray(parent.children)) return;
@@ -244,11 +253,10 @@ function rehypeOpenApiBlocks() {
               parent.children[i] = {
                 type: 'element',
                 tagName: 'OpenAPIBlock',
-                properties: {
-                  spec: node.properties.spec,
+                properties: makeOpenApiProps(node.properties.spec, {
                   ...(title !== undefined ? { title } : {}),
                   ...(defaultExpanded !== undefined ? { defaultExpanded } : {}),
-                },
+                }),
                 children: [],
               };
             }
@@ -268,11 +276,10 @@ function rehypeOpenApiBlocks() {
               parent.children[i] = {
                 type: 'element',
                 tagName: 'OpenAPIBlock',
-                properties: {
-                  spec,
+                properties: makeOpenApiProps(spec, {
                   ...(title !== undefined ? { title } : {}),
                   ...(defaultExpanded !== undefined ? { defaultExpanded } : {}),
-                },
+                }),
                 children: [],
               };
               continue;
@@ -289,7 +296,7 @@ function rehypeOpenApiBlocks() {
             parent.children[i] = {
               type: 'element',
               tagName: 'OpenAPIBlock',
-              properties: { spec },
+              properties: makeOpenApiProps(spec),
               children: [],
             };
             continue;

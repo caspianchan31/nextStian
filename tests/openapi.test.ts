@@ -10,9 +10,15 @@ import { validateFolderMeta } from '@/lib/docs/meta-schema';
 import {
   MAX_OPENAPI_BLOCK_BYTES,
   MAX_OPENAPI_BLOCKS_PER_DOC,
+  MAX_OPENAPI_DOCUMENT_LINES,
+  MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES,
+  MAX_OPENAPI_DOCUMENT_ROWS,
   MAX_OPENAPI_OPERATIONS,
   MAX_OPENAPI_OUTPUT_BYTES,
+  MAX_OPENAPI_PARAMETERS_PER_OPERATION,
+  MAX_OPENAPI_PATH_LENGTH,
   MAX_OPENAPI_RESPONSES_PER_OPERATION,
+  MAX_OPENAPI_SCHEMA_BRANCHES,
   MAX_OPENAPI_SCHEMA_NODES,
   MAX_OPENAPI_SERVERS,
   buildCurlCommand,
@@ -279,7 +285,7 @@ components:
     expect(spec.operations[0].responses[0].exampleJson).toContain('"id"');
   });
 
-  it('handles YAML single-anchor self-referential cycles (&loop / *loop) and Swagger 2.0 circular examples without stack overflow or JSON TypeError', () => {
+  it('rejects YAML alias cycles before normalization with a resource limit error', () => {
     const anchorLoopYaml = `
 openapi: 3.1.0
 info:
@@ -314,12 +320,16 @@ paths:
               schema: *loop
 `.trim();
 
-    const spec = parseOpenApiSpec(anchorLoopYaml);
-    expect(spec.operations).toHaveLength(1);
-    expect(spec.operations[0].requestBody?.fields.some((f) => f.name === 'self')).toBe(true);
+    expect(() => parseOpenApiSpec(anchorLoopYaml)).toThrow(/Cyclic YAML aliases.*not supported/i);
+    try {
+      parseOpenApiSpec(anchorLoopYaml);
+    } catch (error) {
+      expect(error).toBeInstanceOf(DocsError);
+      expect((error as DocsError).details?.reason).toBe('limit');
+    }
     expect(() =>
       validateDocument(page(['```openapi', anchorLoopYaml, '```'].join('\n')), 'mdx'),
-    ).not.toThrow();
+    ).toThrow(/Cyclic YAML aliases.*not supported/i);
 
     const swaggerCircularExample = `
 swagger: '2.0'
@@ -344,12 +354,10 @@ paths:
               next: *ex
 `.trim();
 
-    const swaggerSpec = parseOpenApiSpec(swaggerCircularExample);
-    expect(swaggerSpec.operations).toHaveLength(1);
-    expect(swaggerSpec.operations[0].responses[0].exampleJson).toBeNull();
+    expect(() => parseOpenApiSpec(swaggerCircularExample)).toThrow(/Cyclic YAML aliases.*not supported/i);
     expect(() =>
       validateDocument(page(['```openapi', swaggerCircularExample, '```'].join('\n')), 'mdx'),
-    ).not.toThrow();
+    ).toThrow(/Cyclic YAML aliases.*not supported/i);
   });
 
   it('handles mutually recursive oneOf $refs instantaneously without exponential blowup', () => {
@@ -918,6 +926,271 @@ describe('v0.5 OpenAPI traversal and output budgets', () => {
   });
 });
 
+describe('v0.5 OpenAPI round-four regressions', () => {
+  it('rejects nested oneOf intermediate joins and dollar-backtick server expansion under a small heap', () => {
+    const nestedLines = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Nested oneOf',
+      `x-s: &s ${'n'.repeat(1_000)}`,
+      'components:',
+      '  schemas:',
+    ];
+    for (let level = 0; level < 5; level += 1) {
+      nestedLines.push(`    L${level}:`, '      oneOf:');
+      for (let branch = 0; branch < 4; branch += 1) {
+        nestedLines.push(`        - $ref: '#/components/schemas/L${level + 1}'`);
+      }
+    }
+    nestedLines.push(
+      '    L5:',
+      `      type: [${Array.from({ length: 20 }, () => '*s').join(', ')}]`,
+      'paths:',
+      '  /nested:',
+      '    get:',
+      '      parameters:',
+      '        - name: q',
+      '          in: query',
+      '          schema:',
+      "            $ref: '#/components/schemas/L0'",
+    );
+    expect(() => parseOpenApiSpec(nestedLines.join('\n'))).toThrow(/normalized output.*byte budget/i);
+
+    const dollarServer = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Dollar server' },
+      servers: [{ url: `https://x.example/${'p'.repeat(30_000)}{a}`, variables: { a: { default: '$`'.repeat(15_000) } } }],
+      paths: {},
+    });
+    const parsedDollarServer = parseOpenApiSpec(dollarServer);
+    expect(parsedDollarServer.servers[0]?.url.length).toBeLessThan(100_000);
+    expect(parsedDollarServer.servers[0]?.url).toContain('$`');
+  });
+
+  it('keeps operation-level server overrides in rendered curl without client-side unbudgeted rebuilding', async () => {
+    const paths = Object.fromEntries(
+      Array.from({ length: 20 }, (_, index) => [
+        `/override-${index}`,
+        { get: { servers: [{ url: '/operation-server' }], responses: { '200': { description: 'OK' } } } },
+      ]),
+    );
+    const spec = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Server override' },
+      servers: [{ url: `https://x.example/${'{a}'.repeat(30)}`, variables: { a: { default: '<'.repeat(30_000) } } }],
+      paths,
+    });
+    expect(() => validateDocument(page(['```openapi', spec, '```'].join('\n')), 'mdx')).not.toThrow();
+    const html = await renderHtml(['```openapi', spec, '```'].join('\n'), 'mdx');
+    expect(html).toContain('/operation-server');
+    expect(html).not.toContain('<'.repeat(1_000));
+  });
+
+  it('applies a cross-block rendered-output budget while allowing ten tiny compliant blocks', () => {
+    const tinySpec = 'openapi: 3.1.0\ninfo:\n  title: Tiny\npaths: {}';
+    const tenTinyBlocks = Array.from({ length: MAX_OPENAPI_BLOCKS_PER_DOC }, () =>
+      ['```openapi', tinySpec, '```'].join('\n'),
+    ).join('\n\n');
+    expect(() => validateDocument(page(tenTinyBlocks), 'mdx')).not.toThrow();
+
+    const sharedDescription = "'".repeat(15_000);
+    const noisySpec = [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: Noisy',
+      `x-d: &d "${sharedDescription}"`,
+      'paths:',
+      ...Array.from(
+        { length: 20 },
+        (_, index) => `  /noisy-${index}:\n    get:\n      responses:\n        '200':\n          description: *d`,
+      ),
+    ].join('\n');
+    const tenNoisyBlocks = Array.from({ length: MAX_OPENAPI_BLOCKS_PER_DOC }, () =>
+      ['```openapi', noisySpec, '```'].join('\n'),
+    ).join('\n\n');
+    expect(() => validateDocument(page(tenNoisyBlocks), 'mdx')).toThrow(/document rendered output.*byte budget/i);
+    expect(MAX_OPENAPI_DOCUMENT_OUTPUT_BYTES).toBe(16 * 1024 * 1024);
+  });
+
+  it('enforces operation parameters, document lines, path length, and cyclic YAML limits quickly', () => {
+    const parameters = Array.from({ length: MAX_OPENAPI_PARAMETERS_PER_OPERATION + 1 }, (_, index) => ({
+      name: `query-${index}`,
+      in: 'query',
+      schema: { type: 'string' },
+    }));
+    const oversizedParameters = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Parameter cap' },
+      paths: { '/params': { get: { parameters, responses: { '200': { description: 'OK' } } } } },
+    });
+    expect(() => parseOpenApiSpec(oversizedParameters)).toThrow(/maximum of 100 parameters/i);
+
+    const lineOverflow = ['openapi: 3.1.0', 'info:', '  title: Line cap', 'paths: {}', ...Array.from(
+      { length: MAX_OPENAPI_DOCUMENT_LINES },
+      () => '#',
+    )].join('\n');
+    expect(new TextEncoder().encode(lineOverflow).byteLength).toBeLessThan(MAX_OPENAPI_BLOCK_BYTES);
+    expect(() => parseOpenApiSpec(lineOverflow)).toThrow(/maximum of 20000 lines/i);
+
+    const longPath = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Path cap' },
+      paths: { [`/${'p'.repeat(MAX_OPENAPI_PATH_LENGTH)}`]: { get: { responses: { '200': { description: 'OK' } } } } },
+    });
+    expect(() => parseOpenApiSpec(longPath)).toThrow(/maximum length of 8192/i);
+
+    const cyclicYaml = [
+      'openapi: 3.1.0',
+      'info: { title: Cycle }',
+      'x-cycle: &cycle',
+      '  self: *cycle',
+      'paths: {}',
+    ].join('\n');
+    const startedAt = performance.now();
+    expect(() => parseOpenApiSpec(cyclicYaml)).toThrow(/Cyclic YAML aliases/i);
+    expect(performance.now() - startedAt).toBeLessThan(500);
+  });
+
+  it('rebuilds curl from the selected global server and keeps client budget snapshots immutable', async () => {
+    const spec = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Server switch' },
+      servers: [{ url: 'https://prod.example.com' }, { url: 'https://sandbox.example.com' }],
+      paths: {
+        '/users/{id}': {
+          get: {
+            parameters: [{ name: 'id', in: 'path', required: true, example: '42', schema: { type: 'string' } }],
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    });
+    const parsed = parseOpenApiSpec(spec);
+    const operation = parsed.operations[0];
+    expect(operation.serverSelectable).toBe(true);
+    const prodCurl = buildCurlCommand(operation, parsed.servers[0].url);
+    const sandboxCurl = buildCurlCommand(operation, parsed.servers[1].url);
+    expect(prodCurl).toContain('https://prod.example.com/users/42');
+    expect(sandboxCurl).toContain('https://sandbox.example.com/users/42');
+    expect(prodCurl).not.toBe(sandboxCurl);
+
+    const pathTemplate = {
+      method: 'GET' as const,
+      path: '/x/{{id}}',
+      parameters: [{ name: 'id', in: 'path' as const, required: true, type: 'string', example: '42' }],
+      requestBody: null,
+    };
+    expect(buildCurlCommand(pathTemplate, 'https://api.example.com')).toContain('/x/{{id}}');
+    expect(buildCurlCommand({ ...pathTemplate, path: '/x/{a{id}' }, 'https://api.example.com')).toContain(
+      '/x/{a{id}',
+    );
+
+    const pathOverride = parseOpenApiSpec(JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Path server override' },
+      servers: [{ url: 'https://global.example.com' }],
+      paths: {
+        '/items': {
+          servers: [{ url: 'https://path.example.com' }],
+          get: { responses: { '200': { description: 'OK' } } },
+        },
+      },
+    }));
+    expect(pathOverride.operations[0].curl).toContain('https://path.example.com/items');
+
+    const tenTinyBlocks = Array.from({ length: MAX_OPENAPI_BLOCKS_PER_DOC }, () =>
+      ['```openapi', 'openapi: 3.1.0\ninfo:\n  title: Tiny\npaths: {}', '```'].join('\n'),
+    ).join('\n\n');
+    const html = await renderHtml(tenTinyBlocks, 'mdx');
+    expect(html).not.toContain('data-openapi-fallback="true"');
+    expect(html).toContain('data-openapi-block="true"');
+  });
+
+  it('charges actual HTML-escaped output and accepts normal multi-block documents', async () => {
+    const description = 'x'.repeat(10_000);
+    const block = [
+      '```openapi',
+      [
+        'openapi: 3.1.0',
+        'info:',
+        '  title: Actual HTML budget',
+        `  description: &description "${description}"`,
+        'paths:',
+        ...Array.from({ length: 20 }, (_, index) => [
+          `  /budget-${index}:`,
+          '    get:',
+          '      responses:',
+          "        '200':",
+          '          description: *description',
+        ].join('\n')),
+      ].join('\n'),
+      '```',
+    ].join('\n');
+    const document = Array.from({ length: MAX_OPENAPI_BLOCKS_PER_DOC }, () => block).join('\n\n');
+    expect(() => validateDocument(page(document), 'mdx')).not.toThrow();
+    const html = await renderHtml(document, 'mdx');
+    expect(html).not.toContain('data-openapi-fallback="true"');
+    expect(html).toContain('data-openapi-block="true"');
+  });
+
+  const jsonResponse = { content: { 'application/json': { schema: { $ref: '#/components/schemas/Item' } } } };
+  const sharedItemSpec = (operations: number, responses: number, fields: number, field: unknown, parameters: unknown[] = []) =>
+    JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'Shared item' },
+      paths: Object.fromEntries(Array.from({ length: operations }, (_, index) => [`/items-${index}`, {
+        get: {
+          parameters,
+          responses: Object.fromEntries(Array.from({ length: responses }, (_, status) => [String(200 + status), jsonResponse])),
+        },
+      }])),
+      components: { schemas: { Item: {
+        type: 'object',
+        properties: Object.fromEntries(Array.from({ length: fields }, (_, index) => [`f${index}`, field])),
+      } } },
+    });
+
+  it('accepts FastAPI-style Optional fields across one hundred operations', () => {
+    const optional = { anyOf: [{ type: 'string' }, { type: 'null' }] };
+    const query = Array.from({ length: 3 }, (_, index) => ({ name: `q${index}`, in: 'query', schema: optional }));
+    const parsed = parseOpenApiSpec(sharedItemSpec(100, 1, 20, optional, query));
+    expect(parsed.operations).toHaveLength(100);
+    expect(parsed.operations[99].responses[0].fields[19].type).toBe('string | null');
+  });
+
+  it('accepts a shared wide schema used by request and response of one hundred operations', () => {
+    const parsed = parseOpenApiSpec(sharedItemSpec(100, 2, 80, { type: 'integer' }));
+    expect(parsed.operations[99].responses[1].fields).toHaveLength(80);
+  });
+
+  it('accepts ten large blocks whose descriptions are ordinary sentences', () => {
+    const description = 'The identifier of the owning record, used for permission checks, audit trail entries and export jobs overall.';
+    const block = ['```openapi', sharedItemSpec(100, 1, 60, { type: 'string', description }), '```'].join('\n');
+    const document = Array.from({ length: MAX_OPENAPI_BLOCKS_PER_DOC }, () => block).join('\n\n');
+    expect(() => validateDocument(page(document), 'mdx')).not.toThrow();
+  });
+
+  it('still bounds rendered rows and schema branches', () => {
+    expect(MAX_OPENAPI_DOCUMENT_ROWS).toBe(32768);
+    expect(() => parseOpenApiSpec(sharedItemSpec(50, 13, 80, 1))).toThrow(
+      new RegExp(`maximum of ${MAX_OPENAPI_DOCUMENT_ROWS} rendered rows`),
+    );
+    expect(() => parseOpenApiSpec(sharedItemSpec(100, 2, 80, { anyOf: [1, 1, 1, 1] }))).toThrow(
+      new RegExp(`maximum branch budget of ${MAX_OPENAPI_SCHEMA_BRANCHES}`),
+    );
+  });
+
+  it('sends only the source spec to the client and keeps the server-side document budget verdict', async () => {
+    const small = ['```openapi', sharedItemSpec(1, 1, 1, { type: 'string' }), '```'].join('\n');
+    const { body } = await renderMarkdown(small, 'mdx');
+    expect(JSON.stringify(body, (key, value) => (key === '_owner' ? undefined : value))).not.toContain('normalizedSpec');
+
+    const noisy = ['```openapi', sharedItemSpec(100, 1, 79, { type: 'string', description: '"'.repeat(90) }), '```'].join('\n');
+    const html = await renderHtml(Array.from({ length: MAX_OPENAPI_BLOCKS_PER_DOC }, () => noisy).join('\n\n'), 'mdx');
+    expect(html).toContain('data-openapi-fallback="true"');
+  });
+});
+
 describe('v0.5 OpenAPI markdown/MDX rendering & component integration', () => {
   it('validates and renders ```openapi fenced blocks in both .md and .mdx with Screen E layout', async () => {
     const body = ['```openapi', SAMPLE_YAML_SPEC, '```', '', '```json', '{"plain": true}', '```'].join('\n');
@@ -1034,7 +1307,7 @@ describe('v0.5 OpenAPI security adversarial tests', () => {
     expect(html).toContain('data-openapi-fallback="true"');
   });
 
-  it('rejects shared properties self-reference after the schema node budget in parse, validation, and rendering', async () => {
+  it('rejects shared properties self-reference as a cyclic YAML alias in parse, validation, and rendering', async () => {
     const sharedProperties = Array.from(
       { length: 16 },
       (_, index) =>
@@ -1062,13 +1335,19 @@ describe('v0.5 OpenAPI security adversarial tests', () => {
 
     const startedAt = performance.now();
     expect(() => parseOpenApiSpec(selfReferentialProperties)).toThrow(
-      /schema traversal exceeds maximum node budget/i,
+      /Cyclic YAML aliases.*not supported/i,
     );
+    try {
+      parseOpenApiSpec(selfReferentialProperties);
+    } catch (error) {
+      expect(error).toBeInstanceOf(DocsError);
+      expect((error as DocsError).details?.reason).toBe('limit');
+    }
     expect(performance.now() - startedAt).toBeLessThan(1500);
 
     const document = page(['```openapi', selfReferentialProperties, '```'].join('\n'));
     expect(() => validateDocument(document, 'mdx')).toThrow(
-      /schema traversal exceeds maximum node budget/i,
+      /Cyclic YAML aliases.*not supported/i,
     );
     const html = await renderHtml(['```openapi', selfReferentialProperties, '```'].join('\n'), 'mdx');
     expect(html).toContain('data-openapi-fallback="true"');
@@ -1234,5 +1513,56 @@ describe('Wave 3 official content/docs full corpus validation & rendering', () =
 
     expect(openapiCardsRendered).toBeGreaterThanOrEqual(1);
     expect(katexRendered).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('OpenAPI budgets are enforced before large strings are allocated', () => {
+  const server = {
+    url: `https://x.example/${'{a}'.repeat(10000)}`,
+    variables: { a: { default: 'h'.repeat(30000) } },
+  };
+
+  it('refuses a server variable expansion without materializing it', () => {
+    const raw = JSON.stringify({ openapi: '3.1.0', info: { title: 'expand' }, servers: [server], paths: {} });
+    expect(() => parseOpenApiSpec(raw)).toThrow(/byte budget/);
+  });
+
+  it('refuses a deeply indented example without pretty-printing it', () => {
+    const example = `${'['.repeat(2500)}"x",${'0,'.repeat(24999)}0${']'.repeat(2500)}`;
+    const raw = `{"openapi":"3.1.0","info":{"title":"indent"},"paths":{"/a":{"get":{"responses":{"200":{"content":{"application/json":{"example":${example}}}}}}}}}`;
+    expect(() => parseOpenApiSpec(raw)).toThrow(/byte budget/);
+  });
+  const methods = ['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'];
+  const sharedByPath = (length: number) =>
+    [
+      'openapi: 3.1.0',
+      'info:',
+      '  title: path level',
+      `x-d: &d "${"'".repeat(length)}"`,
+      'paths:',
+      '  /a:',
+      '    parameters:',
+      ...Array.from({ length: 24 }, (_, index) => `      - {name: c${index}, in: cookie, description: *d}`),
+      ...methods.map((method) => `    ${method}: {}`),
+    ].join('\n');
+
+  it('charges path-level parameters for every operation that renders them', () => {
+    expect(parseOpenApiSpec(sharedByPath(2_000)).operations).toHaveLength(8);
+    expect(() => parseOpenApiSpec(sharedByPath(40_000))).toThrow(/byte budget/);
+  });
+
+  it('charges a Swagger 2.0 path-level body for every operation that renders it', () => {
+    const spec = (paths: number) =>
+      JSON.stringify({
+        swagger: '2.0',
+        info: { title: 'path body' },
+        paths: Object.fromEntries(Array.from({ length: paths }, (_, index) => [`/p${index}`, { $ref: '#/x-item' }])),
+        'x-item': {
+          parameters: [{ name: 'payload', in: 'body', description: 'd'.repeat(55_000), schema: { type: 'object' } }],
+          ...Object.fromEntries(methods.map((method) => [method, {}])),
+        },
+      });
+    expect(parseOpenApiSpec(spec(1)).operations).toHaveLength(8);
+    expect(() => parseOpenApiSpec(spec(3))).toThrow(/byte budget/);
   });
 });
