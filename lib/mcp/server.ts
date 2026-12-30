@@ -376,7 +376,7 @@ export function createDocsMcpServer(principal: Principal) {
     'create_doc',
     {
       description:
-        'Create a page. Prefer passing only title, content and (for a child page) parentId; the server builds a free .mdx path and returns it with url, title and generatedPath. Pass path only to choose the file yourself; then it fails if a document already exists there. Fails if MCP writes are disabled.',
+        'Create a page. Prefer passing only title, content and (for a child page) parentId; the server builds a free .mdx path and returns it with url, title and generatedPath. Pass path only to choose the file yourself; then it fails if a document already exists there, and without parentId a page named after its directory (guides.mdx for guides/x.mdx) becomes the parent if you can edit it. Fails if MCP writes are disabled.',
       inputSchema: z.object({
         path: path.optional(),
         space: optionalSpace,

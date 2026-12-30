@@ -237,6 +237,49 @@ describe('creating a page without a path', () => {
   });
 });
 
+describe('parent page from the path directory', () => {
+  it('makes the page named after the directory the parent when none is given', async () => {
+    await page('index.mdx');
+    const guides = await page('guides.mdx');
+    const child = await page('guides/child.mdx');
+    const grandchild = await page('guides/child/leaf.mdx');
+    const other = await page('other.mdx');
+    const explicit = await page('guides/explicit.mdx', 'Body', other.docId);
+    const plain = await page('loose/page.mdx');
+
+    const parentOf = async (path: string) => (await readDoc(owner, path, 'main')).parentId;
+    await expect(parentOf(child.path)).resolves.toBe(guides.docId);
+    await expect(parentOf(grandchild.path)).resolves.toBe(child.docId);
+    await expect(parentOf(explicit.path)).resolves.toBe(other.docId);
+    await expect(parentOf(plain.path)).resolves.toBeNull();
+  });
+
+  it('creates the page without a parent when the directory page is not editable', async () => {
+    await page('index.mdx');
+    const guides = await page('guides.mdx');
+    await restrict(guides.docId);
+    const created = await createDoc(editor, { space: 'main', path: 'guides/open.mdx', title: 'Open', content: 'Body' });
+    await expect(readDoc(editor, created.path, 'main')).resolves.toMatchObject({ parentId: null });
+  });
+
+  it('never attaches a page where a prefixed key could not read it back', async () => {
+    await page('index.mdx');
+    const top = await page('area.mdx');
+    const middle = await page('area/team.mdx');
+    const create = async (principal: Principal, path: string) => {
+      await createDoc(principal, { space: 'main', path, title: path, content: 'Body' });
+      return readDoc(principal, path, 'main');
+    };
+
+    const whole = await apiKey(['area']);
+    await expect(create(whole.principal, 'area/direct.mdx')).resolves.toMatchObject({ parentId: top.docId });
+
+    const narrow = await apiKey(['area/team']);
+    await expect(create(narrow.principal, 'area/team/note.mdx')).resolves.toMatchObject({ parentId: null });
+    await expect(readDoc(owner, middle.path, 'main')).resolves.toMatchObject({ parentId: top.docId });
+  });
+});
+
 describe('renaming a page', () => {
   it('changes the title and leaves the link alone', async () => {
     const created = await page('guide.mdx');

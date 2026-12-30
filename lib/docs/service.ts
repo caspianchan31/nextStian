@@ -1155,6 +1155,41 @@ async function generateDocPath(
   throw new DocsError('already_exists', 'Could not find a free path for this title; pass "path"');
 }
 
+/**
+ * The page named after the directory of `docPath` (`guides.mdx` for `guides/x.mdx`), if the caller
+ * may edit it. The edit check walks the whole parent chain, including API key path prefixes, so a
+ * page is never attached where its creator could not read it back.
+ */
+async function findDirectoryPageId(
+  db: AppDbOrTx,
+  principal: Principal,
+  space: SpaceRow,
+  docPath: string,
+): Promise<string | null> {
+  const directory = targetParentDirectory(docPath).toLowerCase();
+  if (!directory || isIndexPage(docPath)) return null;
+  const [page] = await db
+    .select({ id: schema.documents.id, spaceId: schema.documents.spaceId, accessMode: schema.documents.accessMode, path: schema.documents.path })
+    .from(schema.documents)
+    .where(
+      and(
+        eq(schema.documents.spaceId, space.id),
+        isNull(schema.documents.deletedAt),
+        sql`lower(${schema.documents.path}) IN (${`${directory}.md`}, ${`${directory}.mdx`})`,
+      ),
+    )
+    .limit(1);
+  if (!page) return null;
+  const memberRole = await getPrincipalMemberRole(db, principal, space.id);
+  try {
+    await assertPageAccess(db, principal, space, memberRole, page, 'edit', page.path);
+  } catch (error) {
+    if (error instanceof DocsError && error.code === 'not_found') return null;
+    throw error;
+  }
+  return page.id;
+}
+
 export async function createDoc(
   principal: UserPrincipal,
   input: CreateInput,
@@ -1289,6 +1324,8 @@ export async function createDoc(
       : requestedPath;
     assertWithinSpacePrefixes(space, docPath, principal);
     await assertStemFreeTx(tx, space.id, docPath);
+    const storedParentId =
+      parentId ?? (generatedPath ? null : await findDirectoryPageId(tx, principal, space, docPath));
 
     const stem = docPath.replace(/\.mdx?$/i, '').toLowerCase();
     const mdPath = `${stem}.md`;
@@ -1322,7 +1359,7 @@ export async function createDoc(
       await tx.insert(schema.documents).values({
         id: docId,
         spaceId: space.id,
-        parentId,
+        parentId: storedParentId,
         path: docPath,
         title: fm.title,
         description,
