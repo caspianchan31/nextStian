@@ -63,7 +63,7 @@ NextStian treats **AI agents as first-class co-authors** backed by real relation
 | **MCP Openness** | **20 full read/write/batch/proposal/media/tree/delete/rollback tools + Resources & Prompts** via Streamable HTTP | Read-only search or paid add-on | Coarse endpoints or limited read tools |
 | **Auth & Agent Keys** | **Better Auth** + OAuth 2.1 Authorization Code + PKCE for MCP clients + user-bound SHA-256 Scoped API Keys (`sk_doc_...`) with path prefixes | Often unauthenticated public read only | Browser OAuth sessions with frequent expiry |
 | **Concurrent Write Safety** | **Transactional PostgreSQL writes** + section-level optimistic locking (`expectedVersion`) + atomic revisions | Not applicable | Last-write-wins overwrites |
-| **AI Consumption & Search** | Live `/llms.txt`, `/llms-full.txt`, `*.md`, `Accept: text/markdown`, plus zero-LLM local multilingual search (zbsearch) | Static build-time `llms.txt` (if supported) | Usually requires custom API scraping |
+| **AI Consumption & Search** | Live `/llms.txt`, `/llms-full.txt`, `*.md`, `Accept: text/markdown`, plus zero-LLM local multilingual search (PostgreSQL full-text index) | Static build-time `llms.txt` (if supported) | Usually requires custom API scraping |
 | **Live Reflection** | **Instant** on next request (web pages, search, `/llms.txt`, MCP) | Needs full CI/CD static rebuild | Instant |
 | **MDX Execution Safety** | **Whitelist-only AST renderer** — never executes arbitrary JS/JSX from writes | Arbitrary code in MDX during build | Rich-text sanitizer |
 | **License & Self-Hosting** | **AGPL-3.0**, zero LLM lock-in, single `docker compose up -d` for production | Varies | Often BSL / Enterprise-gated |
@@ -118,7 +118,7 @@ NextStian treats **AI agents as first-class co-authors** backed by real relation
     <td width="50%" valign="top">
       <img src="./docs/assets/ask-ai.png" alt="NextStian Liquid Glass Ask AI floating drawer showing local full-text search hits with deep-link section citations and /llms.txt integration" />
       <br />
-      <strong>Built-In Ask AI &amp; <code>/llms.txt</code> Ecosystem</strong> — Zero-LLM, zero-telemetry local multilingual search (Fumadocs zbsearch) with deep-link section citation chips, copyable prompts, and live <code>/llms.txt</code> endpoints.
+      <strong>Built-In Ask AI &amp; <code>/llms.txt</code> Ecosystem</strong> — Zero-LLM, zero-telemetry local multilingual search (PostgreSQL full-text index) with deep-link section citation chips, copyable prompts, and live <code>/llms.txt</code> endpoints.
     </td>
   </tr>
 </table>
@@ -309,6 +309,23 @@ docker compose exec -T postgres psql -U "${POSTGRES_USER:-nextstian}" -d "${POST
 
 ## Connect Claude Code & Cursor
 
+### Plugins and one-step setup
+
+Sign in to your instance and open `/keys`. The "接入 AI 客户端" (Connect AI clients) panel has a copyable setup prompt for your AI, one-click install links for Cursor and VS Code, and commands for Claude Code and Codex. The default is OAuth, and neither the prompt nor the links contain a key. Check the permissions and callback address on the consent page: OAuth writes take effect immediately. Use an API key (propose mode) if you want review, or if OAuth sign-in fails. OAuth sign-in from Cursor and VS Code has not been verified in the editors themselves.
+
+```bash
+# Claude Code: the plugin brings the MCP server and two skills. Run /mcp in a session to sign in.
+claude plugin marketplace add caspianchan31/nextStian
+claude plugin install nextstian@nextstian --config instance_url=https://docs.example.com
+
+# Codex: add the server yourself; the plugin (skills only) is optional.
+codex mcp add nextstian --url https://docs.example.com/api/mcp
+codex plugin marketplace add caspianchan31/nextStian
+codex plugin add nextstian@nextstian
+```
+
+To use an API key, install `nextstian-apikey` instead and run `/plugin configure nextstian-apikey@nextstian` inside Claude Code.
+
 ### OAuth 模式（推荐给支持 MCP OAuth 的 Agent）
 
 支持 Protected Resource Metadata 和 OAuth 2.1 Authorization Code + PKCE 的 Agent 只需要配置 MCP URL。首次连接会自动发现授权服务器并打开浏览器登录，之后使用 refresh token 续期。
@@ -434,7 +451,7 @@ npm run build && npm run verify
 Standard Fumadocs excels at static/read-only developer documentation sites. **NextStian keeps the native Fumadocs engine and MDX + `meta.json` content model**, then turns it into a **live human + AI collaborative documentation platform**: transactional PostgreSQL storage (with embedded PGlite for zero-config local dev), Better Auth accounts and invitations, multi-space RBAC, a full 20-tool read/write Streamable HTTP MCP server (with Resources & Prompts), AI Proposal Diff approval, Outbound Webhooks with SSRF defense, inline OpenAPI / Mermaid / KaTeX rendering, user-bound scoped API keys, and Markdown/MDX import/export.
 
 ### Does NextStian require an external database or LLM API keys to get started?
-**No.** When `DATABASE_URL` is unset, NextStian automatically runs on embedded **PGlite** (PostgreSQL 19.0 inside Node.js) with zero external setup. When you are ready for team or production hosting, switch to PostgreSQL 19 via `docker compose up -d`. NextStian also has **zero built-in LLM dependencies** and does not require `pgvector` — Ask AI and search run locally via Fumadocs' multilingual zbsearch engine.
+**No.** When `DATABASE_URL` is unset, NextStian automatically runs on embedded **PGlite** (PostgreSQL 19.0 inside Node.js) with zero external setup. When you are ready for team or production hosting, switch to PostgreSQL 19 via `docker compose up -d`. NextStian also has **zero built-in LLM dependencies** and does not require `pgvector` — Ask AI and search run locally on a PostgreSQL full-text index, with Fumadocs' zbsearch answering while the index is being built.
 
 ### Can I still import from or export to Markdown/MDX and Git?
 Yes. NextStian treats Markdown/MDX + `meta.json` as a first-class **import and one-way export** format via both CLI (`npm run docs:import`, `npm run docs:export`) and Web ZIP (`/api/admin/import`, `/api/admin/export`). PostgreSQL remains the single transactional source of truth so concurrent edits, revisions, and permissions stay consistent.

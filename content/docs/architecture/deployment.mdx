@@ -93,9 +93,9 @@ server {
   </Tab>
 </Tabs>
 
-## 从 v0.1 平滑升级至 v0.5
+## 从 v0.1 迁移到当前版本
 
-若你正在从 v0.1 文件系统版本迁移至 PostgreSQL（v0.2 ~ v0.5），请按顺序在**首次启动新版服务前**运行幂等迁移脚本 `migrate:v01`：
+若你正在从 v0.1 文件系统版本迁移至 PostgreSQL（v0.2 及以后），请按顺序在**首次启动新版服务前**运行幂等迁移脚本 `migrate:v01`：
 
 ```bash
 # 1. 执行全部 Drizzle 迁移（含 v0.5 的 webhooks 与 webhook_deliveries 表）
@@ -111,7 +111,7 @@ npm run migrate:v01 -- --from /path/to/v01-nextstian --dry-run
 npm run migrate:v01 -- --from /path/to/v01-nextstian --owner-email owner@example.com --space main
 ```
 
-从 v0.2 / v0.3 / v0.4 升级到 v0.5 则只需拉取最新镜像或代码后执行 `npm run db:migrate`（Docker 启动时自动执行），全部新增表与索引均为向后兼容增量迁移，零停机改造数据。
+从 v0.2 及以后的版本升级，只需拉取新版镜像或代码后执行 `npm run db:migrate`（Docker 启动时自动执行）。升级前先备份数据库，并查看各版本发布说明里的“升级与回滚”。
 
 ## 数据库备份、恢复与 ZIP 容灾
 
