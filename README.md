@@ -229,6 +229,7 @@ cp .env.example .env
 Edit `.env` and set strong random values for:
 - `POSTGRES_PASSWORD` — PostgreSQL password
 - `BETTER_AUTH_SECRET` — at least 32 random characters (`openssl rand -base64 32`)
+  - It also derives the encryption key for stored API key copies. After changing it, existing keys still authenticate but can no longer be copied from `/keys`.
 - `NEXTSTIAN_SETUP_TOKEN` — one-time first-run token (`openssl rand -hex 24`)
 - `BETTER_AUTH_URL` and `NEXTSTIAN_ALLOWED_HOSTS` — required when serving behind a reverse proxy (e.g. `https://docs.example.com` and `docs.example.com`)
 
@@ -285,6 +286,8 @@ npm run migrate:v01 -- --from /path/to/v01-nextstian --owner-email owner@example
 `migrate:v01` validates all documents and `meta.json` files, preserves historical revision snapshots (including soft-deleted docs), keeps existing SHA-256 API key hashes and revocation states intact so issued `sk_doc_...` keys keep working immediately, syncs `space_stats`, and marks the space as seeded (`spaces.seeded_at`).
 
 ### 4. PostgreSQL Backup & Restore
+
+Store database backups separately from `BETTER_AUTH_SECRET`: anyone holding both can decrypt the stored API key copies.
 
 ```bash
 # Compressed custom-format backup
@@ -403,7 +406,7 @@ curl -H "Accept: text/markdown" http://127.0.0.1:3000/docs/main/mcp/overview
 Security defaults built in from day one:
 
 - **Better Auth + Invite-Only Access**: Self-registration is closed by default. New team members join only through admin-issued expiring invite links (`/invite/[token]`). Initial Owner setup requires either local CLI (`npm run setup`) or a one-time `NEXTSTIAN_SETUP_TOKEN`. Optional GitHub and Google OAuth activate only when configured.
-- **User-Bound SHA-256 Scoped API Keys**: API keys (`sk_doc_...`) are stored exclusively as SHA-256 hashes, shown in plaintext only once upon creation, and bound to their creator (`user_id`). Effective permissions are always computed as `Key scopes ∩ Creator permissions`, alongside strict path-prefix allowlists.
+- **User-Bound Scoped API Keys**: API keys (`sk_doc_...`) are verified against SHA-256 hashes and bound to their creator (`user_id`). The server also stores an AES-256-GCM encrypted copy, keyed from `BETTER_AUTH_SECRET`, so the signed-in creator (and no one else) can copy the key again from `/keys` in any browser. Effective permissions are always computed as `Key scopes ∩ Creator permissions`, alongside strict path-prefix allowlists.
 - **No Arbitrary Code Execution in MDX**: User- and AI-written MDX is parsed into AST and rendered strictly against a safe component whitelist (`Callout`, `Cards`, `Card`, `Steps`, `Step`, `Tabs`, `Tab`, `Accordions`, `Accordion`, `OpenAPI`) with quoted string props only — untrusted writes cannot execute JavaScript on the server or client.
 - **Host Allowlist & Origin Defense**: `dev`, `start`, and `docker-compose.yml` bind to `127.0.0.1` by default. Unrecognized `Host` headers receive `403` unless listed in `NEXTSTIAN_ALLOWED_HOSTS`, and cross-origin state-changing requests are rejected. Authenticated responses carry `Cache-Control: private, no-store`.
 - **Path Normalization & Space Isolation Readiness**: All paths are canonicalized (rejecting `..`, backslashes, and encoded traversal), deduplicated case-insensitively per space in PostgreSQL, and read through a mandatory `principal` parameter across pages, search, stats, `/llms.txt`, MCP, and exports.
