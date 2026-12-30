@@ -58,7 +58,7 @@ export function SpaceVisibilityBadge({
       className={`lg-vis-badge${className ? ` ${className}` : ''}`}
       data-visibility={visibility}
     >
-      {VISIBILITY_META[visibility].label}
+      {VISIBILITY_META[visibility].zhLabel}
     </span>
   );
 }
@@ -131,7 +131,7 @@ function CreateSpaceModal({ open, onClose, onCreated }: CreateSpaceModalProps) {
         visibility,
         allowMcpWrite: true,
       });
-      toast.success('知识空间已创建', { description: `/${created.slug} · ${VISIBILITY_META[created.visibility].label}` });
+      toast.success('知识空间已创建', { description: `${created.name} · ${VISIBILITY_META[created.visibility].zhLabel}` });
       onCreated(created);
       onClose();
     } catch (err) {
@@ -428,7 +428,7 @@ export function SpaceSwitcher({
       <button
         ref={refs.setReference}
         type="button"
-        aria-label={`切换知识空间，当前为 ${currentSpace.slug}`}
+        aria-label={`切换知识空间，当前为 ${currentSpace.name}（${currentSpace.slug}）`}
         aria-expanded={open}
         aria-haspopup="menu"
         className="mb-2.5 flex w-full cursor-pointer items-center justify-between gap-1.5 rounded-[11px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] px-2 py-2 text-start shadow-[var(--lg-shadow-xs)] transition-colors hover:border-[var(--lg-border-strong)] dark:bg-[var(--lg-surface-subtle)]"
@@ -439,8 +439,13 @@ export function SpaceSwitcher({
             visibility={currentSpace.visibility}
             className="h-3.5 w-3.5 shrink-0 text-[var(--lg-text-2)]"
           />
-          <span className="lg-mono truncate !text-[12px] font-medium text-[var(--lg-text)]">
-            {currentSpace.slug}
+          <span className="min-w-0">
+            <span className="block truncate text-[12.5px] font-medium text-[var(--lg-text)]">
+              {currentSpace.name || currentSpace.slug}
+            </span>
+            <span className="lg-mono block truncate !text-[10.5px] text-[var(--lg-text-3)]">
+              {currentSpace.slug}
+            </span>
           </span>
           <ChevronDown
             className={`h-3.5 w-3.5 shrink-0 text-[var(--lg-text-3)] transition-transform duration-150 ${
@@ -451,7 +456,7 @@ export function SpaceSwitcher({
         </span>
         <SpaceVisibilityBadge
           visibility={currentSpace.visibility}
-          className="!px-[7px] !py-[1.5px] !text-[10.5px]"
+          className="shrink-0 !px-[7px] !py-[1.5px] !text-[10.5px]"
         />
       </button>
 
@@ -494,12 +499,17 @@ export function SpaceSwitcher({
                               isActive ? 'text-[var(--lg-text)]' : 'text-[var(--lg-text-3)]'
                             }`}
                           />
-                          <span
-                            className={`lg-mono truncate !text-[12.5px] ${
-                              isActive ? 'font-semibold text-[var(--lg-text)]' : 'font-medium'
-                            }`}
-                          >
-                            {space.slug}
+                          <span className="min-w-0">
+                            <span
+                              className={`block truncate text-[12.5px] ${
+                                isActive ? 'font-semibold text-[var(--lg-text)]' : 'font-medium'
+                              }`}
+                            >
+                              {space.name || space.slug}
+                            </span>
+                            <span className="lg-mono block truncate !text-[10.5px] text-[var(--lg-text-3)]">
+                              {space.slug}
+                            </span>
                           </span>
                           {isActive && (
                             <Check

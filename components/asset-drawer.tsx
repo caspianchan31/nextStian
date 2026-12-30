@@ -30,6 +30,7 @@ import {
   type AssetItem,
 } from '@/lib/client/assets';
 import { APPLE_SPRING } from './ui/liquid-primitives';
+import { AssetDeleteDialog } from './asset-delete-dialog';
 
 export function AssetDrawer({
   open,
@@ -53,8 +54,8 @@ export function AssetDrawer({
   const [uploading, setUploading] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<AssetItem | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const loadAssets = useCallback(async () => {
@@ -80,11 +81,15 @@ export function AssetDrawer({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape' && !pendingDelete) onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  }, [open, onClose, pendingDelete]);
+
+  useEffect(() => {
+    if (!open) setPendingDelete(null);
+  }, [open]);
 
   const totalBytes = useMemo(
     () => assets.reduce((sum, item) => sum + (item.sizeBytes || 0), 0),
@@ -146,27 +151,34 @@ export function AssetDrawer({
   }
 
   async function handleDelete(asset: AssetItem) {
-    if (!canWrite || deletingId) return;
-    if (confirmDeleteId !== asset.id) {
-      setConfirmDeleteId(asset.id);
-      return;
-    }
-    setDeletingId(asset.id);
+    if (!canWrite || deleting) return;
+    setDeleting(true);
     try {
       await deleteAssetItem(spaceSlug, asset.id);
       setAssets((prev) => prev.filter((item) => item.id !== asset.id));
       toast.success('附件已删除', { description: asset.filename });
+      setPendingDelete(null);
     } catch (error) {
       toast.error('删除附件失败', { description: (error as Error).message });
     } finally {
-      setDeletingId(null);
-      setConfirmDeleteId(null);
+      setDeleting(false);
     }
   }
 
   const panelTransition = prefersReducedMotion ? { duration: 0.01 } : APPLE_SPRING;
 
   return (
+    <>
+    {open && pendingDelete && (
+      <AssetDeleteDialog
+        key={pendingDelete.id}
+        asset={pendingDelete}
+        spaceSlug={spaceSlug}
+        busy={deleting}
+        onClose={() => setPendingDelete(null)}
+        onConfirm={() => void handleDelete(pendingDelete)}
+      />
+    )}
     <AnimatePresence>
       {open && (
         <>
@@ -324,8 +336,6 @@ export function AssetDrawer({
                 <ul className="flex flex-col gap-2.5">
                   {assets.map((asset) => {
                     const isCopied = copiedId === asset.id;
-                    const isConfirming = confirmDeleteId === asset.id;
-                    const isDeleting = deletingId === asset.id;
                     const formatLabel = MIME_SHORT_LABELS[asset.mimeType] ?? 'IMG';
 
                     return (
@@ -393,15 +403,13 @@ export function AssetDrawer({
                           {canWrite && (
                             <button
                               type="button"
-                              disabled={isDeleting}
-                              data-confirming={isConfirming ? 'true' : 'false'}
-                              onClick={() => void handleDelete(asset)}
-                              onBlur={() => setConfirmDeleteId(null)}
-                              aria-label={isConfirming ? `确认删除 ${asset.filename}` : `删除 ${asset.filename}`}
+                              onClick={() => setPendingDelete(asset)}
+                              aria-haspopup="dialog"
+                              aria-label={`删除 ${asset.filename}`}
                               className="lg-btn-destructive shrink-0 whitespace-nowrap !h-7 !px-2 !text-[11.5px]"
                             >
                               <Trash2 className="h-3 w-3" strokeWidth={1.9} />
-                              <span>{isDeleting ? '删除中' : isConfirming ? '确认删除' : '删除'}</span>
+                              <span>删除</span>
                             </button>
                           )}
                         </div>
@@ -415,5 +423,6 @@ export function AssetDrawer({
         </>
       )}
     </AnimatePresence>
+    </>
   );
 }

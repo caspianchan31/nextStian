@@ -655,7 +655,7 @@ describe('v0.4 Playground templates', () => {
 
     expect(buildPlaygroundTemplate('reorder_tree', undefined, 'guide')).toEqual({
       space: 'guide',
-      folder: '',
+      folder: 'sandbox',
       pages: ['...'],
     });
   });

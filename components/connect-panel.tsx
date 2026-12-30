@@ -24,7 +24,15 @@ const CLIENTS: { id: McpClient; label: string }[] = [
 ];
 
 /** OAuth needs no key, so the panel is always shown; picking a key switches it to that key. */
-export function ConnectPanel({ keyName, token }: { keyName?: string; token?: string }) {
+export function ConnectPanel({
+  keyName,
+  token,
+  missingTokenNote,
+}: {
+  keyName?: string;
+  token?: string;
+  missingTokenNote?: string;
+}) {
   const [origin, setOrigin] = useState('http://127.0.0.1:3000');
   const [client, setClient] = useState<McpClient>('claude');
   const [auth, setAuth] = useState<McpAuth>('oauth');
@@ -88,11 +96,16 @@ export function ConnectPanel({ keyName, token }: { keyName?: string; token?: str
 
       <p className="text-[12px] text-[var(--lg-text-2)]">
         {auth === 'oauth'
-          ? '不需要签发 Key。首次连接在浏览器登录本站账号，权限与该账号一致，写入直接生效。'
+          ? '不需要签发 Key。首次连接在浏览器登录本站账号，授权页上核对权限和回调地址后再点「允许访问」。写入直接生效；想走审批，改用提案模式的 API Key。'
           : token
             ? '下面的部分配置含这把 Key 的明文，不要提交到仓库。'
-            : '权限以所选 Key 为准。在密钥列表点「复制 Key」取得明文，换掉占位符，或设为环境变量 NEXTSTIAN_API_KEY。'}
+            : (missingTokenNote ?? '权限以所选 Key 为准。在密钥列表点「接入」选一把 Key，下面的占位符换成它的明文。')}
       </p>
+      {auth === 'oauth' && (
+        <p className="text-[12px] text-[var(--lg-text-2)]">
+          登录失败（例如授权页提示回调地址和应用注册的地址不一致）时，改用「API Key」方式接入。
+        </p>
+      )}
 
       {auth === 'oauth' && (
         <div className="flex min-w-0 flex-col gap-2 rounded-[12px] border border-[var(--lg-border-strong)] bg-[var(--lg-sheet)] p-3">

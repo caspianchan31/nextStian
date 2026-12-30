@@ -157,6 +157,17 @@ describe('OAuth 2.1 API authorization for MCP', () => {
     expect(() => parseOAuthScopes('write')).toThrow('include read');
   });
 
+  it('names the real reason when only a custom-scheme callback is offered, allow-listed or not', async () => {
+    vi.stubEnv('NEXTSTIAN_OAUTH_ALLOWED_REDIRECT_URIS', 'cursor://anysphere.cursor-mcp/oauth/callback');
+    try {
+      await expect(
+        registerOAuthClient({ name: 'Scheme', redirectUris: ['cursor://anysphere.cursor-mcp/oauth/callback'] }),
+      ).rejects.toThrow('custom URI schemes are not supported');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('registers only the usable redirect URIs of an editor that also sends hosted and custom-scheme ones', async () => {
     const user = createUserPrincipal({ id: 'oauth-user', email: 'oauth@example.com', name: 'OAuth Owner', role: 'owner' });
     const client = await registerOAuthClient({

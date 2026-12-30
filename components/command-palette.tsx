@@ -18,7 +18,10 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { copyText } from '@/lib/client/api';
+import { hitTrail, llmsIndexPath, pageHitsById, spaceSlugOfUrl } from '@/lib/client/search-display';
+import { buildSpaceSwitchUrl, DEFAULT_SPACE_SLUG } from '@/lib/client/spaces';
 import { useStats } from '@/lib/client/stats';
+import { useCurrentSpace } from './use-current-space';
 import {
   highlighted,
   highlightUrl,
@@ -85,7 +88,8 @@ export function CommandPalette({
   onAskAI: () => void;
 }) {
   const router = useRouter();
-  const stats = useStats();
+  const space = useCurrentSpace(open);
+  const stats = useStats(space.slug);
   const { resolvedTheme, setTheme } = useTheme();
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<Partial<Record<FilterName, Choice>>>({});
@@ -127,11 +131,13 @@ export function CommandPalette({
   const needle = query.trim().toLowerCase();
   const matches = (text: string) => text.toLowerCase().includes(needle);
   const dark = resolvedTheme === 'dark';
+  const goTo = (route: '/playground' | '/edit' | '/keys') =>
+    router.push(space.slug === DEFAULT_SPACE_SLUG ? route : buildSpaceSwitchUrl(route, space.slug));
 
   const actions = [
-    { label: 'MCP 演练台', hint: 'mcp', Icon: TerminalSquare, run: () => router.push('/playground') },
-    { label: '在线编辑与版本回滚', hint: 'editor', Icon: FilePenLine, run: () => router.push('/edit') },
-    { label: '签发 Scoped API Key', hint: 'keys', Icon: KeyRound, run: () => router.push('/keys') },
+    { label: 'MCP 演练台', hint: 'mcp', Icon: TerminalSquare, run: () => goTo('/playground') },
+    { label: '在线编辑与版本回滚', hint: 'editor', Icon: FilePenLine, run: () => goTo('/edit') },
+    { label: '签发 Scoped API Key', hint: 'keys', Icon: KeyRound, run: () => goTo('/keys') },
     { label: 'Ask AI 文档检索', hint: 'ai', Icon: Sparkles, run: onAskAI },
     {
       label: dark ? '切换至浅色模式' : '切换至深色模式',
@@ -144,7 +150,7 @@ export function CommandPalette({
       hint: 'copy',
       Icon: Link2,
       run: () => {
-        copyText(`${window.location.origin}/llms.txt`).then(
+        copyText(`${window.location.origin}${llmsIndexPath(space.slug)}`).then(
           () => toast.success('已复制 /llms.txt 地址'),
           () => toast.error('复制失败，浏览器拒绝了剪贴板访问'),
         );
@@ -153,6 +159,7 @@ export function CommandPalette({
   ].filter((item) => matches(`${item.label} ${item.hint}`));
 
   const pages = (stats?.docs ?? []).filter((doc) => matches(`${doc.title} ${doc.path}`));
+  const hitPages = pageHitsById(hits);
   const filtered = Object.values(selected).some(Boolean);
   const choose = (name: FilterName) => (choice?: Choice) =>
     setSelected((previous) => ({
@@ -259,14 +266,16 @@ export function CommandPalette({
         )}
 
         {pages.length > 0 && !(needle && filtered) && (
-          <Command.Group heading="文档">
+          <Command.Group heading={`页面 · ${space.name}`}>
             {pages.map((doc) => (
               <Command.Item key={doc.path} value={`page:${doc.path}`} onSelect={run(() => router.push(doc.url))}>
-                <span className="flex min-w-0 items-center gap-2.5">
+                <span className="flex min-w-0 flex-1 items-center gap-2.5">
                   <FileText className="h-4 w-4 shrink-0 opacity-60" strokeWidth={1.8} />
                   <span className="truncate font-medium">{doc.title}</span>
                 </span>
-                <span className="lg-mono shrink-0 text-[11.5px] opacity-55">{doc.path}</span>
+                <span className="lg-mono hidden max-w-[40%] truncate text-[11.5px] opacity-55 sm:block">
+                  {doc.path}
+                </span>
               </Command.Item>
             ))}
           </Command.Group>
@@ -280,14 +289,12 @@ export function CommandPalette({
                 value={`hit:${hit.id}`}
                 onSelect={run(() => router.push(highlightUrl(hit.url, query)))}
               >
-                <span className="flex min-w-0 items-center gap-2.5">
+                <span className="flex min-w-0 flex-1 items-center gap-2.5">
                   <Hash className="h-3.5 w-3.5 shrink-0 opacity-55" strokeWidth={1.9} />
-                  <span className="flex min-w-0 flex-col gap-0.5">
+                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <span className="truncate">{highlighted(hit, 16)}</span>
-                    <span className="line-clamp-2 break-all text-[11px] font-normal text-[var(--lg-text-3)]">
-                      {[hit.breadcrumbs?.join(' / '), hit.url.replace(/^\/docs\/?/, '') || 'index']
-                        .filter(Boolean)
-                        .join(' · ')}
+                    <span className="truncate text-[11px] font-normal text-[var(--lg-text-3)]">
+                      {hitTrail(hit, hitPages.get(hit.pageId), space.nameOf(spaceSlugOfUrl(hit.url)))}
                     </span>
                   </span>
                 </span>

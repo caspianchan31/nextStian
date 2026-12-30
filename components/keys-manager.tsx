@@ -58,6 +58,7 @@ import {
 import { refreshStats } from '@/lib/client/stats';
 import { ConnectPanel } from './connect-panel';
 import { SpaceVisibilityIcon } from './space-switcher';
+import { ModalDialog } from './ui/modal-dialog';
 import {
   APPLE_SPRING,
   IOSSwitch,
@@ -128,6 +129,8 @@ const scopeHelp = [
 
 const showPrefix = (prefix: string) => (prefix ? `${prefix}/*` : '*');
 
+const canWrite = (scopes: string[]) => scopes.some((scope) => scope !== 'read');
+
 const INVITE_STATUS_META: Record<
   Invitation['status'],
   { label: string; tone?: 'green' | 'amber' | 'red' }
@@ -141,35 +144,23 @@ const INVITE_STATUS_META: Record<
 function MemberActionsMenu({
   member,
   isBusy,
-  confirmRemove,
   onResetPassword,
   onToggleStatus,
   onRemove,
-  onClearRemoveConfirm,
 }: {
   member: TeamUser;
   isBusy: boolean;
-  confirmRemove: boolean;
   onResetPassword: () => void;
   onToggleStatus: () => void;
   onRemove: () => void;
-  onClearRemoveConfirm: () => void;
 }) {
   const prefersReducedMotion = useReducedMotion();
   const [open, setOpen] = useState(false);
   const isDisabled = Boolean(member.disabledAt);
 
-  const handleOpenChange = useCallback(
-    (next: boolean) => {
-      setOpen(next);
-      if (!next) onClearRemoveConfirm();
-    },
-    [onClearRemoveConfirm],
-  );
-
   const { refs, floatingStyles, context } = useFloating({
     open,
-    onOpenChange: handleOpenChange,
+    onOpenChange: setOpen,
     placement: 'bottom-end',
     whileElementsMounted: autoUpdate,
     middleware: [offset(6), flip({ padding: 8 }), shift({ padding: 8 })],
@@ -218,7 +209,7 @@ function MemberActionsMenu({
                   role="menuitem"
                   disabled={isBusy}
                   onClick={() => {
-                    handleOpenChange(false);
+                    setOpen(false);
                     onResetPassword();
                   }}
                   className="flex w-full cursor-pointer items-center gap-2 rounded-[9px] px-2.5 py-2 text-start text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)] disabled:opacity-45"
@@ -237,7 +228,7 @@ function MemberActionsMenu({
                       : '停用后将立即吊销该成员的全部会话、API Key 与未用邀请'
                   }
                   onClick={() => {
-                    handleOpenChange(false);
+                    setOpen(false);
                     onToggleStatus();
                   }}
                   className="flex w-full cursor-pointer items-center gap-2 rounded-[9px] px-2.5 py-2 text-start text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)] disabled:opacity-45"
@@ -261,21 +252,14 @@ function MemberActionsMenu({
                   type="button"
                   role="menuitem"
                   disabled={isBusy}
-                  data-confirming={confirmRemove ? 'true' : 'false'}
                   onClick={() => {
-                    if (confirmRemove) {
-                      onRemove();
-                      setOpen(false);
-                    } else {
-                      onRemove();
-                    }
+                    setOpen(false);
+                    onRemove();
                   }}
-                  className={`flex w-full cursor-pointer items-center gap-2 rounded-[9px] px-2.5 py-2 text-start text-[12.5px] font-medium text-[var(--lg-red)] transition-colors hover:bg-[var(--lg-red-soft)] disabled:opacity-45 ${
-                    confirmRemove ? 'bg-[var(--lg-red-soft)] font-semibold' : ''
-                  }`}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-[9px] px-2.5 py-2 text-start text-[12.5px] font-medium text-[var(--lg-red)] transition-colors hover:bg-[var(--lg-red-soft)] disabled:opacity-45"
                 >
                   <Trash2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />
-                  <span className="whitespace-nowrap">{confirmRemove ? '确认移除' : '移除'}</span>
+                  <span className="whitespace-nowrap">删除账号</span>
                 </button>
               </motion.div>
             </div>
@@ -297,7 +281,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [confirmDisableId, setConfirmDisableId] = useState<string | null>(null);
-  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<TeamUser | null>(null);
   const [resetTarget, setResetTarget] = useState<TeamUser | null>(null);
   const [resetPassword, setResetPassword] = useState('');
   const [resetBusy, setResetBusy] = useState(false);
@@ -364,7 +348,6 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
     const isDisabled = Boolean(target.disabledAt);
     if (!isDisabled && confirmDisableId !== target.id) {
       setConfirmDisableId(target.id);
-      setConfirmRemoveId(null);
       return;
     }
     setMemberBusyId(target.id);
@@ -388,10 +371,6 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
   }
 
   async function handleRemoveUser(target: TeamUser) {
-    if (confirmRemoveId !== target.id) {
-      setConfirmRemoveId(target.id);
-      return;
-    }
     setMemberBusyId(target.id);
     try {
       await api('/api/admin/users', 'DELETE', { id: target.id });
@@ -400,12 +379,12 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
         setResetPassword('');
       }
       await loadTeam();
-      toast.success(`已移除成员 ${target.name}`);
+      toast.success(`已删除账号 ${target.name}`);
     } catch (error) {
       toast.error((error as Error).message);
     } finally {
       setMemberBusyId(null);
-      setConfirmRemoveId(null);
+      setRemoveTarget(null);
     }
   }
 
@@ -739,19 +718,13 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                             <MemberActionsMenu
                               member={member}
                               isBusy={isBusy}
-                              confirmRemove={confirmRemoveId === member.id}
                               onResetPassword={() => {
                                 setResetTarget(member);
                                 setResetPassword(generateTemporaryPassword(16));
                                 setCopiedResetPwd(false);
                               }}
                               onToggleStatus={() => void handleToggleUserStatus(member)}
-                              onRemove={() => void handleRemoveUser(member)}
-                              onClearRemoveConfirm={() => {
-                                setConfirmRemoveId((current) =>
-                                  current === member.id ? null : current,
-                                );
-                              }}
+                              onRemove={() => setRemoveTarget(member)}
                             />
                           </div>
                         ) : (
@@ -764,6 +737,42 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
               </tbody>
             </table>
           </div>
+
+          {removeTarget && (
+            <ModalDialog
+              role="alertdialog"
+              labelledBy="delete-account-title"
+              describedBy="delete-account-body"
+              className="max-w-[440px]"
+              busy={memberBusyId === removeTarget.id}
+              onClose={() => setRemoveTarget(null)}
+              onSubmit={() => void handleRemoveUser(removeTarget)}
+            >
+              <h2 id="delete-account-title" className="text-[16px] font-semibold text-[var(--lg-text)]">
+                删除账号 {removeTarget.name}？
+              </h2>
+              <div id="delete-account-body" className="mt-2 flex flex-col gap-2 text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
+                <p className="break-all rounded-[10px] bg-[var(--lg-red-soft)] px-3 py-2.5 text-[var(--lg-red)]">
+                  {removeTarget.email} 的账号会被永久删除，无法恢复。
+                </p>
+                <ul className="list-disc ps-5">
+                  <li>立即退出登录，并从所有空间移出</li>
+                  <li>名下的 API Key 和应用授权全部失效</li>
+                  <li>对方创建的未使用邀请链接作废</li>
+                  <li>已写入的页面和版本历史保留</li>
+                </ul>
+                <p>只想暂停访问，请改用“停用成员”。只想让对方离开某个空间，请到空间设置里“移出空间”。</p>
+              </div>
+              <div className="mt-5 flex justify-end gap-2.5">
+                <button type="button" className="lg-btn" onClick={() => setRemoveTarget(null)} disabled={memberBusyId === removeTarget.id} data-autofocus>
+                  取消
+                </button>
+                <PrimaryActionButton type="submit" loading={memberBusyId === removeTarget.id} className="!bg-[var(--lg-red)] !bg-none !text-white">
+                  删除账号
+                </PrimaryActionButton>
+              </div>
+            </ModalDialog>
+          )}
 
           {/* Inline Disable Member Confirmation */}
           {confirmDisableTarget && (
@@ -1013,13 +1022,15 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
     window.setTimeout(() => document.getElementById('key-name')?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 0);
   }, []);
 
-  const cancelEditKey = useCallback(() => {
+  const resetKeyForm = useCallback(() => {
     setEditingId(null);
     setName('Claude Code');
     setScopes(['read']);
     setWriteMode('direct');
     setPrefixes('*');
-  }, []);
+    const main = spaces.find((space) => space.slug === DEFAULT_SPACE_SLUG) ?? spaces[0];
+    setSelectedSpaceIds(main ? [main.id] : []);
+  }, [spaces]);
 
   const copyKey = useCallback(async (key: Key) => {
     const token = loadKeyToken(key, localTokens);
@@ -1063,6 +1074,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
       try {
         await api('/api/admin/keys', 'DELETE', { id: key.id });
         if (issued?.key.id === key.id) setIssued(null);
+        if (editingId === key.id) resetKeyForm();
         await Promise.all([load(), refreshStats()]);
         toast.success('Key 已吊销（即时生效）', { description: key.name });
       } catch (error) {
@@ -1071,7 +1083,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
         setConfirming(null);
       }
     },
-    [confirming, issued, load],
+    [confirming, editingId, issued, load, resetKeyForm],
   );
 
   const columns = useMemo(
@@ -1169,12 +1181,14 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
           const mode: ApiKeyWriteMode = info.row.original.writeMode === 'propose' ? 'propose' : 'direct';
           return (
             <div className="flex flex-wrap items-center gap-1.5">
-              <span
-                className="lg-chip !px-2 !py-0.5 !text-[10.5px]"
-                data-tone={mode === 'propose' ? 'amber' : undefined}
-              >
-                {mode === 'propose' ? 'Proposal' : '直写'}
-              </span>
+              {canWrite(info.getValue()) && (
+                <span
+                  className="lg-chip !px-2 !py-0.5 !text-[10.5px]"
+                  data-tone={mode === 'propose' ? 'amber' : undefined}
+                >
+                  {mode === 'propose' ? 'Proposal' : '直写'}
+                </span>
+              )}
               {info.getValue().map((scope) => (
                 <span
                   key={scope}
@@ -1300,7 +1314,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
             };
             if (editingId) {
               const result = await api<{ key: Key }>('/api/admin/keys', 'PUT', { id: editingId, ...payload });
-              setEditingId(null);
+              resetKeyForm();
               setSelected(result.key.id);
               toast.success('Key 权限已更新', { description: `${result.key.name}（原 Key 继续有效）` });
             } else {
@@ -1329,7 +1343,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
             )}
           </div>
           {editingKey && (
-            <button type="button" className="lg-btn lg-btn-sm" onClick={cancelEditKey}>
+            <button type="button" className="lg-btn lg-btn-sm" onClick={resetKeyForm}>
               取消编辑
             </button>
           )}
@@ -1475,12 +1489,14 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               <span className="text-[13.5px] font-semibold text-[var(--lg-text)]">
                 {issued.manual ? '请手动选中复制' : 'API Key 已签发'}：{issued.key.name}
               </span>
-              <span
-                className="lg-chip !text-[10.5px]"
-                data-tone={issued.key.writeMode === 'propose' ? 'amber' : undefined}
-              >
-                {issued.key.writeMode === 'propose' ? 'Proposal 仅提议' : '直写落盘'}
-              </span>
+              {canWrite(issued.key.scopes) && (
+                <span
+                  className="lg-chip !text-[10.5px]"
+                  data-tone={issued.key.writeMode === 'propose' ? 'amber' : undefined}
+                >
+                  {issued.key.writeMode === 'propose' ? 'Proposal 仅提议' : '直写落盘'}
+                </span>
+              )}
             </div>
             <span className="lg-chip" data-tone="amber">
               仅创建者可取回
@@ -1620,6 +1636,15 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
       <ConnectPanel
         keyName={current?.name}
         token={current && issued?.key.id === current.id ? issued.token : undefined}
+        missingTokenNote={
+          !current
+            ? undefined
+            : current.userId === currentUser?.id && (current.recoverable || localTokens[current.id])
+              ? '下面是占位符。在上方列表点“复制 Key”取回明文后替换，或配置环境变量 NEXTSTIAN_API_KEY。'
+              : current.userId === currentUser?.id
+                ? '这把 Key 的明文无法取回。请用你保存过的密钥替换占位符，没有保存就重新签发。'
+                : '只有创建者能取回这把 Key 的明文。请让创建者复制后替换占位符。'
+        }
       />
 
       {/* Team & Invitations Management (Owner / Admin only) */}

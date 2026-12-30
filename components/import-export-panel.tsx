@@ -105,8 +105,7 @@ export function ImportExportPanel({
     fetchSpaces()
       .then((all) => {
         if (!active || !Array.isArray(all) || all.length === 0) return;
-        const manageable = all.filter((s) => s.canManage);
-        const list = (manageable.length > 0 ? manageable : all).map((s) => ({
+        const list = all.filter((s) => s.canManage).map((s) => ({
           slug: s.slug,
           name: s.name,
         }));
@@ -118,10 +117,8 @@ export function ImportExportPanel({
     };
   }, []);
 
-  const selectableSpaces = useMemo(() => {
-    if (liveSpaces.length > 0) return liveSpaces;
-    return [{ slug: defaultSpaceSlug || DEFAULT_SPACE_SLUG, name: defaultSpaceSlug || 'Main' }];
-  }, [defaultSpaceSlug, liveSpaces]);
+  // Export and import both require managing the space, so only those spaces are offered.
+  const selectableSpaces = liveSpaces;
 
   useEffect(() => {
     if (manualOverride) return;
@@ -322,6 +319,7 @@ export function ImportExportPanel({
   }, [executeImport, importing, liveStats, mode, selectedFile]);
 
   const hasMultipleSpaces = selectableSpaces.length > 1;
+  if (selectableSpaces.length === 0) return null;
   const hasErrors = Boolean(result && (result.errors.length > 0 || result.message));
 
   return (
@@ -391,7 +389,10 @@ export function ImportExportPanel({
               {activeSpaceMeta.name && activeSpaceMeta.name !== spaceSlug
                 ? `（${activeSpaceMeta.name}）`
                 : ''}
-              内所有未删除文档和目录排序配置打包为标准 ZIP 文件，可直接备份或重新导入其他实例。
+              内未删除页面的 MDX / Markdown 源文件和目录排序配置打包为 ZIP，可导入其他实例。
+            </p>
+            <p className="rounded-[10px] bg-[var(--lg-amber-soft)] px-3 py-2 text-[12px] leading-relaxed text-[var(--lg-text)]">
+              <strong>不能当作备份。</strong>ZIP 不含图片和附件、版本历史、页面权限。
             </p>
             <div className="flex flex-col gap-1.5 rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] px-3.5 py-3 text-[12px] text-[var(--lg-text-2)]">
               <div className="flex items-center justify-between gap-2">

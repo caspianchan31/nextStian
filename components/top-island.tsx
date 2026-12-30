@@ -33,9 +33,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { UserRole } from '@/lib/auth/types';
-import { api } from '@/lib/client/api';
-import { clearEditorDrafts } from '@/lib/client/editor-drafts';
-import { refreshSession, useSessionState, type SessionUser } from '@/lib/client/session';
+import { signOut, useSessionState, type SessionUser } from '@/lib/client/session';
 import { DEFAULT_SPACE_SLUG, extractDocSubpath } from '@/lib/client/spaces';
 import { APPLE_SPRING } from './ui/liquid-primitives';
 import { NotificationBell } from './collab/notification-bell';
@@ -251,6 +249,7 @@ export function TopIsland({
   sidebarCollapsed = false,
   initialUser,
   activeSpace = DEFAULT_SPACE_SLUG,
+  activeSpaceName,
   knownSpaces,
 }: {
   onToggleSidebar: () => void;
@@ -262,6 +261,7 @@ export function TopIsland({
   sidebarCollapsed?: boolean;
   initialUser?: SessionUser | null;
   activeSpace?: string;
+  activeSpaceName?: string;
   knownSpaces?: readonly string[];
 }) {
   const pathname = usePathname();
@@ -287,10 +287,11 @@ export function TopIsland({
   const active = pathname.split('/')[1] || 'docs';
 
   async function handleQuickSignOut() {
-    await api('/api/admin/session', 'DELETE').catch(() => undefined);
-    clearEditorDrafts();
-    await refreshSession();
-    toast.info('已退出登录');
+    try {
+      await signOut();
+    } catch {
+      toast.error('退出失败，你仍处于登录状态', { description: '请检查网络后重试。' });
+    }
   }
 
   return (
@@ -329,11 +330,12 @@ export function TopIsland({
           </Link>
 
           <span
-            className={`lg-mono max-w-[140px] truncate text-[12px] text-[var(--lg-text-3)] ${
+            title={activeSpace}
+            className={`max-w-[140px] truncate text-[12px] text-[var(--lg-text-3)] ${
               sidebarCollapsed ? 'hidden xl:inline' : 'hidden'
             }`}
           >
-            {activeSpace}
+            {activeSpaceName || activeSpace}
           </span>
         </div>
 

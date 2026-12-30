@@ -42,6 +42,15 @@ describe('MCP install links and steps', () => {
     for (const needed of [URL_, 'OAuth', '允许访问', 'search_docs', '手动']) expect(prompt).toContain(needed);
     expect(prompt).not.toMatch(/sk_doc_|Bearer|NEXTSTIAN_API_KEY/);
   });
+
+  it('has the AI warn before consent, direct writes and user-wide config, and fall back to an API key', () => {
+    const prompt = agentSetupPrompt(ORIGIN);
+    for (const needed of ['核对页面上列出的权限和回调地址', '写入直接生效', '提案模式的 API Key', '所有项目生效', '改用 API Key']) {
+      expect(prompt).toContain(needed);
+    }
+    expect(prompt).toContain('--scope local');
+    expect(prompt).toContain('.codex/config.toml');
+  });
 });
 
 describe('MCP plugin packages', () => {

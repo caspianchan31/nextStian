@@ -81,10 +81,9 @@ async function loadVisibleSpacesForPage(): Promise<SpaceNavItem[]> {
 
 export default async function Page() {
   const spaces = await loadVisibleSpacesForPage();
-  const manageableSpaces = spaces.filter((space) => space.canManage);
-  const importExportSpaces = (manageableSpaces.length > 0 ? manageableSpaces : spaces).map(
-    (space) => ({ slug: space.slug, name: space.name }),
-  );
+  const importExportSpaces = spaces
+    .filter((space) => space.canManage)
+    .map((space) => ({ slug: space.slug, name: space.name }));
 
   return (
     <ViewPage

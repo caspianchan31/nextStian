@@ -311,7 +311,7 @@ docker compose exec -T postgres psql -U "${POSTGRES_USER:-nextstian}" -d "${POST
 
 ### Plugins and one-step setup
 
-Sign in to your instance and open `/keys`. The "接入 AI 客户端" (Connect AI clients) panel has a copyable setup prompt for your AI, one-click install links for Cursor and VS Code, and commands for Claude Code and Codex. The default is OAuth, and neither the prompt nor the links contain a key.
+Sign in to your instance and open `/keys`. The "接入 AI 客户端" (Connect AI clients) panel has a copyable setup prompt for your AI, one-click install links for Cursor and VS Code, and commands for Claude Code and Codex. The default is OAuth, and neither the prompt nor the links contain a key. Check the permissions and callback address on the consent page: OAuth writes take effect immediately. Use an API key (propose mode) if you want review, or if OAuth sign-in fails. OAuth sign-in from Cursor and VS Code has not been verified in the editors themselves.
 
 ```bash
 # Claude Code: the plugin brings the MCP server and two skills. Run /mcp in a session to sign in.

@@ -22,6 +22,16 @@ NextStian 的 HTTP MCP 端点支持 OAuth 2.1 Authorization Code + PKCE。MCP �
 
 VS Code 和 Cursor 会同时注册回环地址和托管页面或自定义协议地址。注册端点只保存合规的地址，并在响应的 `redirect_uris` 里返回保留项（RFC 7591 §3.2.1）；一个合规地址都没有时返回 400。授权时仍按保存的地址逐字匹配。`offline_access` 不授予任何权限，客户端注册时没写，授权时也可以申请。
 
+Cursor（未在真机上验证）：官方文档说桌面版动态注册时会同时登记 `http://localhost:8787/callback` 和网页回调 `https://www.cursor.com/agents/mcp/oauth/callback`，授权时可能使用后者。默认配置下服务端不保存网页回调，授权页会报回调地址不匹配。管理员可以把它加进白名单后让 Cursor 重新注册：
+
+```bash
+NEXTSTIAN_OAUTH_ALLOWED_REDIRECT_URIS=https://www.cursor.com/agents/mcp/oauth/callback
+```
+
+加入后授权结果会经过 cursor.com 再交回桌面端。不想这样时改用 API Key。`cursor://` 这类自定义协议回调不受支持，写进白名单也没有用。
+
+Docker Compose 部署默认不把这个变量传进容器，需要在 `docker-compose.override.yml` 的 app 服务 `environment` 里添加。
+
 已知限制：回环地址的端口也参与匹配。VS Code 的固定端口 33418 被占用时会改用随机端口，授权会失败。远程窗口里的 VS Code 只用 `https://vscode.dev/redirect`，需要把它加入上面的环境变量。
 
 OAuth access token 和 API Key 使用同一个权限交集模型。用户角色、空间角色、页面 ACL、路径前缀和 `allow_mcp_write` 都继续生效。服务端只保存授权码、access token 和 refresh token 的 SHA-256 哈希，不保存这些值的明文。

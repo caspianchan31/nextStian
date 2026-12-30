@@ -4,6 +4,7 @@ export type PageTreeNode =
       id?: string;
       parentId?: string | null;
       canEdit?: boolean;
+      canManage?: boolean;
       name: string;
       url: string;
       path: string;
@@ -139,6 +140,58 @@ export function pageAfterDelete(
     if (urls.has(url)) return url;
   }
   return pages[0]?.url ?? `/edit/${encodeURIComponent(space)}`;
+}
+
+/** Where the reader of `pathname` goes after `page` got a new link, or `null` to stay where they are. */
+export function pathAfterLinkChange(
+  pathname: string,
+  page: { url: string },
+  space: string,
+  nextPath: string,
+): string | null {
+  const decoded = (value: string) => {
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  };
+  const current = decoded(pathname);
+  if (current === decoded(page.url)) return pageLink(space, nextPath);
+  if (current === decoded(`/edit${page.url.replace(/^\/docs/, '')}`)) return pageLink(space, nextPath, '/edit');
+  return null;
+}
+
+/** Recent entries of `space` that are still in its visible tree, with their current name and link. */
+export function visibleRecentPages<T extends { space: string; path: string; name: string; url: string }>(
+  recent: readonly T[],
+  space: string,
+  pages: ReadonlyArray<{ path: string; name: string; url: string }>,
+): T[] {
+  const byPath = new Map(pages.map((page) => [page.path, page]));
+  return recent.flatMap((item) => {
+    const page = item.space === space ? byPath.get(item.path) : undefined;
+    return page ? [{ ...item, name: page.name, url: page.url }] : [];
+  });
+}
+
+export type PageMenuAction = 'permissions' | 'child' | 'rename' | 'link' | 'move' | 'delete';
+
+/** Page menu entries the reader can carry out, with a note when some are left out. */
+export function pageMenuAccess(page: { path: string; canEdit?: boolean; canManage?: boolean }): {
+  actions: PageMenuAction[];
+  note: string | null;
+} {
+  const edit = page.canEdit !== false;
+  const manage = page.canManage !== false;
+  const actions: PageMenuAction[] = ['permissions'];
+  if (edit) actions.push('child', 'rename');
+  if (manage) {
+    if (splitPageLink(page.path)) actions.push('link');
+    actions.push('move', 'delete');
+  }
+  const note = !edit ? '你对本页只有查看权限' : !manage ? '移动和删除需要本页的管理权限' : null;
+  return { actions, note };
 }
 
 export function findPageBreadcrumbs(
