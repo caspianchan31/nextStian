@@ -6,10 +6,16 @@
  *     starts `next start` on a free port, with DATABASE_URL or a temporary PGlite directory
  *   NEXTSTIAN_BASE_URL=... NEXTSTIAN_SETUP_TOKEN=... npm run sdk:contract
  *     uses an already running instance that has no users yet
+ *
+ * NEXTSTIAN_CONTRACT_WEBHOOK_HOST adds one real webhook delivery. The name must resolve to a
+ * public address of this machine, because the server refuses loopback and private targets, and
+ * the server needs NEXTSTIAN_WEBHOOK_ALLOW_HTTP=1.
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { createServer as createHttpServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import os from 'node:os';
@@ -21,6 +27,22 @@ import { runContractScenario } from '../contracts/v1/scenario.mjs';
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
 const telemetryEnabled = process.env.NEXTSTIAN_OTEL_ENABLED === '1';
+const webhookHost = process.env.NEXTSTIAN_CONTRACT_WEBHOOK_HOST;
+
+async function startReceiver(host) {
+  const requests = [];
+  const server = createHttpServer((request, response) => {
+    const chunks = [];
+    request.on('data', (chunk) => chunks.push(chunk));
+    request.on('end', () => {
+      requests.push({ headers: request.headers, rawBody: Buffer.concat(chunks) });
+      response.writeHead(204).end();
+    });
+  });
+  server.listen(0, host);
+  await once(server, 'listening');
+  return { url: `http://${host}:${server.address().port}/hooks`, requests, server };
+}
 
 const freePort = () =>
   new Promise((resolve, reject) => {
@@ -123,6 +145,7 @@ async function waitUntilReady(baseUrl, server) {
 
 const workDir = await mkdtemp(path.join(os.tmpdir(), 'nextstian-sdk-contract-'));
 let server;
+let receiver;
 try {
   const sdk = await installPackedClient(workDir);
 
@@ -135,12 +158,14 @@ try {
     ({ baseUrl, setupToken } = server);
   }
   await waitUntilReady(baseUrl, server);
+  if (webhookHost) receiver = await startReceiver(webhookHost);
 
   const covered = await runContractScenario({
     sdk,
     fetch,
     baseUrl,
     setupToken,
+    receiver,
     connectMcp: async (token) => {
       const client = new Client({ name: 'sdk-contract', version: '1.0.0' });
       await client.connect(
@@ -154,6 +179,7 @@ try {
   console.log(
     `Contract v1 holds: ${covered.operations.size} REST operations, ${covered.tools.size} MCP tools, packed client.`,
   );
+  if (receiver) console.log('A real webhook delivery verified with the packed client.');
   // Leave the exporter time to send its buffers before the server is stopped.
   if (telemetryEnabled) await new Promise((resolve) => setTimeout(resolve, 3000));
 } catch (error) {
@@ -161,6 +187,7 @@ try {
   if (server) console.error(`--- server log ---\n${server.log.slice(-4000)}`);
   process.exitCode = 1;
 } finally {
+  receiver?.server.close();
   if (server && server.child.exitCode === null) {
     const exited = new Promise((resolve) => server.child.once('exit', resolve));
     server.child.kill();

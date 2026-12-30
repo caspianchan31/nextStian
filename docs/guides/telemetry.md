@@ -29,6 +29,8 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
 
 这些变量按 [OpenTelemetry 环境变量规范](https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/)由官方库解释。`OTEL_RESOURCE_ATTRIBUTES` 不生效。只支持 OTLP/HTTP JSON，不支持 gRPC 和 protobuf，Collector 需要开启 `otlp` 接收器的 `http` 协议。
 
+仓库里的 `docker-compose.yml` 会把上表的变量传进容器。证书和私钥变量是容器内的路径，文件要自己挂载进去。
+
 ## span
 
 | span 名 | 类型 | 说明 | 属性 |

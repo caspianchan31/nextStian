@@ -245,9 +245,12 @@ describe('webhook receiver helper', () => {
 
   it('signs real deliveries for the standardwebhooks library and keeps the X-NextStian signature', async () => {
     const generated = `whsec_${'0123456789abcdef'.repeat(4)}`;
+    const undecodable = 'whsec_abcdefghijklmnopqrstuvwxyz==';
+    expect(() => new Webhook(undecodable)).toThrow();
     const cases = [
       { signingSecret: secret, librarySecret: `whsec_${Buffer.from(secret).toString('base64')}` },
       { signingSecret: generated, librarySecret: generated },
+      { signingSecret: undecodable, librarySecret: `whsec_${Buffer.from(undecodable).toString('base64')}` },
     ];
     for (const { signingSecret, librarySecret } of cases) {
       const [first, retry] = await deliverTwice(signingSecret);
@@ -284,21 +287,28 @@ describe('webhook receiver helper', () => {
       sdk.verifyWebhook({ secret, headers: request.headers, rawBody: request.body, store, ...overrides });
 
     const accepted = await verify(first);
-    expect(accepted.duplicate).toBe(false);
+    expect(accepted.status).toBe('new');
     expect(validate({ $ref: '#/$defs/WebhookEnvelope' }, accepted.envelope, 'webhook.json')).toEqual([]);
     expect(accepted.envelope.data).toEqual({ title: 'Signed' });
 
+    const concurrent = await verify(retry);
+    expect(concurrent.status).toBe('in_progress');
+    await concurrent.complete();
+    await concurrent.release();
+    expect((await verify(retry)).status).toBe('in_progress');
+
     await accepted.release();
     const retried = await verify(retry, { headers: new Headers(retry.headers) });
-    expect(retried.duplicate).toBe(false);
+    expect(retried.status).toBe('new');
     expect(retried.envelope.id).toBe(accepted.envelope.id);
     expect(retried.envelope.occurredAt).toBe(accepted.envelope.occurredAt);
     expect(retried.envelope.deliveryId).not.toBe(accepted.envelope.deliveryId);
+    await retried.complete();
 
     const replay = await verify(first, { rawBody: new TextEncoder().encode(first.body) });
-    expect(replay.duplicate).toBe(true);
+    expect(replay.status).toBe('processed');
     await replay.release();
-    expect((await verify(first)).duplicate).toBe(true);
+    expect((await verify(first)).status).toBe('processed');
 
     await expect(verify(first, { rawBody: first.body.replace('Signed', 'Forged') })).rejects.toMatchObject({
       code: 'invalid_signature',
@@ -319,12 +329,17 @@ describe('webhook receiver helper', () => {
     await expect(verify(first)).rejects.toMatchObject({ code: 'stale_timestamp' });
   });
 
-  it('forgets message IDs after the retention period', () => {
+  it('frees an unfinished message after its lease and a processed one after the retention period', () => {
     let time = 1_000_000;
     const store = sdk.createMemoryReplayStore(() => time);
-    expect(store.claim('msg_a', 60)).toBe(true);
-    expect(store.claim('msg_a', 60)).toBe(false);
+    expect(store.claim('msg_a', 60)).toBe('new');
+    expect(store.claim('msg_a', 60)).toBe('in_progress');
     time += 61_000;
-    expect(store.claim('msg_a', 60)).toBe(true);
+    expect(store.claim('msg_a', 60)).toBe('new');
+    store.complete('msg_a', 3600);
+    time += 61_000;
+    expect(store.claim('msg_a', 60)).toBe('processed');
+    time += 3_600_000;
+    expect(store.claim('msg_a', 60)).toBe('new');
   });
 });

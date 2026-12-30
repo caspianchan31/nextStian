@@ -2,34 +2,49 @@ import { Webhook, WebhookVerificationError } from 'standardwebhooks';
 import type { WebhookEnvelope } from './generated/webhook.js';
 
 export const DEFAULT_WEBHOOK_REPLAY_TTL_SECONDS = 7 * 24 * 60 * 60;
+export const DEFAULT_WEBHOOK_PROCESSING_LEASE_SECONDS = 5 * 60;
 const MEMORY_STORE_LIMIT = 100_000;
+
+/**
+ * `new`: this request now holds the message. `in_progress`: another request holds it and has
+ * not finished. `processed`: it was handled.
+ */
+export type WebhookMessageStatus = 'new' | 'in_progress' | 'processed';
 
 /** Remembers message IDs. Back it with shared storage when more than one process receives. */
 export interface WebhookReplayStore {
-  /** Records `id` and returns false when it was already recorded. Must be atomic. */
-  claim(id: string, ttlSeconds: number): boolean | Promise<boolean>;
+  /** Records an unknown `id` as in progress for `leaseSeconds` and returns `new`. Must be atomic. */
+  claim(id: string, leaseSeconds: number): WebhookMessageStatus | Promise<WebhookMessageStatus>;
+  /** Records `id` as processed for `ttlSeconds`. */
+  complete(id: string, ttlSeconds: number): void | Promise<void>;
   /** Forgets `id`, so that a retry of a message that failed to process is handled again. */
   release(id: string): void | Promise<void>;
 }
 
 /** Lives in one process and forgets on restart. */
 export function createMemoryReplayStore(now: () => number = Date.now): WebhookReplayStore {
-  const expiries = new Map<string, number>();
+  const entries = new Map<string, { expiry: number; processed: boolean }>();
+  const record = (id: string, seconds: number, processed: boolean) => {
+    entries.delete(id);
+    entries.set(id, { expiry: now() + seconds * 1000, processed });
+  };
   return {
-    claim(id, ttlSeconds) {
+    claim(id, leaseSeconds) {
       const time = now();
-      for (const [known, expiry] of expiries) {
-        if (expiry > time && expiries.size < MEMORY_STORE_LIMIT) break;
-        expiries.delete(known);
+      for (const [known, entry] of entries) {
+        if (entry.expiry > time && entries.size < MEMORY_STORE_LIMIT) break;
+        entries.delete(known);
       }
-      const expiry = expiries.get(id);
-      if (expiry !== undefined && expiry > time) return false;
-      expiries.delete(id);
-      expiries.set(id, time + ttlSeconds * 1000);
-      return true;
+      const entry = entries.get(id);
+      if (entry && entry.expiry > time) return entry.processed ? 'processed' : 'in_progress';
+      record(id, leaseSeconds, false);
+      return 'new';
+    },
+    complete(id, ttlSeconds) {
+      record(id, ttlSeconds, true);
     },
     release(id) {
-      expiries.delete(id);
+      entries.delete(id);
     },
   };
 }
@@ -60,16 +75,23 @@ export interface VerifyWebhookInput {
   headers: Headers | Record<string, string | string[] | undefined>;
   /** The request body exactly as received, before any JSON parsing. */
   rawBody: string | Uint8Array;
-  /** How long a message ID stays recorded. */
+  /** How long a processed message ID stays recorded. */
   replayTtlSeconds?: number;
+  /** How long an unfinished message is held before a retry may take it over. */
+  processingLeaseSeconds?: number;
   store?: WebhookReplayStore;
 }
 
 export interface VerifiedWebhook {
   envelope: WebhookEnvelope;
-  /** The message was accepted before. Answer 2xx and do nothing. */
-  duplicate: boolean;
-  /** Call when processing failed, then answer non-2xx. Does nothing for a duplicate. */
+  /**
+   * Handle the message only when `new`. Answer 2xx for `processed`. Answer non-2xx for
+   * `in_progress`: the request holding it can still fail, and a 2xx would stop the retries.
+   */
+  status: WebhookMessageStatus;
+  /** Call after handling a `new` message, then answer 2xx. Does nothing otherwise. */
+  complete(): Promise<void>;
+  /** Call when handling a `new` message failed, then answer non-2xx. Does nothing otherwise. */
   release(): Promise<void>;
 }
 
@@ -90,18 +112,25 @@ function signedHeaders(headers: VerifyWebhookInput['headers']): Record<(typeof S
 }
 
 /**
- * A `whsec_<base64>` secret is used as it is. Any other secret is wrapped as `whsec_` plus the
- * base64 of its UTF-8 bytes, which is how the server signs with it.
+ * A `whsec_<base64>` secret that the library can decode is used as it is. Any other secret is
+ * wrapped as `whsec_` plus the base64 of its UTF-8 bytes, which is how the server signs with it.
  */
-function standardSecret(secret: string): string {
+function standardVerifier(secret: string): Webhook {
   const encoded = /^whsec_([A-Za-z0-9+/]+={0,2})$/.exec(secret)?.[1];
-  if (encoded && encoded.length % 4 === 0) return secret;
-  return `whsec_${btoa(String.fromCharCode(...new TextEncoder().encode(secret)))}`;
+  if (encoded && encoded.length % 4 === 0) {
+    try {
+      return new Webhook(secret);
+    } catch {
+      // The library decodes strictly; a custom secret can look like base64 without being it.
+    }
+  }
+  return new Webhook(`whsec_${btoa(String.fromCharCode(...new TextEncoder().encode(secret)))}`);
 }
 
 function checkSignature(secret: string, body: string | Uint8Array, headers: Record<string, string>): void {
+  const verifier = standardVerifier(secret);
   try {
-    new Webhook(standardSecret(secret)).verify(body, headers, { jsonParse: false });
+    verifier.verify(body, headers, { jsonParse: false });
   } catch (error) {
     if (!(error instanceof WebhookVerificationError)) throw error;
     const stale = /timestamp too (old|new)/i.test(error.message);
@@ -124,8 +153,8 @@ function parseEnvelope(body: string | Uint8Array): Partial<WebhookEnvelope> {
 
 /**
  * Verifies the Standard Webhooks headers with the `standardwebhooks` library, which accepts
- * timestamps up to 300 seconds old or ahead, then checks the envelope version and whether the
- * message was seen before. Throws `NextStianWebhookError`.
+ * timestamps up to 300 seconds old or ahead, then checks the envelope version and claims the
+ * message ID in the replay store. Throws `NextStianWebhookError`.
  * Read the event from the returned envelope: the `X-NextStian-Event` header is not signed.
  */
 export async function verifyWebhook(input: VerifyWebhookInput): Promise<VerifiedWebhook> {
@@ -147,12 +176,15 @@ export async function verifyWebhook(input: VerifyWebhookInput): Promise<Verified
   }
 
   const store = input.store ?? defaultStore;
-  const claimed = await store.claim(id, input.replayTtlSeconds ?? DEFAULT_WEBHOOK_REPLAY_TTL_SECONDS);
+  const status = await store.claim(id, input.processingLeaseSeconds ?? DEFAULT_WEBHOOK_PROCESSING_LEASE_SECONDS);
   return {
     envelope: envelope as WebhookEnvelope,
-    duplicate: !claimed,
+    status,
+    complete: async () => {
+      if (status === 'new') await store.complete(id, input.replayTtlSeconds ?? DEFAULT_WEBHOOK_REPLAY_TTL_SECONDS);
+    },
     release: async () => {
-      if (claimed) await store.release(id);
+      if (status === 'new') await store.release(id);
     },
   };
 }

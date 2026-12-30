@@ -108,7 +108,7 @@ import { Webhook } from 'standardwebhooks';
 const event = new Webhook(process.env.NEXTSTIAN_WEBHOOK_SECRET!).verify(rawBody, headers);
 ```
 
-NextStian 生成的 `whsec_` 密钥可以原样传给库。如果创建订阅时填了自定义密钥，传 `whsec_` 加上该密钥的 base64。库固定检查 5 分钟时间窗，去重仍要按 `webhook-id` 自己做。
+NextStian 生成的 `whsec_` 密钥可以原样传给库。如果创建订阅时填了自定义密钥，传 `whsec_` 加上该密钥的 base64；以 `whsec_` 开头但库解不开的自定义密钥也一样。库固定检查 5 分钟时间窗，去重仍要按 `webhook-id` 自己做。
 
 仓库里的客户端包（`packages/client`，见 `docs/guides/sdk.md`）提供 `verifyWebhook`，在标准库验签之上加了按 `id` 去重。原有的 `X-NextStian-*` 签名继续有效，下面是不依赖任何库的实现。
 

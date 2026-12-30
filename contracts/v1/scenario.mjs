@@ -100,19 +100,45 @@ async function verifyOwnWebhook(sdk) {
     'webhook-signature': new Webhook(secret).sign(id, new Date(timestamp * 1000), rawBody),
   };
   const store = sdk.createMemoryReplayStore();
-  assert.equal((await sdk.verifyWebhook({ secret, headers, rawBody, store })).duplicate, false);
-  assert.equal((await sdk.verifyWebhook({ secret, headers, rawBody, store })).duplicate, true);
+  const first = await sdk.verifyWebhook({ secret, headers, rawBody, store });
+  assert.equal(first.status, 'new');
+  assert.equal((await sdk.verifyWebhook({ secret, headers, rawBody, store })).status, 'in_progress');
+  await first.complete();
+  assert.equal((await sdk.verifyWebhook({ secret, headers, rawBody, store })).status, 'processed');
   await assert.rejects(sdk.verifyWebhook({ secret, headers, rawBody: `${rawBody} `, store }), {
     code: 'invalid_signature',
   });
+}
+
+/** Has the server send a test event to `receiver` and verifies what arrived. */
+async function deliverToReceiver({ sdk, fetch, baseUrl, cookie, receiver }) {
+  const post = (suffix, body) =>
+    fetch(`${baseUrl}/api/admin/spaces/main/webhooks${suffix}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify(body),
+    });
+  // A custom secret that looks like base64 but does not decode strictly.
+  const secret = 'whsec_abcdefghijklmnopqrstuvwxyz==';
+  const created = await post('', { name: 'Contract', url: receiver.url, events: ['doc.updated'], secret });
+  assert.equal(created.status, 201, `creating the webhook failed: ${await created.clone().text()}`);
+  const tested = await post(`/${(await created.json()).webhook.id}/test`, {});
+  assert.equal(tested.status, 200, `testing the webhook failed: ${await tested.clone().text()}`);
+  const { delivery } = await tested.json();
+  assert.equal(delivery.ok, true, `delivery failed: ${delivery.error}`);
+
+  const { headers, rawBody } = receiver.requests.at(-1);
+  const accepted = await sdk.verifyWebhook({ secret, headers, rawBody, store: sdk.createMemoryReplayStore() });
+  assert.equal(accepted.envelope.event, 'webhook.ping');
 }
 
 /**
  * @param sdk        the client package (source or installed)
  * @param fetch      reaches the instance at `baseUrl`
  * @param connectMcp `(token) => Promise<{ callTool, close }>`, an official MCP client
+ * @param receiver   optional `{ url, requests }`, a running webhook receiver the instance can reach
  */
-export async function runContractScenario({ sdk, fetch, baseUrl, setupToken, connectMcp }) {
+export async function runContractScenario({ sdk, fetch, baseUrl, setupToken, connectMcp, receiver = undefined }) {
   const mismatches = [];
   const coveredOperations = new Set();
   const coveredTools = new Set();
@@ -297,6 +323,7 @@ export async function runContractScenario({ sdk, fetch, baseUrl, setupToken, con
     assert.ok(doc.content.includes(BODY_MARKER));
 
     await verifyOwnWebhook(sdk);
+    if (receiver) await deliverToReceiver({ sdk, fetch, baseUrl, cookie, receiver });
   } catch (error) {
     if (mismatches.length > 0) error.message += `\nContract mismatches:\n  ${mismatches.join('\n  ')}`;
     throw error;

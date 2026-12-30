@@ -498,7 +498,6 @@ export async function deliverWebhook(input: DeliverWebhookInput): Promise<Webhoo
       'X-NextStian-Timestamp': timestamp,
       'X-NextStian-Signature': signature,
       'X-NextStian-Signature-256': signature,
-      ...standardWebhookHeaders(input.secret, message.id, Number(timestamp), rawBody),
     },
     body: rawBody,
     timeoutMs,
@@ -512,6 +511,10 @@ export async function deliverWebhook(input: DeliverWebhookInput): Promise<Webhoo
     async (span): Promise<WebhookTransportResponse> => {
       let result: WebhookTransportResponse;
       try {
+        Object.assign(
+          transportRequest.headers,
+          standardWebhookHeaders(input.secret, message.id, Number(timestamp), rawBody),
+        );
         result = testTransportOverride
           ? await testTransportOverride(transportRequest, (overrides) =>
               sendWebhookHttpRequest(transportRequest, overrides),

@@ -20,6 +20,7 @@ import {
   withSpan,
 } from '@/lib/telemetry';
 import { activeSpanContext } from '@/lib/telemetry/trace';
+import { deliverWebhook, setWebhookTestTransportForTests } from '@/lib/webhooks/dispatcher';
 
 const ENV_KEYS = [
   'NEXTSTIAN_OTEL_ENABLED',
@@ -305,6 +306,61 @@ describe('trace export', () => {
       expect(sent).not.toContain(forbidden);
     }
     expect(renderMetrics()).not.toContain('tm-');
+  });
+
+  it('traces a real webhook delivery without its secret, URL or payload', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://', forcePglite: true });
+    const secret = `whsec_${'0123456789abcdef'.repeat(4)}`;
+    const target = { webhookId: 'wh_tm', spaceId: DEFAULT_SPACE_ID, url: 'https://hooks.example/tm', secret };
+    await db.insert(schema.webhooks).values({
+      id: target.webhookId,
+      spaceId: target.spaceId,
+      name: 'Telemetry',
+      url: target.url,
+      secret,
+      events: ['doc.updated'],
+    });
+    let delivered = '';
+    const receiver = createServer((incoming, response) => {
+      incoming.setEncoding('utf8');
+      incoming.on('data', (chunk) => (delivered += chunk));
+      incoming.on('end', () => response.writeHead(204).end());
+    });
+    receiver.listen(0, '127.0.0.1');
+    await once(receiver, 'listening');
+    const { port } = receiver.address() as { port: number };
+    setWebhookTestTransportForTests((_request, send) =>
+      send({ targetUrl: `http://127.0.0.1:${port}/hooks`, bypassSsrfForTestServer: true }),
+    );
+    enable();
+    try {
+      const delivery = await deliverWebhook({
+        ...target,
+        spaceSlug: 'main',
+        event: 'doc.updated',
+        actor: { type: 'system', id: null, name: 'system' },
+        data: { title: BODY_MARKER },
+      });
+      expect(delivery.ok).toBe(true);
+    } finally {
+      setWebhookTestTransportForTests(null);
+      receiver.closeAllConnections();
+      receiver.close();
+    }
+    await flushSpans();
+    await flushMetrics();
+
+    expect(delivered).toContain(BODY_MARKER);
+    const span = exportedSpans().find((entry) => entry.name === 'nextstian.webhook.delivery')!;
+    expect(span.attributes).toEqual({
+      'nextstian.webhook.event': 'doc.updated',
+      'http.response.status_code': 204,
+      'nextstian.outcome': 'ok',
+    });
+    const sent = received.map((entry) => entry.body).join('\n');
+    for (const forbidden of [BODY_MARKER, 'whsec_', 'hooks.example', '/hooks']) {
+      expect(sent).not.toContain(forbidden);
+    }
   });
 
   it('keeps the caller context when a saturated pool hands a client over from another request', async () => {

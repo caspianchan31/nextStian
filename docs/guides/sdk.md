@@ -101,9 +101,11 @@ export async function POST(request: Request) {
     if (error instanceof NextStianWebhookError) return new Response(error.code, { status: 400 });
     throw error;
   }
-  if (delivery.duplicate) return new Response(null, { status: 204 });
+  if (delivery.status === 'processed') return new Response(null, { status: 204 });
+  if (delivery.status === 'in_progress') return new Response(null, { status: 409 });
   try {
     await handle(delivery.envelope);
+    await delivery.complete();
   } catch {
     await delivery.release();
     return new Response(null, { status: 500 });
@@ -112,9 +114,19 @@ export async function POST(request: Request) {
 }
 ```
 
-它用 `standardwebhooks` 检查 `webhook-id`、`webhook-timestamp`、`webhook-signature` 三个请求头，时间戳与当前时间最多相差 300 秒（库里固定）。之后检查信封版本，最后按消息 `id` 去重（默认记录 7 天，`replayTtlSeconds` 可改）。处理失败时调用 `release()` 并返回非 2xx，这条消息的重试才会再次处理。
+它用 `standardwebhooks` 检查 `webhook-id`、`webhook-timestamp`、`webhook-signature` 三个请求头，时间戳与当前时间最多相差 300 秒（库里固定）。之后检查信封版本，最后按消息 `id` 认领，`status` 有三种：
 
-默认的去重记录放在进程内存里，重启后清空。多进程或多实例接收时传入自己的 `store`，`claim` 必须是原子操作，例如数据库唯一键插入或 Redis `SET NX`。
+| `status` | 含义 | 接收端应该做什么 |
+|---|---|---|
+| `new` | 这次请求认领了消息 | 处理；成功后调用 `complete()` 返回 2xx，失败时调用 `release()` 返回非 2xx |
+| `in_progress` | 另一个请求正在处理 | 返回非 2xx（例如 409）。那次处理仍可能失败，返回 2xx 会让服务端停止重试 |
+| `processed` | 已经处理完 | 返回 2xx，什么都不做 |
+
+处理完的 `id` 默认记录 7 天（`replayTtlSeconds` 可改）。没有 `complete()` 也没有 `release()` 的认领（例如进程崩溃）5 分钟后失效（`processingLeaseSeconds` 可改），之后的重试可以重新处理。处理时间可能超过租期时要调大它。
+
+服务端每次投递最多等 10 秒，超时按失败重试。耗时长的处理应当先把事件写进自己的队列，调用 `complete()` 并返回 2xx，再异步处理。
+
+默认的记录放在进程内存里，重启后清空。多进程或多实例接收时传入自己的 `store`，实现 `claim`、`complete`、`release`。`claim` 必须是原子操作，例如数据库唯一键插入或 Redis `SET NX`。
 
 事件名以返回的 `envelope.event` 为准，`X-NextStian-Event` 请求头不在签名范围内。请求头和投递规则见 [Webhook 文档](../../content/docs/architecture/webhooks.mdx)。
 

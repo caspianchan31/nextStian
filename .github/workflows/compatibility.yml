@@ -76,19 +76,29 @@ jobs:
             -v "$RUNNER_TEMP/otelcol.yaml:/etc/otelcol/config.yaml:ro" \
             otel/opentelemetry-collector:0.120.0
 
+      # The server refuses loopback and private webhook targets, so the receiver gets a public
+      # address that exists only on this runner. No request leaves the machine.
+      - name: Give the webhook receiver a local address
+        run: |
+          sudo ip addr add 1.2.3.4/32 dev lo
+          echo "1.2.3.4 hooks.contract.test" | sudo tee -a /etc/hosts
+
       - name: Packed client against the running server
         env:
           NEXTSTIAN_OTEL_ENABLED: "1"
           OTEL_EXPORTER_OTLP_ENDPOINT: http://127.0.0.1:4318
           OTEL_BSP_SCHEDULE_DELAY: "200"
           OTEL_METRIC_EXPORT_INTERVAL: "1000"
+          NEXTSTIAN_CONTRACT_WEBHOOK_HOST: hooks.contract.test
+          NEXTSTIAN_WEBHOOK_ALLOW_HTTP: "1"
         run: npm run sdk:contract
 
       - name: Exported telemetry has every boundary and no secrets or content
         run: |
           sleep 2
           docker logs otelcol > "$RUNNER_TEMP/otel.log" 2>&1
-          for name in nextstian.http.request nextstian.db.query nextstian.search nextstian.mcp.call; do
+          for name in nextstian.http.request nextstian.db.query nextstian.search nextstian.mcp.call \
+            nextstian.webhook.delivery; do
             grep -q "$name" "$RUNNER_TEMP/otel.log" || { echo "missing span $name"; exit 1; }
           done
           if grep -E -q 'CONTRACT_BODY_MARKER|CONTRACT_QUERY_MARKER|sk_doc_|whsec_' "$RUNNER_TEMP/otel.log"; then

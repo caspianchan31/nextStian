@@ -11,6 +11,8 @@ v1.5 增加类型化客户端、webhook 信封版本 1、三个扩展接口和�
 
 回滚时换回上一版即可。v1.2.0 能继续处理 v1.5 写入的重试队列行，但它发出的请求没有 `id` 字段，按 `id` 去重的接收端要能处理缺失。
 
+v1.2.0 也不发送 `webhook-id`、`webhook-timestamp`、`webhook-signature` 请求头。已经改用 Standard Webhooks 库或 `verifyWebhook` 验签的接收端，在回滚后会拒收全部投递。回滚前要先让这些接收端换回 `X-NextStian-Signature-256` 验签，或同时支持两种。
+
 ## 各版本化表面的变化
 
 | 表面 | 版本 | 变化 | 需要做什么 |
