@@ -56,7 +56,10 @@ function normalizeRedirectUri(raw: unknown): string {
   } catch {
     throw new DocsError('bad_request', 'redirect_uri must be a valid absolute URL');
   }
-  if (url.hash || url.username || url.password || !['http:', 'https:'].includes(url.protocol)) {
+  if (!['http:', 'https:'].includes(url.protocol)) {
+    throw new DocsError('bad_request', 'redirect_uri must use http (localhost only) or https; custom URI schemes are not supported');
+  }
+  if (url.hash || url.username || url.password) {
     throw new DocsError('bad_request', 'redirect_uri must not contain credentials or a fragment');
   }
   if (url.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
@@ -78,7 +81,19 @@ export function validateRedirectUris(value: unknown): string[] {
   if (!Array.isArray(value) || value.length < 1 || value.length > 10) {
     throw new DocsError('bad_request', 'redirect_uris must contain 1 to 10 URLs');
   }
-  return Array.from(new Set(value.map(normalizeRedirectUri)));
+  const accepted = new Set<string>();
+  let rejection: unknown;
+  // RFC 7591 §3.2.1 lets the server replace submitted metadata. VS Code and Cursor send
+  // loopback callbacks together with hosted or custom-scheme ones, so keep the usable ones.
+  for (const raw of value) {
+    try {
+      accepted.add(normalizeRedirectUri(raw));
+    } catch (error) {
+      rejection ??= error;
+    }
+  }
+  if (accepted.size === 0) throw rejection;
+  return Array.from(accepted);
 }
 
 function normalizeScopes(value: unknown, allowed: readonly string[] = OAUTH_SCOPES): string[] {
@@ -182,7 +197,9 @@ export async function resolveAuthorization(input: AuthorizationRequest) {
   const client = await getOAuthClient(input.clientId);
   if (!client) throw new DocsError('unauthorized', 'Unknown OAuth client');
   checkClientRedirect(client, input.redirectUri);
-  const scopes = normalizeScopes(input.scopes, client.allowedScopes);
+  // offline_access grants no permission, and clients such as VS Code add it at this step
+  // even when their registration listed only the resource scopes.
+  const scopes = normalizeScopes(input.scopes, [...client.allowedScopes, 'offline_access']);
   const grant = await buildUserGrant(input.user, input.pathPrefixes);
   const writeMode = input.writeMode ?? 'direct';
   if (!isValidApiKeyWriteMode(writeMode)) throw new DocsError('bad_request', 'Invalid write mode');

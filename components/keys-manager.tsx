@@ -57,6 +57,7 @@ import {
 } from '@/lib/client/spaces';
 import { refreshStats } from '@/lib/client/stats';
 import { KeyGovernanceDialog, RevokeAccessDialog } from './key-governance-actions';
+import { ConnectPanel } from './connect-panel';
 import { SpaceVisibilityIcon } from './space-switcher';
 import { ModalDialog } from './ui/modal-dialog';
 import {
@@ -132,91 +133,6 @@ const scopeHelp = [
 const showPrefix = (prefix: string) => (prefix ? `${prefix}/*` : '*');
 
 const canWrite = (scopes: string[]) => scopes.some((scope) => scope !== 'read');
-
-function Connect({ name, token, missingTokenNote }: { name: string; token?: string; missingTokenNote: string }) {
-  const [origin, setOrigin] = useState('http://127.0.0.1:3000');
-  const [tab, setTab] = useState<'cli' | 'mcp' | 'cursor' | 'oauth'>('cli');
-  const [copied, setCopied] = useState(false);
-
-  useEffect(() => setOrigin(window.location.origin), []);
-  const url = `${origin}/api/mcp`;
-  const config = (server: Record<string, unknown>) => JSON.stringify({ mcpServers: { nextstian: server } }, null, 2);
-
-  const snippets = {
-    cli: {
-      label: 'Claude CLI',
-      code: `claude mcp add --transport http nextstian ${url} --header "Authorization: Bearer ${token ?? '<你的 Key>'}"`,
-    },
-    mcp: {
-      label: '.mcp.json',
-      code: config({ type: 'http', url, headers: { Authorization: `Bearer ${token ?? '${NEXTSTIAN_API_KEY}'}` } }),
-    },
-    cursor: {
-      label: 'Cursor',
-      code: config({ url, headers: { Authorization: `Bearer ${token ?? '${env:NEXTSTIAN_API_KEY}'}` } }),
-    },
-    oauth: {
-      label: 'MCP OAuth',
-      code: config({ type: 'http', url }),
-    },
-  };
-
-  const active = snippets[tab];
-
-  return (
-    <motion.div
-      initial={{ opacity: 0, y: 6 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={APPLE_SPRING}
-      className="flex flex-col gap-3 rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] p-4"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[13px] font-semibold text-[var(--lg-text)]">接入配置 · {name}</span>
-        <div className="flex flex-wrap items-center gap-2">
-          <SegmentedControl
-            value={tab}
-            onChange={setTab}
-            layoutId="key-connect-pill"
-            ariaLabel="切换接入方式"
-            options={[
-              { id: 'cli', label: 'Claude CLI' },
-              { id: 'mcp', label: '.mcp.json' },
-              { id: 'cursor', label: 'Cursor' },
-              { id: 'oauth', label: 'MCP OAuth' },
-            ]}
-          />
-          <button
-            type="button"
-            className="lg-btn lg-btn-sm"
-            onClick={() =>
-              copyText(active.code).then(
-                () => {
-                  setCopied(true);
-                  setTimeout(() => setCopied(false), 1600);
-                  toast.success('已复制接入配置', { description: active.label });
-                },
-                () => toast.error('复制失败，浏览器拒绝了剪贴板访问'),
-              )
-            }
-          >
-            {copied ? <Check className="h-3.5 w-3.5 text-[var(--lg-green-dot)]" /> : <Copy className="h-3.5 w-3.5" />}
-            {copied ? '已复制' : '复制'}
-          </button>
-        </div>
-      </div>
-
-      {!token && tab !== 'oauth' && (
-        <p className="text-[12px] text-[var(--lg-text-2)]">{missingTokenNote}</p>
-      )}
-      {tab === 'oauth' && (
-        <p className="text-[12px] text-[var(--lg-text-2)]">
-          适用于支持 MCP OAuth 2.1 + PKCE 的 Agent。首次连接会打开浏览器登录，客户端会自动保存 refresh token，不需要把 API Key 写进配置文件。
-        </p>
-      )}
-      <pre className="lg-code !bg-[var(--lg-sheet)]">{active.code}</pre>
-    </motion.div>
-  );
-}
 
 const INVITE_STATUS_META: Record<
   Invitation['status'],
@@ -1458,6 +1374,9 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
 
   return (
     <div className="flex flex-col gap-6 px-5 pb-8 sm:px-7">
+      <a href="#connect" className="self-start text-[12.5px] font-medium text-[var(--lg-text-2)] underline underline-offset-4">
+        接入 AI 客户端不用签发 Key，跳到一键提示词和安装步骤 ↓
+      </a>
       {/* Issue Key Container (Design Master 05) */}
       <form
         className="flex flex-col gap-4 rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] p-5"
@@ -1796,21 +1715,21 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
         )}
       </div>
 
-      {current && (
-        <Connect
-          name={current.name}
-          token={issued?.key.id === current.id ? issued.token : undefined}
-          missingTokenNote={
-            current.pendingRotation
+      <ConnectPanel
+        keyName={current?.name}
+        token={current && issued?.key.id === current.id ? issued.token : undefined}
+        missingTokenNote={
+          !current
+            ? undefined
+            : current.pendingRotation
               ? '这把 Key 移交后还没有轮换，旧密钥已失效。请负责人点“轮换”生成新密钥。'
               : current.userId === currentUser?.id && (current.recoverable || localTokens[current.id])
               ? '下面是占位符。在上方列表点“复制 Key”取回明文后替换，或配置环境变量 NEXTSTIAN_API_KEY。'
               : current.userId === currentUser?.id
                 ? '这把 Key 的明文无法取回。请用你保存过的密钥替换占位符，没有保存就轮换或重新签发。'
                 : '只有创建者能取回这把 Key 的明文。请让创建者复制后替换占位符。'
-          }
-        />
-      )}
+        }
+      />
 
       {governing && (
         <KeyGovernanceDialog

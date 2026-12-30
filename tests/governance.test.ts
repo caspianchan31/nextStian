@@ -362,6 +362,22 @@ describe('expired grants stop working immediately', () => {
     expect(changes.flatMap((event) => event.metadata.added as unknown[])).toHaveLength(1);
   });
 
+  it('keeps a lapsed page grant lapsed when another save happens before the stale one', async () => {
+    const page = await createPage('two-editors.mdx', 'Two editors');
+    const grant = { subjectType: 'user' as const, subjectId: writer.userId, role: 'viewer' as const };
+    await pageAccess(page.id, 'restricted', [{ ...grant, expiresAt: new Date(Date.now() + 3_600_000).toISOString() }]);
+    await db.update(schema.documentPermissionGrants).set({ expiresAt: new Date(Date.now() - 1000) });
+
+    // Someone who opened the dialog after the expiry saves a list without the lapsed grant.
+    await pageAccess(page.id, 'restricted', []);
+    // Then someone whose dialog predates the expiry saves it back, without a date.
+    await pageAccess(page.id, 'restricted', [grant]);
+    await expectCode(docs.readDoc(writer, page.path, 'gov'), 'not_found');
+
+    await pageAccess(page.id, 'restricted', [{ ...grant, expiresAt: null }]);
+    expect((await docs.readDoc(writer, page.path, 'gov')).title).toBe('Two editors');
+  });
+
   it('replaces an expired grant on re-adding and never lets an owner expire', async () => {
     await expire(writer.userId);
     await addSpaceMember(owner, 'gov', { userId: writer.userId, role: 'viewer' });
@@ -634,6 +650,12 @@ describe('emergency key rotation and access revocation', () => {
     await db.update(schema.user).set({ disabledAt: new Date() }).where(eq(schema.user.id, writer.userId));
     await patchUser(owner, { id: writer.userId, action: 'enable' });
     expect(await verifyToken(token)).toBeNull();
+  });
+
+  it('leaves the OAuth grants of an account that was never disabled alone on enable', async () => {
+    const token = await oauthToken(writer);
+    await patchUser(owner, { id: writer.userId, action: 'enable' });
+    expect(await verifyToken(token)).not.toBeNull();
   });
 
   it('recovers an account from the server shell and audits it at site level', async () => {

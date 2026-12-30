@@ -551,6 +551,7 @@ export async function PATCH(request: Request) {
           .select({
             id: schema.user.id,
             role: schema.user.role,
+            disabledAt: schema.user.disabledAt,
           })
           .from(schema.user)
           .where(eq(schema.user.id, id))
@@ -562,7 +563,7 @@ export async function PATCH(request: Request) {
         assertCanManageNonOwnerAction(actor, target, 'enable');
 
         // Versions before this one left OAuth grants in place on disable; they must not come back.
-        await revokeUserOAuthGrants(tx, id, now);
+        if (target.disabledAt !== null) await revokeUserOAuthGrants(tx, id, now);
         const [row] = await tx
           .update(schema.user)
           .set({ disabledAt: null, updatedAt: now })

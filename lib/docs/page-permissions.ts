@@ -1,4 +1,4 @@
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, gt, isNull, or, sql } from 'drizzle-orm';
 import type { AppDbOrTx } from '@/lib/db/types';
 import { schema } from '@/lib/db';
 import { DocsError } from '@/lib/errors';
@@ -295,7 +295,10 @@ export async function updatePageAccess(
       .update(schema.documents)
       .set({ accessMode: input.accessMode, updatedAt: now })
       .where(and(eq(schema.documents.id, document.id), eq(schema.documents.spaceId, document.spaceId)));
-    await tx.delete(schema.documentPermissionGrants).where(pageGrants);
+    // Lapsed rows stay, so a save from a dialog opened before the expiry still inherits it.
+    // Granting the same subject again replaces them through the insert trigger.
+    const { expiresAt } = schema.documentPermissionGrants;
+    await tx.delete(schema.documentPermissionGrants).where(and(pageGrants, or(isNull(expiresAt), gt(expiresAt, sql`now()`))));
     if (next.length > 0) {
       await tx.insert(schema.documentPermissionGrants).values(
         next.map((grant) => ({

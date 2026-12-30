@@ -63,7 +63,7 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
 | **MCP 开放度** | **20 个完整读/写/批写/提案/媒体/目录/删除/回滚工具 + Resources & Prompts**（Streamable HTTP） | 仅只读检索或付费扩展 | 工具粒度粗或仅限读操作 |
 | **账号与 Agent 鉴权** | **Better Auth**（邮箱密码 + 邀请制）+ **归属到人的静态 Scoped API Key**（`sk_doc_...`）与路径前缀白名单 | 多为公开免密只读 | 浏览器 OAuth 频繁过期 |
 | **并发防覆盖机制** | **PostgreSQL 事务写入** + 章节级/目录级乐观锁（`expectedVersion`）+ 原子版本快照 | 不涉及 | 后写直接覆盖前写 |
-| **AI 消费与检索** | 实时 `/llms.txt`、`/llms-full.txt`、`*.md`、`Accept: text/markdown`，以及零大模型纯本地多语言检索（zbsearch） | 仅构建期静态生成 | 往往需要额外抓取转换 |
+| **AI 消费与检索** | 实时 `/llms.txt`、`/llms-full.txt`、`*.md`、`Accept: text/markdown`，以及零大模型纯本地多语言检索（PostgreSQL 全文索引） | 仅构建期静态生成 | 往往需要额外抓取转换 |
 | **写入生效速度** | **下次请求实时生效**（页面、检索、`/llms.txt`、MCP 同步刷新） | 需要整站重新构建部署 | 实时 |
 | **MDX 安全边界** | **白名单 AST 渲染器**，写进来的内容绝不执行任意 JS/JSX 代码 | 构建期可能执行任意 MDX 代码 | 富文本过滤 |
 | **协议与自托管** | **AGPL-3.0**，无商业阉割、零大模型绑定，生产一条 `docker compose up -d` 启动 | 各异 | 常见 BSL / 企业版阉割 |
@@ -118,7 +118,7 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
     <td width="50%" valign="top">
       <img src="./docs/assets/ask-ai.png" alt="NextStian Apple Liquid Glass 风格 Ask AI 悬浮抽屉，展示本地全文检索、章节引用直达与 /llms.txt 生态" />
       <br />
-      <strong>内置 Ask AI 知识问答与 <code>/llms.txt</code> 生态</strong> —— 零大模型依赖、不外传数据的本地多语言全文检索（Fumadocs zbsearch），命中片段支持章节引用直达、一键复制 Prompt 与实时 <code>/llms.txt</code> 协同。
+      <strong>内置 Ask AI 知识问答与 <code>/llms.txt</code> 生态</strong> —— 零大模型依赖、不外传数据的本地多语言全文检索（PostgreSQL 全文索引），命中片段支持章节引用直达、一键复制 Prompt 与实时 <code>/llms.txt</code> 协同。
     </td>
   </tr>
 </table>
@@ -308,6 +308,23 @@ docker compose exec -T postgres psql -U "${POSTGRES_USER:-nextstian}" -d "${POST
 
 ## 接入 Claude Code 与 Cursor
 
+### 一键接入与插件
+
+登录实例后打开 `/keys`，在「接入 AI 客户端」面板复制提示词交给你的 AI，或使用 Cursor、VS Code 一键安装链接。默认走 OAuth，提示词和链接里都没有密钥。授权页上先核对权限和回调地址；OAuth 写入直接生效，想走审批或登录失败时改用 API Key。Cursor 与 VS Code 的 OAuth 登录尚未在真机上验证。
+
+```bash
+# Claude Code：插件自带 MCP 配置和两个技能，安装后在会话里输入 /mcp 登录
+claude plugin marketplace add caspianchan31/nextStian
+claude plugin install nextstian@nextstian --config instance_url=https://docs.example.com
+
+# Codex：先添加服务器；插件（只含技能）可选
+codex mcp add nextstian --url https://docs.example.com/api/mcp
+codex plugin marketplace add caspianchan31/nextStian
+codex plugin add nextstian@nextstian
+```
+
+用 API Key 时改装 `nextstian-apikey`，再在 Claude Code 里运行 `/plugin configure nextstian-apikey@nextstian`。
+
 ### OAuth 模式（推荐给支持 MCP OAuth 的 Agent）
 
 支持 Protected Resource Metadata 和 OAuth 2.1 Authorization Code + PKCE 的 Agent 只需要配置 MCP URL。首次连接会自动发现授权服务器并打开浏览器登录，之后由 refresh token 自动续期，不需要反复退出或粘贴 API Key。
@@ -427,7 +444,7 @@ npm run build && npm run verify   # 生产构建 + 真实 HTTP / MCP 端到端�
 Fumadocs 原版非常适合做静态只读开发者文档；**NextStian 在保留 Fumadocs 原生渲染体验与 MDX + `meta.json` 内容模型的基础上**，把它升级成了**人与 AI Agent 协同读写的活文档平台**：PostgreSQL + Drizzle ORM 事务型存储（本地自动内置 PGlite）、Better Auth 账号与邀请制、多空间 RBAC 隔离、20 个分权读写 MCP 工具（含 `batch_write`、Resources 与 Prompts）、AI Proposal 审批、Outbound Webhooks 防 SSRF、内联 OpenAPI / Mermaid / KaTeX 渲染、在线 MDX 编辑器与版本回滚、归属到人的 Scoped API Key，以及 Markdown/MDX 导入导出。
 
 ### 启动 NextStian 必须先安装 PostgreSQL 或配置大模型 API Key 吗？
-**都不需要。** 不设置 `DATABASE_URL` 时，NextStian 会自动使用内置的 **PGlite**（Node.js 内的 PostgreSQL 19.0），开箱即用；生产部署时直接通过 `docker compose up -d` 切换到 PostgreSQL 19。同时，NextStian **零大模型依赖、不引入 `pgvector`**，Ask AI 与站内检索完全基于 Fumadocs 本地多语言 zbsearch 实现。
+**都不需要。** 不设置 `DATABASE_URL` 时，NextStian 会自动使用内置的 **PGlite**（Node.js 内的 PostgreSQL 19.0），开箱即用；生产部署时直接通过 `docker compose up -d` 切换到 PostgreSQL 19。同时，NextStian **零大模型依赖、不依赖 `pgvector`**，Ask AI 与站内检索走本地 PostgreSQL 全文索引，索引建好之前由 Fumadocs zbsearch 回答。
 
 ### 迁到 PostgreSQL 后，还能用 Markdown/MDX 和 Git 备份或迁移吗？
 可以。NextStian 把 Markdown/MDX + `meta.json` 作为一等**导入与单向导出**格式，支持 CLI（`npm run docs:import`、`npm run docs:export`）与网页 ZIP 打包导出，随时可用于 Git 归档或迁移；同时以 PostgreSQL 作为唯一事实来源，保证并发写锁、修订历史与权限语义一致。

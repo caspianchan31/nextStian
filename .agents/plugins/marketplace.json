@@ -1,0 +1,12 @@
+{
+  "name": "nextstian",
+  "interface": { "displayName": "NextStian" },
+  "plugins": [
+    {
+      "name": "nextstian",
+      "source": { "source": "local", "path": "./plugins/nextstian" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-# NextStian v1.5.1 Production Docker Compose
+# NextStian v1.5.2 Production Docker Compose
 #
 # Quick start:
 #   1. cp .env.example .env
@@ -82,6 +82,7 @@ services:
       NEXTSTIAN_TRUST_PROXY_HOPS: ${NEXTSTIAN_TRUST_PROXY_HOPS:-}
       NEXTSTIAN_SKIP_STARTER_SEED: ${NEXTSTIAN_SKIP_STARTER_SEED:-}
       NEXTSTIAN_METRICS_TOKEN: ${NEXTSTIAN_METRICS_TOKEN:-}
+      NEXTSTIAN_OAUTH_ALLOWED_REDIRECT_URIS: ${NEXTSTIAN_OAUTH_ALLOWED_REDIRECT_URIS:-}
       # OpenTelemetry export is off unless NEXTSTIAN_OTEL_ENABLED=1 and an endpoint are set.
       NEXTSTIAN_OTEL_ENABLED: ${NEXTSTIAN_OTEL_ENABLED:-}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
