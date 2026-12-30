@@ -726,6 +726,7 @@ async function findOwnKey(actor: UserPrincipal, id: string): Promise<ApiKeyRow> 
 }
 
 const matchesKeyHash = (row: ApiKeyRow, token: string) =>
+  !row.keyHash.startsWith(PENDING_HASH_PREFIX) &&
   timingSafeEqual(Buffer.from(digestHex(token), 'hex'), Buffer.from(row.keyHash, 'hex'));
 
 /** Returns the plaintext of the actor's own key, after writing an audit event in each bound space. */

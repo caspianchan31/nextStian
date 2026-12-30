@@ -20,11 +20,9 @@ async function readPassword(): Promise<string> {
 async function main(argv: readonly string[]) {
   const flags = new Set<string>();
   let email = '';
-  let envFile = '.env.local';
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
     if (token === '--email') email = argv[++index] ?? '';
-    else if (token === '--env-file') envFile = argv[++index] ?? envFile;
     else if (['--reset-password', '--enable', '--make-owner', '--revoke-keys', '--help'].includes(token)) flags.add(token);
     else throw new Error(`Unknown argument "${token}"`);
   }
@@ -33,7 +31,7 @@ async function main(argv: readonly string[]) {
     process.exitCode = flags.has('--help') ? 0 : 2;
     return;
   }
-  await loadEnvFileIntoProcess(envFile, process.env);
+  await loadEnvFileIntoProcess('.env.local', process.env);
   try {
     const result = await recoverAccount({
       email,
