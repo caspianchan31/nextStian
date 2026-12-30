@@ -1,6 +1,7 @@
 import type { Editor, JSONContent } from '@tiptap/core';
-import type { Node as ProseNode, ResolvedPos, Slice } from '@tiptap/pm/model';
+import { Fragment, type Node as ProseNode, type ResolvedPos, type Slice } from '@tiptap/pm/model';
 import { Selection, type Transaction } from '@tiptap/pm/state';
+import { CellSelection, __pastedCells as pastedCells } from '@tiptap/pm/tables';
 import type { EditorView } from '@tiptap/pm/view';
 import { isSafeUrl, parseBody } from '../docs/validate';
 import { inTable } from './cells';
@@ -128,7 +129,7 @@ function emptyItem({ $from, empty }: Selection & { $from: ResolvedPos }): number
  * goes between the two halves of the list. An item cannot start with a list or a heading, so put
  * inside the item it would keep an empty line, or an empty checkbox, above it.
  */
-function replaceItem(tr: Transaction, depth: number, blocks: ProseNode[]): void {
+function replaceItem(tr: Transaction, depth: number, blocks: ProseNode[]): boolean {
   const { $from } = tr.selection;
   const list = $from.node(depth);
   const before = list.content.cut(0, $from.before(depth + 1) - $from.start(depth));
@@ -146,8 +147,12 @@ function replaceItem(tr: Transaction, depth: number, blocks: ProseNode[]): void 
   /* The items that follow keep their numbers, should they end up in a list of their own. */
   const start = list.type.name === 'orderedList' ? { start: (list.attrs.start as number) + $from.index(depth) + 1 } : null;
   if (after.childCount) add(list.type.create({ ...list.attrs, ...start }, after));
+  /* Forced in where it may not go, a block would split the callout or quote around the list. */
+  const index = $from.index(depth - 1);
+  if (!$from.node(depth - 1).canReplace(index, index + 1, Fragment.from(out))) return false;
   tr.replaceWith($from.before(depth), $from.after(depth), out);
   tr.setSelection(Selection.near(tr.doc.resolve(tail), -1));
+  return true;
 }
 
 /**
@@ -162,17 +167,18 @@ export function insertInPlace(editor: Editor, base: BlockDocument, content: JSON
   for (let depth = 1; depth < (list ?? $from.depth); depth += 1) {
     around.push({ at: $from.before(depth), node: $from.node(depth) });
   }
+  let placed = true;
   const chain = editor.chain();
   if (list === null) chain.insertContent(content);
   else {
     chain.command(({ tr }) => {
-      replaceItem(tr, list, content.map((node) => schema.nodeFromJSON(node)));
+      placed = replaceItem(tr, list, content.map((node) => schema.nodeFromJSON(node)));
       return true;
     });
   }
   return chain
     .command(({ tr }) => {
-      const kept = around.every(({ at, node }) => {
+      const kept = placed && around.every(({ at, node }) => {
         const now = tr.doc.nodeAt(at);
         return now?.type === node.type && tr.selection.to <= at + now.nodeSize;
       });
@@ -182,21 +188,76 @@ export function insertInPlace(editor: Editor, base: BlockDocument, content: JSON
     })
     .run();
 }
+/** Code copied from another editor, which goes in as a code block. */
+function copiedCode(view: EditorView, data: DataTransfer | null): ProseNode | null {
+  const language = data ? copiedLanguage(data) : '';
+  if (!data || !language || PROSE.includes(language)) return null;
+  const text = data.getData('text/plain').replace(/\r\n?/g, '\n');
+  return text ? view.state.schema.nodes.codeBlock.create({ language }, view.state.schema.text(text)) : null;
+}
+
+/** A list item that opens with a list, as a selection starting in a sub item copies it. */
+const hasBareItem = (node: ProseNode): boolean =>
+  (/^(?:listItem|taskItem)$/.test(node.type.name) && node.firstChild?.type.name !== 'paragraph') ||
+  node.content.content.some(hasBareItem);
+
+/** Copied cells as a table of their own, which needs its first row as the header. */
+function tableOfCells(view: EditorView, slice: Slice): ProseNode | null {
+  const cells = pastedCells(slice);
+  if (!cells) return null;
+  const { table, tableRow, tableHeader, tableCell } = view.state.schema.nodes;
+  return table.create(
+    null,
+    cells.rows.map((row, index) =>
+      tableRow.create(
+        null,
+        row.content.map((cell) => (index ? tableCell : tableHeader).create(cell.attrs, cell.content)),
+      ),
+    ),
+  );
+}
+
 /**
- * The blocks a paste would put down, or `null` when it is only words: paragraphs, or part of one
- * copied from inside a block, which belong in the line the cursor is on.
+ * The blocks a paste would put down, or `null` when the editor's own handling is the better one:
+ * for paragraphs, for a few words copied from inside a block, which belong in the line the cursor
+ * is on, and for list items that would be run together.
  */
 function pastedBlocks(view: EditorView, data: DataTransfer | null, slice: Slice): ProseNode[] | null {
-  const language = data ? copiedLanguage(data) : '';
-  if (data && language && !PROSE.includes(language)) {
-    const text = data.getData('text/plain').replace(/\r\n?/g, '\n');
-    return text ? [view.state.schema.nodes.codeBlock.create({ language }, view.state.schema.text(text))] : null;
-  }
+  const code = copiedCode(view, data);
+  if (code) return [code];
   const blocks = [...slice.content.content];
   if (blocks.every((node) => node.isInline || node.type.name === 'paragraph')) return null;
-  if (blocks.some((node) => /^(?:listItem|taskItem|tableRow|tableCell|tableHeader)$/.test(node.type.name))) return null;
-  const partOfOne = slice.openStart > 0 && slice.openEnd > 0 && blocks.length === 1 && blocks[0].isTextblock;
-  return partOfOne && data?.getData('text/html').includes('data-pm-slice') ? null : blocks;
+  let only: ProseNode | null = blocks.length === 1 ? blocks[0] : null;
+  while (only && !only.isTextblock && only.childCount === 1) only = only.firstChild;
+  const partOfOne = slice.openStart > 0 && slice.openEnd > 0 && only?.isTextblock === true;
+  if (partOfOne && data?.getData('text/html').includes('data-pm-slice')) return null;
+  if (/^table(?:Row|Cell|Header)$/.test(blocks[0].type.name)) {
+    const table = tableOfCells(view, slice);
+    return table && [table];
+  }
+  if (blocks.some((node) => /^(?:listItem|taskItem)$/.test(node.type.name) || hasBareItem(node))) return null;
+  return blocks;
+}
+
+/* Set while the words of a refused paste are pasted, so that they are not tried for ever. */
+let pastingWords = false;
+
+/** Pastes the words of what could not be pasted as it was, or says that nothing was. */
+function pasteWords(view: EditorView, data: DataTransfer | null, slice: Slice, refused: () => void): boolean {
+  if (!pastingWords) {
+    const copied = data?.getData('text/plain') || slice.content.textBetween(0, slice.content.size, '\n');
+    const text = copied.replace(/^[\r\n]+|[\r\n]+$/g, '');
+    if (text) {
+      pastingWords = true;
+      try {
+        return view.pasteText(text);
+      } finally {
+        pastingWords = false;
+      }
+    }
+  }
+  refused();
+  return true;
 }
 
 /**
@@ -209,16 +270,38 @@ export function pasteIntoEmptyItem(
   data: DataTransfer | null,
   slice: Slice,
   base: BlockDocument,
+  refused: () => void,
 ): boolean {
   if (emptyItem(view.state.selection) === null) return false;
   const blocks = pastedBlocks(view, data, slice);
   if (!blocks) return false;
   if (insertInPlace(editor, base, blocks.map((node) => node.toJSON() as JSONContent))) return true;
-  /* Words that can be saved are better than blocks that cannot. */
-  const text = data?.getData('text/plain') ?? '';
-  return text !== '' && view.pasteText(text);
+  /* Words that can be saved are better than blocks that cannot, or that move what follows. */
+  return pasteWords(view, data, slice, refused);
 }
 
+/**
+ * The net under the paths above and the editor's own paste: what would leave a saveable page one
+ * that cannot be saved goes in as words, or not at all. Tables paste cell by cell, by rules of their
+ * own, and code takes any text.
+ */
+export function keepSaveable(
+  view: EditorView,
+  data: DataTransfer | null,
+  slice: Slice,
+  base: BlockDocument,
+  refused: () => void,
+): boolean {
+  const { state } = view;
+  const { $from } = state.selection;
+  if (inTable($from) || state.selection instanceof CellSelection || $from.parent.type.spec.code) return false;
+  const single =
+    copiedCode(view, data) ??
+    (slice.openStart === 0 && slice.openEnd === 0 && slice.content.childCount === 1 ? slice.content.firstChild : null);
+  const after = single ? state.tr.replaceSelectionWith(single) : state.tr.replaceSelection(slice);
+  if (verifyBlockDocument(base, after.doc).ok || !verifyBlockDocument(base, state.doc).ok) return false;
+  return pasteWords(view, data, slice, refused);
+}
 /**
  * Pastes plain text written in Markdown as the blocks it describes. Returns `false` to leave the
  * paste to the editor.
@@ -250,6 +333,7 @@ export function pasteProps(
   editor: () => Editor | null,
   base: () => BlockDocument,
   droppedImages: (count: number) => void,
+  refused: () => void,
 ) {
   return {
     transformPastedHTML: (html: string) => {
@@ -261,7 +345,11 @@ export function pasteProps(
       const current = editor();
       if (current === null) return false;
       const data = event.clipboardData;
-      return pasteMarkdown(current, view, data, base()) || pasteIntoEmptyItem(current, view, data, slice, base());
+      return (
+        pasteMarkdown(current, view, data, base()) ||
+        pasteIntoEmptyItem(current, view, data, slice, base(), refused) ||
+        keepSaveable(view, data, slice, base(), refused)
+      );
     },
   };
 }
