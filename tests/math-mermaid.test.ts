@@ -14,7 +14,7 @@ import {
 import type { ProposalDetail } from '@/lib/client/proposals';
 import { DocsError } from '@/lib/errors';
 import { MAX_MATH_EXPRESSIONS, UNCLOSED_OR_CROSS_COMPONENT_MATH_MESSAGE } from '@/lib/docs/math-plugin';
-import { renderMarkdown } from '@/lib/docs/render';
+import { MAX_MATH_SERVER_HTML_BYTES, renderMarkdown } from '@/lib/docs/render';
 import { listSections } from '@/lib/docs/sections';
 import { isSafeUrl, validateDocument } from '@/lib/docs/validate';
 
@@ -26,6 +26,25 @@ async function renderHtml(body: string, format: 'md' | 'mdx' = 'mdx'): Promise<s
 }
 
 describe('v0.4 KaTeX math validation & SSR rendering', () => {
+  it('shows formulas with macro definitions as source and keeps the rest rendered', async () => {
+    const definitions = ['\\def\\a{x}\\a', '\\gdef\\a{x}\\a', '\\newcommand{\\a}{x}\\a', '\\let\\a=x \\a'];
+    for (const latex of definitions) {
+      const html = await renderHtml(`$$\n${latex}\n$$\n\n$\\leq x$`);
+      expect(html).toContain('nextstian-math-fallback');
+      expect(html).not.toContain('katex-display');
+      expect(html).toContain('data-math-inline');
+    }
+  });
+
+  it('bounds the server-rendered math output of a whole document', async () => {
+    const latex = '\\sqrt{x}+'.repeat(100);
+    const source = Array.from({ length: MAX_MATH_EXPRESSIONS }, () => `$$\n${latex}y\n$$`).join('\n\n');
+    const html = await renderHtml(source);
+    expect(html).toContain('katex-display');
+    expect(html).toContain('nextstian-math-fallback');
+    expect(Buffer.byteLength(html, 'utf8')).toBeLessThan(MAX_MATH_SERVER_HTML_BYTES + 1024 * 1024);
+  });
+
   it('validates and renders inline math $O(\\log n)$ and display math $$P(x) = \\frac{1}{n}$$ with braces', async () => {
     const body = [
       '## Consistency Model',
