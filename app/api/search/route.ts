@@ -5,6 +5,7 @@ import {
   resolvePrincipal,
 } from '@/lib/auth/principal';
 import { searchReadableSpaces, searchReadableSpacesPaged } from '@/lib/docs/source';
+import { instrumentSearch } from '@/lib/telemetry/instrument';
 
 export const dynamic = 'force-dynamic';
 
@@ -34,12 +35,17 @@ export async function GET(request: Request) {
     const parsedPageSize = rawPageSize !== null ? Number(rawPageSize) : undefined;
 
     if (format === 'notion' || rawPage !== null || rawPageSize !== null) {
-      const result = await searchReadableSpacesPaged(principal, query, spaceParam, {
-        page: parsedPage,
-        pageSize: parsedPageSize,
-        tag: tag && tag.length > 0 ? tag : undefined,
-        locale,
-      });
+      const result = await instrumentSearch(
+        'http',
+        () =>
+          searchReadableSpacesPaged(principal, query, spaceParam, {
+            page: parsedPage,
+            pageSize: parsedPageSize,
+            tag: tag && tag.length > 0 ? tag : undefined,
+            locale,
+          }),
+        (found) => found.results.length,
+      );
       return Response.json(result, {
         status: 200,
         headers: {
@@ -49,11 +55,16 @@ export async function GET(request: Request) {
       });
     }
 
-    const results = await searchReadableSpaces(principal, query, spaceParam, {
-      limit,
-      tag: tag && tag.length > 0 ? tag : undefined,
-      locale,
-    });
+    const results = await instrumentSearch(
+      'http',
+      () =>
+        searchReadableSpaces(principal, query, spaceParam, {
+          limit,
+          tag: tag && tag.length > 0 ? tag : undefined,
+          locale,
+        }),
+      (found) => found.length,
+    );
 
     return Response.json(results, {
       status: 200,

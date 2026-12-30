@@ -21,6 +21,8 @@ export const PLATFORM_CAPABILITIES = [
   'oidc_pkce',
   'oauth_api_authorization',
   'stable_api',
+  'page_actions',
+  'webhook_envelope_v1',
 ] as const;
 
 export type PlatformCapability = (typeof PLATFORM_CAPABILITIES)[number];

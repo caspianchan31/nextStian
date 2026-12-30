@@ -1,0 +1,132 @@
+name: Compatibility
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: compatibility-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  client-contract:
+    name: Node 22 client contract (${{ matrix.database }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [pglite, postgres19]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generated types match the contracts
+        run: npm run sdk:check
+
+      - name: Production build
+        run: npm run build
+
+      - name: Start PostgreSQL 19
+        if: matrix.database == 'postgres19'
+        run: |
+          docker run -d --name pg -p 5432:5432 \
+            -e POSTGRES_DB=nextstian -e POSTGRES_USER=nextstian -e POSTGRES_PASSWORD=nextstian_ci_password \
+            postgres:19-alpine
+          for i in $(seq 1 30); do
+            docker exec pg pg_isready -h 127.0.0.1 -U nextstian -d nextstian && break
+            sleep 1
+          done
+          echo "DATABASE_URL=postgresql://nextstian:nextstian_ci_password@127.0.0.1:5432/nextstian" >> "$GITHUB_ENV"
+
+      - name: Start an OpenTelemetry Collector
+        run: |
+          cat > "$RUNNER_TEMP/otelcol.yaml" <<'YAML'
+          receivers:
+            otlp:
+              protocols:
+                http:
+                  endpoint: 0.0.0.0:4318
+          exporters:
+            debug:
+              verbosity: detailed
+          service:
+            pipelines:
+              traces:
+                receivers: [otlp]
+                exporters: [debug]
+              metrics:
+                receivers: [otlp]
+                exporters: [debug]
+          YAML
+          chmod 644 "$RUNNER_TEMP/otelcol.yaml"
+          docker run -d --name otelcol -p 4318:4318 \
+            -v "$RUNNER_TEMP/otelcol.yaml:/etc/otelcol/config.yaml:ro" \
+            otel/opentelemetry-collector:0.120.0
+
+      - name: Packed client against the running server
+        env:
+          NEXTSTIAN_OTEL_ENABLED: "1"
+          OTEL_EXPORTER_OTLP_ENDPOINT: http://127.0.0.1:4318
+          OTEL_BSP_SCHEDULE_DELAY: "200"
+          OTEL_METRIC_EXPORT_INTERVAL: "1000"
+        run: npm run sdk:contract
+
+      - name: Exported telemetry has every boundary and no secrets or content
+        run: |
+          sleep 2
+          docker logs otelcol > "$RUNNER_TEMP/otel.log" 2>&1
+          for name in nextstian.http.request nextstian.db.query nextstian.search nextstian.mcp.call; do
+            grep -q "$name" "$RUNNER_TEMP/otel.log" || { echo "missing span $name"; exit 1; }
+          done
+          if grep -E -q 'CONTRACT_BODY_MARKER|CONTRACT_QUERY_MARKER|sk_doc_|whsec_' "$RUNNER_TEMP/otel.log"; then
+            echo "telemetry export contains a secret or document content"
+            exit 1
+          fi
+
+  docker-compose:
+    name: Docker Compose (PostgreSQL 19) client contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      POSTGRES_PASSWORD: nextstian_ci_password
+      BETTER_AUTH_SECRET: ci-compose-secret-0123456789abcdef0123456789
+      NEXTSTIAN_SETUP_TOKEN: ci-compose-setup-token-0123456789abcdef
+      NEXTSTIAN_SKIP_STARTER_SEED: "1"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Start the Compose stack
+        run: docker compose up -d --build --wait --wait-timeout 180
+
+      - name: Packed client against the Compose stack
+        env:
+          NEXTSTIAN_BASE_URL: http://127.0.0.1:3000
+        run: npm run sdk:contract
+
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose logs --no-color | tail -n 200

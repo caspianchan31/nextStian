@@ -1,0 +1,44 @@
+{
+  "$defs": {
+    "WebhookEventName": {
+      "type": "string",
+      "enum": [
+        "doc.created",
+        "doc.updated",
+        "doc.deleted",
+        "doc.restored",
+        "proposal.created",
+        "proposal.approved",
+        "proposal.rejected",
+        "webhook.ping"
+      ]
+    },
+    "WebhookEnvelope": {
+      "type": "object",
+      "description": "The signed body of a webhook delivery, envelope version 1.",
+      "required": ["version", "id", "event", "occurredAt", "space", "actor", "data", "deliveryId", "timestamp"],
+      "properties": {
+        "version": { "const": "1" },
+        "id": { "type": "string", "description": "Stable across retries. Deduplicate on it." },
+        "event": { "$ref": "#/$defs/WebhookEventName" },
+        "occurredAt": { "type": "string", "format": "date-time", "description": "Stable across retries." },
+        "space": {
+          "type": "object",
+          "required": ["id", "slug"],
+          "properties": { "id": { "type": "string" }, "slug": { "type": "string" } }
+        },
+        "actor": {
+          "type": "object",
+          "required": ["type", "name"],
+          "properties": {
+            "type": { "type": "string", "enum": ["user", "api_key", "system"] },
+            "name": { "type": "string" }
+          }
+        },
+        "data": { "type": "object", "additionalProperties": true },
+        "deliveryId": { "type": "string", "description": "New on every attempt." },
+        "timestamp": { "type": "integer", "description": "Unix seconds of this attempt, equal to X-NextStian-Timestamp." }
+      }
+    }
+  }
+}

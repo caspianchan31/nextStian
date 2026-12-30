@@ -11,6 +11,8 @@ import { hasScope, isPathAllowedInSpace, type Principal, type SpaceRole } from '
 import { DEFAULT_SPACE_SLUG, ensureDbReady, sanitizeDbErrorMessage, schema, type AppDbOrTx } from '../db';
 import type { SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
+import { getSearchProvider } from '../extensions/registry';
+import { queryProvider } from '../extensions/search';
 import { ensureSearchIndex } from '../search/indexer';
 import { queryIndex, type IndexedHit, type IndexedPage } from '../search/query';
 import { hasCjk, parseSearchQuery } from '../search/tokenize';
@@ -434,8 +436,14 @@ export interface SearchReadableOptions {
 const DEFAULT_INDEX_LIMIT = 60;
 
 /** `NEXTSTIAN_SEARCH_ENGINE=memory` turns the database index off. */
+function usesDatabaseIndex(query: string): boolean {
+  return process.env.NEXTSTIAN_SEARCH_ENGINE !== 'memory' && hasCjk(query);
+}
+
+/** Whether `searchIndexedPages` should be tried: an installed search provider or the database index. */
 export function usesSearchIndex(query: string, tag?: string[]): boolean {
-  return process.env.NEXTSTIAN_SEARCH_ENGINE !== 'memory' && !tag?.length && hasCjk(query);
+  if (tag?.length) return false;
+  return (Boolean(getSearchProvider()) && query.trim() !== '') || usesDatabaseIndex(query);
 }
 
 /** Folder and separator names above each page, matching what the in-memory search returns. */
@@ -464,9 +472,9 @@ export interface IndexedSearch {
 }
 
 /**
- * Searches the database index. Pages come from the same permission-filtered source as the
- * reader, and only their IDs can be returned. Resolves to `null` when the index cannot
- * answer completely, so the caller falls back to the in-memory search.
+ * Searches with the installed search provider, then the database index. Pages come from the same
+ * permission-filtered source as the reader, and only their IDs can be returned. Resolves to `null`
+ * when neither can answer completely, so the caller falls back to the in-memory search.
  */
 export async function searchIndexedPages(
   principal: Principal,
@@ -475,8 +483,9 @@ export async function searchIndexedPages(
   limit?: number,
   onePerUrl?: boolean,
 ): Promise<IndexedSearch | null> {
-  const terms = parseSearchQuery(query);
-  if (!terms) return null;
+  const provider = getSearchProvider();
+  const terms = provider && !usesDatabaseIndex(query) ? null : parseSearchQuery(query);
+  if (!provider && !terms) return null;
 
   const readable = new Map<string, IndexedPage>();
   const pages = new Map<string, DocSummary>();
@@ -493,10 +502,16 @@ export async function searchIndexedPages(
     }
   }
 
+  const max = limit !== undefined && limit > 0 ? limit : DEFAULT_INDEX_LIMIT * targets.length;
+  if (provider) {
+    const hits = await queryProvider(provider, query, readable, pages, max);
+    if (hits) return { hits, pages, spaceIds };
+  }
+  if (!terms) return null;
+
   try {
     const db = await ensureDbReady();
     if (!(await ensureSearchIndex(db, spaceIds))) return null;
-    const max = limit !== undefined && limit > 0 ? limit : DEFAULT_INDEX_LIMIT * targets.length;
     return { hits: await queryIndex(db, terms, readable, max, onePerUrl), pages, spaceIds };
   } catch (error) {
     console.error(`[search] index query failed: ${sanitizeDbErrorMessage(error).slice(0, 300)}`);
