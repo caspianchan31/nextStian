@@ -4,10 +4,11 @@ import { sanitizeDbErrorMessage } from '../db';
 import { schema } from '../db/schema';
 import type { AppDb } from '../db/types';
 import { splitFrontmatter } from '../docs/validate';
+import { contentKinds } from './facets';
 import { toTsVector } from './tokenize';
 
 /** Bump when tokenization or stored sections change, so existing rows are rebuilt. */
-export const SEARCH_INDEXER_VERSION = 1;
+export const SEARCH_INDEXER_VERSION = 2;
 
 /** A search refreshes at most this many pages itself; larger backlogs go to the background. */
 export const INLINE_SYNC_LIMIT = 20;
@@ -16,6 +17,19 @@ const BATCH_SIZE = 20;
 /** What an up-to-date row must have been built from, computed from the live document. */
 export const sourceHashSql = (): SQL<string> =>
   sql<string>`md5(concat_ws(chr(1), ${SEARCH_INDEXER_VERSION}::text, ${schema.documents.contentHash}, ${schema.documents.title}, ${schema.documents.description}))`;
+
+/** Marks a row a forced rebuild still has to redo. Its content is current, so search keeps using it. */
+const FORCED = 'force:';
+
+/** True for index rows that describe the live page and may answer a query. */
+export const usableRowSql = (): SQL =>
+  sql`${schema.documentSearchIndex.sourceHash} IN (${sourceHashSql()}, ${FORCED} || ${sourceHashSql()})`;
+
+/**
+ * Lexemes that record what a page contains. They start with a colon, which no query term can,
+ * so not even a prefix query reaches them.
+ */
+export const kindLexeme = (kind: string) => `':kind:${kind}'`;
 
 const staleCondition = () =>
   sql`${schema.documents.deletedAt} IS NULL AND (${schema.documentSearchIndex.documentId} IS NULL OR ${schema.documentSearchIndex.sourceHash} <> ${sourceHashSql()})`;
@@ -71,7 +85,7 @@ async function indexDocuments(db: AppDb, ids: readonly string[]): Promise<{ inde
       const value = {
         spaceId: row.spaceId,
         sourceHash: row.sourceHash,
-        tsv: sql`${vector}::tsvector`,
+        tsv: sql`${[vector, ...contentKinds(body).map(kindLexeme)].join(' ')}::tsvector`,
         sections,
         truncated,
         indexedAt: new Date(),
@@ -79,7 +93,13 @@ async function indexDocuments(db: AppDb, ids: readonly string[]): Promise<{ inde
       await db
         .insert(schema.documentSearchIndex)
         .values({ documentId: row.id, ...value })
-        .onConflictDoUpdate({ target: schema.documentSearchIndex.documentId, set: value });
+        .onConflictDoUpdate({
+          target: schema.documentSearchIndex.documentId,
+          set: value,
+          // A slow indexer holding older content must not replace a newer row.
+          setWhere: sql`EXISTS (SELECT 1 FROM ${schema.documents}
+            WHERE ${schema.documents.id} = excluded.document_id AND excluded.source_hash = ${sourceHashSql()})`,
+        });
       indexed += 1;
     } catch (error) {
       failed.push(row.id);
@@ -107,10 +127,16 @@ export async function rebuildSearchIndex(
   options: RebuildOptions = {},
 ): Promise<{ indexed: number; failed: number }> {
   if (options.force) {
+    const column = schema.documentSearchIndex.sourceHash;
     await db
       .update(schema.documentSearchIndex)
-      .set({ sourceHash: '' })
-      .where(options.spaceIds ? inArray(schema.documentSearchIndex.spaceId, [...options.spaceIds]) : undefined);
+      .set({ sourceHash: sql`${FORCED} || ${column}` })
+      .where(
+        and(
+          sql`NOT starts_with(${column}, ${FORCED})`,
+          options.spaceIds ? inArray(schema.documentSearchIndex.spaceId, [...options.spaceIds]) : undefined,
+        ),
+      );
   }
   const max = options.maxDocuments ?? Number.POSITIVE_INFINITY;
   const failed = new Set<string>();
@@ -150,18 +176,54 @@ export function startSearchRebuild(db: AppDb, options: Pick<RebuildOptions, 'for
 
 export const waitForSearchRebuild = () => globalRebuild.__nextstianSearchRebuild ?? Promise.resolve();
 
+/** Also bounds how long a change the markers cannot show, such as removed index rows, goes unnoticed. */
+const FRESHNESS_TTL_MS = 5 * 60_000;
+
+const globalFreshness = globalThis as typeof globalThis & {
+  __nextstianSearchFresh?: Map<string, { marker: string; at: number }>;
+};
+const freshSpaces = (globalFreshness.__nextstianSearchFresh ??= new Map());
+
+export const resetSearchFreshness = () => freshSpaces.clear();
+
+/**
+ * Changes whenever a page of the space is written: writes bump the space version or the page's
+ * `updated_at`. Both are index lookups, unlike comparing every row with its page.
+ */
+async function writeMarkers(db: AppDb, spaceIds: readonly string[]): Promise<Map<string, string>> {
+  const result = await db.execute(sql`
+    SELECT ${schema.spaces.id} AS id, concat_ws('|', ${schema.spaces.version}, (
+      SELECT max(${schema.documents.updatedAt}) FROM ${schema.documents}
+      WHERE ${schema.documents.spaceId} = ${schema.spaces.id} AND ${schema.documents.deletedAt} IS NULL
+    )) AS marker
+    FROM ${schema.spaces}
+    WHERE ${schema.spaces.id} IN (SELECT jsonb_array_elements_text(${JSON.stringify(spaceIds)}::jsonb))
+  `);
+  return new Map((result as unknown as { rows: Array<{ id: string; marker: string }> }).rows.map((row) => [row.id, row.marker]));
+}
+
 /**
  * True when every live page of these spaces is indexed. A small backlog (normal edits) is
  * indexed first; a large one (first boot, upgrade, import) starts a background rebuild.
+ * Spaces without writes since the last complete check are not compared again. This decides
+ * completeness only: a query never uses a row that does not match its live page.
  */
 export async function ensureSearchIndex(db: AppDb, spaceIds: readonly string[]): Promise<boolean> {
-  const stale = await findStaleIds(db, INLINE_SYNC_LIMIT + 1, spaceIds);
-  if (stale.length === 0) return true;
+  const markers = await writeMarkers(db, spaceIds);
+  const now = Date.now();
+  const changed = spaceIds.filter((id) => {
+    const seen = freshSpaces.get(id);
+    return !seen || seen.marker !== markers.get(id) || now - seen.at > FRESHNESS_TTL_MS;
+  });
+  if (changed.length === 0) return true;
+  const stale = await findStaleIds(db, INLINE_SYNC_LIMIT + 1, changed);
   if (stale.length > INLINE_SYNC_LIMIT) {
     void startSearchRebuild(db);
     return false;
   }
-  return (await indexDocuments(db, stale)).failed.length === 0;
+  if (stale.length > 0 && (await indexDocuments(db, stale)).failed.length > 0) return false;
+  for (const id of changed) freshSpaces.set(id, { marker: markers.get(id)!, at: now });
+  return true;
 }
 
 export interface SpaceIndexHealth {

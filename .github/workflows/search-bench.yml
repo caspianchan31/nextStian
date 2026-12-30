@@ -27,7 +27,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [head, base]
+        # v1.2.0 is the release this work is compared against.
+        target: [head, v1.2.0]
         engine: [pglite, postgres]
         size: [300, 1000, 3000]
 
@@ -47,10 +48,10 @@ jobs:
           --health-retries=12
 
     steps:
-      - name: Checkout app (PR head, or its base for comparison)
+      - name: Checkout app (PR head, or the previous release for comparison)
         uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.target == 'base' && github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ matrix.target == 'head' && github.sha || matrix.target }}
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
