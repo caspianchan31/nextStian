@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - lib/search/**
+      - lib/db/**
+      - drizzle/**
       - lib/docs/source.ts
       - scripts/search-bench.ts
       - .github/workflows/search-bench.yml

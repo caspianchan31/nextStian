@@ -92,6 +92,13 @@
       "when": 1798592400000,
       "tag": "0012_document_redirects",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1798614900000,
+      "tag": "0013_search_index",
+      "breakpoints": true
     }
   ]
 }

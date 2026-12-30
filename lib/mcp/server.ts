@@ -19,7 +19,9 @@ import {
   getSourceMeta,
   listReadableSpaces,
   searchServer,
+  searchIndexedPages,
   serveLlmsText,
+  usesSearchIndex,
 } from '../docs/source';
 import { assertNoNul } from '../docs/validate';
 import * as proposals from '../proposals/service';
@@ -119,7 +121,36 @@ async function search(
   }> = [];
 
   const builtSpaceIds: string[] = [];
-  for (const target of targetSpaces) {
+  const indexed =
+    usesSearchIndex(query) && targetSpaces.length > 0
+      ? await searchIndexedPages(
+          principal,
+          query,
+          targetSpaces.map(({ slug, folder }) => ({
+            slug,
+            includes: (docPath: string) => isWithinPrefixes(docPath, [folder]),
+          })),
+          limit,
+          false,
+        )
+      : null;
+  if (indexed) {
+    builtSpaceIds.push(...indexed.spaceIds);
+    for (const result of indexed.hits) {
+      const [baseUrl, anchor] = result.url.split('#');
+      const page = indexed.pages.get(baseUrl)!;
+      hits.push({
+        space: page.spaceSlug,
+        path: page.path,
+        url: page.url,
+        version: page.version,
+        anchor,
+        type: result.type,
+        text: result.content,
+      });
+    }
+  }
+  for (const target of indexed ? [] : targetSpaces) {
     const source = await buildSource(principal, target.slug);
     const meta = getSourceMeta(source);
     if (meta?.spaceId) builtSpaceIds.push(meta.spaceId);
