@@ -80,6 +80,17 @@ curl -sS https://<你的域名>/.well-known/oauth-authorization-server
 
 生产 HTTPS 回调地址需要配置在 `NEXTSTIAN_OAUTH_ALLOWED_REDIRECT_URIS`。HTTP 回调只允许 localhost、127.0.0.1 和 ::1，避免开放重定向。
 
+## API Key 取回
+
+API Key 的校验使用 SHA-256 哈希。服务端另外保存一份加密副本：AES-256-GCM，密钥经 HKDF 从 `BETTER_AUTH_SECRET` 按独立用途标签派生，附加认证数据绑定 Key `id`。创建者本人登录后，可以在任何浏览器的 `/keys` 页面复制自己的 Key。
+
+- 取回只认登录会话，API Key 和 OAuth token 会被拒绝。只有创建者本人能取回，站点 owner 和 admin 也看不到别人的明文。已吊销的 Key 不能取回。
+- 每次取回都会写审计事件，事件里不含明文。
+- 接口是 `POST /api/admin/keys/secret`（请求体 `{"id":"..."}`）取回，`PUT /api/admin/keys/secret`（请求体 `{"id":"...","token":"sk_doc_..."}`）补传。
+- 旧版本签发的 Key：如果当时的浏览器本地还存着明文，在那个浏览器打开 `/keys` 页面会自动补传并清掉本地副本。哪里都没有明文的无法找回，需要重新签发。浏览器不再把新 Key 存进 `localStorage`。
+- 更换 `BETTER_AUTH_SECRET` 后，旧 Key 仍可正常鉴权，但无法再取回明文。开发环境不设置 `BETTER_AUTH_SECRET` 时使用进程内随机值，重启后之前签发的 Key 无法取回。
+- 安全取舍：数据库和 `BETTER_AUTH_SECRET` 同时泄露时，持有加密副本的 Key 明文可被解出，两者要分开备份保管。
+
 ## API Key 二次编辑
 
 在 `/keys` 页面点击活跃 Key 的“编辑权限”，可以原地修改名称、scope、路径范围、授权空间和写入模式。保存不会重新签发密钥，原来的 Key、`id` 和 Agent 配置继续有效。

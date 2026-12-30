@@ -228,6 +228,7 @@ cp .env.example .env
 编辑 `.env`，填写以下关键安全变量：
 - `POSTGRES_PASSWORD`：PostgreSQL 数据库强密码
 - `BETTER_AUTH_SECRET`：不少于 32 位的随机签名密钥（`openssl rand -base64 32`）
+  - API Key 加密副本的密钥也由它派生。更换后，旧 Key 仍可鉴权，但无法再从 `/keys` 页面复制。
 - `NEXTSTIAN_SETUP_TOKEN`：一次性首启初始化令牌（`openssl rand -hex 24`）
 - `BETTER_AUTH_URL` 与 `NEXTSTIAN_ALLOWED_HOSTS`：反代公网域名时必填（例如 `https://docs.example.com` 与 `docs.example.com`）
 
@@ -284,6 +285,8 @@ npm run migrate:v01 -- --from /path/to/v01-nextstian --owner-email owner@example
 `migrate:v01` 会严格校验所有文档与 `meta.json`，完整迁入历史修订快照（含已软删文档），保留原 API Key 的 SHA-256 哈希、权限前缀与吊销状态（已发放的 `sk_doc_...` 升级后无需重新签发即可继续使用），同步更新 `space_stats`，并写入一次性初始化标记 `spaces.seeded_at`。
 
 ### 4. PostgreSQL 备份与恢复
+
+数据库备份要和 `BETTER_AUTH_SECRET` 分开保管：两者同时泄露时，API Key 的加密副本可被解出。
 
 ```bash
 # 压缩格式备份（推荐）
@@ -400,7 +403,7 @@ curl -H "Accept: text/markdown" http://127.0.0.1:3000/docs/main/mcp/overview
 ```
 
 - **Better Auth + 邀请制 + 防首启抢注**：默认关闭公开注册，成员只能凭管理员发放的限时邀请链接（`/invite/[token]`）加入；首个 Owner 账号只能通过本地 `npm run setup` 或一次性 `NEXTSTIAN_SETUP_TOKEN` 创建；GitHub / Google OAuth 按需通过环境变量开启。
-- **归属到人的 SHA-256 Scoped API Key**：API Key 仅保存 SHA-256 哈希、明文只在签发时显示一次，并与创建人绑定。实际有效权限始终取 `Key 授权 ∩ 创建人权限`，叠加路径前缀白名单限制。
+- **归属到人的 Scoped API Key**：API Key 按 SHA-256 哈希校验，并与创建人绑定。服务端另存一份 AES-256-GCM 加密副本（密钥由 `BETTER_AUTH_SECRET` 派生），只有创建人本人登录后能在任何浏览器的 `/keys` 页面再次复制。实际有效权限始终取 `Key 授权 ∩ 创建人权限`，叠加路径前缀白名单限制。
 - **MDX 写入零代码执行沙箱**：无论人类还是 AI 写入的 MDX，渲染时只做 AST 解析并严格限制在白名单组件（`Callout`、`Cards`、`Card`、`Steps`、`Step`、`Tabs`、`Tab`、`Accordions`、`Accordion`、`OpenAPI`）与字符串属性内，绝不执行任意 JS 表达式。
 - **本机默认回环与 Host / Origin 校验**：`dev`、`start` 与 `docker-compose.yml` 默认绑定 `127.0.0.1`。不在本机或 `NEXTSTIAN_ALLOWED_HOSTS` 白名单内的 `Host` 返回 `403`，跨源写请求一律拒绝；登录态响应均带 `Cache-Control: private, no-store`。
 - **路径规范化与多空间隔离底座**：所有读写路径均执行严格规范化（拒绝 `..`、反斜杠与编码穿越），在 PostgreSQL 内按空间忽略大小写唯一约束，并通过强制 `principal` 贯穿页面、搜索、统计、`/llms.txt`、MCP 与导出。

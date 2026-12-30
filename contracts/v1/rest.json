@@ -1,0 +1,448 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "NextStian REST API",
+    "version": "1",
+    "description": "Source of truth for the REST types of @nextstian/client. Objects are open: ignore fields you do not know. Adding optional fields keeps version 1; removing or changing a field needs a new path version."
+  },
+  "security": [{ "bearerAuth": [] }],
+  "paths": {
+    "/api/v1/meta": {
+      "get": {
+        "operationId": "getMeta",
+        "security": [],
+        "responses": {
+          "200": { "description": "Capabilities of this instance", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PlatformMeta" } } } },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/pages": {
+      "get": {
+        "operationId": "listPages",
+        "parameters": [
+          { "name": "space", "in": "query", "schema": { "type": "string" } },
+          { "name": "folder", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Readable pages", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageList" } } } },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "post": {
+        "operationId": "createPage",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreatePageRequest" } } } },
+        "responses": {
+          "201": {
+            "description": "Created, or proposed for propose-mode keys",
+            "content": {
+              "application/json": {
+                "schema": { "anyOf": [{ "$ref": "#/components/schemas/CreatedPage" }, { "$ref": "#/components/schemas/ProposedPage" }] }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/pages/{id}": {
+      "get": {
+        "operationId": "getPage",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "space", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "The page", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageResponse" } } } },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "put": {
+        "operationId": "updatePage",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UpdatePageRequest" } } } },
+        "responses": {
+          "200": {
+            "description": "Replaced, or proposed for propose-mode keys",
+            "content": {
+              "application/json": {
+                "schema": { "anyOf": [{ "$ref": "#/components/schemas/UpdatedPage" }, { "$ref": "#/components/schemas/ProposedPageUpdate" }] }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "delete": {
+        "operationId": "deletePage",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "space", "in": "query", "schema": { "type": "string" } },
+          { "name": "expectedVersion", "in": "query", "schema": { "type": "integer" } }
+        ],
+        "responses": {
+          "200": { "description": "Soft deleted", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DeletedPage" } } } },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/pages/{id}/actions": {
+      "get": {
+        "operationId": "listPageActions",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "space", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Actions the caller may run", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageActionList" } } } },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/v1/pages/{id}/actions/{actionId}": {
+      "post": {
+        "operationId": "runPageAction",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "actionId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RunPageActionRequest" } } } },
+        "responses": {
+          "200": { "description": "The action ran", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PageActionRun" } } } },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/api/search": {
+      "get": {
+        "operationId": "search",
+        "security": [{}, { "bearerAuth": [] }],
+        "parameters": [
+          { "name": "query", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "space", "in": "query", "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer" } },
+          { "name": "tag", "in": "query", "explode": false, "schema": { "type": "array", "items": { "type": "string" } } },
+          { "name": "locale", "in": "query", "schema": { "type": "string" } },
+          { "name": "format", "in": "query", "description": "\"notion\", page or pageSize switch to the paged response.", "schema": { "type": "string", "enum": ["notion"] } },
+          { "name": "page", "in": "query", "schema": { "type": "integer" } },
+          { "name": "pageSize", "in": "query", "schema": { "type": "integer" } },
+          { "name": "ancestor", "in": "query", "description": "A page ID: that page and everything below it.", "schema": { "type": "string" } },
+          { "name": "author", "in": "query", "description": "ID of whoever made the latest change. Not for anonymous callers.", "schema": { "type": "string" } },
+          { "name": "updatedAfter", "in": "query", "description": "ISO 8601 date or date-time.", "schema": { "type": "string" } },
+          { "name": "updatedBefore", "in": "query", "description": "ISO 8601 date or date-time.", "schema": { "type": "string" } },
+          { "name": "contentType", "in": "query", "explode": false, "description": "Pages containing any of these.", "schema": { "type": "array", "items": { "$ref": "#/components/schemas/ContentKind" } } },
+          { "name": "facets", "in": "query", "description": "\"1\" adds facet counts to the paged response.", "schema": { "type": "string", "enum": ["1"] } }
+        ],
+        "responses": {
+          "200": {
+            "description": "A result array, or a page of results",
+            "content": {
+              "application/json": {
+                "schema": { "anyOf": [{ "$ref": "#/components/schemas/SearchResults" }, { "$ref": "#/components/schemas/SearchPage" }] }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": { "type": "http", "scheme": "bearer", "description": "API key or OAuth access token." }
+    },
+    "responses": {
+      "Error": { "description": "Error", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorBody" } } } }
+    },
+    "schemas": {
+      "ActorInfo": {
+        "type": "object",
+        "required": ["type", "id", "name"],
+        "properties": {
+          "type": { "type": "string", "enum": ["user", "api_key", "system"] },
+          "id": { "type": ["string", "null"] },
+          "name": { "type": "string" },
+          "keyId": { "type": "string" }
+        }
+      },
+      "DocSummary": {
+        "type": "object",
+        "required": ["path", "url", "title", "version", "docId", "updatedAt", "lastActor", "lastAction", "spaceSlug"],
+        "properties": {
+          "path": { "type": "string" },
+          "url": { "type": "string" },
+          "title": { "type": "string" },
+          "description": { "type": "string" },
+          "heading": { "type": "string", "description": "First heading of the body, present when the content was loaded." },
+          "version": { "type": "integer" },
+          "docId": { "type": "string" },
+          "parentId": { "type": ["string", "null"] },
+          "canEdit": { "type": "boolean" },
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "lastActor": { "$ref": "#/components/schemas/ActorInfo" },
+          "lastAction": { "type": "string" },
+          "spaceSlug": { "type": "string" }
+        }
+      },
+      "DocContent": {
+        "allOf": [
+          { "$ref": "#/components/schemas/DocSummary" },
+          { "type": "object", "required": ["content"], "properties": { "content": { "type": "string" } } }
+        ]
+      },
+      "WriteResult": {
+        "type": "object",
+        "required": ["path", "url", "version", "docId"],
+        "properties": {
+          "path": { "type": "string" },
+          "url": { "type": "string" },
+          "version": { "type": "integer" },
+          "docId": { "type": "string" }
+        }
+      },
+      "ProposedWriteResult": {
+        "type": "object",
+        "description": "Returned to propose-mode API keys: nothing was written, a human has to approve the proposal.",
+        "required": ["proposed", "proposalId", "status", "baseVersion", "path", "space"],
+        "properties": {
+          "proposed": { "const": true },
+          "proposalId": { "type": "string" },
+          "status": { "const": "pending" },
+          "baseVersion": { "type": ["integer", "null"] },
+          "path": { "type": "string" },
+          "space": { "type": "string" }
+        }
+      },
+      "CreatedPage": {
+        "allOf": [
+          { "$ref": "#/components/schemas/WriteResult" },
+          {
+            "type": "object",
+            "required": ["title", "generatedPath"],
+            "properties": {
+              "title": { "type": "string" },
+              "generatedPath": { "type": "boolean", "description": "True when the server chose the path." }
+            }
+          }
+        ]
+      },
+      "ProposedPage": {
+        "allOf": [
+          { "$ref": "#/components/schemas/ProposedWriteResult" },
+          {
+            "type": "object",
+            "required": ["title", "generatedPath"],
+            "properties": { "title": { "type": "string" }, "generatedPath": { "type": "boolean" } }
+          }
+        ]
+      },
+      "ApiVersionField": {
+        "type": "object",
+        "required": ["apiVersion"],
+        "properties": { "apiVersion": { "const": "1" } }
+      },
+      "UpdatedPage": {
+        "allOf": [{ "$ref": "#/components/schemas/ApiVersionField" }, { "$ref": "#/components/schemas/WriteResult" }]
+      },
+      "ProposedPageUpdate": {
+        "allOf": [{ "$ref": "#/components/schemas/ApiVersionField" }, { "$ref": "#/components/schemas/ProposedWriteResult" }]
+      },
+      "DeletedPage": {
+        "allOf": [
+          { "$ref": "#/components/schemas/ApiVersionField" },
+          { "$ref": "#/components/schemas/WriteResult" },
+          { "type": "object", "required": ["deleted"], "properties": { "deleted": { "const": true } } }
+        ]
+      },
+      "PlatformMeta": {
+        "type": "object",
+        "required": ["platform", "release", "apiVersion", "capabilities", "migrations", "endpoints"],
+        "properties": {
+          "platform": { "const": "nextstian" },
+          "release": { "type": "string" },
+          "apiVersion": { "const": "1" },
+          "capabilities": { "type": "array", "items": { "type": "string" } },
+          "migrations": { "type": "array", "items": { "type": "string" } },
+          "endpoints": {
+            "type": "object",
+            "required": ["pages", "search", "mcp", "health"],
+            "properties": {
+              "pages": { "type": "string" },
+              "search": { "type": "string" },
+              "mcp": { "type": "string" },
+              "health": { "type": "string" }
+            }
+          }
+        }
+      },
+      "PageList": {
+        "type": "object",
+        "required": ["apiVersion", "space", "folder", "pages"],
+        "properties": {
+          "apiVersion": { "const": "1" },
+          "space": { "type": "string" },
+          "folder": { "type": "string" },
+          "pages": { "type": "array", "items": { "$ref": "#/components/schemas/DocSummary" } }
+        }
+      },
+      "CreatePageRequest": {
+        "type": "object",
+        "required": ["content"],
+        "properties": {
+          "path": { "type": "string", "description": "Omit to let the server build one from the title and parent page." },
+          "space": { "type": "string" },
+          "parentId": { "type": "string" },
+          "title": { "type": "string", "description": "Required when path is omitted and content has no frontmatter." },
+          "description": { "type": "string" },
+          "content": { "type": "string" }
+        }
+      },
+      "PageResponse": {
+        "type": "object",
+        "required": ["apiVersion", "page"],
+        "properties": {
+          "apiVersion": { "const": "1" },
+          "page": { "$ref": "#/components/schemas/DocContent" }
+        }
+      },
+      "UpdatePageRequest": {
+        "type": "object",
+        "required": ["content", "expectedVersion"],
+        "properties": {
+          "space": { "type": "string" },
+          "content": { "type": "string", "description": "The whole source, frontmatter included." },
+          "expectedVersion": { "type": "integer" },
+          "summary": { "type": "string" }
+        }
+      },
+      "SearchResult": {
+        "type": "object",
+        "required": ["id", "type", "content", "url", "pageId", "version", "citationUrl", "highlights"],
+        "properties": {
+          "id": { "type": "string" },
+          "type": { "type": "string", "enum": ["page", "heading", "text"] },
+          "content": { "type": "string" },
+          "url": { "type": "string" },
+          "breadcrumbs": { "type": "array", "items": { "type": "string" } },
+          "table": { "type": "string" },
+          "pageId": { "type": "string" },
+          "version": { "type": "integer", "description": "The revision this hit was read from." },
+          "citationUrl": { "type": "string", "description": "Pins the page ID and version, and survives renames and moves." },
+          "highlights": {
+            "type": "array",
+            "description": "UTF-16 offsets into content.",
+            "items": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }
+          }
+        }
+      },
+      "SearchResults": { "type": "array", "items": { "$ref": "#/components/schemas/SearchResult" } },
+      "SearchPage": {
+        "type": "object",
+        "required": ["query", "results", "page", "pageSize", "total", "hasMore", "totalIsExact"],
+        "properties": {
+          "query": { "type": "string" },
+          "results": { "$ref": "#/components/schemas/SearchResults" },
+          "page": { "type": "integer" },
+          "pageSize": { "type": "integer" },
+          "total": { "type": "integer", "description": "Exact when totalIsExact, otherwise the number of inspected hits." },
+          "hasMore": { "type": "boolean" },
+          "totalIsExact": { "type": "boolean" },
+          "facets": { "$ref": "#/components/schemas/SearchFacets" }
+        }
+      },
+      "ContentKind": { "type": "string", "enum": ["openapi", "mermaid", "math", "code", "text"] },
+      "FacetValue": {
+        "type": "object",
+        "required": ["value", "label", "count"],
+        "properties": {
+          "value": { "type": "string" },
+          "label": { "type": "string" },
+          "count": { "type": "integer" },
+          "space": { "type": "string", "description": "Space slug, on ancestor values." }
+        }
+      },
+      "SearchFacets": {
+        "type": "object",
+        "required": ["space", "ancestor", "updated", "contentType", "complete"],
+        "properties": {
+          "space": { "type": "array", "items": { "$ref": "#/components/schemas/FacetValue" } },
+          "ancestor": { "type": "array", "items": { "$ref": "#/components/schemas/FacetValue" } },
+          "author": {
+            "type": "array",
+            "description": "Absent for anonymous callers.",
+            "items": { "$ref": "#/components/schemas/FacetValue" }
+          },
+          "updated": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["value", "count"],
+              "properties": {
+                "value": { "type": "string", "enum": ["7d", "30d", "365d"] },
+                "count": { "type": "integer" }
+              }
+            }
+          },
+          "contentType": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["value", "count"],
+              "properties": {
+                "value": { "$ref": "#/components/schemas/ContentKind" },
+                "count": { "type": "integer" }
+              }
+            }
+          },
+          "complete": { "type": "boolean", "description": "False when more pages matched than are counted." }
+        }
+      },
+      "PageAction": {
+        "type": "object",
+        "required": ["id", "label", "requires"],
+        "properties": {
+          "id": { "type": "string" },
+          "label": { "type": "string" },
+          "requires": { "type": "string", "enum": ["read", "write"] }
+        }
+      },
+      "PageActionList": {
+        "type": "object",
+        "required": ["apiVersion", "actions"],
+        "properties": {
+          "apiVersion": { "const": "1" },
+          "actions": { "type": "array", "items": { "$ref": "#/components/schemas/PageAction" } }
+        }
+      },
+      "RunPageActionRequest": {
+        "type": "object",
+        "properties": { "space": { "type": "string" } }
+      },
+      "PageActionResult": {
+        "type": "object",
+        "properties": { "message": { "type": "string" }, "url": { "type": "string" } }
+      },
+      "PageActionRun": {
+        "type": "object",
+        "required": ["apiVersion", "actionId", "result"],
+        "properties": {
+          "apiVersion": { "const": "1" },
+          "actionId": { "type": "string" },
+          "result": { "$ref": "#/components/schemas/PageActionResult" }
+        }
+      },
+      "ErrorBody": {
+        "type": "object",
+        "required": ["error", "message"],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "Stable code such as bad_request, unauthorized, forbidden, not_found, already_exists, has_children, confirmation_required, version_conflict, invalid_content or internal_error."
+          },
+          "message": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}

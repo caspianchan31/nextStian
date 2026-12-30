@@ -33,4 +33,18 @@ export async function copyText(text: string) {
   await navigator.clipboard.writeText(text);
 }
 
+/**
+ * Copies text that is still being fetched. Safari only allows a clipboard write started inside the
+ * click itself, so the pending value goes into a `ClipboardItem` before anything is awaited.
+ */
+export async function copyPendingText(pending: Promise<string>) {
+  try {
+    const blob = pending.then((text) => new Blob([text], { type: 'text/plain' }));
+    blob.catch(() => undefined);
+    await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]);
+  } catch {
+    await copyText(await pending);
+  }
+}
+
 export const formatTime = (iso: string) => new Date(iso).toLocaleString('zh-CN', { hour12: false });

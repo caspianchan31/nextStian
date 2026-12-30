@@ -4,12 +4,22 @@ import https from 'node:https';
 import net from 'node:net';
 import { and, desc, eq, isNull, lte, lt, notInArray, or } from 'drizzle-orm';
 import { sanitizeErrorForLog } from '@/lib/auth/guard';
-import type { ActorType, WebhookEvent } from '@/lib/auth/types';
+import { isValidWebhookEvent, type ActorType, type WebhookEvent } from '@/lib/auth/types';
 import { ensureDbReady, getActiveDbIfReady, schema } from '@/lib/db';
 import type { WebhookDeliveryRow } from '@/lib/db/schema';
 import { DocsError } from '@/lib/errors';
 import { notifyWebhookFailure } from '@/lib/collab/events';
+import { hasWebhookSinks, runWebhookSinks } from '@/lib/extensions/sinks';
+import { observeDuration } from '@/lib/metrics/registry';
+import { withSpan } from '@/lib/telemetry';
+import {
+  WEBHOOK_ENVELOPE_VERSION,
+  type WebhookEnvelope,
+  type WebhookEventName,
+  type WebhookMessage,
+} from './envelope';
 import { createSafeDnsLookup, validateWebhookUrlSyntax } from './ssrf';
+import { standardWebhookHeaders } from './standard';
 
 export const WEBHOOK_TIMEOUT_MS = 10_000;
 export const WEBHOOK_MAX_RESPONSE_BYTES = 4096;
@@ -47,10 +57,13 @@ export interface DeliverWebhookInput {
   spaceSlug: string;
   url: string;
   secret: string;
-  event: WebhookEvent | 'webhook.ping';
+  event: WebhookEventName;
   actor: { type: ActorType; id?: string | null; name: string };
   data: Record<string, unknown>;
   timeoutMs?: number;
+  /** Message ID and event time. Omit for a new message; the retry worker repeats both. */
+  messageId?: string;
+  occurredAt?: string;
   /** Internal retry worker flag. Failed retries must not recursively enqueue themselves. */
   suppressOutbox?: boolean;
 }
@@ -193,6 +206,10 @@ export function sanitizeWebhookData(data: Record<string, unknown>): Record<strin
     return result as Record<string, unknown>;
   }
   return {};
+}
+
+function newMessageId(): string {
+  return `msg_${randomBytes(12).toString('hex')}`;
 }
 
 function sanitizeDeliveryErrorMessage(error: unknown, secret?: string): string {
@@ -403,13 +420,14 @@ function webhookRetryDelayMs(attempts: number): number {
 
 async function enqueueWebhookRetry(
   input: DeliverWebhookInput,
+  message: WebhookMessage,
   error: string | null,
 ): Promise<void> {
   try {
     const db = await ensureDbReady();
     const now = new Date();
     await db.insert(schema.webhookOutbox).values({
-      id: `who_${randomBytes(8).toString('hex')}`,
+      id: message.id,
       webhookId: input.webhookId,
       spaceId: input.spaceId,
       event: input.event,
@@ -417,11 +435,11 @@ async function enqueueWebhookRetry(
       actorType: input.actor.type,
       actorId: input.actor.id ?? null,
       actorName: input.actor.name,
-      data: sanitizeWebhookData(input.data),
+      data: message.data,
       attempts: 1,
       nextAttemptAt: new Date(now.getTime() + webhookRetryDelayMs(1)),
       lastError: error,
-      createdAt: now,
+      createdAt: new Date(message.occurredAt),
     });
   } catch (error) {
     console.error('Failed to enqueue webhook retry:', sanitizeErrorForLog(error));
@@ -439,10 +457,11 @@ export async function deliverWebhook(input: DeliverWebhookInput): Promise<Webhoo
   const requestId = randomUUID();
   const timestamp = String(Math.floor(startedAt / 1000));
 
-  const envelope = {
+  const message: WebhookMessage = {
+    version: WEBHOOK_ENVELOPE_VERSION,
+    id: input.messageId ?? newMessageId(),
     event: input.event,
-    deliveryId: requestId,
-    timestamp: Number(timestamp),
+    occurredAt: input.occurredAt ?? new Date(startedAt).toISOString(),
     space: {
       id: input.spaceId,
       slug: input.spaceSlug,
@@ -452,6 +471,11 @@ export async function deliverWebhook(input: DeliverWebhookInput): Promise<Webhoo
       name: input.actor.name,
     },
     data: sanitizeWebhookData(input.data),
+  };
+  const envelope: WebhookEnvelope = {
+    ...message,
+    deliveryId: requestId,
+    timestamp: Number(timestamp),
   };
 
   const rawBody = JSON.stringify(envelope);
@@ -469,6 +493,8 @@ export async function deliverWebhook(input: DeliverWebhookInput): Promise<Webhoo
       'User-Agent': WEBHOOK_USER_AGENT,
       'Content-Length': String(Buffer.byteLength(rawBody, 'utf8')),
       'X-NextStian-Event': input.event,
+      'X-NextStian-Event-Id': message.id,
+      'X-NextStian-Webhook-Version': message.version,
       'X-NextStian-Delivery': requestId,
       'X-NextStian-Timestamp': timestamp,
       'X-NextStian-Signature': signature,
@@ -478,24 +504,42 @@ export async function deliverWebhook(input: DeliverWebhookInput): Promise<Webhoo
     timeoutMs,
   };
 
-  let outcome: WebhookTransportResponse;
-  try {
-    if (testTransportOverride) {
-      outcome = await testTransportOverride(transportRequest, (overrides) =>
-        sendWebhookHttpRequest(transportRequest, overrides),
-      );
-    } else {
-      outcome = await sendWebhookHttpRequest(transportRequest);
-    }
-  } catch (error) {
-    outcome = {
-      statusCode: null,
-      ok: false,
-      error: sanitizeDeliveryErrorMessage(error, input.secret),
-    };
-  }
+  const eventLabel =
+    input.event === 'webhook.ping' || isValidWebhookEvent(input.event) ? input.event : 'other';
+  const outcome = await withSpan(
+    'nextstian.webhook.delivery',
+    { 'nextstian.webhook.event': eventLabel },
+    async (span): Promise<WebhookTransportResponse> => {
+      let result: WebhookTransportResponse;
+      try {
+        Object.assign(
+          transportRequest.headers,
+          standardWebhookHeaders(input.secret, message.id, Number(timestamp), rawBody),
+        );
+        result = testTransportOverride
+          ? await testTransportOverride(transportRequest, (overrides) =>
+              sendWebhookHttpRequest(transportRequest, overrides),
+            )
+          : await sendWebhookHttpRequest(transportRequest);
+      } catch (error) {
+        result = {
+          statusCode: null,
+          ok: false,
+          error: sanitizeDeliveryErrorMessage(error, input.secret),
+        };
+      }
+      if (result.statusCode !== null) span.setAttribute('http.response.status_code', result.statusCode);
+      if (!result.ok) span.fail('delivery_failed');
+      return result;
+    },
+  );
 
   const durationMs = Math.max(0, Date.now() - startedAt);
+  observeDuration(
+    'nextstian_webhook_delivery_duration_seconds',
+    { event: eventLabel, outcome: outcome.ok ? 'ok' : 'error' },
+    durationMs / 1000,
+  );
   const deliveryId = `whd_${randomBytes(6).toString('hex')}`;
   const createdAt = new Date();
   const sanitizedError = outcome.error
@@ -535,7 +579,7 @@ export async function deliverWebhook(input: DeliverWebhookInput): Promise<Webhoo
 
     await trimSpaceDeliveries(input.spaceId);
     if (!outcome.ok && !input.suppressOutbox) {
-      await enqueueWebhookRetry(input, sanitizedError);
+      await enqueueWebhookRetry(input, message, sanitizedError);
       if (input.event !== 'webhook.ping') {
         await notifyWebhookFailure({ spaceId: input.spaceId, webhookId: input.webhookId });
       }
@@ -617,6 +661,8 @@ export async function processWebhookOutbox(
       event: claimed.event as WebhookEvent,
       actor: { type: claimed.actorType, id: claimed.actorId, name: claimed.actorName },
       data: claimed.data,
+      messageId: claimed.id,
+      occurredAt: claimed.createdAt.toISOString(),
       suppressOutbox: true,
     });
     if (delivery.ok) {
@@ -699,17 +745,32 @@ export function emitSpaceWebhookEvent(payload: SpaceWebhookEventPayload): Promis
 /**
  * Emits one or more space-scoped webhook events sequentially in order under a single
  * tracked background task (for atomic multi-event commits like `batchWriteDocs` and
- * `approveProposal`). Never throws and never disrupts document or proposal mutations.
+ * `approveProposal`). Installed webhook sinks receive every event, subscribed or not.
+ * Never throws and never disrupts document or proposal mutations.
  */
 export function emitSpaceWebhookEvents(
   payloads: readonly SpaceWebhookEventPayload[],
 ): Promise<void> {
   if (payloads.length === 0) return Promise.resolve();
+  const occurredAt = new Date().toISOString();
+  const sinks = hasWebhookSinks()
+    ? payloads.map((payload) =>
+        runWebhookSinks({
+          version: WEBHOOK_ENVELOPE_VERSION,
+          id: newMessageId(),
+          event: payload.event,
+          occurredAt,
+          space: { id: payload.spaceId, slug: payload.spaceSlug },
+          actor: { type: payload.actor.type, name: payload.actor.name },
+          data: sanitizeWebhookData(payload.data),
+        }),
+      )
+    : [];
   const task = (async () => {
     for (const payload of payloads) {
       try {
         const db = getActiveDbIfReady();
-        if (!db) return;
+        if (!db) break;
         const candidates = await db
           .select()
           .from(schema.webhooks)
@@ -735,6 +796,7 @@ export function emitSpaceWebhookEvents(
               name: payload.actor.name,
             },
             data: payload.data,
+            occurredAt,
           });
         });
       } catch (error) {
@@ -743,6 +805,7 @@ export function emitSpaceWebhookEvents(
         }
       }
     }
+    await Promise.allSettled(sinks);
   })();
 
   pendingWebhookEmissions.add(task);

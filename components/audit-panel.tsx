@@ -11,6 +11,7 @@ const LABELS: Record<string, string> = {
   'member.role_changed': '修改成员角色',
   'member.removed': '移除成员',
   'editor.block_saved': '块编辑保存',
+  'api_key.secret_revealed': '取回 API Key 明文',
 };
 
 export function AuditPanel({ spaceSlug }: { spaceSlug: string }) {
