@@ -32,6 +32,7 @@ import {
 import { toast } from 'sonner';
 import type { UserRole } from '@/lib/auth/types';
 import { api } from '@/lib/client/api';
+import { clearEditorDrafts } from '@/lib/client/editor-drafts';
 import { refreshSession, useSessionState, type SessionUser } from '@/lib/client/session';
 import { DEFAULT_SPACE_SLUG, extractDocSubpath } from '@/lib/client/spaces';
 import { APPLE_SPRING } from './ui/liquid-primitives';
@@ -266,6 +267,7 @@ export function TopIsland({
 
   async function handleQuickSignOut() {
     await api('/api/admin/session', 'DELETE').catch(() => undefined);
+    clearEditorDrafts();
     await refreshSession();
     toast.info('已退出登录');
   }

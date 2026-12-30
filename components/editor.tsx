@@ -24,8 +24,15 @@ import {
   toggleAssetDrawer,
   useAssetDrawerState,
 } from '@/lib/client/assets';
+import {
+  editorDraftKey,
+  readEditorDraft,
+  removeEditorDraft,
+  writeEditorDraft,
+} from '@/lib/client/editor-drafts';
 import { DEFAULT_SPACE_SLUG, extractSpaceFromPathname } from '@/lib/client/spaces';
 import { refreshStats, useStats } from '@/lib/client/stats';
+import { useUnsavedGuard } from '@/lib/client/unsaved-guard';
 import {
   APPLE_SPRING,
   GlassTooltip,
@@ -97,6 +104,16 @@ export function comparableDocumentUrl(url: string): string {
   } catch {
     return url;
   }
+}
+
+/** Inserts at the selection; a caret inside the frontmatter block appends to the end instead. */
+export function insertEditorMarkdown(source: string, markdown: string, start: number, end: number) {
+  const bodyStart = /^---\r?\n[\s\S]*?\r?\n---(\r?\n|$)/.exec(source)?.[0].length ?? 0;
+  if (start < bodyStart) {
+    const head = source === '' || source.endsWith('\n') ? source : `${source}\n`;
+    return { value: `${head}${markdown}\n`, caret: head.length + markdown.length };
+  }
+  return { value: `${source.slice(0, start)}${markdown}${source.slice(end)}`, caret: start + markdown.length };
 }
 
 /** Updates only title and description while preserving other frontmatter keys and the body. */
@@ -689,26 +706,22 @@ export function Editor({
     const start = textarea.selectionStart ?? textarea.value.length;
     const end = textarea.selectionEnd ?? start;
 
-    setDraft((prev) => {
-      const safeStart = Math.min(start, prev.length);
-      const safeEnd = Math.min(end, prev.length);
-      return `${prev.slice(0, safeStart)}${markdown}${prev.slice(safeEnd)}`;
-    });
+    const { value, caret } = insertEditorMarkdown(textarea.value, markdown, start, end);
+    setDraft(value);
 
-    const nextCaret = start + markdown.length;
     requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (!el) return;
       el.focus();
-      el.setSelectionRange(nextCaret, nextCaret);
+      el.setSelectionRange(caret, caret);
     });
     toast.success('已插入光标处', { description: markdown });
   }, []);
 
   useEffect(() => {
-    if (!doc) return;
+    if (!doc || createOpen) return;
     return registerAssetInsertHandler(insertAtCursor);
-  }, [doc, insertAtCursor]);
+  }, [createOpen, doc, insertAtCursor]);
 
   useEffect(() => {
     setAssetDrawerDocumentId(doc?.docId);
@@ -743,7 +756,7 @@ export function Editor({
   const beginCreate = useCallback(
     (existingPaths: readonly string[] = []) => {
       const emptySpace = existingPaths.length === 0;
-      const title = emptySpace ? '空间首页' : '新文档';
+      const title = emptySpace ? '空间首页' : '';
       const path = suggestCreateDocPath(existingPaths, emptySpace ? 'index.mdx' : 'new-document.mdx');
       setCreatePath(path);
       setCreateTitle(title);
@@ -776,11 +789,51 @@ export function Editor({
       setDoc(next);
       setDraft(next.content);
       const parsed = parseFrontmatter(next.content);
-      setPageTitle(next.title || parsed.title || '');
-      setPageDescription(next.description ?? parsed.description ?? '');
+      const title = next.title || parsed.title || '';
+      const description = next.description ?? parsed.description ?? '';
+      setPageTitle(title);
+      setPageDescription(description);
       setRevisions(history.revisions);
       setPreview(null);
       setConfirmVersion(null);
+
+      const key = editorDraftKey(spaceSlug, next);
+      const kept = readEditorDraft(key);
+      if (!kept) return;
+      if (kept.content === next.content && kept.title === title && kept.description === description) {
+        removeEditorDraft(key);
+      } else if (kept.baseVersion === next.version) {
+        setDraft(kept.content);
+        setPageTitle(kept.title);
+        setPageDescription(kept.description);
+        toast.info('已恢复未保存的修改', {
+          id: key,
+          duration: 10000,
+          action: {
+            label: '放弃修改',
+            onClick: () => {
+              removeEditorDraft(key);
+              setDraft(next.content);
+              setPageTitle(title);
+              setPageDescription(description);
+            },
+          },
+        });
+      } else {
+        toast.warning(`有一份基于 v${kept.baseVersion} 的草稿没有保存`, {
+          id: key,
+          description: `页面现在是 v${next.version}，草稿没有自动套用。`,
+          duration: 20000,
+          action: {
+            label: '复制草稿',
+            onClick: () =>
+              void copyText(kept.content).then(() => {
+                removeEditorDraft(key);
+                toast.success('草稿已复制');
+              }, fail),
+          },
+        });
+      }
     },
     [spaceSlug],
   );
@@ -809,12 +862,45 @@ export function Editor({
       .finally(() => setLoaded(true));
   }, [beginCreate, initialUrl, loadList, open, spaceSlug, startCreate]);
 
+  const writtenDraftKey = useRef<string | null>(null);
   useEffect(() => {
-    if (!dirty) return;
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener('beforeunload', warn);
-    return () => window.removeEventListener('beforeunload', warn);
-  }, [dirty]);
+    if (!doc) return;
+    const key = editorDraftKey(spaceSlug, doc);
+    if (dirty) {
+      const kept = writeEditorDraft(key, {
+        baseVersion: doc.version,
+        content: draft,
+        title: pageTitle,
+        description: pageDescription,
+      });
+      if (kept) writtenDraftKey.current = key;
+    } else if (writtenDraftKey.current === key) {
+      removeEditorDraft(key);
+      writtenDraftKey.current = null;
+    }
+  }, [dirty, doc, draft, pageDescription, pageTitle, spaceSlug]);
+
+  const discardDraft = () => {
+    if (!doc) return;
+    const key = editorDraftKey(spaceSlug, doc);
+    removeEditorDraft(key);
+    toast.dismiss(key);
+  };
+
+  const openDraftKey = doc ? editorDraftKey(spaceSlug, doc) : null;
+  useEffect(() => {
+    if (!openDraftKey) return;
+    return () => {
+      toast.dismiss(openDraftKey);
+    };
+  }, [openDraftKey]);
+
+  useUnsavedGuard(
+    dirty || (createOpen && createContent.trim() !== ''),
+    dirty
+      ? '有未保存的修改。离开后草稿只暂存在当前标签页，确定离开？'
+      : '新页面还没有创建，离开后填写的内容会丢失。确定离开？',
+  );
 
   async function afterWrite(path: string) {
     await Promise.all([loadList(), open(path), refreshStats(spaceSlug)]);
@@ -867,6 +953,7 @@ export function Editor({
         content: contentForSave,
         expectedVersion: doc.version,
       });
+      discardDraft();
       await afterWrite(relPath);
       toast.success('保存成功', { description: `${spaceSlug}/${relPath} 已写入 v${result.version}` });
     } catch (error) {
@@ -874,13 +961,37 @@ export function Editor({
         toast.error(`版本冲突：当前已是 v${error.body.currentVersion}`, {
           description: '你的草稿仍在编辑框中。复制需要保留的内容后再载入最新版本。',
           duration: 10000,
-          action: { label: '丢弃草稿并载入', onClick: () => void open(doc.path).catch(fail) },
+          action: {
+            label: '丢弃草稿并载入',
+            onClick: () => {
+              discardDraft();
+              void open(doc.path).catch(fail);
+            },
+          },
         });
       } else fail(error);
     } finally {
       setBusy(false);
     }
   }
+
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  useEffect(() => {
+    if (createOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's') return;
+      event.preventDefault();
+      void saveRef.current();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [createOpen]);
+
+  const previewRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (preview) previewRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [preview]);
 
   async function restore(path: string, version: number, expectedVersion: number) {
     setBusy(true);
@@ -892,6 +1003,7 @@ export function Editor({
         version,
         expectedVersion,
       });
+      if (doc && normalizeEditorDocPath(doc.path) === relPath) discardDraft();
       await afterWrite(relPath);
       toast.success('版本回滚成功', {
         description: `${spaceSlug}/${relPath} 恢复自 v${version}，记录为 v${result.version}`,
@@ -907,11 +1019,17 @@ export function Editor({
   async function show(version: number) {
     if (!doc) return;
     if (preview?.version === version) return setPreview(null);
+    setMode((current) => (current === 'preview' ? 'edit' : current));
     try {
       setPreview(await api(`/api/admin/revisions?${buildEditorDocQuery(spaceSlug, doc.path, { version })}`));
     } catch (error) {
       fail(error);
     }
+  }
+
+  function cancelCreate() {
+    setCreateOpen(false);
+    if (startCreate && doc) router.replace(buildEditorDocumentPath(spaceSlug, doc.path));
   }
 
   function renderCreatePanel(showCancel: boolean) {
@@ -953,6 +1071,7 @@ export function Editor({
             页面名称
             <input
               id="new-doc-title"
+              autoFocus
               className="lg-input"
               value={createTitle}
               onChange={(event) => {
@@ -1030,7 +1149,7 @@ export function Editor({
 
           <div className="flex flex-wrap items-center justify-end gap-2.5">
             {showCancel && (
-              <button type="button" className="lg-btn" onClick={() => setCreateOpen(false)} disabled={createBusy}>
+              <button type="button" className="lg-btn" onClick={cancelCreate} disabled={createBusy}>
                 取消
               </button>
             )}
@@ -1075,6 +1194,10 @@ export function Editor({
     );
   }
 
+  if (createOpen) {
+    return <div className="flex min-w-0 flex-1 flex-col">{renderCreatePanel(true)}</div>;
+  }
+
   return (
     <div className="flex min-w-0 flex-1 flex-col">
       <div className="border-b border-[var(--lg-hairline)] px-4 py-4 sm:px-7 sm:py-5">
@@ -1103,6 +1226,7 @@ export function Editor({
             value={doc.path}
             onChange={(event) => {
               if (dirty && !window.confirm('放弃未保存的修改？')) return;
+                discardDraft();
               open(event.target.value).catch(fail);
             }}
           >
@@ -1172,8 +1296,6 @@ export function Editor({
         </div>
       </div>
 
-      {createOpen && renderCreatePanel(true)}
-
       {stale && (
         <div className="flex flex-wrap items-center gap-3 border-b border-[var(--lg-hairline)] bg-[var(--lg-amber-soft)] px-5 py-2.5 text-[12.5px] text-[var(--lg-amber)]">
           <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={2} />
@@ -1186,6 +1308,7 @@ export function Editor({
             className="lg-btn lg-btn-sm shrink-0"
             onClick={() => {
               if (dirty && !window.confirm('载入最新版本会丢弃草稿，继续？')) return;
+                discardDraft();
               open(doc.path).catch(fail);
             }}
           >
@@ -1242,17 +1365,12 @@ export function Editor({
                   setPageTitle(parsed.title ?? '');
                   setPageDescription(parsed.description ?? '');
                 }}
-                onKeyDown={(event) => {
-                  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
-                    event.preventDefault();
-                    void save();
-                  }
-                }}
               />
             </div>
 
             {preview && (
               <motion.div
+                ref={previewRef}
                 className="border-t border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] p-4"
                 initial={{ opacity: 0, y: 4 }}
                 animate={{ opacity: 1, y: 0 }}

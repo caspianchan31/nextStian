@@ -220,7 +220,6 @@ export function SetupOwnerForm({
         } catch (error) {
           const message = (error as Error).message || '初始化失败，请检查 Setup Token 与输入信息';
           setErrorMsg(message);
-          toast.error(message);
         } finally {
           setBusy(false);
         }
@@ -426,9 +425,11 @@ export function SignInForm({
           toast.success('欢迎回来，已建立登录会话');
           onSuccess?.();
         } catch (error) {
-          const message = (error as Error).message || '邮箱或密码不正确';
+          const message =
+            error instanceof AuthRequestError && error.status === 401
+              ? '邮箱或密码不正确'
+              : (error as Error).message || '登录失败，请稍后再试';
           setErrorMsg(message);
-          toast.error(message);
         } finally {
           setBusy(false);
         }
