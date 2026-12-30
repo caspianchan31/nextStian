@@ -1,0 +1,61 @@
+name: Probe test timeouts (temporary)
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  probe:
+    name: ${{ matrix.variant }} / ${{ matrix.os }} / run ${{ matrix.run }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        variant: [baseline, snapshot]
+        run: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: Use the config without the snapshot setup
+        if: matrix.variant == 'baseline'
+        shell: bash
+        run: |
+          cat > vitest.config.mjs <<'EOF'
+          import { fileURLToPath } from 'node:url';
+          import { defineConfig } from 'vitest/config';
+
+          export default defineConfig({
+            resolve: { alias: { '@': fileURLToPath(new URL('.', import.meta.url)) } },
+            test: { include: ['tests/**/*.test.ts'], testTimeout: 45_000, hookTimeout: 30_000 },
+          });
+          EOF
+      - name: Run the suite with 12 workers
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            while :; do ps -eo rss=,comm= | awk '/node/ {sum += $1} END {print sum + 0}'; sleep 1; done > rss.log &
+            sampler=$!
+          fi
+          npx vitest run --maxWorkers=12 --reporter=default --reporter=json --outputFile.json=report.json || true
+          [[ -z "${sampler:-}" ]] || kill "$sampler"
+          node -e '
+            const fs = require("node:fs");
+            const report = JSON.parse(fs.readFileSync("report.json", "utf8"));
+            const tests = report.testResults.flatMap((file) => file.assertionResults);
+            const timedOut = tests.filter((test) => /timed out/i.test((test.failureMessages || []).join()));
+            const end = Math.max(...report.testResults.map((file) => file.endTime));
+            const rss = fs.existsSync("rss.log")
+              ? Math.max(...fs.readFileSync("rss.log", "utf8").split("\n").map(Number))
+              : 0;
+            console.log(
+              `PROBE files=${report.testResults.length} failedFiles=${report.testResults.filter((file) => file.status === "failed").length}` +
+              ` tests=${tests.length} failed=${report.numFailedTests} timedOut=${timedOut.length} skipped=${report.numPendingTests}` +
+              ` seconds=${Math.round((end - report.startTime) / 1000)} peakNodeRssGB=${(rss / 1048576).toFixed(1)}`,
+            );
+          '
