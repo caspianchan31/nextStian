@@ -20,15 +20,13 @@ concurrency:
 
 jobs:
   bench:
-    name: ${{ matrix.target }} ${{ matrix.engine }} ${{ matrix.size }} pages
+    name: ${{ matrix.engine }} ${{ matrix.size }} pages
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     strategy:
       fail-fast: false
       matrix:
-        # v1.2.0 is the release this work is compared against.
-        target: [head, v1.2.0]
         engine: [pglite, postgres]
         size: [300, 1000, 3000]
 
@@ -48,10 +46,15 @@ jobs:
           --health-retries=12
 
     steps:
-      - name: Checkout app (PR head, or the previous release for comparison)
+      - name: Checkout the PR
+        uses: actions/checkout@v4
+
+      # Both run on this machine: timings from different runners are not comparable.
+      - name: Checkout v1.2.0, the release this work is compared against
         uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.target == 'head' && github.sha || matrix.target }}
+          ref: v1.2.0
+          path: base
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -60,28 +63,33 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
-
-      - name: Checkout the benchmark script
-        uses: actions/checkout@v4
-        with:
-          path: check
+        run: |
+          npm ci
+          npm ci --prefix base
 
       - name: Run benchmark
         env:
-          DATABASE_URL: ${{ matrix.engine == 'postgres' && 'postgresql://nextstian:nextstian_ci_password@127.0.0.1:5432/nextstian_ci' || '' }}
           NEXTSTIAN_PGLITE_DATA_DIR: "memory://"
           NODE_OPTIONS: --max-old-space-size=4096
+          PGPASSWORD: nextstian_ci_password
+          ENGINE: ${{ matrix.engine }}
           SIZE: ${{ matrix.size }}
-          LABEL: ${{ matrix.target }}
         run: |
-          mkdir -p scripts
-          cp check/scripts/search-bench.ts scripts/search-bench.ts
-          rm -rf check
-          npx tsx --expose-gc scripts/search-bench.ts
+          mkdir -p base/scripts
+          cp scripts/search-bench.ts base/scripts/search-bench.ts
+          run_bench() {
+            url=""
+            if [ "$ENGINE" = postgres ]; then
+              psql -h 127.0.0.1 -U nextstian -d nextstian_ci -c "CREATE DATABASE $3"
+              url="postgresql://nextstian:$PGPASSWORD@127.0.0.1:5432/$3"
+            fi
+            (cd "$2" && DATABASE_URL="$url" LABEL="$1" npx tsx --expose-gc scripts/search-bench.ts)
+          }
+          run_bench v1.2.0 base bench_base
+          run_bench head . bench_head
 
       - name: Run the reindex command
-        if: matrix.target == 'head' && matrix.size == 300
+        if: matrix.size == 300
         env:
           DATABASE_URL: ${{ matrix.engine == 'postgres' && 'postgresql://nextstian:nextstian_ci_password@127.0.0.1:5432/nextstian_ci' || '' }}
           NEXTSTIAN_DATA_DIR: ${{ runner.temp }}/nextstian-reindex

@@ -168,9 +168,10 @@ async function candidates(
         FROM jsonb_array_elements_text(${JSON.stringify(page.kinds ? CONTENT_KINDS : [])}::jsonb) AS kind(name)
         WHERE stored.tsv @@ (''':kind:' || kind.name || '''')::tsquery) AS kinds
     FROM boosted
-    INNER JOIN ${index} ON ${index.documentId} = boosted.id
-    -- Unpacks each large tsvector once; every match against the stored column would unpack it again.
-    CROSS JOIN LATERAL (SELECT ${index.tsv} || ''::tsvector AS tsv OFFSET 0) AS stored
+    -- Looks each row up by primary key; a plain join may read the whole index table.
+    CROSS JOIN LATERAL (
+      SELECT ${index.tsv} AS tsv FROM ${index} WHERE ${index.documentId} = boosted.id OFFSET 0
+    ) AS stored
     ORDER BY boosted.title_hit DESC, boosted.all_hit DESC, boosted.phrase_hit DESC, boosted.position
   `);
   return (result as unknown as { rows: Candidate[] }).rows;
