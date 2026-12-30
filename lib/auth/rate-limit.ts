@@ -1,4 +1,4 @@
-export type RateLimitScope = 'login' | 'setup' | 'invite_verify' | 'invite_accept';
+export type RateLimitScope = 'login' | 'setup' | 'invite_verify' | 'invite_accept' | 'oauth_register';
 
 export type TrustProxyHeader = 'x-forwarded-for' | 'x-real-ip';
 
@@ -61,7 +61,15 @@ const DEFAULT_RULES: Record<RateLimitScope, RateLimitRule> = {
     pairMax: 5,
     pairWindowSec: 60,
   },
+  oauth_register: {
+    ipMax: 10,
+    ipWindowSec: 600,
+    pairMax: 30,
+    pairWindowSec: 600,
+  },
 };
+
+export const OAUTH_REGISTER_GLOBAL_MAX = 100;
 
 const globalRateLimit = globalThis as typeof globalThis & {
   __nextstianRateLimitStore?: Map<string, BucketEntry>;
@@ -400,6 +408,22 @@ export function reserveRateLimit(input: RateLimitInput): RateLimitReservation {
     release,
     resetSuccess,
   };
+}
+
+/**
+ * Counts every anonymous client registration, successful or not: per client IP (or one shared
+ * bucket without a trusted proxy), then against a process-wide ceiling for rotating sources.
+ */
+export function reserveOAuthRegistration(headers: Headers): RateLimitResult {
+  const perSource = reserveRateLimit({ scope: 'oauth_register', headers });
+  if (!perSource.allowed) return perSource;
+  const overall = consumeRateLimitBucket(
+    'oauth_register:global',
+    OAUTH_REGISTER_GLOBAL_MAX,
+    DEFAULT_RULES.oauth_register.ipWindowSec,
+  );
+  if (!overall.allowed) perSource.release();
+  return overall.allowed ? perSource : overall;
 }
 
 /**

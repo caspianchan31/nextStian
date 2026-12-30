@@ -32,6 +32,18 @@ curl -sS -X POST https://<你的域名>/api/oauth/register \
 
 响应会返回 `client_id`、规范化后的 `redirect_uris`、允许 scope 和 `token_endpoint_auth_method: "none"`。`read` 是必选 scope，其他 scope 只能在客户端允许范围内申请。
 
+## 管理与撤销客户端
+
+owner 和 admin 可以在 `/keys` 页面查看已注册的客户端、授权账号和最近使用时间，并撤销客户端。撤销后，该客户端已签发的 access token 和 refresh token 立即失效，待兑换的授权码同时删除。撤销不会阻止应用重新注册，新客户端仍需用户确认授权。
+
+对应接口是 `GET /api/admin/oauth-clients?offset=0` 和 `DELETE /api/admin/oauth-clients`（请求体 `{"id":"client_..."}`），只接受 owner 或 admin 的登录会话。
+
+注册端点有以下限制：
+
+- 设置 `NEXTSTIAN_TRUST_PROXY=1` 时每个来源 IP 10 次 / 10 分钟；未设置时所有来源共用 30 次 / 10 分钟。每个进程合计最多 100 次 / 10 分钟。超出返回 `429` 和 `Retry-After`。
+- 请求体最大 32 KiB。
+- 注册超过 24 小时、从未获得 token 且没有进行中授权的动态客户端会被清理。未使用的客户端超过 1000 个时，优先删除最早且注册超过 1 小时的。
+
 ## Agent 接入方式
 
 支持 MCP Protected Resource Metadata 和 OAuth 2.1 Authorization Code + PKCE 的 Agent 只需要配置 MCP URL。首次连接会自动发现授权服务器并打开浏览器登录，之后使用 refresh token 续期。
