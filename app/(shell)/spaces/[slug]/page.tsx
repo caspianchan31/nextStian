@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import { notFound, unstable_rethrow } from 'next/navigation';
-import { and, asc, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { AdminGate } from '@/components/admin-gate';
 import { SpaceSettingsView } from '@/components/space-settings-view';
 import { ViewPage } from '@/components/view-page';
@@ -18,13 +18,7 @@ import type {
 } from '@/lib/client/spaces';
 import { DEFAULT_SPACE_SLUG, ensureDbReady, schema } from '@/lib/db';
 import { normalizeSpaceSlug } from '@/lib/docs/paths';
-
-const ROLE_ORDER: Record<SpaceRole, number> = {
-  owner: 0,
-  admin: 1,
-  editor: 2,
-  viewer: 3,
-};
+import { listSpaceMembers } from '@/lib/spaces/service';
 
 async function loadSpacePageData(rawSlug: string) {
   let slug: string;
@@ -122,53 +116,8 @@ async function loadSpacePageData(rawSlug: string) {
     let initialAvailableUsers: AvailableUserItem[] = [];
 
     if (canManage) {
-      const [joinedMembers, activeUsers] = await Promise.all([
-        db
-          .select({
-            userId: schema.spaceMembers.userId,
-            role: schema.spaceMembers.role,
-            createdAt: schema.spaceMembers.createdAt,
-            updatedAt: schema.spaceMembers.updatedAt,
-            name: schema.user.name,
-            email: schema.user.email,
-            siteRole: schema.user.role,
-          })
-          .from(schema.spaceMembers)
-          .innerJoin(schema.user, eq(schema.spaceMembers.userId, schema.user.id))
-          .where(
-            and(eq(schema.spaceMembers.spaceId, space.id), isNull(schema.user.disabledAt)),
-          ),
-        db
-          .select({
-            id: schema.user.id,
-            name: schema.user.name,
-            email: schema.user.email,
-            role: schema.user.role,
-          })
-          .from(schema.user)
-          .where(isNull(schema.user.disabledAt))
-          .orderBy(asc(schema.user.name), asc(schema.user.email)),
-      ]);
-
-      initialMembers = joinedMembers
-        .map((row) => ({
-          userId: row.userId,
-          name: row.name,
-          email: row.email,
-          siteRole: row.siteRole,
-          role: row.role,
-          isSiteOwner: row.siteRole === 'owner',
-          createdAt: row.createdAt.toISOString(),
-          updatedAt: row.updatedAt.toISOString(),
-        }))
-        .sort((a, b) => {
-          const diff = ROLE_ORDER[a.role] - ROLE_ORDER[b.role];
-          if (diff !== 0) return diff;
-          return a.name.localeCompare(b.name);
-        });
-
-      const memberIdSet = new Set(initialMembers.map((m) => m.userId));
-      initialAvailableUsers = activeUsers.filter((u) => !memberIdSet.has(u.id));
+      // The same listing the client reloads, so grant source, expiry and lapsed grants show on first paint.
+      ({ members: initialMembers, availableUsers: initialAvailableUsers } = await listSpaceMembers(principal, space.slug));
     }
 
     return {

@@ -708,7 +708,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
       {/* Invitations & Members Grid */}
       <div className="grid gap-5 xl:grid-cols-2">
         {/* Invitations Table */}
-        <div className="flex flex-col gap-2.5">
+        <div className="flex min-w-0 flex-col gap-2.5">
           <div className="text-[13px] font-semibold text-[var(--lg-text)]">
             邀请记录 · {invitations.length}
           </div>
@@ -779,7 +779,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
         </div>
 
         {/* Members Table */}
-        <div className="flex flex-col gap-2.5">
+        <div className="flex min-w-0 flex-col gap-2.5">
           <div className="text-[13px] font-semibold text-[var(--lg-text)]">
             团队成员 · {users.length}
           </div>
