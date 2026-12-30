@@ -245,11 +245,13 @@ SCIM remains optional and cannot create a second role model. Local invite-based 
 
 Exit criteria require tests for group removal, manual-grant preservation, expired grants, SCIM duplicate events, access-review approval, audit export isolation, and emergency key rotation.
 
-### v1.6.1 — Security and Reliability Fixes *(Current Release)*
+### v1.6.1 — Security and Reliability Fixes *(Released)*
 
 Hardens sign-in and page access checks, refuses Markdown and formulas that take too long to parse, delivers webhooks from a transactional outbox with a built-in worker, adds PGlite backup and restore, and closes the remaining v0.6 to v0.8 exit-criteria gaps. See `docs/releases/2026-12-30-v1.6.1-release.md`.
 
-### v2.0 — Optional Structured Editing
+### v2.0 — Optional Structured Editing *(Current Release)*
+
+Released as v2.0.0. Block editing is optional per space and off by default; pages stay stored as MDX. Real-time collaboration and block-level comments were evaluated and not implemented. The release also adds bulk approval of pending proposals and bounds page rendering resources. See `docs/releases/2026-12-30-v2.0.0-release.md`, `docs/decisions/2026-12-30-v2.0-block-editor.md` and `docs/decisions/2026-12-30-v2.0-collab-evaluation.md`.
 
 This release is the first point at which a structured editor may become a storage projection rather than a replacement for the existing MDX workflow.
 
