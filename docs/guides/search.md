@@ -49,6 +49,7 @@ Web 搜索框、Ask AI、`GET /api/search` 和 MCP `search_docs` 用同一套检
 
 - `npm run search:reindex`：分批构建，中断后重跑即可续建。加 `-- --force` 全量重做。PGlite 模式需先停服务。
 - `GET /api/search/status`：管理员查看索引健康状态和检索模式。`POST` 触发后台重建。
+- 站点 `owner` 和 `admin` 在任一空间的设置页能看到“搜索索引”面板：状态、已索引/总数、未索引和过期数量。“重建索引”按钮调用 `POST /api/search/status?force=1`。
 - `NEXTSTIAN_SEARCH_ENGINE=memory`：关闭数据库索引。
 
 `docker-compose.yml` 没有透传 `NEXTSTIAN_SEARCH_ENGINE` 和 `NEXTSTIAN_SEARCH_VECTOR`，用它部署时要先加进应用服务的 `environment`。

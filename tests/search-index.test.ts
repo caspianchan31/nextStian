@@ -1,9 +1,12 @@
 import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { GET as statusGet, POST as statusPost } from '@/app/api/search/status/route';
 import * as principalMod from '@/lib/auth/principal';
+import { SearchIndexPanel } from '@/components/search-index-panel';
 import { ANONYMOUS_PRINCIPAL, createApiKeyPrincipal, createUserPrincipal, type Principal } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema, type AppDb } from '@/lib/db';
 import { updatePageAccess } from '@/lib/docs/page-permissions';
@@ -272,6 +275,14 @@ describe('search index status route', () => {
   it('requires an administrator', async () => {
     expect((await statusGet(request('GET'))).status).toBe(401);
     expect((await statusPost(request('POST'))).status).toBe(401);
+  });
+
+  it('shows the settings panel to site administrators only', () => {
+    const render = (siteRole: 'owner' | 'admin' | 'member') =>
+      renderToStaticMarkup(createElement(SearchIndexPanel, { siteRole }));
+    expect(render('member')).toBe('');
+    expect(render('admin')).toContain('重建索引');
+    expect(render('owner')).toContain('搜索索引');
   });
 
   it('reports health and starts a rebuild', async () => {

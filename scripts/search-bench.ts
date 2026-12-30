@@ -197,6 +197,17 @@ async function main() {
   report.broadQueryMs = broadMs;
   report.broadQueryHits = broad.length;
 
+  const broadWarm: number[] = [];
+  const broadFaceted: number[] = [];
+  for (let round = 0; round < 5; round += 1) {
+    broadWarm.push((await timed(() => search('我们可以管理页面', 21)))[1]);
+    broadFaceted.push(
+      (await timed(() => searchReadableSpacesPaged(ANONYMOUS_PRINCIPAL, '我们可以管理页面', undefined, facetOptions)))[1],
+    );
+  }
+  report.broadWarmP50Ms = percentile(broadWarm, 0.5);
+  report.broadWithFacetsP50Ms = percentile(broadFaceted, 0.5);
+
   await db
     .update(schema.documents)
     .set({ content: `${corpus[0].content}\n写入后立即搜索的标记。\n`, contentHash: 'after-write', version: 2 })

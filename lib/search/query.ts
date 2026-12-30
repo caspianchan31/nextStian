@@ -89,7 +89,7 @@ interface CandidateQuery {
 /** Matching pages in rank order. With `ids`, those pages whether or not they match the words. */
 async function candidates(
   input: CandidateQuery,
-  page: { limit: number; offset?: number; ids?: readonly string[] },
+  page: { limit: number; offset?: number; ids?: readonly string[]; kinds?: boolean },
 ): Promise<Candidate[]> {
   const { principal, terms, scopes, filters, blocked } = input;
   const index = schema.documentSearchIndex;
@@ -163,12 +163,14 @@ async function candidates(
       boosted.phrase_hit,
       (SELECT coalesce(jsonb_agg(term.n - 1), '[]'::jsonb)
         FROM jsonb_array_elements_text(${JSON.stringify(terms.termQueries)}::jsonb) WITH ORDINALITY AS term(q, n)
-        WHERE ${index.tsv} @@ term.q::tsquery) AS terms,
+        WHERE stored.tsv @@ term.q::tsquery) AS terms,
       (SELECT coalesce(jsonb_agg(kind.name), '[]'::jsonb)
-        FROM jsonb_array_elements_text(${JSON.stringify(CONTENT_KINDS)}::jsonb) AS kind(name)
-        WHERE ${index.tsv} @@ (''':kind:' || kind.name || '''')::tsquery) AS kinds
+        FROM jsonb_array_elements_text(${JSON.stringify(page.kinds ? CONTENT_KINDS : [])}::jsonb) AS kind(name)
+        WHERE stored.tsv @@ (''':kind:' || kind.name || '''')::tsquery) AS kinds
     FROM boosted
     INNER JOIN ${index} ON ${index.documentId} = boosted.id
+    -- Unpacks each large tsvector once; every match against the stored column would unpack it again.
+    CROSS JOIN LATERAL (SELECT ${index.tsv} || ''::tsvector AS tsv OFFSET 0) AS stored
     ORDER BY boosted.title_hit DESC, boosted.all_hit DESC, boosted.phrase_hit DESC, boosted.position
   `);
   return (result as unknown as { rows: Candidate[] }).rows;
@@ -225,6 +227,7 @@ export async function findPages(
     filters: options.filters ?? {},
     blocked: await blockedPageIds(db, principal, scopes),
   };
+  const kinds = options.facets;
   const window = options.facets ? FACET_WINDOW : RANK_WINDOW;
   const readable = new Map<string, ReadablePage>();
   const check = async (rows: readonly Candidate[]) => {
@@ -232,13 +235,13 @@ export async function findPages(
     return rows.filter((row) => readable.has(row.id));
   };
 
-  const first = await candidates(input, { limit: window });
+  const first = await candidates(input, { limit: window, kinds });
   const visible = await check(first);
   let ranked = rankByPath(visible.slice(0, RANK_WINDOW), readable, terms);
 
   const suggested = await vectorCandidates(terms.phrase, scopes.map((scope) => scope.space.id));
   if (suggested.length) {
-    const extra = await check(await candidates(input, { limit: suggested.length, ids: suggested }));
+    const extra = await check(await candidates(input, { limit: suggested.length, ids: suggested, kinds }));
     const rows = new Map([...extra, ...ranked].map((row) => [row.id, row]));
     const order = suggested.filter((id) => rows.has(id));
     ranked = fuseRankings(ranked.map((row) => row.id), order).map((id) => rows.get(id)!);
@@ -258,7 +261,7 @@ export async function findPages(
   while (ranked.length < options.limit && !exhausted) {
     // Fetch the whole shortfall at once: every pass ranks all matches again.
     const size = Math.max(window, options.limit - ranked.length);
-    const rows = await candidates(input, { limit: size, offset });
+    const rows = await candidates(input, { limit: size, offset, kinds });
     offset += rows.length;
     exhausted = rows.length < size;
     append(await check(rows));
