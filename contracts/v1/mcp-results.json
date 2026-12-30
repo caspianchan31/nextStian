@@ -1,0 +1,281 @@
+{
+  "$defs": {
+    "TreeNode": {
+      "type": "object",
+      "required": ["type", "name", "path", "title"],
+      "properties": {
+        "type": { "type": "string", "enum": ["folder", "page"] },
+        "name": { "type": "string" },
+        "path": { "type": "string" },
+        "title": { "type": "string" },
+        "version": { "type": "integer" },
+        "parentId": { "type": ["string", "null"] },
+        "url": { "type": "string" },
+        "children": { "type": "array", "items": { "$ref": "#/$defs/TreeNode" } }
+      }
+    },
+    "Heading": {
+      "type": "object",
+      "required": ["id", "title", "depth"],
+      "properties": { "id": { "type": "string" }, "title": { "type": "string" }, "depth": { "type": "integer" } }
+    },
+    "SearchHit": {
+      "type": "object",
+      "required": ["space", "path", "url", "version", "type", "text", "pageId", "citationUrl"],
+      "properties": {
+        "space": { "type": "string" },
+        "path": { "type": "string" },
+        "url": { "type": "string" },
+        "version": { "type": "integer" },
+        "anchor": { "type": "string" },
+        "type": { "type": "string", "enum": ["page", "heading", "text"] },
+        "text": { "type": "string" },
+        "pageId": { "type": "string" },
+        "citationUrl": { "type": "string" }
+      }
+    },
+    "WriteOrProposal": {
+      "anyOf": [
+        { "$ref": "rest.json#/components/schemas/WriteResult" },
+        { "$ref": "rest.json#/components/schemas/ProposedWriteResult" }
+      ]
+    },
+    "BatchAction": { "type": "string", "enum": ["create", "patch_section", "replace", "update_frontmatter"] },
+    "BatchWritten": {
+      "type": "object",
+      "required": ["index", "action", "space", "spaceId", "path", "url", "docId", "version"],
+      "properties": {
+        "index": { "type": "integer" },
+        "action": { "$ref": "#/$defs/BatchAction" },
+        "space": { "type": "string" },
+        "spaceId": { "type": "string" },
+        "path": { "type": "string" },
+        "url": { "type": "string" },
+        "docId": { "type": "string" },
+        "version": { "type": "integer" }
+      }
+    },
+    "BatchProposed": {
+      "type": "object",
+      "required": ["index", "action", "space", "spaceId", "path", "proposalId", "status", "baseVersion"],
+      "properties": {
+        "index": { "type": "integer" },
+        "action": { "$ref": "#/$defs/BatchAction" },
+        "space": { "type": "string" },
+        "spaceId": { "type": "string" },
+        "path": { "type": "string" },
+        "proposalId": { "type": "string" },
+        "status": { "const": "pending" },
+        "baseVersion": { "type": ["integer", "null"] }
+      }
+    },
+    "Revision": {
+      "type": "object",
+      "required": ["id", "docId", "spaceId", "path", "title", "version", "action", "actor", "timestamp", "summary"],
+      "properties": {
+        "id": { "type": "string" },
+        "docId": { "type": "string" },
+        "spaceId": { "type": "string" },
+        "path": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "version": { "type": "integer" },
+        "action": { "type": "string" },
+        "actor": { "$ref": "rest.json#/components/schemas/ActorInfo" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "summary": { "type": "string" },
+        "restoredFrom": { "type": "integer" }
+      }
+    },
+    "Proposal": {
+      "type": "object",
+      "required": [
+        "id", "spaceId", "spaceSlug", "documentId", "path", "title", "targetHeading", "action", "baseVersion", "summary",
+        "status", "authorKeyId", "authorName", "reviewerId", "reviewerName", "reviewNote", "mergedVersion", "createdAt", "reviewedAt"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "spaceId": { "type": "string" },
+        "spaceSlug": { "type": "string" },
+        "documentId": { "type": ["string", "null"] },
+        "path": { "type": "string" },
+        "title": { "type": "string" },
+        "targetHeading": { "type": ["string", "null"] },
+        "action": { "type": "string", "enum": ["create", "patch_section", "replace", "update_frontmatter"] },
+        "baseVersion": { "type": ["integer", "null"] },
+        "summary": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "stale"] },
+        "authorKeyId": { "type": ["string", "null"] },
+        "authorName": { "type": "string" },
+        "reviewerId": { "type": ["string", "null"] },
+        "reviewerName": { "type": ["string", "null"] },
+        "reviewNote": { "type": ["string", "null"] },
+        "mergedVersion": { "type": ["integer", "null"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "reviewedAt": { "type": ["string", "null"] }
+      }
+    },
+    "Asset": {
+      "type": "object",
+      "required": [
+        "id", "spaceId", "spaceSlug", "documentId", "filename", "mimeType", "sizeBytes", "sha256", "url", "markdownRef",
+        "uploadedByType", "uploadedById", "uploadedByName", "createdAt"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "spaceId": { "type": "string" },
+        "spaceSlug": { "type": "string" },
+        "documentId": { "type": ["string", "null"] },
+        "filename": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "sizeBytes": { "type": "integer" },
+        "sha256": { "type": "string" },
+        "url": { "type": "string" },
+        "markdownRef": { "type": "string" },
+        "uploadedByType": { "type": "string", "enum": ["user", "api_key", "system"] },
+        "uploadedById": { "type": ["string", "null"] },
+        "uploadedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      }
+    }
+  },
+  "tools": {
+    "list_pages": { "type": "string", "description": "llms.txt style index as plain text." },
+    "get_page": { "type": "string", "description": "Markdown of the page as plain text." },
+    "get_tree": {
+      "type": "object",
+      "required": ["tree"],
+      "properties": { "tree": { "type": "array", "items": { "$ref": "#/$defs/TreeNode" } } }
+    },
+    "get_doc_outline": {
+      "type": "object",
+      "required": ["path", "title", "version", "outline"],
+      "properties": {
+        "path": { "type": "string" },
+        "title": { "type": "string" },
+        "version": { "type": "integer" },
+        "outline": { "type": "array", "items": { "$ref": "#/$defs/Heading" } }
+      }
+    },
+    "read_doc": { "$ref": "rest.json#/components/schemas/DocContent" },
+    "read_section": {
+      "type": "object",
+      "required": ["path", "version", "heading", "id", "depth", "content"],
+      "properties": {
+        "path": { "type": "string" },
+        "version": { "type": "integer" },
+        "heading": { "type": "string" },
+        "id": { "type": "string" },
+        "depth": { "type": "integer" },
+        "content": { "type": "string" }
+      }
+    },
+    "search_docs": {
+      "type": "object",
+      "required": ["query", "hits"],
+      "properties": {
+        "query": { "type": "string" },
+        "hits": { "type": "array", "items": { "$ref": "#/$defs/SearchHit" } }
+      }
+    },
+    "create_doc": {
+      "anyOf": [
+        { "$ref": "rest.json#/components/schemas/CreatedPage" },
+        { "$ref": "rest.json#/components/schemas/ProposedPage" }
+      ]
+    },
+    "patch_section": { "$ref": "#/$defs/WriteOrProposal" },
+    "replace_doc": { "$ref": "#/$defs/WriteOrProposal" },
+    "update_frontmatter": { "$ref": "#/$defs/WriteOrProposal" },
+    "batch_write": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": ["mode", "count", "results"],
+          "properties": {
+            "mode": { "const": "direct" },
+            "count": { "type": "integer" },
+            "results": { "type": "array", "items": { "$ref": "#/$defs/BatchWritten" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["mode", "count", "proposalIds", "results"],
+          "properties": {
+            "mode": { "const": "propose" },
+            "count": { "type": "integer" },
+            "proposalIds": { "type": "array", "items": { "type": "string" } },
+            "results": { "type": "array", "items": { "$ref": "#/$defs/BatchProposed" } }
+          }
+        }
+      ]
+    },
+    "move_doc": { "$ref": "rest.json#/components/schemas/WriteResult" },
+    "reorder_tree": {
+      "type": "object",
+      "required": ["folder", "pages", "version"],
+      "properties": {
+        "folder": { "type": "string" },
+        "pages": { "type": "array", "items": { "type": "string" } },
+        "version": { "type": "integer" }
+      }
+    },
+    "delete_doc": {
+      "allOf": [
+        { "$ref": "rest.json#/components/schemas/WriteResult" },
+        { "type": "object", "required": ["deleted"], "properties": { "deleted": { "const": true } } }
+      ]
+    },
+    "list_revisions": {
+      "type": "object",
+      "required": ["path", "currentVersion", "deleted", "revisions"],
+      "properties": {
+        "path": { "type": "string" },
+        "currentVersion": { "type": "integer" },
+        "deleted": { "type": "boolean" },
+        "revisions": { "type": "array", "items": { "$ref": "#/$defs/Revision" } }
+      }
+    },
+    "list_proposals": {
+      "type": "object",
+      "required": ["proposals", "counts"],
+      "properties": {
+        "proposals": { "type": "array", "items": { "$ref": "#/$defs/Proposal" } },
+        "counts": {
+          "type": "object",
+          "required": ["all", "pending", "stale", "approved", "rejected"],
+          "properties": {
+            "all": { "type": "integer" },
+            "pending": { "type": "integer" },
+            "stale": { "type": "integer" },
+            "approved": { "type": "integer" },
+            "rejected": { "type": "integer" }
+          }
+        }
+      }
+    },
+    "create_asset_upload": {
+      "type": "object",
+      "required": ["uploadUrl", "uploadToken", "assetId", "space", "filename", "maxBytes", "expiresAt", "markdownRef"],
+      "properties": {
+        "uploadUrl": { "type": "string" },
+        "uploadToken": { "type": "string" },
+        "assetId": { "type": "string" },
+        "space": { "type": "string" },
+        "filename": { "type": "string" },
+        "maxBytes": { "type": "integer" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "markdownRef": { "type": "string" }
+      }
+    },
+    "list_assets": {
+      "type": "object",
+      "required": ["space", "assets"],
+      "properties": {
+        "space": { "type": "string" },
+        "assets": { "type": "array", "items": { "$ref": "#/$defs/Asset" } }
+      }
+    },
+    "restore_revision": { "$ref": "rest.json#/components/schemas/WriteResult" }
+  }
+}

@@ -2,9 +2,11 @@
 
 `GET /api/admin/metrics` 返回 Prometheus 文本格式（0.0.4）的请求、数据库、渲染和内存指标。
 
-## 为什么不用 OpenTelemetry
+## 与 OpenTelemetry 的关系
 
-NextStian 通常是单进程自托管应用。接入 OpenTelemetry 需要增加 SDK、导出器和插桩包，还要另外运行 collector 或兼容后端。当前需求只是几组耗时直方图和内存读数，进程内计数加 Prometheus 文本格式就够了，不新增任何依赖。以后需要分布式链路追踪时，可以再通过 `instrumentation.ts` 接入 OpenTelemetry。
+NextStian 通常是单进程自托管应用。几组耗时直方图和内存读数用进程内计数加 Prometheus 文本格式就够了，抓取这个端点不需要额外的后端。
+
+需要链路追踪或推送指标时，可以开启可选的 OTLP 外发。它默认关闭，使用官方 OpenTelemetry JS SDK，导出的直方图和计数器与本端点来自同一份进程内数据，见 [链路追踪与指标外发](telemetry.md)。
 
 ## 访问控制
 
@@ -48,6 +50,10 @@ scrape_configs:
 | `nextstian_db_pool_connections` | gauge（仅 PostgreSQL） | `state`：`total`、`idle`、`waiting` |
 | `nextstian_render_duration_seconds` | histogram | `format`、`outcome` |
 | `nextstian_renders_in_flight` | gauge | |
+| `nextstian_search_duration_seconds` | histogram | `surface`：`http`、`mcp`；`outcome` |
+| `nextstian_mcp_call_duration_seconds` | histogram | `method`、`name`（工具名、提示名、`resource` 或 `_OTHER`）、`outcome` |
+| `nextstian_webhook_delivery_duration_seconds` | histogram | `event`、`outcome` |
+| `nextstian_telemetry_spans_dropped_total` | counter | `reason`：`export_failed` |
 | `nextstian_process_resident_memory_bytes`、`nextstian_process_max_resident_memory_bytes` | gauge | |
 | `nextstian_nodejs_heap_used_bytes`、`_heap_total_bytes`、`_heap_size_limit_bytes` | gauge | |
 | `nextstian_nodejs_external_memory_bytes`、`nextstian_nodejs_array_buffers_bytes` | gauge | |

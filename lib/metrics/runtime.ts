@@ -1,49 +1,26 @@
 import { subscribe } from 'node:diagnostics_channel';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { startRequestSpan } from '../telemetry/trace';
 import { incrementCounter, metricsStore, observeDuration } from './registry';
+import { HTTP_METHODS, routeGroup } from './routes';
+
+export { routeGroup };
 
 const EVENT_LOOP_WINDOW_MS = 60_000;
-const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
-
-const ROUTE_PREFIXES: ReadonlyArray<readonly [string, string]> = [
-  ['/_next', 'static'],
-  ['/api/mcp', 'api_mcp'],
-  ['/api/oauth', 'oauth'],
-  ['/.well-known', 'oauth'],
-  ['/api/auth', 'api_auth'],
-  ['/api/admin/metrics', 'api_metrics'],
-  ['/api/admin', 'api_admin'],
-  ['/api/v1', 'api_v1'],
-  ['/api/search', 'api_search'],
-  ['/api/health', 'api_health'],
-  ['/api/spaces', 'api_assets'],
-  ['/api/assets', 'api_assets'],
-  ['/api', 'api_other'],
-  ['/llms.txt', 'llms'],
-  ['/llms-full.txt', 'llms'],
-  ['/llms.mdx', 'llms'],
-  ['/docs.md', 'llms'],
-  ['/docs', 'docs'],
-];
-
-/** Maps a request URL to a fixed route group. Paths carry tokens and page titles, so never label with them. */
-export function routeGroup(url: string): string {
-  const path = url.split('?', 1)[0];
-  if (path.startsWith('/docs/') && path.endsWith('.md')) return 'llms';
-  const match = ROUTE_PREFIXES.find(([prefix]) => path === prefix || path.startsWith(`${prefix}/`));
-  return match ? match[1] : 'page_other';
-}
 
 function onRequestStart(message: unknown): void {
   const { request, response } = message as { request: IncomingMessage; response: ServerResponse };
   const started = performance.now();
-  const method = METHODS.has(request.method ?? '') ? request.method! : 'OTHER';
+  const method = HTTP_METHODS.has(request.method ?? '') ? request.method! : 'OTHER';
   const route = routeGroup(request.url ?? '/');
+  const traceparent = request.headers.traceparent;
+  const span = startRequestSpan(method, route, typeof traceparent === 'string' ? traceparent : undefined);
   const { inFlight } = metricsStore();
   inFlight.http += 1;
   response.once('close', () => {
     inFlight.http -= 1;
+    span?.end(response.writableFinished ? response.statusCode : null);
     if (!response.writableFinished) {
       incrementCounter('nextstian_http_requests_aborted_total', { method, route });
       return;
