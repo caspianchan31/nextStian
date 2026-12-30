@@ -12,6 +12,40 @@ export type PageTreeNode =
     }
   | { type: 'folder'; name: string; indexUrl?: string; children: PageTreeNode[] };
 
+/** Path without extension; a folder index stands for its folder. `index.mdx` -> `[]`. */
+function linkSegments(path: string): string[] {
+  const segments = path.replace(/\.(?:md|mdx)$/i, '').split('/').filter(Boolean);
+  if (segments.at(-1)?.toLowerCase() === 'index') segments.pop();
+  return segments;
+}
+
+export function pageLink(space: string, path: string, base: '/docs' | '/edit' = '/docs'): string {
+  return [base, encodeURIComponent(space), ...linkSegments(path).map(encodeURIComponent)].join('/');
+}
+
+/** The editable last part of a page link. `null` for the space home page, whose link is fixed. */
+export function splitPageLink(path: string): { folder: string; slug: string } | null {
+  const segments = linkSegments(path);
+  const slug = segments.pop();
+  return slug === undefined ? null : { folder: segments.join('/'), slug };
+}
+
+/** Value of the "space root" entry in the move dialog. The empty string means nothing chosen. */
+export const MOVE_TO_ROOT = 'root';
+
+/**
+ * The parent to send for a choice in the move dialog, or `null` when confirming must do nothing:
+ * nothing chosen, or the page is already there.
+ */
+export function resolveMoveChoice(
+  page: { path: string; parentId?: string | null },
+  choice: string,
+): { parentId: string | null } | null {
+  if (!choice) return null;
+  if (choice !== MOVE_TO_ROOT) return choice === page.parentId ? null : { parentId: choice };
+  return !page.parentId && linkSegments(page.path).length <= 1 ? null : { parentId: null };
+}
+
 /**
  * Reparents page nodes by their stable parentId while keeping legacy folder nodes.
  * The input is cloned so the server-provided navigation tree stays immutable.

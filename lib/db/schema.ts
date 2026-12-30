@@ -213,6 +213,28 @@ export const documentPermissions = pgTable(
   ],
 );
 
+/**
+ * Old page URLs that keep pointing at a page after its path changed. Only the target page ID is
+ * stored, so chains stay current and every visit is authorized against the target page.
+ */
+export const documentRedirects = pgTable(
+  'document_redirects',
+  {
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    fromSlug: text('from_slug').notNull(),
+    documentId: text('document_id')
+      .notNull()
+      .references(() => documents.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.spaceId, table.fromSlug] }),
+    index('document_redirects_document_idx').on(table.documentId),
+  ],
+);
+
 export const revisions = pgTable(
   'revisions',
   {
@@ -590,6 +612,7 @@ export const schema = {
   oidcGroupMemberships,
   documents,
   documentPermissions,
+  documentRedirects,
   revisions,
   folderMeta,
   apiKeys,

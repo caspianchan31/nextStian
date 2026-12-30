@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
-import { notFound, unstable_rethrow } from 'next/navigation';
+import { notFound, redirect, unstable_rethrow } from 'next/navigation';
 import { ShieldAlert } from 'lucide-react';
 import { AdminGate } from '@/components/admin-gate';
 import { Editor } from '@/components/editor';
@@ -12,6 +12,7 @@ import { DEFAULT_SPACE_SLUG, parseDocsRouteSlug } from '@/lib/docs/paths';
 import {
   listVisibleSpaceSlugs,
   resolveAuthorizedSpaceWithRole,
+  resolvePageRedirect,
   type AuthorizedSpaceResult,
 } from '@/lib/docs/service';
 import { getSource } from '@/lib/docs/source';
@@ -72,8 +73,19 @@ export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
         throw error;
       }
       if (!source.getPage(parsed.docSlug)) {
+        const moved = await resolvePageRedirect(principal, DEFAULT_SPACE_SLUG, parsed.docSlug);
+        if (moved) redirect(moved.url.replace(/^\/docs/, '/edit'));
         notFound();
       }
+    }
+  }
+
+  // The editor opens another page when the URL matches none, so follow old links before it loads.
+  if (parsed.hasExplicitSpace && parsed.docSlug.length > 0 && !startCreate) {
+    const source = await getSource(principal, parsed.spaceSlug);
+    if (!source.getPage(parsed.docSlug)) {
+      const moved = await resolvePageRedirect(principal, parsed.spaceSlug, parsed.docSlug);
+      if (moved) redirect(moved.url.replace(/^\/docs/, '/edit'));
     }
   }
 

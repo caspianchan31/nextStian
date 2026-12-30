@@ -38,6 +38,7 @@ export const PLATFORM_MIGRATIONS = [
   '0009_oidc_group_memberships',
   '0010_webhook_outbox',
   '0011_oauth_api_authorization',
+  '0012_document_redirects',
 ] as const;
 
 export function platformContractPayload(origin: string) {
