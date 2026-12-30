@@ -9,7 +9,7 @@ import { resetAuthCache } from '@/lib/auth/better-auth';
 import { issueKey } from '@/lib/auth/keys';
 import { resetRateLimitsForTests } from '@/lib/auth/rate-limit';
 import { createUserPrincipal } from '@/lib/auth/types';
-import { closeDb, ensureDbReady, resetDbForTests, schema } from '@/lib/db';
+import { closeDb, createPgPool, ensureDbReady, resetDbForTests, schema } from '@/lib/db';
 import { instrumentPgPool, pgPoolStats } from '@/lib/metrics/db';
 import { renderMetrics } from '@/lib/metrics/exposition';
 import { resetMetricsForTests, timeRender } from '@/lib/metrics/registry';
@@ -166,6 +166,29 @@ describe('metrics collection', () => {
     expect(output).not.toContain('secret-driver-detail');
     pool.ended = true;
     expect(pgPoolStats()).toBeNull();
+  });
+
+  it.skipIf(!process.env.DATABASE_URL)('counts queries issued through a real PostgreSQL pool', async () => {
+    const pool = createPgPool(process.env.DATABASE_URL!, { max: 1 });
+    try {
+      resetMetricsForTests();
+      await pool.query('SELECT 1');
+      const client = await pool.connect();
+      try {
+        await client.query('SELECT 2');
+      } finally {
+        client.release();
+      }
+      await expect(pool.query('SELECT * FROM metrics_missing_table')).rejects.toThrow();
+
+      const output = renderMetrics();
+      const count = 'nextstian_db_query_duration_seconds_count';
+      expect(sampleValue(output, `${count}{driver="postgres",outcome="ok"}`)).toBe(2);
+      expect(sampleValue(output, `${count}{driver="postgres",outcome="error"}`)).toBe(1);
+      expect(output).toContain('nextstian_db_pool_connections{state="total"} 1');
+    } finally {
+      await pool.end();
+    }
   });
 
   it('times renders and keeps source and error text out of the output', async () => {
