@@ -3,6 +3,7 @@ import { principalAuditActor, recordAuditEvent } from '../audit/service';
 import type { Principal } from '../auth/types';
 import { schema, type AppDbOrTx, type AppTx } from '../db';
 import type { DocumentRow } from '../db/schema';
+import { WRITE_PARSE_BUDGET_MS, withParseBudget } from '../docs/parse-budget';
 import { insertRevisionTx, rowToActor } from '../docs/revisions';
 import { DocsError } from '../errors';
 import { openBlockDocument, type BlockFormat } from './document';
@@ -72,7 +73,7 @@ export async function assertBlockSaveAllowed(
   await assertEnabled(db, input.spaceId);
   for (const source of [input.before, input.after]) {
     await new Promise((resolve) => setImmediate(resolve));
-    const opened = openBlockDocument(source, input.format);
+    const opened = withParseBudget(WRITE_PARSE_BUDGET_MS, () => openBlockDocument(source, input.format));
     if (!opened.ok) throw new DocsError('invalid_content', opened.reason);
   }
 }

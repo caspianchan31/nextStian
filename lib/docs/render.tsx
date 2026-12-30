@@ -26,7 +26,8 @@ import {
   planOpenApiServerRender,
   safeParseOpenApiSpec,
 } from './openapi';
-import { ALLOWED_COMPONENTS, isSafeUrl } from './validate';
+import { READ_PARSE_BUDGET_MS, withParseBudget } from './parse-budget';
+import { ALLOWED_COMPONENTS, MAX_MATH_LENGTH, assertRenderSize, isSafeUrl } from './validate';
 
 interface AnyNode {
   type: string;
@@ -127,7 +128,7 @@ function createMathHandlers() {
     math(_state: unknown, node: AnyNode) {
       const raw = node.value ?? '';
       renderedCount += 1;
-      if (renderedCount > MAX_MATH_EXPRESSIONS) {
+      if (renderedCount > MAX_MATH_EXPRESSIONS || raw.length > MAX_MATH_LENGTH) {
         return {
           type: 'element',
           tagName: 'pre',
@@ -145,7 +146,7 @@ function createMathHandlers() {
     inlineMath(_state: unknown, node: AnyNode) {
       const raw = node.value ?? '';
       renderedCount += 1;
-      if (renderedCount > MAX_MATH_EXPRESSIONS) {
+      if (renderedCount > MAX_MATH_EXPRESSIONS || raw.length > MAX_MATH_LENGTH) {
         return {
           type: 'element',
           tagName: 'span',
@@ -388,6 +389,7 @@ export async function renderMarkdown(source: string, format: 'md' | 'mdx'): Prom
   const processor: any = parser
     .use(remarkPromoteSingleLineDisplayMath(normalizedSource))
     .use(() => (tree: AnyNode) => restoreUnpairedDoubleDollarDelimiters(tree))
+    .use(() => (tree: AnyNode) => assertRenderSize(tree))
     .use(remarkHeading)
     .use(remarkRehype, {
       handlers: {
@@ -406,7 +408,8 @@ export async function renderMarkdown(source: string, format: 'md' | 'mdx'): Prom
     .use(rehypeCode, { fallbackLanguage: 'text' });
 
   const vfile = new VFile({ value: normalizedSource });
-  const tree = await processor.run(processor.parse(vfile), vfile);
+  const parsed = withParseBudget(READ_PARSE_BUDGET_MS, () => processor.parse(vfile), `render ${format}\n${source}`);
+  const tree = await processor.run(parsed, vfile);
   const toc = ((vfile.data as { toc?: TOCItemType[] }).toc ?? []).map((item) => ({ ...item }));
   const body = toJsxRuntime(tree, {
     Fragment,

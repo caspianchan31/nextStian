@@ -1,6 +1,6 @@
 {
   "name": "nextstian",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "AI-native open-source documentation platform built on Fumadocs with a 20-tool scoped read/write Streamable HTTP MCP server, live /llms.txt, revision rollback, and Apple Liquid Glass UI.",
   "license": "AGPL-3.0-only",
   "homepage": "https://github.com/caspianchan31/nextStian#readme",
@@ -32,7 +32,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.3"
   },
   "scripts": {
     "setup": "tsx scripts/setup.ts",
@@ -42,6 +42,8 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx scripts/db-migrate.ts",
     "admin:recover": "tsx scripts/admin-recover.ts",
+    "pglite:backup": "tsx scripts/pglite-backup.ts backup",
+    "pglite:restore": "tsx scripts/pglite-backup.ts restore",
     "search:reindex": "tsx scripts/search-reindex.ts",
     "editor:rollback": "tsx scripts/block-editor-rollback.ts",
     "docs:import": "tsx scripts/docs-import.ts",

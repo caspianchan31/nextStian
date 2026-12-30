@@ -137,7 +137,7 @@ describe('page ACL write audit', () => {
     }));
   });
 
-  it('blocks direct batch writes and restore on a restricted page', async () => {
+  it('blocks an ungranted editor batch write on a restricted page but lets a space admin restore it', async () => {
     const page = await createPage(owner, 'acl-direct-batch.mdx', 'ACL direct batch');
     await setRestricted(activeDb, page.docId);
 
