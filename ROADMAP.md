@@ -202,7 +202,7 @@ The release does not introduce real-time collaborative text editing, a second co
 
 Exit criteria require comment, mention, review, notification, export, and deletion tests across owner, manager, editor, viewer, API Key, restricted ancestor, and cross-space cases. A retry must not duplicate a notification or review event. Browser coverage must include the page review flow on desktop and mobile.
 
-### v1.5 — SDK, Integrations and Observability
+### v1.5 — SDK, Integrations and Observability *(Released)*
 
 This release makes stable integration easier without turning the server into a plugin marketplace.
 
@@ -211,6 +211,7 @@ This release makes stable integration easier without turning the server into a p
 - Add extension points for search providers, webhook sinks, and page actions through narrow server interfaces.
 - Add OpenTelemetry-compatible traces and metrics at request, database, search, MCP, and webhook boundaries.
 - Add a compatibility test matrix for Node 22, PostgreSQL 19, PGlite, Docker Compose, and the supported client packages.
+- Let a key's creator copy it again from any browser. The server keeps a copy encrypted with a key derived from `BETTER_AUTH_SECRET`.
 
 The release does not permit arbitrary server-side plugins or bypass principal, space, page, or path-prefix checks. Extensions receive a constrained context and cannot replace the authorization service.
 

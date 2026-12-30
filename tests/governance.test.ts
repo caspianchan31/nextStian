@@ -9,7 +9,7 @@ import { GET as searchGet } from '@/app/api/search/route';
 import { exportSiteAudit, exportSpaceAudit, auditCsv } from '@/lib/audit/export';
 import { purgeAuditEvents } from '@/lib/audit/retention';
 import { recordAuditEvent } from '@/lib/audit/service';
-import { issueKey, listKeys, rotateKey, transferKey, verifyToken } from '@/lib/auth/keys';
+import { issueKey, listKeys, revealKeySecret, rotateKey, transferKey, verifyToken } from '@/lib/auth/keys';
 import { syncOidcGroupMemberships } from '@/lib/auth/oidc-groups';
 import * as principalMod from '@/lib/auth/principal';
 import { createAuthorizationCode, redeemAuthorizationCode, registerOAuthClient } from '@/lib/auth/oauth';
@@ -490,10 +490,15 @@ describe('emergency key rotation and access revocation', () => {
 
     await expectCode(transferKey(writer, issued.key.id, lead.userId), 'forbidden');
     await expectCode(transferKey(owner, issued.key.id, 'gov_outsider'), 'bad_request');
+    expect(await revealKeySecret(writer, issued.key.id)).toBe(rotated.token);
     const moved = await transferKey(owner, issued.key.id, lead.userId);
     expect(moved).toMatchObject({ userId: lead.userId, pendingRotation: true });
     expect(await verifyToken(rotated.token)).toBeNull();
+    expect(moved.recoverable).toBe(false);
+    await expectCode(revealKeySecret(writer, issued.key.id), 'not_found');
+    await expectCode(revealKeySecret(lead, issued.key.id), 'not_found');
     const renewed = await rotateKey(lead, issued.key.id);
+    expect(await revealKeySecret(lead, issued.key.id)).toBe(renewed.token);
     expect(await verifyToken(renewed.token)).not.toBeNull();
     expect((await listKeys(lead)).find((key) => key.id === issued.key.id)).toMatchObject({ pendingRotation: false });
 

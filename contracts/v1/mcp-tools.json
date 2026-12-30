@@ -1,0 +1,866 @@
+[
+  {
+    "name": "list_pages",
+    "description": "List all docs pages with their pathnames (URLs) across authorized spaces or a specific space",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "get_page",
+    "description": "Get the Markdown content of a docs page by its pathname (URL)",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "get_tree",
+    "description": "The document tree with titles and versions, limited to the spaces and paths this key may access",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "folder": {
+          "description": "Optional folder path; when \"space\" is provided, pass a space-relative folder without repeating \"<space>/\"",
+          "type": "string"
+        },
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "get_doc_outline",
+    "description": "Headings of a document with their ids and the current version",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+        },
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "read_doc",
+    "description": "Full source of a document, including frontmatter, and its version",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+        },
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "read_section",
+    "description": "Text of one section, subsections included",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+        },
+        "heading": {
+          "type": "string",
+          "description": "Heading id or exact title"
+        },
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "heading"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "search_docs",
+    "description": "Full text search over the documents this key may read across authorized spaces. Each hit has a citationUrl that pins the page ID and version and keeps working after renames and moves.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "pathPrefix": {
+          "description": "Optional folder prefix; when \"space\" is provided, pass a space-relative folder without repeating \"<space>/\"",
+          "type": "string"
+        },
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        },
+        "limit": {
+          "default": 10,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "create_doc",
+    "description": "Create a page. Prefer passing only title, content and (for a child page) parentId; the server builds a free .mdx path and returns it with url, title and generatedPath. Pass path only to choose the file yourself; then it fails if a document already exists there, and without parentId a page named after its directory (guides.mdx for guides/x.mdx) becomes the parent if you can edit it. Fails if MCP writes are disabled.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+        },
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        },
+        "parentId": {
+          "description": "docId of the parent page",
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "description": "Required unless content starts with frontmatter",
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "patch_section",
+    "description": "Change the text under one heading. The heading line is kept; subsections are part of the section.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+        },
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        },
+        "heading": {
+          "type": "string",
+          "description": "Heading id or exact title"
+        },
+        "content": {
+          "type": "string"
+        },
+        "mode": {
+          "default": "replace",
+          "type": "string",
+          "enum": [
+            "replace",
+            "append",
+            "prepend"
+          ]
+        },
+        "expectedVersion": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991,
+          "description": "The version you read; the write is rejected if it has changed"
+        }
+      },
+      "required": [
+        "path",
+        "heading",
+        "content",
+        "expectedVersion"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "replace_doc",
+    "description": "Replace a whole document, frontmatter included, at the version you read",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+        },
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        },
+        "expectedVersion": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content",
+        "expectedVersion"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "update_frontmatter",
+    "description": "Set frontmatter fields; a null value removes the field",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+        },
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        },
+        "set": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          }
+        },
+        "expectedVersion": {
+          "description": "Reject the write if the document is no longer at this version",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "path",
+        "set"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "batch_write",
+    "description": "Atomically apply 1 to 20 document content writes (create_doc/create, patch_section, replace_doc/replace, update_frontmatter) in a single database transaction. Any validation, permission, prefix, or expectedVersion failure rolls back the entire batch.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        },
+        "atomic": {
+          "type": "boolean",
+          "const": true
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "operations": {
+          "minItems": 1,
+          "maxItems": 20,
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "const": "create_doc"
+                  },
+                  "space": {
+                    "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string",
+                    "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+                  },
+                  "title": {
+                    "description": "Required unless content starts with frontmatter",
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "content": {
+                    "type": "string"
+                  },
+                  "summary": {
+                    "type": "string",
+                    "maxLength": 240
+                  }
+                },
+                "required": [
+                  "action",
+                  "path",
+                  "content"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "const": "create"
+                  },
+                  "space": {
+                    "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string",
+                    "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+                  },
+                  "title": {
+                    "description": "Required unless content starts with frontmatter",
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "content": {
+                    "type": "string"
+                  },
+                  "summary": {
+                    "type": "string",
+                    "maxLength": 240
+                  }
+                },
+                "required": [
+                  "action",
+                  "path",
+                  "content"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "const": "patch_section"
+                  },
+                  "space": {
+                    "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string",
+                    "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+                  },
+                  "heading": {
+                    "type": "string",
+                    "description": "Heading id or exact title"
+                  },
+                  "content": {
+                    "type": "string"
+                  },
+                  "mode": {
+                    "default": "replace",
+                    "type": "string",
+                    "enum": [
+                      "replace",
+                      "append",
+                      "prepend"
+                    ]
+                  },
+                  "expectedVersion": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "description": "The version you read; required for atomic batch updates"
+                  },
+                  "summary": {
+                    "type": "string",
+                    "maxLength": 240
+                  }
+                },
+                "required": [
+                  "action",
+                  "path",
+                  "heading",
+                  "content",
+                  "expectedVersion"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "const": "replace_doc"
+                  },
+                  "space": {
+                    "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string",
+                    "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+                  },
+                  "content": {
+                    "type": "string"
+                  },
+                  "expectedVersion": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "description": "The version you read; required for atomic batch updates"
+                  },
+                  "summary": {
+                    "type": "string",
+                    "maxLength": 240
+                  }
+                },
+                "required": [
+                  "action",
+                  "path",
+                  "content",
+                  "expectedVersion"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "const": "replace"
+                  },
+                  "space": {
+                    "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string",
+                    "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+                  },
+                  "content": {
+                    "type": "string"
+                  },
+                  "expectedVersion": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "description": "The version you read; required for atomic batch updates"
+                  },
+                  "summary": {
+                    "type": "string",
+                    "maxLength": 240
+                  }
+                },
+                "required": [
+                  "action",
+                  "path",
+                  "content",
+                  "expectedVersion"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "const": "update_frontmatter"
+                  },
+                  "space": {
+                    "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string",
+                    "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+                  },
+                  "set": {
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  "unset": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "expectedVersion": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "description": "The version you read; required for atomic batch updates"
+                  },
+                  "summary": {
+                    "type": "string",
+                    "maxLength": 240
+                  }
+                },
+                "required": [
+                  "action",
+                  "path",
+                  "expectedVersion"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "required": [
+        "operations"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "move_doc",
+    "description": "Move a document or change its link within the same space. To change only the title, use update_frontmatter instead. Pass optional parentId for a parent-page move. Use null for the space root. With parentId, the destination path is generated from the parent page plus the moved page name and its subtree follows that directory. Legacy from/to path calls remain supported; self/descendant targets return 400 and missing or unauthorized pages return 404. Old page links redirect to the new ones. A move that would let more people or API keys read the page fails with \"confirmation_required\"; ask the user, and only after they agree retry with confirmWiderAccess: true.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+        },
+        "to": {
+          "type": "string",
+          "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+        },
+        "parentId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        },
+        "expectedVersion": {
+          "description": "Reject the write if the document is no longer at this version",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "confirmWiderAccess": {
+          "description": "Set true only after the user confirmed that more people or API keys may read the page",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "reorder_tree",
+    "description": "Set the order of a folder in its folder metadata",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "folder": {
+          "type": "string",
+          "description": "Folder path; when \"space\" is provided, pass a space-relative folder (\"\" for space root) without repeating \"<space>/\""
+        },
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        },
+        "pages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Child names in order; \"...\" stands for the rest"
+        },
+        "expectedVersion": {
+          "description": "Reject the reorder if folder metadata is no longer at this version",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "folder",
+        "pages"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "delete_doc",
+    "description": "Soft delete a document; restore_revision brings it back. A page with child pages fails with \"has_children\"; move or delete the children first",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+        },
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        },
+        "expectedVersion": {
+          "description": "Reject the write if the document is no longer at this version",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "list_revisions",
+    "description": "History of a document, newest first",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+        },
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "list_proposals",
+    "description": "List change proposals and their review status within the spaces and path prefixes this key may read",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        },
+        "status": {
+          "description": "Optional status filter (defaults to \"all\")",
+          "type": "string",
+          "enum": [
+            "all",
+            "pending",
+            "approved",
+            "rejected",
+            "stale"
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "create_asset_upload",
+    "description": "Issue a short-lived, single-use upload URL for an image asset (PNG, JPEG, WebP, GIF, or AVIF <= 10 MiB) in the target space. Requires write permission and respects allow_mcp_write.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Image filename, e.g. \"architecture.png\""
+        },
+        "alt": {
+          "description": "Optional Markdown alt text for the returned markdownRef",
+          "type": "string",
+          "maxLength": 160
+        },
+        "documentId": {
+          "description": "Optional page document ID to bind the asset to",
+          "type": "string",
+          "maxLength": 128
+        },
+        "ttlSeconds": {
+          "description": "Upload token TTL in seconds (60-600, default 300)",
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 600
+        }
+      },
+      "required": [
+        "filename"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "list_assets",
+    "description": "List uploaded image assets in the target space (PNG, JPEG, WebP, GIF, AVIF)",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        },
+        "documentId": {
+          "description": "Optional page document ID filter",
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
+    "name": "restore_revision",
+    "description": "Restore the content of an older revision as a new version. Needs the admin scope.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Document path. When \"space\" is provided, pass a pure space-relative path (e.g. \"index.mdx\", \"mcp/overview.mdx\", \"guide/intro.mdx\") and do NOT repeat the \"<space>/\" prefix. Without \"space\", you may pass \"<space>/<path>\" or a main-space path."
+        },
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        },
+        "version": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "expectedVersion": {
+          "description": "Reject the write if the document is no longer at this version",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "path",
+        "version"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  }
+]

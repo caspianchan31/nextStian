@@ -46,13 +46,9 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { isAdminRole, isOwnerRole, type ApiKeyWriteMode, type UserRole } from '@/lib/auth/types';
-import { api, copyText, formatTime } from '@/lib/client/api';
+import { ApiError, api, copyPendingText, copyText, formatTime } from '@/lib/client/api';
 import { setPlaygroundKey } from '@/lib/client/key-store';
-import {
-  clearStoredKeyTokens,
-  readStoredKeyTokens,
-  writeStoredKeyTokens,
-} from '@/lib/client/key-token-store';
+import { loadKeyToken, readStoredKeyTokens, uploadStoredKeyTokens } from '@/lib/client/key-token-store';
 import { useSessionState } from '@/lib/client/session';
 import {
   DEFAULT_SPACE_SLUG,
@@ -80,6 +76,7 @@ interface Key {
   spaceIds?: string[];
   spaceSlugs?: string[];
   writeMode?: ApiKeyWriteMode;
+  recoverable: boolean;
   createdAt: string;
   lastUsedAt?: string;
   revokedAt?: string;
@@ -1042,12 +1039,11 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
   const [prefixes, setPrefixes] = useState('*');
   const [scopes, setScopes] = useState<string[]>(['read']);
   const [writeMode, setWriteMode] = useState<ApiKeyWriteMode>('direct');
-  const [issued, setIssued] = useState<{ token: string; key: Key } | null>(null);
+  // `manual` marks an existing key shown for selecting by hand because the clipboard refused the write.
+  const [issued, setIssued] = useState<{ token: string; key: Key; manual?: boolean } | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
-  // Plaintext tokens are kept in browser storage per user so a page reload can
-  // restore copying. The API and database still keep hashes only.
-  const [tokenCache, setTokenCache] = useState<Record<string, string>>({});
-  const [tokenCacheOwner, setTokenCacheOwner] = useState<string | null>(null);
+  // Copies left in this browser by older versions that the server has not taken over yet.
+  const [localTokens, setLocalTokens] = useState<Record<string, string>>({});
   const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -1061,30 +1057,29 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
   const [sorting, setSorting] = useState<SortingState>([{ id: 'createdAt', desc: true }]);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    const userId = currentUser?.id ?? null;
-    setTokenCacheOwner(userId);
-    setTokenCache(userId ? readStoredKeyTokens(userId) : {});
-    setIssued(null);
-  }, [currentUser?.id]);
-
-  const visibleTokenCache = tokenCacheOwner === (currentUser?.id ?? null) ? tokenCache : {};
-
   const load = useCallback(async () => {
-    const nextKeys = (await api<{ keys: Key[] }>('/api/admin/keys')).keys;
-    setKeys(nextKeys);
-    if (currentUser?.id) {
-      setTokenCache((prev) => {
-        const validIds = new Set(nextKeys.filter((key) => !key.revokedAt).map((key) => key.id));
-        const next = Object.fromEntries(Object.entries(prev).filter(([keyId]) => validIds.has(keyId)));
-        if (Object.keys(next).length !== Object.keys(prev).length) writeStoredKeyTokens(currentUser.id, next);
-        return next;
-      });
-    }
-  }, [currentUser?.id]);
+    setKeys((await api<{ keys: Key[] }>('/api/admin/keys')).keys);
+  }, []);
   useEffect(() => {
     load().catch((error) => toast.error((error as Error).message));
   }, [load]);
+
+  useEffect(() => {
+    const userId = currentUser?.id;
+    setIssued(null);
+    setLocalTokens(userId ? readStoredKeyTokens(userId) : {});
+    if (!userId) return;
+    let active = true;
+    uploadStoredKeyTokens(userId, (id, token) => api('/api/admin/keys/secret', 'PUT', { id, token }))
+      .then(async ({ uploaded, remaining }) => {
+        if (uploaded > 0) await load();
+        if (active) setLocalTokens(remaining);
+      })
+      .catch((error) => toast.error((error as Error).message));
+    return () => {
+      active = false;
+    };
+  }, [currentUser?.id, load]);
 
   useEffect(() => {
     let active = true;
@@ -1142,29 +1137,26 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
     setPrefixes('*');
   }, []);
 
-  const copyCachedKey = useCallback(async (key: Key) => {
-    const token = visibleTokenCache[key.id];
-    if (!token) {
-      toast.error('当前浏览器没有保存这把 Key，请重新签发');
-      return;
-    }
+  const copyKey = useCallback(async (key: Key) => {
+    const token = loadKeyToken(key, localTokens);
     try {
-      await copyText(token);
+      await copyPendingText(token);
       setCopiedKeyId(key.id);
       window.setTimeout(() => setCopiedKeyId((current) => (current === key.id ? null : current)), 1800);
       toast.success('Key 已复制到剪贴板', { description: key.name });
     } catch {
-      toast.error('复制失败，请检查浏览器剪贴板权限');
+      try {
+        setIssued({ token: await token, key, manual: true });
+        toast.error('浏览器不允许写入剪贴板，请手动选中页面上显示的 Key');
+      } catch (error) {
+        toast.error(
+          error instanceof ApiError && error.status === 422
+            ? '服务端无法解密这份副本（BETTER_AUTH_SECRET 可能已更换）。Key 仍可使用，需要副本请重新签发。'
+            : (error as Error).message,
+        );
+      }
     }
-  }, [visibleTokenCache]);
-
-  const clearPersistentKeys = useCallback(() => {
-    if (!currentUser?.id) return;
-    clearStoredKeyTokens(currentUser.id);
-    setTokenCache({});
-    setIssued(null);
-    toast.success('已清除本机保存的 Key');
-  }, [currentUser?.id]);
+  }, [localTokens]);
 
   function toggleScope(id: string, next: boolean) {
     if (id === 'admin' && !isAdmin) return;
@@ -1187,13 +1179,6 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
       try {
         await api('/api/admin/keys', 'DELETE', { id: key.id });
         if (issued?.key.id === key.id) setIssued(null);
-        setTokenCache((prev) => {
-          if (!(key.id in prev)) return prev;
-          const next = { ...prev };
-          delete next[key.id];
-          if (currentUser?.id) writeStoredKeyTokens(currentUser.id, next);
-          return next;
-        });
         await Promise.all([load(), refreshStats()]);
         toast.success('Key 已吊销（即时生效）', { description: key.name });
       } catch (error) {
@@ -1202,35 +1187,34 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
         setConfirming(null);
       }
     },
-    [confirming, currentUser?.id, issued, load],
+    [confirming, issued, load],
   );
+
+  const dropLocalCopy = useCallback((id: string) => {
+    setLocalTokens((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
 
   const applyRotatedKey = useCallback(
     async (result: { token: string; key: Key }) => {
+      dropLocalCopy(result.key.id);
       setIssued(result);
       setSelected(result.key.id);
-      setTokenCache((prev) => {
-        const next = { ...prev, [result.key.id]: result.token };
-        if (currentUser?.id) writeStoredKeyTokens(currentUser.id, next);
-        return next;
-      });
       await load().catch((error) => toast.error((error as Error).message));
     },
-    [currentUser?.id, load],
+    [dropLocalCopy, load],
   );
 
   const applyTransferredKey = useCallback(
     async (key: Key) => {
+      dropLocalCopy(key.id);
       setIssued((prev) => (prev?.key.id === key.id ? null : prev));
-      setTokenCache((prev) => {
-        const next = { ...prev };
-        delete next[key.id];
-        if (currentUser?.id) writeStoredKeyTokens(currentUser.id, next);
-        return next;
-      });
       await Promise.all([load(), refreshStats()]).catch((error) => toast.error((error as Error).message));
     },
-    [currentUser?.id, load],
+    [dropLocalCopy, load],
   );
 
   const columns = useMemo(
@@ -1271,6 +1255,14 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                 <div className="lg-mono text-[11px] text-[var(--lg-text-3)]">{key.hint}…</div>
                 {key.rotatedAt && (
                   <div className="text-[11px] text-[var(--lg-text-3)]">轮换于 {formatTime(key.rotatedAt)}</div>
+                )}
+                {!revoked && key.userId === currentUser?.id && !key.recoverable && !key.pendingRotation && !localTokens[key.id] && (
+                  <div
+                    className="text-[11px] text-[var(--lg-text-3)]"
+                    title="如果当时签发它的浏览器里还留着明文，用那个浏览器打开本页即可补传"
+                  >
+                    创建于旧版本，无法找回，请轮换或重新签发
+                  </div>
                 )}
               </div>
             </div>
@@ -1390,19 +1382,16 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               >
                 接入
               </button>
-              <button
-                type="button"
-                className="lg-btn lg-btn-sm shrink-0 whitespace-nowrap"
-                onClick={() => void copyCachedKey(key)}
-                title={
-                  visibleTokenCache[key.id]
-                    ? '在当前浏览器本机重复复制这把 Key'
-                    : '这把 Key 未保存在当前浏览器，无法恢复明文'
-                }
-              >
-                {copiedKeyId === key.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                {copiedKeyId === key.id ? '已复制' : '复制 Key'}
-              </button>
+              {key.userId === currentUser?.id && (key.recoverable || localTokens[key.id]) && (
+                <button
+                  type="button"
+                  className="lg-btn lg-btn-sm shrink-0 whitespace-nowrap"
+                  onClick={() => void copyKey(key)}
+                >
+                  {copiedKeyId === key.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedKeyId === key.id ? '已复制' : '复制 Key'}
+                </button>
+              )}
               <button
                 type="button"
                 className="lg-btn lg-btn-sm shrink-0 whitespace-nowrap"
@@ -1444,7 +1433,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
         },
       }),
     ],
-    [beginEditKey, confirming, copyCachedKey, copiedKeyId, currentUser?.id, isAdmin, revokeKey, selected, spaceSlugById, visibleTokenCache],
+    [beginEditKey, confirming, copyKey, copiedKeyId, currentUser?.id, isAdmin, localTokens, revokeKey, selected, spaceSlugById],
   );
 
   const table = useReactTable({
@@ -1483,11 +1472,6 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
             } else {
               const result = await api<{ token: string; key: Key }>('/api/admin/keys', 'POST', payload);
               setIssued(result);
-              setTokenCache((prev) => {
-                const next = { ...prev, [result.key.id]: result.token };
-                if (currentUser?.id) writeStoredKeyTokens(currentUser.id, next);
-                return next;
-              });
               setSelected(result.key.id);
               toast.success('API Key 已签发', { description: `${result.key.name}（${result.key.scopes.join(', ')}）` });
             }
@@ -1631,7 +1615,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
           <span className="text-[12px] text-[var(--lg-text-3)]">
-            有效权限 = Key 授权 ∩ 归属成员当前角色 · 服务端仅持久化 SHA-256 哈希
+            有效权限 = Key 授权 ∩ 归属成员当前角色 · 鉴权只比对 SHA-256 哈希
           </span>
           <PrimaryActionButton
             type="submit"
@@ -1655,7 +1639,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[13.5px] font-semibold text-[var(--lg-text)]">
-                明文密钥已保存到本机：{issued.key.name}
+                {issued.manual ? '请手动选中复制' : 'API Key 已签发'}：{issued.key.name}
               </span>
               <span
                 className="lg-chip !text-[10.5px]"
@@ -1665,7 +1649,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               </span>
             </div>
             <span className="lg-chip" data-tone="amber">
-              浏览器本机保存
+              仅创建者可取回
             </span>
           </div>
 
@@ -1703,7 +1687,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
             </Link>
             <button type="button" className="lg-btn lg-btn-sm" onClick={() => setIssued(null)}>
               <EyeOff className="h-3.5 w-3.5" />
-              我已保存
+              收起
             </button>
           </div>
         </motion.div>
@@ -1716,17 +1700,9 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
             {isAdmin ? '全部已签发密钥' : '我的 API 密钥'} · 共 {keys.length} 条记录
           </span>
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="text-[11.5px] text-[var(--lg-text-3)]">
-            新签发的 Key 明文会保存在此浏览器本机，刷新页面后仍可重复复制。服务端仍只保存哈希，未在本机保存的旧 Key 无法恢复明文，需要重新签发。
-          </p>
-          {Object.keys(visibleTokenCache).length > 0 && (
-            <button type="button" className="lg-btn lg-btn-sm" onClick={clearPersistentKeys}>
-              <Trash2 className="h-3.5 w-3.5" />
-              清除本机 Key
-            </button>
-          )}
-        </div>
+        <p className="text-[11.5px] text-[var(--lg-text-3)]">
+          自己创建的 Key 可以在任何浏览器登录后复制：服务端加密保存一份副本，只有创建者能取回，每次取回记入审计。旧版本签发的 Key，如果某个浏览器里还留着明文，用它打开本页会自动补传；哪里都没有的无法找回，请重新签发。
+        </p>
 
         {keys.length === 0 ? (
           <div className="flex flex-col items-center gap-2 rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] py-12 text-center">

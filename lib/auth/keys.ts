@@ -1,10 +1,11 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
-import { principalAuditActor, recordAuditEventSafe } from '../audit/service';
+import { principalAuditActor, recordAuditEvent, recordAuditEventSafe } from '../audit/service';
 import { DEFAULT_SPACE_ID, ensureDbReady, schema, type AppDbOrTx } from '@/lib/db';
 import type { ApiKeyRow } from '@/lib/db/schema';
 import { normalizePathPrefix } from '../docs/paths';
 import { DocsError } from '../errors';
+import { openKeySecret, sealKeySecret } from './key-secret';
 import {
   canManageSpace,
   canReadSpaceWithRole,
@@ -40,6 +41,7 @@ export interface PublicKey {
   spaceIds: string[];
   spaceSlugs: string[];
   writeMode: ApiKeyWriteMode;
+  recoverable: boolean; // an encrypted copy exists for the creator to copy again
   createdAt: string;
   lastUsedAt?: string;
   revokedAt?: string;
@@ -315,6 +317,7 @@ function toPublicKey(
     spaceIds,
     spaceSlugs,
     writeMode: isValidApiKeyWriteMode(row.writeMode) ? row.writeMode : 'direct',
+    recoverable: row.secretCiphertext !== null,
     createdAt: row.createdAt.toISOString(),
     lastUsedAt: row.lastUsedAt ? row.lastUsedAt.toISOString() : undefined,
     revokedAt: row.revokedAt ? row.revokedAt.toISOString() : undefined,
@@ -501,6 +504,7 @@ export async function issueKey(
       name: grant.name,
       keyPrefix,
       keyHash,
+      secretCiphertext: sealKeySecret(id, token),
       scopes: grant.scopes,
       pathPrefixes: grant.boundPathPrefixes,
       spaceIds: grant.spaceIds,
@@ -649,7 +653,7 @@ export async function rotateKey(actor: UserPrincipal, id: string): Promise<{ tok
   const { token, keyPrefix, keyHash } = newSecret();
   const [updated] = await db
     .update(schema.apiKeys)
-    .set({ keyPrefix, keyHash, rotatedAt: new Date(), lastUsedAt: null })
+    .set({ keyPrefix, keyHash, secretCiphertext: sealKeySecret(id, token), rotatedAt: new Date(), lastUsedAt: null })
     .where(and(eq(schema.apiKeys.id, id), eq(schema.apiKeys.userId, actor.userId), isNull(schema.apiKeys.revokedAt)))
     .returning();
   if (!updated) throw new DocsError('not_found', 'Unknown key');
@@ -699,6 +703,7 @@ export async function transferKey(actor: UserPrincipal, id: string, userId: stri
       userId: target.id,
       keyPrefix: 'pending',
       keyHash: `${PENDING_HASH_PREFIX}${randomBytes(32).toString('hex')}`,
+      secretCiphertext: null,
       lastUsedAt: null,
     })
     .where(and(eq(schema.apiKeys.id, id), eq(schema.apiKeys.userId, key.userId), isNull(schema.apiKeys.revokedAt)))
@@ -706,6 +711,70 @@ export async function transferKey(actor: UserPrincipal, id: string, userId: stri
   if (!updated) throw new DocsError('not_found', 'Unknown key');
   await recordKeyEvent(actor, id, extractSpaceIds(key), 'key.transferred', { from: key.userId, to: target.id });
   return toPublicKey(updated, target.name, spaceSlugById);
+}
+
+/** Only the creator may touch a key's secret; everyone else sees the same answer as for a missing key. */
+async function findOwnKey(actor: UserPrincipal, id: string): Promise<ApiKeyRow> {
+  const db = await ensureDbReady();
+  const [row] = await db
+    .select()
+    .from(schema.apiKeys)
+    .where(and(eq(schema.apiKeys.id, id), eq(schema.apiKeys.userId, actor.userId)))
+    .limit(1);
+  if (!row) throw new DocsError('not_found', 'Unknown key');
+  return row;
+}
+
+const matchesKeyHash = (row: ApiKeyRow, token: string) =>
+  timingSafeEqual(Buffer.from(digestHex(token), 'hex'), Buffer.from(row.keyHash, 'hex'));
+
+/** Returns the plaintext of the actor's own key, after writing an audit event in each bound space. */
+export async function revealKeySecret(actor: UserPrincipal, id: string): Promise<string> {
+  const row = await findOwnKey(actor, id);
+  if (row.revokedAt) throw new DocsError('not_found', 'Unknown key');
+  if (row.secretCiphertext === null) {
+    throw new DocsError('not_found', 'This key was issued by an older version and cannot be recovered');
+  }
+  const token = openKeySecret(row.id, row.secretCiphertext);
+  if (token === null || !matchesKeyHash(row, token)) {
+    throw new DocsError(
+      'invalid_content',
+      'The stored copy cannot be decrypted, BETTER_AUTH_SECRET may have changed. The key still works.',
+    );
+  }
+
+  const db = await ensureDbReady();
+  const spaces = await resolveSpaceMetaMap(db, extractSpaceIds(row));
+  for (const spaceId of spaces.size > 0 ? spaces.keys() : [DEFAULT_SPACE_ID]) {
+    await recordAuditEvent(db, {
+      spaceId,
+      actorType: 'user',
+      actorId: actor.userId,
+      actorName: actor.name,
+      eventType: 'api_key.secret_revealed',
+      targetType: 'api_key',
+      targetId: row.id,
+      metadata: { keyName: row.name },
+    });
+  }
+  return token;
+}
+
+/**
+ * Stores a recovery copy supplied by the creator, for keys whose plaintext only lived in a browser.
+ * `bad_request` tells the browser its copy is useless; any other error means it should keep it.
+ */
+export async function storeKeySecret(actor: UserPrincipal, id: string, token: string): Promise<void> {
+  const row = await findOwnKey(actor, id);
+  if (row.revokedAt) throw new DocsError('bad_request', 'This key is revoked');
+  if (!matchesKeyHash(row, token)) {
+    throw new DocsError('bad_request', 'Token does not match this key');
+  }
+  const db = await ensureDbReady();
+  await db
+    .update(schema.apiKeys)
+    .set({ secretCiphertext: sealKeySecret(row.id, token) })
+    .where(and(eq(schema.apiKeys.id, row.id), isNull(schema.apiKeys.revokedAt)));
 }
 
 /**

@@ -25,6 +25,7 @@ import {
 } from '../docs/source';
 import { assertNoNul } from '../docs/validate';
 import * as proposals from '../proposals/service';
+import { instrumentMcpServer, instrumentSearch } from '../telemetry/instrument';
 import { citationUrl } from '../search/query';
 import { registerDocPrompts } from './prompts';
 import { registerDocResources } from './resources';
@@ -125,7 +126,7 @@ async function search(
 
   const builtSpaceIds: string[] = [];
   const indexed =
-    usesSearchIndex() && targetSpaces.length > 0
+    usesSearchIndex(query) && targetSpaces.length > 0
       ? await searchIndexedPages(principal, query, targetSpaces, { limit, onePerUrl: false })
       : null;
   if (indexed) {
@@ -249,6 +250,7 @@ export function createDocsMcpServer(principal: Principal) {
         'Read with get_tree, get_doc_outline and read_section (or nextstian://<space>/<path> resources). Path rules: (1) When "space" is provided, pass a pure space-relative path (e.g. "index.mdx", "mcp/overview.mdx", "guide/intro.mdx") and do NOT repeat the "<space>/" prefix. (2) When "space" is omitted on write operations, bare nested paths do not guess-create new top-level folders in "main"; pass "space" explicitly or prefix with "main/...". Before patch_section, read the current version and pass it as expectedVersion; on version_conflict read again and retry. Use batch_write for atomic multi-document writes (1-20 operations). Content is GFM Markdown plus the Fumadocs components Callout, Cards, Card, Steps, Step, Tabs, Tab, Accordions, Accordion and <OpenAPI /> (or ```openapi fenced blocks for inline OpenAPI specs) with quoted string attributes only.',
     },
   );
+  instrumentMcpServer(mcp);
 
   if (hasScope(principal, 'read')) {
     registerDocResources(mcp, principal);
@@ -400,7 +402,13 @@ export function createDocsMcpServer(principal: Principal) {
       }),
     },
     async (args) =>
-      run((onSpace) => search(principal, args.query, args.pathPrefix, args.space, args.limit, onSpace)),
+      run((onSpace) =>
+        instrumentSearch(
+          'mcp',
+          () => search(principal, args.query, args.pathPrefix, args.space, args.limit, onSpace),
+          (result) => result.hits.length,
+        ),
+      ),
   );
   mcp.registerTool(
     'create_doc',

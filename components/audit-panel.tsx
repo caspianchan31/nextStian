@@ -31,6 +31,7 @@ const LABELS: Record<string, string> = {
   'access_review.completed': '批准访问复查',
   'access_review.cancelled': '取消访问复查',
   'audit.exported': '导出审计',
+  'api_key.secret_revealed': '取回 API Key 明文',
 };
 
 export function AuditPanel({ spaceSlug }: { spaceSlug: string }) {

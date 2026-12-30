@@ -7,10 +7,14 @@ export const HISTOGRAMS = {
   nextstian_http_request_duration_seconds: 'HTTP request duration until the response is closed.',
   nextstian_db_query_duration_seconds: 'Database query duration as seen by the application, including queueing.',
   nextstian_render_duration_seconds: 'Server-side Markdown/MDX pipeline duration.',
+  nextstian_search_duration_seconds: 'Search duration at the HTTP and MCP search boundary.',
+  nextstian_mcp_call_duration_seconds: 'MCP tool, resource and prompt request duration.',
+  nextstian_webhook_delivery_duration_seconds: 'Duration of one webhook delivery attempt.',
 } as const;
 
 export const COUNTERS = {
   nextstian_http_requests_aborted_total: 'HTTP requests whose connection closed before the response finished.',
+  nextstian_telemetry_spans_dropped_total: 'Trace spans lost because an OTLP export failed.',
 } as const;
 
 export const DURATION_BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30];
@@ -61,12 +65,12 @@ export function observeDuration(
   series.count += 1;
 }
 
-export function incrementCounter(name: keyof typeof COUNTERS, labels: Record<string, string>): void {
+export function incrementCounter(name: keyof typeof COUNTERS, labels: Record<string, string>, by = 1): void {
   const { counters } = metricsStore();
   let family = counters.get(name);
   if (!family) counters.set(name, (family = new Map()));
   const key = formatLabels(labels);
-  family.set(key, (family.get(key) ?? 0) + 1);
+  family.set(key, (family.get(key) ?? 0) + by);
 }
 
 export async function timeRender<T>(format: 'md' | 'mdx', task: () => Promise<T>): Promise<T> {

@@ -10,6 +10,9 @@ import { hasScope, isPathAllowedInSpace, type Principal, type SpaceRole } from '
 import { DEFAULT_SPACE_SLUG, ensureDbReady, sanitizeDbErrorMessage, schema, type AppDbOrTx } from '../db';
 import type { SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
+import { getSearchProvider } from '../extensions/registry';
+import { queryProvider } from '../extensions/search';
+import type { SearchProvider } from '../extensions/types';
 import {
   computeFacets,
   contentKinds,
@@ -21,12 +24,20 @@ import {
 } from '../search/facets';
 import { highlightRanges } from '../search/highlight';
 import { ensureSearchIndex, resetSearchFreshness } from '../search/indexer';
-import { describePages, type PageLink, type SearchScope } from '../search/pages';
-import { citationUrl, findPages, pageHits, type IndexedHit, type RankedPage } from '../search/query';
+import { describePages, pageBreadcrumbs, type PageLink, type SearchScope } from '../search/pages';
+import {
+  citationUrl,
+  FACET_WINDOW,
+  findPages,
+  pageHits,
+  type IndexedHit,
+  type IndexedPage,
+  type RankedPage,
+} from '../search/query';
 import { parseSearchQuery } from '../search/tokenize';
 import { registerStarterDocsBootstrap } from './bootstrap';
 import { sanitizeFolderMeta } from './meta-schema';
-import { parseDocsRouteSlug, spaceDocUrl } from './paths';
+import { isWithinPrefixes, parseDocsRouteSlug, spaceDocUrl } from './paths';
 
 registerStarterDocsBootstrap();
 import { rowToActor } from './revisions';
@@ -458,10 +469,17 @@ const DEFAULT_INDEX_LIMIT = 60;
 /** The in-memory engine filters after searching, so filtered searches ask it for this many. */
 const MEMORY_FILTER_LIMIT = 5_000;
 
-/** `NEXTSTIAN_SEARCH_ENGINE=memory` turns the database index off. */
-export function usesSearchIndex(tag?: string[]): boolean {
-  return process.env.NEXTSTIAN_SEARCH_ENGINE !== 'memory' && !tag?.length;
+/**
+ * Whether `searchIndexedPages` should be tried: an installed search provider or the database
+ * index. `NEXTSTIAN_SEARCH_ENGINE=memory` turns the index off.
+ */
+export function usesSearchIndex(query: string, tag?: string[]): boolean {
+  if (tag?.length) return false;
+  return process.env.NEXTSTIAN_SEARCH_ENGINE !== 'memory' || (Boolean(getSearchProvider()) && query.trim() !== '');
 }
+
+const indexLimit = (limit: number | undefined, spaces: number) =>
+  limit !== undefined && limit > 0 ? limit : DEFAULT_INDEX_LIMIT * spaces;
 
 export interface IndexedSearch extends SearchOutcome {
   /** The pages behind the hits, keyed by URL. */
@@ -484,10 +502,61 @@ function facetPage(page: RankedPage, space: SpaceRow): FacetPage {
 }
 
 /**
- * Searches the database index. Every returned or counted page has passed the same permission
- * check as the reader, and only the matching pages and their ancestors are read. Resolves to
- * `null` when the index cannot answer completely, so the caller falls back to the in-memory
- * search.
+ * Offers the installed provider the readable pages that pass the folder and filters. Facets count
+ * the pages it returns. Resolves to `null` when it declines or fails.
+ */
+async function searchWithProvider(
+  provider: SearchProvider,
+  principal: Principal,
+  query: string,
+  targets: ReadonlyArray<{ slug: string; folder?: string }>,
+  { limit, filters = {}, facets }: Pick<SearchReadableOptions, 'limit' | 'filters' | 'facets'>,
+): Promise<IndexedSearch | null> {
+  const readable = new Map<string, IndexedPage>();
+  const described = new Map<string, FacetPage>();
+  const pages: IndexedSearch['pages'] = new Map();
+  const spaceIds: string[] = [];
+  for (const target of targets) {
+    const source = await buildSource(principal, target.slug, {
+      withContent: Boolean(facets || filters.contentType),
+    });
+    spaceIds.push(getSourceMeta(source)!.spaceId);
+    const breadcrumbs = pageBreadcrumbs(source.getPageTree());
+    const facetPages = sourceFacetPages(source);
+    for (const page of source.getPages()) {
+      const { summary, title } = page.data;
+      const facet = facetPages.get(page.url)!;
+      if (target.folder && !isWithinPrefixes(summary.path, [target.folder])) continue;
+      if (!matchesFilters(facet, filters)) continue;
+      readable.set(facet.id, { pageId: facet.id, url: page.url, title, breadcrumbs: breadcrumbs.get(page.url) });
+      described.set(facet.id, facet);
+      pages.set(page.url, { spaceSlug: summary.spaceSlug, path: summary.path, url: page.url, version: summary.version });
+    }
+  }
+
+  const max = indexLimit(limit, targets.length);
+  const asked = facets ? Math.max(max, FACET_WINDOW) : max;
+  const hits = await queryProvider(provider, query, readable, pages, asked);
+  if (!hits) return null;
+  return {
+    hits: hits.slice(0, max),
+    pages,
+    spaceIds,
+    ...(facets
+      ? {
+          facets: computeFacets(
+            hits.map((hit) => described.get(hit.pageId)!),
+            { includeAuthor: principal.kind !== 'anonymous', complete: hits.length < asked },
+          ),
+        }
+      : {}),
+  };
+}
+
+/**
+ * Searches with the installed search provider, then the database index. Every returned or counted
+ * page has passed the same permission check as the reader. Resolves to `null` when neither can
+ * answer completely, so the caller falls back to the in-memory search.
  */
 export async function searchIndexedPages(
   principal: Principal,
@@ -495,6 +564,12 @@ export async function searchIndexedPages(
   targets: ReadonlyArray<{ slug: string; folder?: string }>,
   options: Pick<SearchReadableOptions, 'limit' | 'filters' | 'facets'> & { onePerUrl?: boolean } = {},
 ): Promise<IndexedSearch | null> {
+  const provider = query.trim() ? getSearchProvider() : undefined;
+  if (provider) {
+    const found = await searchWithProvider(provider, principal, query, targets, options);
+    if (found) return found;
+  }
+  if (process.env.NEXTSTIAN_SEARCH_ENGINE === 'memory') return null;
   const terms = parseSearchQuery(query);
   if (!terms) return null;
 
@@ -505,11 +580,11 @@ export async function searchIndexedPages(
     scopes.push({ space, memberRole, folder: target.folder || undefined });
   }
   const spaceIds = scopes.map((scope) => scope.space.id);
+  const max = indexLimit(options.limit, targets.length);
 
   try {
     if (!(await ensureSearchIndex(db, spaceIds))) return null;
-    const { limit, filters, facets, onePerUrl } = options;
-    const max = limit !== undefined && limit > 0 ? limit : DEFAULT_INDEX_LIMIT * targets.length;
+    const { filters, facets, onePerUrl } = options;
     const found = await findPages(db, principal, terms, scopes, { limit: max, filters, facets });
 
     const links = new Map<string, PageLink>();
@@ -745,7 +820,7 @@ async function runSearch(
     if (!query.trim() || slugs.length === 0) return { hits: [] };
   }
 
-  if (usesSearchIndex(options.tag)) {
+  if (usesSearchIndex(query, options.tag)) {
     const indexed = await searchIndexedPages(principal, query, slugs.map((slug) => ({ slug })), options);
     if (indexed) return indexed;
   }

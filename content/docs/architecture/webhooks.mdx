@@ -45,14 +45,72 @@ flowchart TD
 - **IPv6 与映射地址黑名单**：`::`、`::1`、`fc00::/7`（ULA）、`fe80::/10`（Link-Local）、`ff00::/8`，以及全部 **IPv4-mapped IPv6** 地址（如 `::ffff:127.0.0.1`、`::ffff:169.254.169.254` 及其十六进制形式）。
 - **防 DNS Rebinding 与 30x 跳转绕过**：先调用 `dns.lookup(..., { all: true })` 确保所有 A / AAAA 记录均非私网，再向已验证的 IP 发起连接，并强制 `redirect: 'manual'` 禁止跟随任何 HTTP 30x 重定向。
 
+## 事件信封（版本 1）
+
+请求体是一个 JSON 对象。同一版本内只增加字段，删除或改变字段含义会提升 `version`。接收端应忽略不认识的字段。
+
+```json
+{
+  "version": "1",
+  "id": "msg_6b1f0c2a9d4e8f7a1b2c3d4e",
+  "event": "doc.updated",
+  "occurredAt": "2026-12-29T08:00:00.000Z",
+  "space": { "id": "space_main", "slug": "main" },
+  "actor": { "type": "user", "name": "Alex" },
+  "data": { "path": "guides/quickstart.mdx", "title": "Quickstart", "version": 4 },
+  "deliveryId": "0f9c0b9e-3f59-4a3b-9a55-2d3c3b1f6a10",
+  "timestamp": 1798531200
+}
+```
+
+| 字段 | 重试时是否变化 | 说明 |
+| --- | --- | --- |
+| `id` | 不变 | 一条事件发给一个订阅的消息 ID，用它做幂等去重 |
+| `occurredAt` | 不变 | 事件发生时间 |
+| `deliveryId` | 每次尝试都变 | 对应投递日志里的一次尝试 |
+| `timestamp` | 每次尝试都变 | 本次尝试的 Unix 秒，参与签名 |
+
+`data` 只含元数据，不含正文和密钥。
+
+## 投递约定
+
+- 返回任意 `2xx` 表示接收成功。其他状态码、超时（10 秒）和网络错误算失败，`3xx` 也算失败。
+- 首次投递在事务提交后立即发送。失败后进入重试队列，含首次最多尝试 5 次，间隔从 30 秒起按指数增长。
+- 重试由 `POST /api/admin/webhooks/outbox`（需要管理员会话）触发，实际间隔取决于调用它的频率。
+- 同一条消息可能到达多次，接收端必须按 `id` 去重。去重记录建议保留至少 7 天。
+- 不保证顺序。需要顺序时比较 `occurredAt` 和 `data.version`。
+- 首次发送前事件只在内存里。进程在这之间退出，该事件会丢失。需要完整一致的下游应定期做全量对账。
+
 ## HMAC-SHA256 签名请求头与验签示例
 
 每次推送都会携带以下标准请求头，签名原文为 `"<timestamp>.<rawBody>"`：
 
 - `X-NextStian-Event`：事件类型（如 `doc.updated`、`webhook.ping`）
-- `X-NextStian-Delivery`：唯一投递请求 ID（可用于幂等去重）
+- `X-NextStian-Event-Id`：消息 ID，与请求体的 `id` 相同
+- `X-NextStian-Webhook-Version`：信封版本，当前为 `1`
+- `X-NextStian-Delivery`：本次尝试的 ID，重试时会变化，不能用来去重
 - `X-NextStian-Timestamp`：Unix 秒级时间戳（建议校验时间窗口如 `<= 300s` 防重放）
 - `X-NextStian-Signature-256`：格式 `sha256=<hex>`，使用你的 Webhook 密钥对 `${timestamp}.${rawBody}` 计算 HMAC-SHA256
+
+签名只覆盖时间戳和请求体，请以验签通过的请求体为准读取 `event` 和 `id`，不要以请求头为准。
+
+### 用现成库验签（Standard Webhooks）
+
+每个请求同时带 [Standard Webhooks](https://www.standardwebhooks.com/) 头，任何语言的 Standard Webhooks 库都能直接验签：
+
+- `webhook-id`：与请求体的 `id` 相同，重试时不变
+- `webhook-timestamp`：本次尝试的 Unix 秒
+- `webhook-signature`：`v1,<base64>`，覆盖 `${webhook-id}.${webhook-timestamp}.${rawBody}`
+
+```ts
+import { Webhook } from 'standardwebhooks';
+
+const event = new Webhook(process.env.NEXTSTIAN_WEBHOOK_SECRET!).verify(rawBody, headers);
+```
+
+NextStian 生成的 `whsec_` 密钥可以原样传给库。如果创建订阅时填了自定义密钥，传 `whsec_` 加上该密钥的 base64；以 `whsec_` 开头但库解不开的自定义密钥也一样。库固定检查 5 分钟时间窗，去重仍要按 `webhook-id` 自己做。
+
+仓库里的客户端包（`packages/client`，见 `docs/guides/sdk.md`）提供 `verifyWebhook`，在标准库验签之上加了按 `id` 去重。原有的 `X-NextStian-*` 签名继续有效，下面是不依赖任何库的实现。
 
 <Tabs items="Node.js (TypeScript), Python (FastAPI / Flask)">
   <Tab value="Node.js (TypeScript)">

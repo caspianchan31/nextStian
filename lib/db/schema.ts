@@ -303,6 +303,7 @@ export const apiKeys = pgTable(
     name: text('name').notNull(),
     keyPrefix: text('key_prefix').notNull(),
     keyHash: text('key_hash').notNull().unique(),
+    secretCiphertext: text('secret_ciphertext'),
     scopes: jsonb('scopes').$type<Scope[]>().notNull(),
     pathPrefixes: jsonb('path_prefixes').$type<string[]>().notNull(),
     spaceIds: jsonb('space_ids').$type<string[]>().notNull().default(['space_main']),
