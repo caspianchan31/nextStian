@@ -22,9 +22,11 @@ export function assertNoNul(value: string, fieldName?: string): string {
  * Safely formats an unexpected error for server logs without leaking Drizzle/PG
  * query parameters (`params`), SQL text, passwords, tokens, or connection credentials.
  */
-export function sanitizeErrorForLog(error: unknown): string {
+export function sanitizeErrorForLog(error: unknown, secrets: readonly string[] = []): string {
+  const redact = (text: string) =>
+    secrets.reduce((out, secret) => (secret.length >= 8 ? out.split(secret).join('***') : out), text);
   if (!(error instanceof Error)) {
-    return String(error).replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 200) || 'Unknown error';
+    return redact(String(error)).replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 200) || 'Unknown error';
   }
 
   const errObj = error as Error & { code?: unknown; cause?: unknown };
@@ -47,7 +49,7 @@ export function sanitizeErrorForLog(error: unknown): string {
     ? 'Database query failed'
     : withoutParams;
 
-  const sanitized = withoutSql
+  const sanitized = redact(withoutSql)
     .replace(/(postgres(?:ql)?:\/\/)([^@\s/]+)@/gi, '$1***@')
     .replace(/(password\s*=\s*)([^\s;]+)/gi, '$1***')
     .replace(/[\u0000-\u001f]/g, ' ')

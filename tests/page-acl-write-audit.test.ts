@@ -181,6 +181,62 @@ describe('page ACL write audit', () => {
     const deleted = await docs.deleteDoc(owner, { space: 'main', path: page.path, expectedVersion: page.version });
     await expectNotFound(docs.restoreRevision(editor, { space: 'main', path: page.path, version: deleted.version }));
   });
+
+  async function createDeletedPage(
+    path: string,
+    grants?: Parameters<typeof setRestricted>[2],
+  ) {
+    const page = await createPage(owner, path, path);
+    if (grants) await setRestricted(activeDb, page.docId, grants);
+    return docs.deleteDoc(owner, { space: 'main', path: page.path, expectedVersion: page.version });
+  }
+
+  async function deletedPaths(principal: Parameters<typeof docs.listDeleted>[0]) {
+    return (await docs.listDeleted(principal, 'main')).map((item) => item.path).sort();
+  }
+
+  it('lists only the deleted pages a principal can restore', async () => {
+    const open = await createDeletedPage('list-open.mdx');
+    const hidden = await createDeletedPage('list-hidden.mdx', []);
+    const readOnly = await createDeletedPage('list-read-only.mdx', [
+      { subjectType: 'user', subjectId: editor.userId, role: 'viewer' },
+    ]);
+    const managed = await createDeletedPage('list-managed.mdx', [
+      { subjectType: 'user', subjectId: manager.userId, role: 'manager' },
+    ]);
+    const all = [open.path, hidden.path, readOnly.path, managed.path].sort();
+    const editorKey = createApiKeyPrincipal({
+      keyId: 'key-acl-list', keyName: 'ACL list key', userId: editor.userId, userRole: 'member',
+      scopes: ['read', 'write', 'delete'], pathPrefixes: [''], spaceIds: [DEFAULT_SPACE_ID],
+    });
+
+    expect(await deletedPaths(editor)).toEqual([open.path]);
+    expect(await deletedPaths(manager)).toEqual([managed.path, open.path].sort());
+    expect(await deletedPaths(admin)).toEqual(all);
+    expect(await deletedPaths(owner)).toEqual(all);
+    expect(await deletedPaths(viewer)).toEqual([]);
+    expect(await deletedPaths(editorKey)).toEqual([]);
+  });
+
+  it('does not fall back to an older deletion when the latest one is restricted', async () => {
+    await createDeletedPage('list-reused.mdx');
+    await createDeletedPage('list-reused.mdx', []);
+
+    expect(await deletedPaths(editor)).toEqual([]);
+  });
+
+  it('lists a deleted child only once its parent is live again', async () => {
+    const parent = await createPage(owner, 'list-parent.mdx', 'List parent');
+    const child = await createPage(owner, 'list-parent/child.mdx', 'List child', parent.docId);
+    await docs.deleteDoc(owner, { space: 'main', path: child.path, expectedVersion: child.version });
+    const deletedParent = await docs.deleteDoc(owner, {
+      space: 'main', path: parent.path, expectedVersion: parent.version,
+    });
+
+    expect(await deletedPaths(owner)).toEqual([parent.path]);
+    await docs.restoreRevision(owner, { space: 'main', path: parent.path, version: deletedParent.version });
+    expect(await deletedPaths(owner)).toEqual([child.path]);
+  });
   it('blocks edits to a child when its restricted ancestor is hidden', async () => {
     const parent = await createPage(owner, 'acl-parent.mdx', 'ACL parent');
     const child = await createPage(owner, 'acl-parent/child.mdx', 'ACL child', parent.docId);
