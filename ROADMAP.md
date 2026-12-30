@@ -49,11 +49,11 @@ NextStian is an open-source (**AGPL-3.0**) AI-native documentation platform buil
 
 The next release sequence follows the product decision to improve the human knowledge-base workflow while keeping AI and MCP as first-class collaboration paths. Dates are intentionally omitted until each release has a testable scope and a deployment target.
 
-### v0.6 — Human Workspace *(Released in v1.0.0)*
+### v0.6 — Human Workspace *(Released in v1.0.0; exit criteria covered by tests since v1.6.1)*
 
 This release completes the first Notion-oriented workflow on top of the existing MDX storage model.
 
-Shipped as part of v1.0.0 (2026-12-28). Some exit-criteria checks still lack automated tests.
+Shipped as part of v1.0.0 (2026-12-28).
 
 - Make page hierarchy and page-level access control the foundation of the release. A space remains the top boundary, while every document becomes a page node that can contain child pages.
 - Finish the current quick-create flow for empty and populated spaces.
@@ -68,7 +68,7 @@ The release keeps `path` and `folder_meta` as compatibility projections for URLs
 
 Exit criteria require the empty-space and populated-space creation paths to work after refresh and space switching. Root, nested, and deep child pages must render with stable breadcrumbs. Viewer and read-only principals must not see write controls. Hidden pages and their descendants must return uniform 404 responses across page reads, trees, search, `llms.txt`, exports, attachments, proposals, and MCP. Rename, subtree move, delete, restore, page ACL, and version-conflict cases must be covered by the permission matrix. The existing MCP, REST, import/export, and revision tests must remain green.
 
-### v0.7 — Production Operations *(Released in v1.0.0; exit criteria partially met)*
+### v0.7 — Production Operations *(Released in v1.0.0; exit criteria met in v1.6.1)*
 
 This release makes self-hosted deployments easier to operate and recover.
 
@@ -84,7 +84,7 @@ The release does not promise managed hosting, Kubernetes operators, or a new obs
 
 Exit criteria require a successful backup and restore drill on both supported database engines. A process restart must not lose a queued webhook. Readiness must fail when the database cannot serve requests. The Docker smoke job, dual-engine tests, security matrix, and `npm run verify` must cover the new operational surfaces.
 
-### v0.8 — Identity and Team Interop *(Released in v1.0.0; exit criteria partially met)*
+### v0.8 — Identity and Team Interop *(Released in v1.0.0; exit criteria met in v1.6.1; email-domain mapping not implemented)*
 
 This release adds organization identity without weakening the existing invite and password paths.
 
@@ -229,7 +229,7 @@ Fixes the highest-priority product review findings in search scope, sign-out, pe
 
 Adds installable Claude Code and Codex plugins, editor install links and a copyable setup prompt. See `docs/releases/2026-12-30-v1.5.2-release.md`.
 
-### v1.6 — Identity and Governance *(Current Release)*
+### v1.6 — Identity and Governance *(Released)*
 
 Released as v1.6.0. See `docs/releases/2026-12-30-v1.6.0-release.md` and `docs/guides/governance.md`. SCIM was evaluated and not adopted, so the SCIM duplicate-event criterion does not apply.
 
@@ -244,6 +244,10 @@ This release completes the organization lifecycle after the local and OIDC paths
 SCIM remains optional and cannot create a second role model. Local invite-based login and scoped API Keys remain supported fallback paths.
 
 Exit criteria require tests for group removal, manual-grant preservation, expired grants, SCIM duplicate events, access-review approval, audit export isolation, and emergency key rotation.
+
+### v1.6.1 — Security and Reliability Fixes *(Current Release)*
+
+Hardens sign-in and page access checks, refuses Markdown and formulas that take too long to parse, delivers webhooks from a transactional outbox with a built-in worker, adds PGlite backup and restore, and closes the remaining v0.6 to v0.8 exit-criteria gaps. See `docs/releases/2026-12-30-v1.6.1-release.md`.
 
 ### v2.0 — Optional Structured Editing
 
