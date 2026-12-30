@@ -635,14 +635,48 @@ export function buildEditorDocumentPath(spaceSlug: string, relPath: string): str
   return pageLink(spaceSlug.trim().replace(/^\/+|\/+$/g, ''), normalizeEditorDocPath(relPath), '/edit');
 }
 
+const ROLLBACK_DENIED = '回滚到旧版本需要空间的 admin 或 owner 角色';
+
+/** Mirrors `restoreRevision`: rolling back needs the space `admin` scope, whatever the page grant says. */
+export function RollbackButton({
+  allowed,
+  busy,
+  confirming,
+  onClick,
+  onBlur,
+}: {
+  allowed: boolean;
+  busy: boolean;
+  confirming: boolean;
+  onClick: () => void;
+  onBlur: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={`lg-btn lg-btn-sm !h-[26px] !px-2.5 !text-[11.5px] ${
+        confirming ? '!border-[var(--lg-red)] !text-[var(--lg-red)]' : ''
+      }`}
+      disabled={busy || !allowed}
+      title={allowed ? undefined : ROLLBACK_DENIED}
+      onClick={onClick}
+      onBlur={onBlur}
+    >
+      {confirming ? '确认回滚' : '回滚'}
+    </button>
+  );
+}
+
 export function Editor({
   initialUrl,
   startCreate = false,
   parentId,
+  canRollback,
 }: {
   initialUrl: string;
   startCreate?: boolean;
   parentId?: string;
+  canRollback: boolean;
 }) {
   const router = useRouter();
   const spaceSlug = useMemo(
@@ -784,7 +818,6 @@ export function Editor({
   /* Unknown access keeps the controls on; the server still checks every write. */
   const accessLevel = doc && pageAccess?.documentId === doc.docId ? pageAccess?.level : undefined;
   const viewOnly = accessLevel === 'viewer' || accessLevel === 'none';
-  const cannotRestore = accessLevel !== undefined && accessLevel !== 'manager';
 
   const metadataDirty =
     doc !== null &&
@@ -1495,6 +1528,9 @@ export function Editor({
             修订时间轴 · {revisions.length} 个快照
           </div>
 
+          {!canRollback && revisions.length > 1 && (
+            <p className="px-5 pt-3 text-[11.5px] leading-relaxed text-[var(--lg-text-3)]">{ROLLBACK_DENIED}。</p>
+          )}
           <ol className="flex max-h-[620px] flex-1 flex-col gap-2.5 overflow-y-auto p-4 lg:max-h-none lg:min-h-0">
             {revisions.map((revision, index) => {
               const isAgent = revision.actor.type === 'api_key';
@@ -1559,13 +1595,10 @@ export function Editor({
                           当前版本
                         </span>
                       ) : (
-                        <button
-                          type="button"
-                          className={`lg-btn lg-btn-sm !h-[26px] !px-2.5 !text-[11.5px] ${
-                            isConfirming ? '!border-[var(--lg-red)] !text-[var(--lg-red)]' : ''
-                          }`}
-                          disabled={busy || cannotRestore}
-                          title={cannotRestore ? '需要本页的管理权限' : undefined}
+                        <RollbackButton
+                          allowed={canRollback}
+                          busy={busy}
+                          confirming={isConfirming}
                           onClick={() => {
                             if (!isConfirming) return setConfirmVersion(revision.version);
                             if (dirty && !window.confirm('回滚会丢弃未保存的草稿，继续？')) {
@@ -1575,9 +1608,7 @@ export function Editor({
                             void restore(doc.path, revision.version, doc.version);
                           }}
                           onBlur={() => setConfirmVersion(null)}
-                        >
-                          {isConfirming ? '确认回滚' : '回滚'}
-                        </button>
+                        />
                       )}
                     </div>
                   </div>

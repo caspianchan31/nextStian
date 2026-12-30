@@ -71,7 +71,7 @@ npm run admin:recover -- --email owner@example.com --reset-password --enable
 
 ## OIDC 组同步
 
-组映射由 `NEXTSTIAN_OIDC_GROUP_SPACE_ROLES` 配置。站点所有者在“用户中心”的“OIDC 组同步”里操作。
+组映射由 `NEXTSTIAN_OIDC_GROUP_SPACE_ROLES` 配置，接入方法见 [OIDC 配置指南](oidc.md)。站点所有者在“用户中心”的“OIDC 组同步”里操作。
 
 1. 预演：列出每个账号会新增、改角色、撤销的授权，以及受影响的 API Key。可以填一份尚未生效的映射或一组假设的组名，这类预演只能看不能应用。
 2. 改好环境变量并重启后，再预演一次，确认无误后应用。

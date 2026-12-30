@@ -93,12 +93,20 @@ export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
   const canEdit =
     principal.kind !== 'user' ||
     canWriteSpaceWithRole(principal, authSpace.space, 'write', authSpace.memberRole);
+  const canRollback =
+    principal.kind !== 'user' ||
+    canWriteSpaceWithRole(principal, authSpace.space, 'admin', authSpace.memberRole);
 
   return (
     <ViewPage compact>
       <AdminGate>
         {canEdit ? (
-          <Editor initialUrl={initialUrl} startCreate={startCreate} parentId={parentId || undefined} />
+          <Editor
+            initialUrl={initialUrl}
+            startCreate={startCreate}
+            parentId={parentId || undefined}
+            canRollback={canRollback}
+          />
         ) : (
           <div className="flex flex-1 items-center justify-center p-8">
             <div className="lg-float flex max-w-[440px] flex-col items-center gap-3.5 p-7 text-center">
