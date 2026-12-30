@@ -1,14 +1,19 @@
+import { createHash } from 'node:crypto';
 import { cache } from 'react';
 import { unstable_rethrow } from 'next/navigation';
 import { connection } from 'next/server';
-import { and, asc, eq, isNull } from 'drizzle-orm';
+import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { loader, llms, type MetaData, type PageData, type StaticSource } from 'fumadocs-core/source';
 import { createFromSource } from 'fumadocs-core/search/server';
 import { structure } from 'fumadocs-core/mdx-plugins/remark-structure';
+import type { Folder } from 'fumadocs-core/page-tree';
 import { hasScope, isPathAllowedInSpace, type Principal, type SpaceRole } from '../auth/types';
-import { DEFAULT_SPACE_SLUG, ensureDbReady, schema, type AppDbOrTx } from '../db';
+import { DEFAULT_SPACE_SLUG, ensureDbReady, sanitizeDbErrorMessage, schema, type AppDbOrTx } from '../db';
 import type { SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
+import { ensureSearchIndex } from '../search/indexer';
+import { queryIndex, type IndexedHit, type IndexedPage } from '../search/query';
+import { hasCjk, parseSearchQuery } from '../search/tokenize';
 import { registerStarterDocsBootstrap } from './bootstrap';
 import { sanitizeFolderMeta } from './meta-schema';
 import { parseDocsRouteSlug, spaceDocUrl } from './paths';
@@ -80,6 +85,7 @@ export function getSourceMeta(source: Loader): SourceMeta | undefined {
 export async function buildSource(
   principal: Principal,
   spaceSlug: string = DEFAULT_SPACE_SLUG,
+  options: { withContent?: boolean } = {},
 ) {
   if (!principal) {
     throw new DocsError('unauthorized', 'Principal is required to build document source');
@@ -102,7 +108,7 @@ export async function buildSource(
         path: schema.documents.path,
         title: schema.documents.title,
         description: schema.documents.description,
-        content: schema.documents.content,
+        content: options.withContent === false ? sql<string>`''` : schema.documents.content,
         frontmatter: schema.documents.frontmatter,
         version: schema.documents.version,
         updatedByType: schema.documents.updatedByType,
@@ -387,8 +393,12 @@ export function clearSearchCacheForTests() {
  */
 export function searchServer(source: Loader): SearchApi {
   const meta = sourceMetaMap.get(source);
+  const visiblePages = () =>
+    createHash('sha256')
+      .update(source.getPages().map((page) => `${page.data.summary.docId}@${page.data.summary.version}`).join('|'))
+      .digest('base64url');
   const cacheKey = meta
-    ? `${meta.spaceId}@v${meta.spaceVersion}|${meta.principalScopeKey}`
+    ? `${meta.spaceId}@v${meta.spaceVersion}|${meta.principalScopeKey}|${visiblePages()}`
     : source
         .getPages()
         .map((page) => `${page.data.summary.spaceSlug}/${page.data.summary.path}@${page.data.summary.docId}@${page.data.summary.version}`)
@@ -419,6 +429,79 @@ export interface SearchReadableOptions {
   limit?: number;
   tag?: string[];
   locale?: string;
+}
+
+const DEFAULT_INDEX_LIMIT = 60;
+
+/** `NEXTSTIAN_SEARCH_ENGINE=memory` turns the database index off. */
+export function usesSearchIndex(query: string, tag?: string[]): boolean {
+  return process.env.NEXTSTIAN_SEARCH_ENGINE !== 'memory' && !tag?.length && hasCjk(query);
+}
+
+/** Folder and separator names above each page, matching what the in-memory search returns. */
+function pageBreadcrumbs(source: Loader): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  const named = (name: unknown): name is string => typeof name === 'string' && name.length > 0;
+  const walk = (folder: ReturnType<Loader['getPageTree']> | Folder, parents: string[]) => {
+    const trail = named(folder.name) ? [...parents, folder.name] : parents;
+    if ('index' in folder && folder.index && !out.has(folder.index.url)) out.set(folder.index.url, trail);
+    let current = trail;
+    for (const node of folder.children) {
+      if (node.type === 'separator') current = named(node.name) ? [...trail, node.name] : trail;
+      else if (node.type === 'folder') walk(node, current);
+      else if (!out.has(node.url)) out.set(node.url, current);
+    }
+  };
+  walk(source.getPageTree(), []);
+  return out;
+}
+
+export interface IndexedSearch {
+  hits: IndexedHit[];
+  /** Readable pages of the searched spaces, keyed by URL. */
+  pages: Map<string, DocSummary>;
+  spaceIds: string[];
+}
+
+/**
+ * Searches the database index. Pages come from the same permission-filtered source as the
+ * reader, and only their IDs can be returned. Resolves to `null` when the index cannot
+ * answer completely, so the caller falls back to the in-memory search.
+ */
+export async function searchIndexedPages(
+  principal: Principal,
+  query: string,
+  targets: ReadonlyArray<{ slug: string; includes?: (path: string) => boolean }>,
+  limit?: number,
+  onePerUrl?: boolean,
+): Promise<IndexedSearch | null> {
+  const terms = parseSearchQuery(query);
+  if (!terms) return null;
+
+  const readable = new Map<string, IndexedPage>();
+  const pages = new Map<string, DocSummary>();
+  const spaceIds: string[] = [];
+  for (const target of targets) {
+    const source = await buildSource(principal, target.slug, { withContent: false });
+    spaceIds.push(getSourceMeta(source)!.spaceId);
+    const breadcrumbs = pageBreadcrumbs(source);
+    for (const page of source.getPages()) {
+      const { summary, title } = page.data;
+      if (target.includes && !target.includes(summary.path)) continue;
+      readable.set(summary.docId!, { url: page.url, title, breadcrumbs: breadcrumbs.get(page.url) });
+      pages.set(page.url, summary);
+    }
+  }
+
+  try {
+    const db = await ensureDbReady();
+    if (!(await ensureSearchIndex(db, spaceIds))) return null;
+    const max = limit !== undefined && limit > 0 ? limit : DEFAULT_INDEX_LIMIT * targets.length;
+    return { hits: await queryIndex(db, terms, readable, max, onePerUrl), pages, spaceIds };
+  } catch (error) {
+    console.error(`[search] index query failed: ${sanitizeDbErrorMessage(error).slice(0, 300)}`);
+    return null;
+  }
 }
 
 export interface SearchReadablePageOptions extends SearchReadableOptions {
@@ -493,7 +576,9 @@ async function searchWithCjkRecall(
 
 /**
  * Searches either a single authorized space (throwing uniform 404 when invisible/missing)
- * or merges isolated per-space search results across all spaces readable by `principal`.
+ * or searches across all spaces readable by `principal`. CJK queries are ranked by the
+ * PostgreSQL index; everything else, and CJK while the index is incomplete, uses the
+ * per-space in-memory search.
  * Every result carries its space-qualified URL (`/docs/<space>/<slug>`).
  */
 export async function searchReadableSpaces(
@@ -513,6 +598,10 @@ export async function searchReadableSpaces(
   };
 
   if (trimmedSpace) {
+    if (usesSearchIndex(query, options.tag)) {
+      const indexed = await searchIndexedPages(principal, query, [{ slug: trimmedSpace }], options.limit);
+      if (indexed) return indexed.hits;
+    }
     const source = await buildSource(principal, trimmedSpace);
     if (!query.trim()) return [];
     return searchWithCjkRecall(searchServer(source), query, searchOpts);
@@ -525,6 +614,12 @@ export async function searchReadableSpaces(
   const readableSpaces = await listReadableSpaces(principal);
   if (!query.trim() || readableSpaces.length === 0) {
     return [];
+  }
+
+  if (usesSearchIndex(query, options.tag)) {
+    const targets = readableSpaces.map((space) => ({ slug: space.slug }));
+    const indexed = await searchIndexedPages(principal, query, targets, options.limit);
+    if (indexed) return indexed.hits;
   }
 
   const bySpace: SearchResultItem[][] = [];

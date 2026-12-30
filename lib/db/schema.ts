@@ -2,6 +2,7 @@ import { sql } from 'drizzle-orm';
 import {
   type AnyPgColumn,
   boolean,
+  customType,
   index,
   integer,
   jsonb,
@@ -578,6 +579,32 @@ export const webhookOutbox = pgTable(
   ],
 );
 
+const tsvector = customType<{ data: string }>({ dataType: () => 'tsvector' });
+
+/** Derived search data for one page. Rows can be dropped and rebuilt at any time. */
+export const documentSearchIndex = pgTable(
+  'document_search_index',
+  {
+    documentId: text('document_id')
+      .primaryKey()
+      .references(() => documents.id, { onDelete: 'cascade' }),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    sourceHash: text('source_hash').notNull(),
+    tsv: tsvector('tsv').notNull(),
+    sections: jsonb('sections')
+      .$type<{ headings: Array<{ id: string; content: string }>; contents: Array<{ heading?: string; content: string }> }>()
+      .notNull(),
+    truncated: boolean('truncated').notNull().default(false),
+    indexedAt: timestamp('indexed_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('document_search_index_tsv_idx').using('gin', table.tsv),
+    index('document_search_index_space_idx').on(table.spaceId),
+  ],
+);
+
 /** Structured, space-scoped operational and security events. */
 export const auditEvents = pgTable(
   'audit_events',
@@ -613,6 +640,7 @@ export const schema = {
   documents,
   documentPermissions,
   documentRedirects,
+  documentSearchIndex,
   revisions,
   folderMeta,
   apiKeys,
