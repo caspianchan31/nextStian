@@ -15,6 +15,8 @@ import {
 import { GET as metadataGET } from '@/app/.well-known/oauth-authorization-server/route';
 import { GET as resourceGET } from '@/app/.well-known/oauth-protected-resource/route';
 import { GET as authorizeGET, POST as authorizePOST } from '@/app/api/oauth/authorize/route';
+import { POST as tokenPOST } from '@/app/api/oauth/token/route';
+import * as oauthModule from '@/lib/auth/oauth';
 import * as principalModule from '@/lib/auth/principal';
 
 describe('OAuth 2.1 API authorization for MCP', () => {
@@ -214,6 +216,68 @@ describe('OAuth 2.1 API authorization for MCP', () => {
       expect(forged.status).toBe(400);
     } finally {
       requireUser.mockRestore();
+    }
+  });
+
+  function tokenRequest(fields: Record<string, string>) {
+    return new Request('http://127.0.0.1:3000/api/oauth/token', { method: 'POST', body: new URLSearchParams(fields) });
+  }
+
+  it('keeps protocol errors from the token endpoint specific', async () => {
+    const unknownClient = await tokenPOST(tokenRequest({ grant_type: 'refresh_token', client_id: 'missing', refresh_token: 'x' }));
+    expect(unknownClient.status).toBe(401);
+    expect(await unknownClient.json()).toMatchObject({ error: 'invalid_client' });
+
+    const notAForm = await tokenPOST(new Request('http://127.0.0.1:3000/api/oauth/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    }));
+    expect(notAForm.status).toBe(400);
+    expect(await notAForm.json()).toEqual({ error: 'invalid_request', error_description: 'Token request must be form encoded' });
+  });
+
+  it('hides unexpected token endpoint failures and keeps secrets out of the log', async () => {
+    const secrets = {
+      code: 'code_' + 'c'.repeat(43),
+      code_verifier: 'verifier-' + 'd'.repeat(50),
+      client_secret: 'secret_' + 'e'.repeat(43),
+    };
+    const redeem = vi
+      .spyOn(oauthModule, 'redeemAuthorizationCode')
+      .mockRejectedValue(new Error(`internal-detail ${Object.values(secrets).join(' ')}`));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const response = await tokenPOST(tokenRequest({
+        grant_type: 'authorization_code',
+        client_id: 'client',
+        redirect_uri: 'http://127.0.0.1:43130/callback',
+        ...secrets,
+      }));
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({ error: 'server_error', error_description: 'Token request failed' });
+      const logged = log.mock.calls.flat().join(' ');
+      expect(logged).toContain('internal-detail');
+      for (const secret of Object.values(secrets)) expect(logged).not.toContain(secret.slice(0, 16));
+    } finally {
+      redeem.mockRestore();
+      log.mockRestore();
+    }
+  });
+
+  it('reports unexpected authorization endpoint failures as server errors and logs them', async () => {
+    const lookup = vi.spyOn(oauthModule, 'getOAuthClient').mockRejectedValue(new Error('internal-detail'));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const response = await authorizeGET(new Request(
+        'http://127.0.0.1:3000/api/oauth/authorize?client_id=c&redirect_uri=http://127.0.0.1/cb&response_type=code&code_challenge=x&code_challenge_method=S256',
+      ));
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({ error: 'server_error', error_description: 'OAuth request failed' });
+      expect(log.mock.calls.flat().join(' ')).toContain('internal-detail');
+    } finally {
+      lookup.mockRestore();
+      log.mockRestore();
     }
   });
 });

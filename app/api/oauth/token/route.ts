@@ -1,16 +1,27 @@
 import { OAuthError, redeemAuthorizationCode, refreshOAuthToken } from '@/lib/auth/oauth';
+import { sanitizeErrorForLog } from '@/lib/auth/guard';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-function errorResponse(error: unknown): Response {
-  const code = error instanceof OAuthError ? error.oauthCode : 'invalid_grant';
-  return Response.json({ error: code, error_description: error instanceof Error ? error.message : 'Token request failed' }, { status: code === 'invalid_client' ? 401 : 400, headers: { 'Cache-Control': 'no-store' } });
+const SECRET_FIELDS = ['code', 'code_verifier', 'client_secret', 'refresh_token'];
+
+function errorResponse(error: unknown, secrets: string[]): Response {
+  const headers = { 'Cache-Control': 'no-store' };
+  if (error instanceof OAuthError) {
+    return Response.json({ error: error.oauthCode, error_description: error.message }, { status: error.oauthCode === 'invalid_client' ? 401 : 400, headers });
+  }
+  console.error('[oauth] token_request_failed:', sanitizeErrorForLog(error, secrets));
+  return Response.json({ error: 'server_error', error_description: 'Token request failed' }, { status: 500, headers });
 }
 
 export async function POST(request: Request) {
+  let secrets: string[] = [];
   try {
-    const form = await request.formData();
+    const form = await request.formData().catch(() => {
+      throw new OAuthError('invalid_request', 'Token request must be form encoded');
+    });
+    secrets = SECRET_FIELDS.map((field) => String(form.get(field) ?? ''));
     const grantType = String(form.get('grant_type') ?? '');
     const clientId = String(form.get('client_id') ?? '');
     const clientSecret = form.get('client_secret');
@@ -30,6 +41,6 @@ export async function POST(request: Request) {
     }
     throw new OAuthError('invalid_request', 'Unsupported grant_type');
   } catch (error) {
-    return errorResponse(error);
+    return errorResponse(error, secrets);
   }
 }

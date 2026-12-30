@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { requireUser } from '@/lib/auth/principal';
 import { createAuthorizationCode, getOAuthClient, parseOAuthScopes } from '@/lib/auth/oauth';
 import { assertTrustedRequest, resolveConfiguredOrigin, resolveRequestOrigin } from '@/lib/auth/network';
+import { sanitizeErrorForLog } from '@/lib/auth/guard';
 import { DocsError } from '@/lib/errors';
 
 export const runtime = 'nodejs';
@@ -13,9 +14,13 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[char] ?? char);
 }
 
-function oauthError(error: unknown, status = 400): Response {
-  const message = error instanceof DocsError ? error.message : 'OAuth request failed';
-  return Response.json({ error: error instanceof DocsError ? error.code : 'invalid_request', error_description: message }, { status, headers: { 'Cache-Control': 'no-store' } });
+function oauthError(error: unknown): Response {
+  const headers = { 'Cache-Control': 'no-store' };
+  if (error instanceof DocsError) {
+    return Response.json({ error: error.code, error_description: error.message }, { status: 400, headers });
+  }
+  console.error('[oauth] authorization_request_failed:', sanitizeErrorForLog(error));
+  return Response.json({ error: 'server_error', error_description: 'OAuth request failed' }, { status: 500, headers });
 }
 
 function readCookie(request: Request, name: string): string | null {
@@ -101,7 +106,9 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   try {
     assertTrustedRequest(request.headers);
-    const form = await request.formData();
+    const form = await request.formData().catch(() => {
+      throw new DocsError('bad_request', 'Consent request must be form encoded');
+    });
     if (!sameSecret(String(form.get('consent_token') ?? ''), readCookie(request, CONSENT_COOKIE))) {
       throw new DocsError('forbidden', 'OAuth consent confirmation expired or invalid');
     }
