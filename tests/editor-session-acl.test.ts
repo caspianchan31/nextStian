@@ -343,4 +343,11 @@ describe('saving after being offline', () => {
     const failed = await fetch('http://127.0.0.1:1/').catch((error: unknown) => error);
     expect(describeSaveFailure(failed)).toEqual({ kind: 'blocked', message: '网络不可用' });
   });
+
+  it('says the draft is still in the tab when the server fails', () => {
+    expect(describeSaveFailure(new ApiError(502, {}))).toEqual({
+      kind: 'other',
+      message: expect.stringContaining('未保存的内容还在'),
+    });
+  });
 });
