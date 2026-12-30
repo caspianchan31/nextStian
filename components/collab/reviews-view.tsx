@@ -481,6 +481,10 @@ function BundleView({ id }: { id: string }) {
   }, [id]);
   useEffect(load, [load]);
 
+  // Starts from the saved opinion, so deciding again keeps it unless it is edited.
+  const savedNote = detail?.reviewers.find((reviewer) => reviewer.userId === userId)?.note ?? '';
+  useEffect(() => setNote(savedNote), [savedNote]);
+
   async function run(action: () => Promise<BundleDetail>, success: string) {
     setBusy(true);
     try {
@@ -512,12 +516,11 @@ function BundleView({ id }: { id: string }) {
     (person) => person.id !== userId && !detail.reviewers.some((reviewer) => reviewer.userId === person.id),
   );
 
-  async function decide(decision: ReviewDecision) {
-    const done = await run(
+  function decide(decision: ReviewDecision) {
+    return run(
       () => decideBundle(id, decision, note.trim()),
       decision === 'approved' ? '已记录：通过' : '已记录：要求修改',
     );
-    if (done) setNote('');
   }
 
   return (

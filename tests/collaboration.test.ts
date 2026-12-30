@@ -528,6 +528,108 @@ describe('role matrix', () => {
   });
 });
 
+describe('API keys, other spaces and deletion rights', () => {
+  const scopedKey = (pathPrefixes: string[], scopes: Array<'read' | 'write'> = ['read', 'write']) =>
+    createApiKeyPrincipal({
+      keyId: 'key_direct',
+      keyName: 'scoped bot',
+      userId: editor.userId,
+      userRole: 'member',
+      scopes,
+      pathPrefixes,
+    });
+
+  it('keeps a key with a path prefix inside it, for comments and bundles', async () => {
+    const guideId = (
+      await createDoc(owner, { space: 'main', path: 'guide/intro.mdx', title: '指南', content: content('指南') })
+    ).docId!;
+    await comment(viewer, guideId);
+    await comment(viewer, openId);
+    const inside = await review(editor, { pages: [{ documentId: guideId }] });
+    const outside = await review(editor);
+    const scoped = scopedKey(['main/guide/*']);
+
+    expect((await listPageComments(scoped, guideId)).threads).toHaveLength(1);
+    await expect(listPageComments(scoped, openId)).rejects.toMatchObject({ code: 'not_found' });
+    expect((await getBundle(scoped, inside.id)).items).toHaveLength(1);
+    await expect(getBundle(scoped, outside.id)).rejects.toMatchObject({ code: 'not_found' });
+    expect((await listBundles(scoped)).bundles.map((entry) => entry.id)).toEqual([inside.id]);
+  });
+
+  it('requires the read scope, and gives keys no unapproved proposal content', async () => {
+    const proposal = await createProposal(proposeKey, {
+      spaceSlug: 'main',
+      path: 'draft.mdx',
+      title: '新页',
+      action: 'create',
+    documentId: null,
+    baseVersion: null,
+      proposedContent: content('新页', '未审批正文'),
+    });
+    const { id } = await review(editor, { pages: [], proposalIds: [proposal.id] });
+    const writeOnly = scopedKey([], ['write']);
+
+    await expect(getBundle(writeOnly, id)).rejects.toMatchObject({ code: 'not_found' });
+    await expect(listBundles(writeOnly, { space: 'main' })).rejects.toMatchObject({ code: 'not_found' });
+    expect((await listBundles(writeOnly)).bundles).toEqual([]);
+    await expect(listPageComments(writeOnly, openId)).rejects.toMatchObject({ code: 'not_found' });
+    await expect(comment(writeOnly, openId)).rejects.toMatchObject({ code: 'not_found' });
+
+    const forKey = await getBundle(scopedKey([], ['read']), id);
+    expect(forKey.items[0]).toMatchObject({ kind: 'proposal', withheld: true, fromContent: '', toContent: '' });
+    expect(JSON.stringify(forKey)).not.toContain('未审批正文');
+    expect((await getBundle(viewer, id)).items[0]).toMatchObject({
+      withheld: false,
+      toContent: content('新页', '未审批正文'),
+    });
+  });
+
+  it('refuses thread, bundle and decision changes from another space', async () => {
+    const { threadId } = await comment(viewer, openId);
+    const { id } = await review(editor);
+    const refused = { code: 'not_found' };
+
+    await expect(setThreadStatus(neighbor, threadId, 'resolved')).rejects.toMatchObject(refused);
+    await expect(updateBundle(neighbor, id, { status: 'closed' })).rejects.toMatchObject(refused);
+    await expect(updateBundle(neighbor, id, { addReviewerIds: [neighbor.userId] })).rejects.toMatchObject(refused);
+    await expect(decideReview(neighbor, id, { decision: 'approved' })).rejects.toMatchObject(refused);
+
+    expect((await listPageComments(viewer, openId)).threads[0].status).toBe('open');
+    expect(await getBundle(editor, id)).toMatchObject({
+      status: 'open',
+      reviewers: [{ userId: viewer.userId, status: 'pending' }],
+    });
+  });
+
+  it('lets whoever manages a page delete its comments: editors on open pages only', async () => {
+    const onOpen = await comment(viewer, openId);
+    await expect(deleteComment(editor, onOpen.commentId)).resolves.toEqual({ ok: true });
+
+    await restrict(openId, [
+      [editor, 'editor'],
+      [viewer, 'viewer'],
+    ]);
+    const restricted = await comment(viewer, openId);
+    await expect(deleteComment(editor, restricted.commentId)).rejects.toMatchObject({ code: 'forbidden' });
+  });
+
+  it('drops the approval to-do for every approver once a proposal is settled', async () => {
+    const proposal = await createProposal(proposeKey, {
+      spaceSlug: 'main',
+      documentId: openId,
+      path: 'open.mdx',
+      title: '公开页',
+      action: 'replace',
+      baseVersion: 1,
+      proposedContent: content('公开页', '新正文'),
+    });
+    expect(await inboxTypes(owner)).toEqual(['proposal']);
+
+    await rejectProposal(manager, proposal.id);
+    expect(await listInbox(owner)).toEqual({ items: [], unread: 0 });
+  });
+});
+
 describe('collaboration routes', () => {
   const request = (url: string, body?: unknown, headers: Record<string, string> = {}) =>
     new Request(url, {

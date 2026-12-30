@@ -242,11 +242,18 @@ export async function getBundle(principal: Principal, bundleId: string): Promise
       continue;
     }
     const proposal = loaded.proposals.get(item.proposalId!)!;
-    const [content] = await db
-      .select({ proposed: schema.proposals.proposedContent })
-      .from(schema.proposals)
-      .where(eq(schema.proposals.id, proposal.id))
-      .limit(1);
+    const proposalContent = async () => {
+      if (principal.kind !== 'user') return { fromContent: '', toContent: '', omitted: false, withheld: true };
+      const [content] = await db
+        .select({ proposed: schema.proposals.proposedContent })
+        .from(schema.proposals)
+        .where(eq(schema.proposals.id, proposal.id))
+        .limit(1);
+      const base = proposal.documentId
+        ? await revisionContent(db, principal, space.id, proposal.documentId, proposal.baseVersion)
+        : '';
+      return { ...withinBudget(base, content.proposed), withheld: false };
+    };
     items.push({
       kind: 'proposal',
       id: item.id,
@@ -259,12 +266,7 @@ export async function getBundle(principal: Principal, bundleId: string): Promise
       authorName: proposal.authorName,
       baseVersion: proposal.baseVersion,
       currentVersion: proposal.documentId ? (pages.live.get(proposal.documentId)?.version ?? null) : null,
-      ...withinBudget(
-        proposal.documentId
-          ? await revisionContent(db, principal, space.id, proposal.documentId, proposal.baseVersion)
-          : '',
-        content.proposed,
-      ),
+      ...(await proposalContent()),
     });
   }
   return {

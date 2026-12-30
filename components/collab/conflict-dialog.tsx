@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
-import type { ConflictReport, ConflictRevision } from '@/lib/collab/types';
+import { writeBlocker, type ConflictReport, type ConflictRevision, type WriteBlocker } from '@/lib/collab/types';
 import { api, copyText, formatTime } from '@/lib/client/api';
 import { DiffViewer } from '../diff-viewer';
 import { ModalDialog } from '../ui/modal-dialog';
@@ -36,8 +36,10 @@ const actionLabel = (action: string) => ACTION_LABELS[action] ?? '修改';
 const actorLabel = (revision: ConflictRevision) =>
   revision.actorType === 'api_key' ? `AI Agent「${revision.actorName}」` : revision.actorName;
 
-function whatHappened(report: ConflictReport): string {
+function whatHappened(report: ConflictReport, blocker: WriteBlocker): string {
   const [latest] = report.revisions;
+  if (blocker === 'permission') return '你没有权限做这个操作。页面本身没有变化，重试不会成功。';
+  if (blocker === 'path') return '这个页面的路径已经变了，按原来的路径写入不会成功。';
   if (report.state === 'deleted') {
     return latest ? `${actorLabel(latest)} 于 ${formatTime(latest.createdAt)} 删除了这个页面。` : '这个页面已经被删除。';
   }
@@ -48,7 +50,15 @@ function whatHappened(report: ConflictReport): string {
   return `${actorLabel(latest)} 于 ${formatTime(latest.createdAt)} 通过“${actionLabel(latest.action)}”把页面改到了 v${report.currentVersion}，而你基于的是 v${report.baseVersion}。`;
 }
 
-function nextStep(operation: ConflictOperation, state: ConflictReport['state']): string {
+function nextStep(operation: ConflictOperation, state: ConflictReport['state'], blocker: WriteBlocker): string {
+  if (blocker === 'permission') {
+    return operation === 'save'
+      ? '先复制你的草稿，再联系页面管理员开通编辑权限。'
+      : '请联系页面管理员，确认你对这个页面和目标位置都有权限。';
+  }
+  if (blocker === 'path') {
+    return operation === 'save' ? '先复制你的草稿，再载入最新版继续编辑。' : '刷新目录后再操作。';
+  }
   if (operation === 'proposal') {
     return state === 'deleted'
       ? '请驳回这个提案。页面恢复后，让提交者重新提交。'
@@ -79,6 +89,7 @@ export function ConflictDialog({
   baseVersion,
   operation,
   draft,
+  refusedAsMissing = false,
   onLoadLatest,
   onRefresh,
   onClose,
@@ -88,6 +99,8 @@ export function ConflictDialog({
   operation: ConflictOperation;
   /** The reader's unsaved source, when there is any. */
   draft?: string;
+  /** The write was answered `not_found`, which is also how a missing permission is answered. */
+  refusedAsMissing?: boolean;
   /** Discards the draft and opens the latest version at `path`. */
   onLoadLatest?: (path: string) => void;
   onRefresh?: () => void;
@@ -122,6 +135,8 @@ export function ConflictDialog({
       () => toast.error('复制失败', { description: '请关闭此窗口，在编辑框里全选后手动复制。' }),
     );
   }
+
+  const blocker = report ? writeBlocker(report, refusedAsMissing) : null;
 
   const showDiff = comparing && draft !== undefined && Boolean(report);
   const canLoadLatest = Boolean(onLoadLatest && report && report.state !== 'deleted');
@@ -160,7 +175,7 @@ export function ConflictDialog({
             <p>无法读取页面的最新状态，它可能已被删除，或你的访问权限有变化。请先复制需要保留的内容，再刷新确认。</p>
           ) : (
             <>
-              <p className="break-words text-[var(--lg-text)]">{whatHappened(report)}</p>
+              <p className="break-words text-[var(--lg-text)]">{whatHappened(report, blocker)}</p>
               {report.moved && <p className="break-all">页面现在的路径是 {report.path}。</p>}
               {report.revisions.length > 0 && (
                 <ol className="flex max-h-40 flex-col divide-y divide-[var(--lg-hairline)] overflow-y-auto rounded-[10px] bg-[var(--lg-surface-subtle)] px-3 text-[12px]">
@@ -178,7 +193,7 @@ export function ConflictDialog({
           {draft !== undefined && <p>你的修改没有保存，内容还在编辑框里。</p>}
           {report && (
             <p className="rounded-[10px] bg-[var(--lg-accent-soft)] px-3 py-2.5 text-[var(--lg-text)]">
-              下一步：{nextStep(operation, report.state)}
+              下一步：{nextStep(operation, report.state, blocker)}
             </p>
           )}
         </div>

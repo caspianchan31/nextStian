@@ -72,6 +72,7 @@ async function describeSpace(
           documentId: schema.proposals.documentId,
           path: schema.proposals.path,
           title: schema.proposals.title,
+          status: schema.proposals.status,
         })
         .from(schema.proposals)
         .where(inArray(schema.proposals.id, proposalIds))
@@ -112,6 +113,8 @@ async function describeSpace(
       if (!proposal) return null;
       if (proposal.documentId && !pageAllows(pages, principal, memberRole, proposal.documentId)) return null;
       const status = row.metadata.status as keyof typeof PROPOSAL_TEXT;
+      // "Waiting for approval" is a to-do: it goes once anyone has settled the proposal.
+      if (status === 'pending' && proposal.status !== 'pending') return null;
       const name = `《${proposal.title || proposal.path}》`;
       return {
         text:

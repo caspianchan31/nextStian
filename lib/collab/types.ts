@@ -111,6 +111,8 @@ export interface BundleProposalItem {
   toContent: string;
   /** The content did not fit in the response budget; read it on the proposals page. */
   omitted: boolean;
+  /** API keys get the summary only, so unapproved content stays with signed-in people. */
+  withheld: boolean;
 }
 
 /** GET /api/collab/reviews/:id */
@@ -185,4 +187,16 @@ export interface ConflictReport {
   /** Revisions after `baseVersion`, newest first. */
   revisions: ConflictRevision[];
   currentContent: string;
+}
+
+/** Why a write failed although the page is readable and has the same version. */
+export type WriteBlocker = 'permission' | 'path' | null;
+
+/** A missing permission is answered `not_found`, like a page that moved away. Retrying fixes neither. */
+export function writeBlocker(
+  report: Pick<ConflictReport, 'state' | 'moved'>,
+  refusedAsMissing: boolean,
+): WriteBlocker {
+  if (!refusedAsMissing || report.state !== 'unchanged') return null;
+  return report.moved ? 'path' : 'permission';
 }

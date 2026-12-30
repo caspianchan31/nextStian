@@ -669,6 +669,8 @@ export function Editor({
     operation: 'save' | 'restore';
     documentId: string;
     baseVersion: number;
+    /** The write was answered `not_found` rather than `version_conflict`. */
+    refusedAsMissing?: boolean;
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [createOpen, setCreateOpen] = useState(startCreate);
@@ -989,7 +991,12 @@ export function Editor({
     } catch (error) {
       // A moved or deleted page answers `not_found` to a save by path.
       if (doc.docId && error instanceof ApiError && ['version_conflict', 'not_found'].includes(error.body.error ?? '')) {
-        setConflict({ operation: 'save', documentId: doc.docId, baseVersion: doc.version });
+        setConflict({
+          operation: 'save',
+          documentId: doc.docId,
+          baseVersion: doc.version,
+          refusedAsMissing: error.body.error === 'not_found',
+        });
       } else fail(error);
     } finally {
       setBusy(false);

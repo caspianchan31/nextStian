@@ -1,3 +1,4 @@
+import { eq } from 'drizzle-orm';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GET as conflictGet } from '@/app/api/collab/conflict/route';
 import * as principalMod from '@/lib/auth/principal';
@@ -8,6 +9,7 @@ import {
   type Principal,
 } from '@/lib/auth/types';
 import { describeConflict } from '@/lib/collab/conflicts';
+import { writeBlocker } from '@/lib/collab/types';
 import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema, type AppDb } from '@/lib/db';
 import { updatePageAccess } from '@/lib/docs/page-permissions';
 import { createDoc, deleteDoc, moveDoc, replaceDoc } from '@/lib/docs/service';
@@ -64,6 +66,29 @@ afterAll(async () => {
 });
 
 describe('conflict explanation', () => {
+  it('names a missing permission, which a write answers like a missing page', async () => {
+    const created = await page('guides/page.mdx');
+    await db.update(schema.spaceMembers).set({ role: 'editor' }).where(eq(schema.spaceMembers.userId, viewer.userId));
+    await updatePageAccess(
+      db,
+      owner,
+      { id: DEFAULT_SPACE_ID, visibility: 'public', allowMcpWrite: true },
+      null,
+      { id: created.docId, spaceId: DEFAULT_SPACE_ID, accessMode: 'inherit' },
+      { accessMode: 'restricted', grants: [{ subjectType: 'user', subjectId: viewer.userId, role: 'viewer' }] },
+    );
+
+    await expect(
+      replaceDoc(viewer, { space: 'main', path: created.path, content: source('mine'), expectedVersion: created.version }),
+    ).rejects.toMatchObject(notFound);
+
+    const result = await report(viewer, created.docId, created.version);
+    expect(writeBlocker(result, true)).toBe('permission');
+    expect(writeBlocker(result, false)).toBeNull();
+    expect(writeBlocker({ state: 'unchanged', moved: true }, true)).toBe('path');
+    expect(writeBlocker({ state: 'changed', moved: false }, true)).toBeNull();
+  });
+
   it('tells an unchanged page from a changed one, newest revision first', async () => {
     const created = await page('guides/page.mdx');
     await expect(report(viewer, created.docId, created.version)).resolves.toMatchObject({

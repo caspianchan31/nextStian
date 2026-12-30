@@ -207,7 +207,7 @@ export async function deleteComment(principal: Principal, commentId: string): Pr
   if (!row) throw notFound();
   const { space, memberRole, pages } = await openPage(db, principal, row.documentId);
   if (!canDeleteComment(principal, pages, memberRole, row.documentId, row.comment.authorId)) {
-    throw new DocsError('forbidden', 'Only the author or a page manager can delete this comment');
+    throw new DocsError('forbidden', 'Only the author or someone who can manage this page can delete this comment');
   }
   await db.transaction(async (tx) => {
     const [locked] = await tx

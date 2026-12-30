@@ -2,6 +2,7 @@ import { and, eq, isNull } from 'drizzle-orm';
 import {
   createUserPrincipal,
   effectiveSpaceRole,
+  hasScope,
   isValidSpaceRole,
   isValidUserRole,
   type Principal,
@@ -76,12 +77,15 @@ export async function loadSpacePages(db: AppDbOrTx, space: SpaceRow): Promise<Sp
 
 /**
  * Comments, reviews and notifications are for the people working in a space: signed-in members
- * (site owners included) and keys whose creator is one. Public readers never see them.
+ * (site owners included) and keys with the read scope whose creator is one. Public readers never
+ * see them.
  */
 export function isParticipant(principal: Principal, spaceId: string, memberRole: SpaceRole | null): boolean {
   if (principal.kind === 'anonymous') return false;
   if (principal.kind === 'user') return effectiveSpaceRole(principal.role, memberRole) !== null;
-  return principal.spaceIds.includes(spaceId) && effectiveSpaceRole(principal.userRole, memberRole) !== null;
+  // Checked here because a new-page proposal has no page ACL that would ask for it.
+  if (!hasScope(principal, 'read') || !principal.spaceIds.includes(spaceId)) return false;
+  return effectiveSpaceRole(principal.userRole, memberRole) !== null;
 }
 
 /**
