@@ -20,6 +20,10 @@ NextStian 的 HTTP MCP 端点支持 OAuth 2.1 Authorization Code + PKCE。MCP �
 
 动态注册只创建公共客户端，响应中的 `token_endpoint_auth_method` 固定为 `none`，不会返回 client secret。生产 HTTPS 回调只能使用管理员配置在 `NEXTSTIAN_OAUTH_ALLOWED_REDIRECT_URIS` 中的精确地址。
 
+VS Code 和 Cursor 会同时注册回环地址和托管页面或自定义协议地址。注册端点只保存合规的地址，并在响应的 `redirect_uris` 里返回保留项（RFC 7591 §3.2.1）；一个合规地址都没有时返回 400。授权时仍按保存的地址逐字匹配。`offline_access` 不授予任何权限，客户端注册时没写，授权时也可以申请。
+
+已知限制：回环地址的端口也参与匹配。VS Code 的固定端口 33418 被占用时会改用随机端口，授权会失败。远程窗口里的 VS Code 只用 `https://vscode.dev/redirect`，需要把它加入上面的环境变量。
+
 OAuth access token 和 API Key 使用同一个权限交集模型。用户角色、空间角色、页面 ACL、路径前缀和 `allow_mcp_write` 都继续生效。服务端只保存授权码、access token 和 refresh token 的 SHA-256 哈希，不保存这些值的明文。
 
 ### 动态注册示例

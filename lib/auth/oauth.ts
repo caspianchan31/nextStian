@@ -75,7 +75,19 @@ export function validateRedirectUris(value: unknown): string[] {
   if (!Array.isArray(value) || value.length < 1 || value.length > 10) {
     throw new DocsError('bad_request', 'redirect_uris must contain 1 to 10 URLs');
   }
-  return Array.from(new Set(value.map(normalizeRedirectUri)));
+  const accepted = new Set<string>();
+  let rejection: unknown;
+  // RFC 7591 §3.2.1 lets the server replace submitted metadata. VS Code and Cursor send
+  // loopback callbacks together with hosted or custom-scheme ones, so keep the usable ones.
+  for (const raw of value) {
+    try {
+      accepted.add(normalizeRedirectUri(raw));
+    } catch (error) {
+      rejection ??= error;
+    }
+  }
+  if (accepted.size === 0) throw rejection;
+  return Array.from(accepted);
 }
 
 function normalizeScopes(value: unknown, allowed: readonly string[] = OAUTH_SCOPES): string[] {
@@ -176,7 +188,9 @@ export async function createAuthorizationCode(input: {
   if (!input.codeChallenge || !/^[A-Za-z0-9._~-]{43,128}$/.test(input.codeChallenge)) {
     throw new DocsError('bad_request', 'code_challenge must use PKCE S256');
   }
-  const scopes = normalizeScopes(input.scopes, client.allowedScopes);
+  // offline_access grants no permission, and clients such as VS Code add it at this step
+  // even when their registration listed only the resource scopes.
+  const scopes = normalizeScopes(input.scopes, [...client.allowedScopes, 'offline_access']);
   const grant = await buildUserGrant(input.user, input.pathPrefixes);
   const writeMode = input.writeMode ?? 'direct';
   if (!isValidApiKeyWriteMode(writeMode)) throw new DocsError('bad_request', 'Invalid write mode');

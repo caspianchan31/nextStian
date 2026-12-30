@@ -207,6 +207,7 @@ Exit criteria require comment, mention, review, notification, export, and deleti
 This release makes stable integration easier without turning the server into a plugin marketplace.
 
 - Publish generated TypeScript types and a small typed client for the versioned REST and MCP contracts.
+- MCP plugins and one-step setup: Claude Code and Codex marketplaces in this repository, install links for Cursor and VS Code, and a copyable setup prompt on the connect panel. *(Added after the 1.5.0 release; not yet released.)*
 - Version webhook event envelopes and publish a replay-safe signature and delivery contract.
 - Add extension points for search providers, webhook sinks, and page actions through narrow server interfaces.
 - Add OpenTelemetry-compatible traces and metrics at request, database, search, MCP, and webhook boundaries.

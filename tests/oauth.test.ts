@@ -157,6 +157,27 @@ describe('OAuth 2.1 API authorization for MCP', () => {
     expect(() => parseOAuthScopes('write')).toThrow('include read');
   });
 
+  it('registers only the usable redirect URIs of an editor that also sends hosted and custom-scheme ones', async () => {
+    const user = createUserPrincipal({ id: 'oauth-user', email: 'oauth@example.com', name: 'OAuth Owner', role: 'owner' });
+    const client = await registerOAuthClient({
+      name: 'Editor',
+      redirectUris: [
+        'cursor://anysphere.cursor-mcp/oauth/callback',
+        'https://vscode.dev/redirect',
+        'http://evil.example/callback',
+        'http://127.0.0.1:33418/',
+      ],
+      allowedScopes: 'read write',
+    });
+    expect(client.redirectUris).toEqual(['http://127.0.0.1:33418/']);
+
+    const verifier = 'v'.repeat(64);
+    const codeChallenge = createHash('sha256').update(verifier).digest('base64url');
+    const request = { clientId: client.clientId, user, codeChallenge, scopes: ['read', 'offline_access'] };
+    await expect(createAuthorizationCode({ ...request, redirectUri: 'https://vscode.dev/redirect' })).rejects.toThrow('does not match');
+    await expect(createAuthorizationCode({ ...request, redirectUri: client.redirectUris[0] })).resolves.toMatch(/^code_/);
+  });
+
   it('requires a same-origin consent token before issuing an authorization code', async () => {
     const client = await registerOAuthClient({ name: 'Consent Check', redirectUris: ['http://127.0.0.1:43125/callback'] });
     const user = createUserPrincipal({ id: 'oauth-user', email: 'oauth@example.com', name: 'OAuth Owner', role: 'owner' });

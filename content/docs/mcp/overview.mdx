@@ -43,6 +43,31 @@ flowchart LR
 
 For existing-document writes, `patch_section` and `replace_doc` require `expectedVersion`; every mutating operation inside `batch_write` (`patch_section`, `replace_doc`, `replace`, and `update_frontmatter`) requires it as well. The standalone `update_frontmatter` tool keeps its optional version check. A stale value is rejected in the transaction with `version_conflict` and the entire batch rolls back.
 
+## 一键接入与插件
+
+登录实例后打开 `/keys`，在「接入 AI 客户端」面板里：
+
+- **复制提示词**：粘给 Claude Code、Codex、Cursor、VS Code 里的 AI，让它按当前实例地址完成接入。提示词走 OAuth，不含任何密钥。
+- **Cursor / VS Code**：点一键安装链接。链接里只有实例地址。
+- **Claude Code / Codex**：复制面板里的命令。
+
+Claude Code 也可以直接从 GitHub 仓库安装插件（含 MCP 配置和「查文档带引用」「确认后改文档」两个技能）：
+
+```bash
+claude plugin marketplace add caspianchan31/nextStian
+claude plugin install nextstian@nextstian --config instance_url=https://docs.example.com
+```
+
+安装后在会话里输入 `/mcp` 完成浏览器登录。需要用 API Key（例如提案模式）时改装 `nextstian-apikey`，再在会话里运行 `/plugin configure nextstian-apikey@nextstian` 填入 Key。两个插件装一个即可。
+
+Codex 插件无法让用户填实例地址，所以服务器单独添加，插件只提供技能：
+
+```bash
+codex mcp add nextstian --url https://docs.example.com/api/mcp
+codex plugin marketplace add caspianchan31/nextStian
+codex plugin add nextstian@nextstian
+```
+
 ## 主流客户端接入配置
 
 <Tabs items="Claude Code, Cursor, Windsurf / .mcp.json">

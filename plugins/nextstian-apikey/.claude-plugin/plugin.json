@@ -1,0 +1,31 @@
+{
+  "name": "nextstian-apikey",
+  "version": "0.1.0",
+  "description": "用 API Key 连接你自托管的 NextStian 文档库，附带查文档和改文档两个技能。",
+  "author": { "name": "NextStian", "url": "https://github.com/caspianchan31" },
+  "homepage": "https://github.com/caspianchan31/nextStian#readme",
+  "repository": "https://github.com/caspianchan31/nextStian",
+  "license": "AGPL-3.0-only",
+  "userConfig": {
+    "instance_url": {
+      "type": "string",
+      "title": "NextStian 实例地址",
+      "description": "例如 https://docs.example.com，不带末尾斜杠和 /api/mcp",
+      "required": true
+    },
+    "api_key": {
+      "type": "string",
+      "title": "NextStian API Key",
+      "description": "在实例的 API Key 页面签发（sk_doc_...）",
+      "sensitive": true,
+      "required": true
+    }
+  },
+  "mcpServers": {
+    "nextstian": {
+      "type": "http",
+      "url": "${user_config.instance_url}/api/mcp",
+      "headers": { "Authorization": "Bearer ${user_config.api_key}" }
+    }
+  }
+}
