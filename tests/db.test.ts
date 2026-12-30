@@ -76,6 +76,16 @@ afterAll(async () => {
 });
 
 describe('database layer (PGlite + Drizzle migrations)', () => {
+  it('keeps migration timestamps increasing, because the migrator skips anything older than the last applied one', () => {
+    const journal = JSON.parse(readFileSync(path.join(process.cwd(), 'drizzle', 'meta', '_journal.json'), 'utf8')) as {
+      entries: Array<{ idx: number; tag: string; when: number }>;
+    };
+    journal.entries.forEach((entry, index) => {
+      expect(entry.idx, entry.tag).toBe(index);
+      if (index > 0) expect(entry.when, entry.tag).toBeGreaterThan(journal.entries[index - 1].when);
+    });
+  });
+
   it('runs migrations in memory, verifies PostgreSQL version, and seeds main space idempotently', async () => {
     const db = await resetDbForTests({ dataDir: 'memory://', forcePglite: true });
     expect(getDbDriver()).toBe('pglite');
