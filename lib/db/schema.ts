@@ -25,6 +25,9 @@ import type {
   PageRole,
   UserRole,
   WebhookEvent,
+  GrantSource,
+  AccessReviewStatus,
+  AccessReviewItemKind,
 } from '../auth/types';
 
 // ---------------------------------------------------------------------------
@@ -114,24 +117,31 @@ export const spaces = pgTable('spaces', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
-export const spaceMembers = pgTable(
-  'space_members',
-  {
-    spaceId: text('space_id')
-      .notNull()
-      .references(() => spaces.id, { onDelete: 'cascade' }),
-    userId: text('user_id')
-      .notNull()
-      .references(() => user.id, { onDelete: 'cascade' }),
-    role: text('role').$type<SpaceRole>().notNull().default('viewer'),
-    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    primaryKey({ columns: [table.spaceId, table.userId] }),
-    index('space_members_user_idx').on(table.userId),
-  ],
-);
+const spaceMemberColumns = () => ({
+  spaceId: text('space_id')
+    .notNull()
+    .references(() => spaces.id, { onDelete: 'cascade' }),
+  userId: text('user_id')
+    .notNull()
+    .references(() => user.id, { onDelete: 'cascade' }),
+  role: text('role').$type<SpaceRole>().notNull().default('viewer'),
+  source: text('source').$type<GrantSource>().notNull().default('manual'),
+  expiresAt: timestamp('expires_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+/**
+ * Unexpired memberships: an auto-updatable database view over `space_member_grants` (0016).
+ * Every permission check reads this, so an expired grant stops working without any job running.
+ */
+export const spaceMembers = pgTable('space_members', spaceMemberColumns());
+
+/** Every membership row, expired ones included. For management screens and grant maintenance. */
+export const spaceMemberGrants = pgTable('space_member_grants', spaceMemberColumns(), (table) => [
+  primaryKey({ columns: [table.spaceId, table.userId] }),
+  index('space_members_user_idx').on(table.userId),
+]);
 
 /** Memberships managed by the OIDC group synchronizer. Manual grants are kept separate. */
 export const oidcGroupMemberships = pgTable(
@@ -191,28 +201,30 @@ export const documents = pgTable(
 );
 
 /** Page-level grants. A missing row means the page follows its space role. */
-export const documentPermissions = pgTable(
-  'document_permissions',
-  {
-    spaceId: text('space_id')
-      .notNull()
-      .references(() => spaces.id, { onDelete: 'cascade' }),
-    documentId: text('document_id')
-      .notNull()
-      .references(() => documents.id, { onDelete: 'cascade' }),
-    subjectType: text('subject_type').$type<PagePermissionSubjectType>().notNull(),
-    subjectId: text('subject_id').notNull(),
-    role: text('role').$type<PageRole>().notNull(),
-    createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }),
-    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    primaryKey({ columns: [table.spaceId, table.documentId, table.subjectType, table.subjectId] }),
-    index('document_permissions_document_idx').on(table.spaceId, table.documentId),
-    index('document_permissions_subject_idx').on(table.subjectType, table.subjectId),
-  ],
-);
+const documentPermissionColumns = () => ({
+  spaceId: text('space_id')
+    .notNull()
+    .references(() => spaces.id, { onDelete: 'cascade' }),
+  documentId: text('document_id')
+    .notNull()
+    .references(() => documents.id, { onDelete: 'cascade' }),
+  subjectType: text('subject_type').$type<PagePermissionSubjectType>().notNull(),
+  subjectId: text('subject_id').notNull(),
+  role: text('role').$type<PageRole>().notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }),
+  createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+/** Unexpired page grants: a view over `document_permission_grants`, like `spaceMembers`. */
+export const documentPermissions = pgTable('document_permissions', documentPermissionColumns());
+
+export const documentPermissionGrants = pgTable('document_permission_grants', documentPermissionColumns(), (table) => [
+  primaryKey({ columns: [table.spaceId, table.documentId, table.subjectType, table.subjectId] }),
+  index('document_permissions_document_idx').on(table.spaceId, table.documentId),
+  index('document_permissions_subject_idx').on(table.subjectType, table.subjectId),
+]);
 
 /**
  * Old page URLs that keep pointing at a page after its path changed. Only the target page ID is
@@ -299,6 +311,7 @@ export const apiKeys = pgTable(
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    rotatedAt: timestamp('rotated_at', { withTimezone: true }),
   },
   (table) => [index('api_keys_user_id_idx').on(table.userId)],
 );
@@ -611,9 +624,8 @@ export const auditEvents = pgTable(
   'audit_events',
   {
     id: text('id').primaryKey(),
-    spaceId: text('space_id')
-      .notNull()
-      .references(() => spaces.id, { onDelete: 'cascade' }),
+    /** Null for account and instance level events. */
+    spaceId: text('space_id').references(() => spaces.id, { onDelete: 'cascade' }),
     actorType: text('actor_type').$type<ActorType>().notNull(),
     actorId: text('actor_id'),
     actorName: text('actor_name').notNull().default('system'),
@@ -801,6 +813,55 @@ export const collaborationSettings = pgTable('collaboration_settings', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+/** A certification pass over one space's grants. Items are a snapshot taken when it starts. */
+export const accessReviews = pgTable(
+  'access_reviews',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    status: text('status').$type<AccessReviewStatus>().notNull().default('open'),
+    createdByName: text('created_by_name').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    completedByName: text('completed_by_name'),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+  },
+  (table) => [
+    uniqueIndex('access_reviews_one_open_uidx').on(table.spaceId).where(sql`${table.status} = 'open'`),
+    index('access_reviews_space_idx').on(table.spaceId, table.createdAt),
+  ],
+);
+
+export const accessReviewItems = pgTable(
+  'access_review_items',
+  {
+    id: text('id').primaryKey(),
+    reviewId: text('review_id')
+      .notNull()
+      .references(() => accessReviews.id, { onDelete: 'cascade' }),
+    kind: text('kind').$type<AccessReviewItemKind>().notNull(),
+    subjectType: text('subject_type').$type<PagePermissionSubjectType>().notNull(),
+    subjectId: text('subject_id').notNull(),
+    subjectName: text('subject_name').notNull(),
+    documentId: text('document_id'),
+    pageTitle: text('page_title'),
+    role: text('role').notNull(),
+    source: text('source').$type<GrantSource>(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    /** What else an API key item covered at snapshot time, to notice later changes. */
+    grantState: text('grant_state'),
+    ownerName: text('owner_name'),
+    lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
+    decision: text('decision').$type<'keep' | 'revoke'>(),
+    outcome: text('outcome').$type<'kept' | 'revoked' | 'changed' | 'gone'>(),
+  },
+  (table) => [index('access_review_items_review_idx').on(table.reviewId)],
+);
+
+/** Table names that are views, so test truncation skips them. */
+export const VIEW_TABLE_NAMES = ['space_members', 'document_permissions'];
+
 export const schema = {
   user,
   session,
@@ -808,9 +869,11 @@ export const schema = {
   verification,
   spaces,
   spaceMembers,
+  spaceMemberGrants,
   oidcGroupMemberships,
   documents,
   documentPermissions,
+  documentPermissionGrants,
   documentRedirects,
   documentSearchIndex,
   revisions,
@@ -837,6 +900,8 @@ export const schema = {
   reviewEvents,
   notifications,
   collaborationSettings,
+  accessReviews,
+  accessReviewItems,
 };
 
 export type Schema = typeof schema;

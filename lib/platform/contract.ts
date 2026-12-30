@@ -24,6 +24,7 @@ export const PLATFORM_CAPABILITIES = [
   'page_actions',
   'webhook_envelope_v1',
   'collaboration_review',
+  'access_governance',
 ] as const;
 
 export type PlatformCapability = (typeof PLATFORM_CAPABILITIES)[number];
@@ -45,6 +46,7 @@ export const PLATFORM_MIGRATIONS = [
   '0013_search_index',
   '0014_collaboration',
   '0015_api_key_recovery',
+  '0016_governance',
 ] as const;
 
 export function platformContractPayload(origin: string) {

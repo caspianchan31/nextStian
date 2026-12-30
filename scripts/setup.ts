@@ -107,7 +107,7 @@ Options:
 /**
  * Prompts for a password on a TTY without echoing characters to stdout.
  */
-async function promptHiddenPassword(promptText: string): Promise<string> {
+export async function promptHiddenPassword(promptText: string): Promise<string> {
   output.write(promptText);
   const wasRaw = Boolean(input.isRaw);
   input.setRawMode(true);

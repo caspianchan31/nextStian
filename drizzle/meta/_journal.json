@@ -113,6 +113,13 @@
       "when": 1798622100000,
       "tag": "0015_api_key_recovery",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1798650000000,
+      "tag": "0016_governance",
+      "breakpoints": true
     }
   ]
 }

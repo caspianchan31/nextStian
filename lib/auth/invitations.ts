@@ -376,7 +376,7 @@ export async function acceptInvitation(input: AcceptInvitationInput): Promise<Us
     // Automatically grant access to the default `main` space only; never auto-join private spaces.
     const mainSpaceRole = assignedRole === 'admin' ? 'admin' : 'editor';
     await tx
-      .insert(schema.spaceMembers)
+      .insert(schema.spaceMemberGrants)
       .values({
         spaceId: DEFAULT_SPACE_ID,
         userId,
@@ -384,7 +384,7 @@ export async function acceptInvitation(input: AcceptInvitationInput): Promise<Us
         createdAt: now,
         updatedAt: now,
       })
-      .onConflictDoNothing({ target: [schema.spaceMembers.spaceId, schema.spaceMembers.userId] });
+      .onConflictDoNothing({ target: [schema.spaceMemberGrants.spaceId, schema.spaceMemberGrants.userId] });
 
     return assignedRole;
   });

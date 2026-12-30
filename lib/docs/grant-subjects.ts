@@ -107,7 +107,7 @@ export async function checkGrantSubjects(
     }
     const subjectId = typeof grant.subjectId === 'string' ? assertNoNul(grant.subjectId, 'subjectId').trim() : '';
     if (!subjectId) throw new DocsError('bad_request', 'Page permission subject is required');
-    const result = { subjectType: grant.subjectType, subjectId, role: grant.role! };
+    const result = { subjectType: grant.subjectType, subjectId, role: grant.role!, expiresAt: grant.expiresAt };
     if (seen.has(subjectKey(result))) {
       throw new DocsError('bad_request', `Duplicate page permission subject "${subjectId}"`);
     }
