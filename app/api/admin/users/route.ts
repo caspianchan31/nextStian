@@ -561,6 +561,8 @@ export async function PATCH(request: Request) {
         }
         assertCanManageNonOwnerAction(actor, target, 'enable');
 
+        // Versions before this one left OAuth grants in place on disable; they must not come back.
+        await revokeUserOAuthGrants(tx, id, now);
         const [row] = await tx
           .update(schema.user)
           .set({ disabledAt: null, updatedAt: now })

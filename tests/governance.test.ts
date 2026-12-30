@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { PGlite } from '@electric-sql/pglite';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { and, eq } from 'drizzle-orm';
 import { GET as auditExportGet } from '@/app/api/admin/spaces/[slug]/audit/export/route';
@@ -9,7 +11,7 @@ import { GET as searchGet } from '@/app/api/search/route';
 import { exportSiteAudit, exportSpaceAudit, auditCsv } from '@/lib/audit/export';
 import { purgeAuditEvents } from '@/lib/audit/retention';
 import { recordAuditEvent } from '@/lib/audit/service';
-import { issueKey, listKeys, revealKeySecret, rotateKey, storeKeySecret, transferKey, verifyToken } from '@/lib/auth/keys';
+import { issueKey, listKeys, revealKeySecret, rotateKey, storeKeySecret, transferKey, updateKey, verifyToken } from '@/lib/auth/keys';
 import { syncOidcGroupMemberships } from '@/lib/auth/oidc-groups';
 import * as principalMod from '@/lib/auth/principal';
 import { createAuthorizationCode, redeemAuthorizationCode, registerOAuthClient } from '@/lib/auth/oauth';
@@ -329,6 +331,37 @@ describe('expired grants stop working immediately', () => {
     );
   });
 
+  it('lets code that only sees unexpired rows grant again over a lapsed grant', async () => {
+    const page = await createPage('rollback.mdx', 'Rollback');
+    await pageAccess(page.id, 'restricted', [{ subjectType: 'user', subjectId: writer.userId, role: 'viewer' }]);
+    await db.update(schema.documentPermissionGrants).set({ expiresAt: new Date(Date.now() - 1000) });
+    await expire(writer.userId);
+
+    // What a rolled-back release does: the view shows nothing, so it inserts.
+    await db.insert(schema.spaceMembers).values({ spaceId: SPACE, userId: writer.userId, role: 'viewer' });
+    await db
+      .insert(schema.documentPermissions)
+      .values({ spaceId: SPACE, documentId: page.id, subjectType: 'user', subjectId: writer.userId, role: 'editor' });
+
+    expect(await memberOf(writer.userId)).toMatchObject({ role: 'viewer', expiresAt: null });
+    expect(await db.select().from(schema.documentPermissionGrants)).toEqual([expect.objectContaining({ role: 'editor', expiresAt: null })]);
+    await expect(db.insert(schema.spaceMembers).values({ spaceId: SPACE, userId: writer.userId, role: 'editor' })).rejects.toThrow();
+  });
+
+  it('does not make a lapsed page grant permanent when the page is saved without a date', async () => {
+    const page = await createPage('stale.mdx', 'Stale');
+    const grant = { subjectType: 'user' as const, subjectId: writer.userId, role: 'viewer' as const };
+    await pageAccess(page.id, 'restricted', [{ ...grant, expiresAt: new Date(Date.now() + 3_600_000).toISOString() }]);
+    await db.update(schema.documentPermissionGrants).set({ expiresAt: new Date(Date.now() - 1000) });
+
+    const saved = await pageAccess(page.id, 'restricted', [grant]);
+    expect(Date.parse(saved.grants[0].expiresAt!)).toBeLessThan(Date.now());
+    await expectCode(docs.readDoc(writer, page.path, 'gov'), 'not_found');
+    const events = await db.select().from(schema.auditEvents).where(eq(schema.auditEvents.targetId, page.id));
+    const changes = events.filter((event) => event.eventType === 'page.access_changed');
+    expect(changes.flatMap((event) => event.metadata.added as unknown[])).toHaveLength(1);
+  });
+
   it('replaces an expired grant on re-adding and never lets an owner expire', async () => {
     await expire(writer.userId);
     await addSpaceMember(owner, 'gov', { userId: writer.userId, role: 'viewer' });
@@ -394,6 +427,45 @@ describe('access review', () => {
     await expectCode(approveAccessReview(lead, 'gov', review.id), 'bad_request');
   });
 
+  it('does not let a space admin revoke the key of a site owner or another admin', async () => {
+    const boss = person('gov_boss', 'owner');
+    await db.insert(schema.user).values({ id: boss.userId, name: boss.name, email: boss.email, emailVerified: true, role: boss.role });
+    await addSpaceMember(owner, 'gov', { userId: boss.userId, role: 'editor' });
+    const { key, token } = await issueKey(boss, { name: 'boss key', scopes: ['read'], pathPrefixes: ['*'], spaceSlugs: ['gov'] });
+    const review = await startAccessReview(lead, 'gov');
+    await decideAccessReview(
+      lead,
+      'gov',
+      review.id,
+      review.items.map((item) => ({ itemId: item.id, decision: item.subjectId === key.id ? 'revoke' : 'keep' })),
+    );
+
+    await expectCode(approveAccessReview(lead, 'gov', review.id), 'forbidden');
+    expect(await verifyToken(token)).not.toBeNull();
+    await approveAccessReview(owner, 'gov', review.id);
+    expect(await verifyToken(token)).toBeNull();
+  });
+
+  it('treats a key handed over or re-scoped after the snapshot as changed', async () => {
+    const issue = async (name: string) =>
+      (await issueKey(writer, { name, scopes: ['read'], pathPrefixes: ['*'], spaceSlugs: ['gov'] })).key;
+    const [moved, narrowed, untouched] = [await issue('moved'), await issue('narrowed'), await issue('untouched')];
+    const review = await startAccessReview(owner, 'gov');
+    expect(JSON.stringify(review)).not.toContain('grantState');
+    await transferKey(owner, moved.id, lead.userId);
+    await updateKey(writer, { id: narrowed.id, name: 'narrowed', scopes: ['read'], pathPrefixes: ['gov/open'], spaceSlugs: ['gov'] });
+    await decideAccessReview(
+      owner,
+      'gov',
+      review.id,
+      review.items.map((item) => ({ itemId: item.id, decision: item.kind === 'api_key' ? 'revoke' : 'keep' })),
+    );
+
+    const done = await approveAccessReview(owner, 'gov', review.id);
+    const outcome = (id: string) => done.items.find((item) => item.kind === 'api_key' && item.subjectId === id)!.outcome;
+    expect([outcome(moved.id), outcome(narrowed.id), outcome(untouched.id)]).toEqual(['changed', 'changed', 'revoked']);
+  });
+
   it('does not let a space admin revoke an owner', async () => {
     const review = await startAccessReview(lead, 'gov');
     await decideAccessReview(
@@ -429,6 +501,16 @@ describe('audit export', () => {
     await expectCode(exportSpaceAudit(lead, 'other'), 'not_found');
     await expectCode(exportSiteAudit(lead), 'forbidden');
     expect(auditCsv([{ ...result.events[0], actorName: '=HYPERLINK("x")' }])).toContain('"\'=HYPERLINK(""x"")"');
+  });
+
+  it('keeps the other spaces of a shared key out of the export', async () => {
+    const grant = { name: 'shared', scopes: ['read'], pathPrefixes: ['*'], spaceSlugs: ['gov', 'other'] };
+    const { key } = await issueKey(owner, grant);
+    await updateKey(owner, { ...grant, id: key.id, scopes: ['read', 'write'] });
+
+    const exported = await exportSpaceAudit(lead, 'gov');
+    expect(exported.events.map((event) => event.eventType)).toContain('key.updated');
+    expect(JSON.stringify(exported)).not.toContain(OTHER);
   });
 
   it('filters page events by the page ancestor chain for restricted API keys', async () => {
@@ -547,6 +629,13 @@ describe('emergency key rotation and access revocation', () => {
     expect(await verifyToken(second)).toBeNull();
   });
 
+  it('ends OAuth grants that an earlier release left behind when the account is enabled', async () => {
+    const token = await oauthToken(writer);
+    await db.update(schema.user).set({ disabledAt: new Date() }).where(eq(schema.user.id, writer.userId));
+    await patchUser(owner, { id: writer.userId, action: 'enable' });
+    expect(await verifyToken(token)).toBeNull();
+  });
+
   it('recovers an account from the server shell and audits it at site level', async () => {
     await db.update(schema.user).set({ disabledAt: new Date() }).where(eq(schema.user.id, lead.userId));
     await db.insert(schema.session).values({ id: 's2', token: 't2', userId: lead.userId, expiresAt: new Date(Date.now() + 3_600_000) });
@@ -564,6 +653,30 @@ describe('emergency key rotation and access revocation', () => {
 });
 
 describe('migration', () => {
+  it('marks only the memberships group sync recorded as creating as group-managed', async () => {
+    const raw = new PGlite();
+    const files = readdirSync('drizzle').filter((name) => name.endsWith('.sql')).sort();
+    const apply = async (names: string[]) => {
+      for (const name of names) await raw.exec(readFileSync(`drizzle/${name}`, 'utf8'));
+    };
+    await apply(files.filter((name) => name < '0016'));
+    await raw.exec(`
+      INSERT INTO "user" (id, name, email) VALUES ('made', 'a', 'a@x.test'), ('sso', 'b', 'b@x.test');
+      INSERT INTO spaces (id, slug, name) VALUES ('s', 's', 's');
+      INSERT INTO space_members (space_id, user_id, role) VALUES ('s', 'made', 'viewer'), ('s', 'sso', 'viewer');
+      INSERT INTO oidc_group_memberships (user_id, space_id, group_name, role, created_member)
+        VALUES ('made', 's', 'eng', 'viewer', true), ('sso', 's', 'eng', 'viewer', false);
+    `);
+    await apply(files.filter((name) => name.startsWith('0016')));
+
+    const { rows } = await raw.query('SELECT user_id, source FROM space_member_grants ORDER BY user_id');
+    expect(rows).toEqual([
+      { user_id: 'made', source: 'oidc' },
+      { user_id: 'sso', source: 'manual' },
+    ]);
+    await raw.close();
+  });
+
   it('keeps the views in step with their grant tables', async () => {
     expect(await db.select().from(schema.spaceMembers).where(eq(schema.spaceMembers.spaceId, DEFAULT_SPACE_ID))).toBeDefined();
     await db.insert(schema.spaceMembers).values({ spaceId: SPACE, userId: 'gov_outsider', role: 'viewer' }).onConflictDoNothing();

@@ -285,9 +285,11 @@ export async function updatePageAccess(
       .where(and(eq(schema.documents.id, document.id), eq(schema.documents.spaceId, document.spaceId)));
     const previous = await tx.select().from(schema.documentPermissionGrants).where(pageGrants);
     const live = new Map(previous.filter((row) => !isExpired(row.expiresAt)).map((row) => [key(row), row]));
+    // A lapsed grant saved again without a date must stay lapsed, so inherit from every stored row.
+    const stored = new Map(previous.map((row) => [key(row), row]));
     const next = grants.map((grant) => ({
       ...grant,
-      expiresAt: grant.expiresAt === undefined ? (live.get(key(grant))?.expiresAt ?? null) : grant.expiresAt,
+      expiresAt: grant.expiresAt === undefined ? (stored.get(key(grant))?.expiresAt ?? null) : grant.expiresAt,
     }));
     await tx
       .update(schema.documents)
@@ -320,7 +322,7 @@ export async function updatePageAccess(
       grants: [...nextByKey.values()],
       audit: {
         accessMode: { from: page?.accessMode ?? null, to: input.accessMode },
-        added: [...nextByKey].filter(([id]) => !live.has(id)).map(([, grant]) => grant),
+        added: [...nextByKey].filter(([id, grant]) => !live.has(id) && !(grant.expiresAt && isExpired(new Date(grant.expiresAt)))).map(([, grant]) => grant),
         removed: [...live].filter(([id]) => !nextByKey.has(id)).map(([, grant]) => view(grant)),
         changed: [...nextByKey].flatMap(([id, grant]) => {
           const before = live.get(id);

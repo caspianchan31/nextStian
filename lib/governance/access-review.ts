@@ -15,6 +15,12 @@ const reviewNotFound = () => new DocsError('not_found', 'Access review not found
 const iso = (date: Date | null) => date?.toISOString() ?? null;
 const sameTime = (left: Date | null, right: Date | null) => left?.getTime() === right?.getTime();
 
+/** Who answers for a key and what it can do in this space. Other spaces' settings are left out. */
+function keyState(key: typeof schema.apiKeys.$inferSelect, spaceId: string): string {
+  const prefixes = key.pathPrefixes.filter((prefix) => !prefix.startsWith('space:') || prefix.startsWith(`space:${spaceId}:`));
+  return JSON.stringify([key.userId, [...key.scopes].sort(), key.writeMode, prefixes.sort()]);
+}
+
 async function summarize(db: AppDbOrTx, reviews: (typeof schema.accessReviews.$inferSelect)[]) {
   const ids = reviews.map((review) => review.id);
   const counts = ids.length
@@ -60,7 +66,7 @@ async function detail(db: AppDbOrTx, spaceId: string, reviewId: string) {
     .orderBy(asc(schema.accessReviewItems.kind), asc(schema.accessReviewItems.subjectName), asc(schema.accessReviewItems.id));
   return {
     ...summary,
-    items: items.map(({ reviewId: _reviewId, expiresAt, lastUsedAt, ...item }) => ({
+    items: items.map(({ reviewId: _reviewId, grantState: _grantState, expiresAt, lastUsedAt, ...item }) => ({
       ...item,
       expiresAt: iso(expiresAt),
       lastUsedAt: iso(lastUsedAt),
@@ -88,7 +94,15 @@ export async function getAccessReview(principal: Principal, slug: string, review
 
 /** Everything that currently grants access to the space: members, page grants and API keys. */
 async function snapshot(tx: AppTx, spaceId: string): Promise<Omit<ItemRow, 'id' | 'reviewId' | 'decision' | 'outcome'>[]> {
-  const blank = { documentId: null, pageTitle: null, source: null, expiresAt: null, ownerName: null, lastUsedAt: null };
+  const blank = {
+    documentId: null,
+    pageTitle: null,
+    source: null,
+    expiresAt: null,
+    grantState: null,
+    ownerName: null,
+    lastUsedAt: null,
+  };
   const members = await tx
     .select({
       userId: schema.spaceMembers.userId,
@@ -150,6 +164,7 @@ async function snapshot(tx: AppTx, spaceId: string): Promise<Omit<ItemRow, 'id' 
         subjectId: key.id,
         subjectName: key.name,
         role: key.scopes.join(','),
+        grantState: keyState(key, spaceId),
         ownerName,
         lastUsedAt: key.lastUsedAt,
       })),
@@ -297,11 +312,17 @@ async function applyPageGrant(tx: AppTx, spaceId: string, item: ItemRow): Promis
 }
 
 /** Takes this space away from a key. A key with nowhere left to go is revoked, never widened. */
-async function applyApiKey(tx: AppTx, spaceId: string, item: ItemRow): Promise<Applied> {
+async function applyApiKey(
+  tx: AppTx,
+  spaceId: string,
+  item: ItemRow,
+  assertMayRevokeKey: (ownerId: string) => Promise<void>,
+): Promise<Applied> {
   const [key] = await tx.select().from(schema.apiKeys).where(eq(schema.apiKeys.id, item.subjectId)).for('update');
   if (!key || key.revokedAt || !key.spaceIds.includes(spaceId)) return { outcome: 'gone' };
-  if (key.scopes.join(',') !== item.role) return { outcome: 'changed' };
+  if (keyState(key, spaceId) !== item.grantState) return { outcome: 'changed' };
   if (item.decision !== 'revoke') return { outcome: 'kept' };
+  await assertMayRevokeKey(key.userId);
   const spaceIds = key.spaceIds.filter((id) => id !== spaceId);
   const pathPrefixes = key.pathPrefixes.filter((prefix) => !prefix.startsWith(`space:${spaceId}:`));
   const exhausted = spaceIds.length === 0 || (key.pathPrefixes.length > 0 && pathPrefixes.length === 0);
@@ -350,6 +371,16 @@ export async function approveAccessReview(principal: Principal, slug: string, re
       if (Number(owners.total) <= 1) throw new DocsError('bad_request', 'Cannot remove the last active owner of this space');
     };
 
+    // A key counts as its owner: revoking it needs the same standing as revoking that member.
+    const assertMayRevokeKey = async (ownerId: string) => {
+      if (ownerId === user.userId) return;
+      const [keyOwner] = await tx.select({ role: schema.user.role }).from(schema.user).where(eq(schema.user.id, ownerId));
+      const ownerRole = keyOwner?.role === 'owner' ? 'owner' : await loadMemberRole(tx, space.id, ownerId);
+      if (ownerRole && !canAssignSpaceRole(user.role, actorRole, ownerRole)) {
+        throw new DocsError('forbidden', 'Only space or site owners can revoke keys of "owner" or "admin" members');
+      }
+    };
+
     const results: Applied[] = [];
     for (const item of items) {
       const result =
@@ -357,7 +388,7 @@ export async function approveAccessReview(principal: Principal, slug: string, re
           ? await applyMember(tx, space.id, item, assertMayRevoke)
           : item.kind === 'page_grant'
             ? await applyPageGrant(tx, space.id, item)
-            : await applyApiKey(tx, space.id, item);
+            : await applyApiKey(tx, space.id, item, assertMayRevokeKey);
       await tx.update(schema.accessReviewItems).set({ outcome: result.outcome }).where(eq(schema.accessReviewItems.id, item.id));
       results.push(result);
     }

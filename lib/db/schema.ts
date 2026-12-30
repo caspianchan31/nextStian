@@ -849,6 +849,8 @@ export const accessReviewItems = pgTable(
     role: text('role').notNull(),
     source: text('source').$type<GrantSource>(),
     expiresAt: timestamp('expires_at', { withTimezone: true }),
+    /** What else an API key item covered at snapshot time, to notice later changes. */
+    grantState: text('grant_state'),
     ownerName: text('owner_name'),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
     decision: text('decision').$type<'keep' | 'revoke'>(),

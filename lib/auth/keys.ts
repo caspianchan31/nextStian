@@ -64,7 +64,7 @@ async function recordKeyEvent(
   keyId: string,
   spaceIds: readonly string[],
   eventType: string,
-  metadata: Record<string, unknown> = {},
+  metadata: Record<string, unknown> | ((spaceId: string | null) => Record<string, unknown>) = {},
 ): Promise<void> {
   const db = await ensureDbReady();
   const existing = spaceIds.length
@@ -77,7 +77,7 @@ async function recordKeyEvent(
       eventType,
       targetType: 'api_key',
       targetId: keyId,
-      metadata,
+      metadata: typeof metadata === 'function' ? metadata(spaceId) : metadata,
     });
   }
 }
@@ -554,11 +554,16 @@ export async function updateKey(actor: UserPrincipal, input: UpdateKeyInput): Pr
     .where(and(eq(schema.apiKeys.id, input.id), isNull(schema.apiKeys.revokedAt)))
     .returning();
   if (!updated) throw new DocsError('not_found', 'Unknown key');
-  await recordKeyEvent(actor, updated.id, [...new Set([...extractSpaceIds(found.key), ...grant.spaceIds])], 'key.updated', {
+  const previousSpaceIds = extractSpaceIds(found.key);
+  await recordKeyEvent(actor, updated.id, [...new Set([...previousSpaceIds, ...grant.spaceIds])], 'key.updated', (spaceId) => ({
     scopes: { from: found.key.scopes, to: grant.scopes },
     writeMode: { from: found.key.writeMode, to: grant.writeMode },
-    spaceIds: { from: extractSpaceIds(found.key), to: grant.spaceIds },
-  });
+    // Each space's log says whether the key was bound to that space, never which others it has.
+    spaceIds: {
+      from: previousSpaceIds.filter((id) => id === spaceId),
+      to: grant.spaceIds.filter((id) => id === spaceId),
+    },
+  }));
   return toPublicKey(updated, found.userName ?? undefined, grant.spaceSlugById);
 }
 
