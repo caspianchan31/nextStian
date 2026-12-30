@@ -4,6 +4,7 @@ import {
   buildEditorDocumentPath,
   comparableDocumentUrl,
   normalizeEditorDocPath,
+  parseEditorFrontmatter,
   slugifyDocumentName,
   suggestCreateDocPath,
   updateEditorFrontmatter,
@@ -35,6 +36,23 @@ describe('editor explicit-space relative path helpers', () => {
     );
     expect(updateEditorFrontmatter(source, 'Kept title', '')).toContain('full: true');
     expect(updateEditorFrontmatter(source, 'Kept title', '')).not.toContain('description:');
+  });
+
+  it('reads and rewrites values that the server folded over several lines', () => {
+    const description = 'A long description that the server folds over more than one line of YAML when it stores the page.';
+    const source = `---\ntitle: "Say \\"hi\\""\ndescription: A long description that the server folds over more than one line of\n  YAML when it stores the page.\n\nfull: true\n---\n\nBody\n`;
+    expect(parseEditorFrontmatter(source)).toMatchObject({ title: 'Say "hi"', description });
+    expect(updateEditorFrontmatter(source, 'Renamed', description)).toBe(
+      `---\ntitle: "Renamed"\ndescription: "${description}"\n\nfull: true\n---\n\nBody\n`,
+    );
+    expect(updateEditorFrontmatter(source, 'Renamed', '')).toBe('---\ntitle: "Renamed"\n\nfull: true\n---\n\nBody\n');
+  });
+
+  it('tells an unfinished value apart from a missing one', () => {
+    const parsed = parseEditorFrontmatter('---\ntitle: "unclosed\nfull: true\n---\n');
+    expect(parsed.title).toBeNull();
+    expect(parsed.description).toBeUndefined();
+    expect(parseEditorFrontmatter('---\ntitle: Kept\nbroken line\n---\n').title).toBe('Kept');
   });
 
   it('keeps pure space-relative paths intact without prepending or stripping space slugs', () => {
@@ -91,7 +109,8 @@ describe('editor explicit-space relative path helpers', () => {
     expect(buildEditorDocumentPath('engineering-wiki', 'guides/OAuth 接入.mdx')).toBe(
       '/edit/engineering-wiki/guides/OAuth%20%E6%8E%A5%E5%85%A5',
     );
-    expect(buildEditorDocumentPath('main', 'index.mdx')).toBe('/edit/main/index');
+    expect(buildEditorDocumentPath('main', 'index.mdx')).toBe('/edit/main');
+    expect(buildEditorDocumentPath('main', 'guides/index.mdx')).toBe('/edit/main/guides');
   });
 
   it('matches encoded and decoded page URLs after a route transition', () => {
