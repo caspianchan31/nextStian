@@ -56,6 +56,8 @@ if (first) {
 
 路径里的 `{id}` 是页面的 `docId`。
 
+版本化契约覆盖 `/api/v1/*`、`/api/search`、MCP 工具和 webhook 信封。评论、评审和通知使用的 `/api/collab/*` 是网页界面的内部接口，不在契约里，客户端没有对应方法，可能在任意版本改动。
+
 - 失败时抛出 `NextStianApiError`，带 `status`、`code` 和 `body`。
 - 客户端不跟随重定向，避免把 token 或正文带到别的主机。`baseUrl` 要写实例的最终地址。
 - propose 模式的 API Key 写入时不会改动文档，返回值带 `proposed: true` 和 `proposalId`。

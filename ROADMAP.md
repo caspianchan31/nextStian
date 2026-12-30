@@ -174,7 +174,7 @@ This release closes the known availability and operations gaps before collaborat
 - Keep the full test suite free of timeouts at default concurrency.
 
 Exit criteria require the largest accepted document to survive concurrent reads on a 256 MB heap, a recorded restore drill, and one command each for deployment and rollback.
-### v1.3 — Search and Knowledge Retrieval
+### v1.3 — Search and Knowledge Retrieval *(Released)*
 
 This release makes the local search experience predictable on multilingual knowledge bases.
 
@@ -188,7 +188,7 @@ The default installation remains local and does not upload document content or r
 
 Exit criteria require a recorded quality and latency baseline, no cross-space or cross-prefix leakage, a resumable rebuild that survives restart, and a documented fallback when the optional vector extension is unavailable.
 
-### v1.4 — Collaboration and Review
+### v1.4 — Collaboration and Review *(Released)*
 
 This release improves human collaboration around pages while keeping the current MDX and revision model as the source of truth.
 

@@ -15,6 +15,7 @@ import {
   type UserPrincipal,
 } from '../auth/types';
 import { ensureDbReady, schema, type AppDbOrTx } from '../db';
+import { notifyProposalChange } from '../collab/events';
 import type { ProposalRow } from '../db/schema';
 import { normalizeDocPath, normalizeSpaceSlug } from '../docs/paths';
 import {
@@ -485,6 +486,7 @@ export async function createProposal(
       status: 'pending',
     },
   });
+  await notifyProposalChange(created.row.id);
 
   return toProposalSummary(created.row, created.spaceSlug);
 }
@@ -1088,6 +1090,7 @@ export async function approveProposal(
         .returning();
       if (staleRow) {
         const proposal = await buildProposalDetail(db, staleRow, initial.space.slug);
+        await notifyProposalChange(trimmedId, { id: actor.userId, name: actor.name });
         return { conflict: true, proposal };
       }
       throw new DocsError('version_conflict', 'Concurrent modification conflict; please retry');
@@ -1096,6 +1099,7 @@ export async function approveProposal(
   }
 
   const proposal = await buildProposalDetail(db, txOutcome.proposalRow, txOutcome.spaceSlug);
+  await notifyProposalChange(trimmedId, { id: actor.userId, name: actor.name });
   if (txOutcome.conflict) {
     return { conflict: true, proposal };
   }
@@ -1257,6 +1261,7 @@ export async function rejectProposal(
       status: 'rejected',
     },
   });
+  await notifyProposalChange(updatedRow.id, { id: actor.userId, name: actor.name });
 
   return buildProposalDetail(db, updatedRow, spaceSlug);
 }

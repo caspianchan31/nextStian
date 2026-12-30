@@ -26,6 +26,7 @@ import {
 import { assertNoNul } from '../docs/validate';
 import * as proposals from '../proposals/service';
 import { instrumentMcpServer, instrumentSearch } from '../telemetry/instrument';
+import { citationUrl } from '../search/query';
 import { registerDocPrompts } from './prompts';
 import { registerDocResources } from './resources';
 import { PLATFORM_RELEASE } from '../platform/contract';
@@ -119,21 +120,14 @@ async function search(
     anchor?: string;
     type: string;
     text: string;
+    pageId: string;
+    citationUrl: string;
   }> = [];
 
   const builtSpaceIds: string[] = [];
   const indexed =
     usesSearchIndex(query) && targetSpaces.length > 0
-      ? await searchIndexedPages(
-          principal,
-          query,
-          targetSpaces.map(({ slug, folder }) => ({
-            slug,
-            includes: (docPath: string) => isWithinPrefixes(docPath, [folder]),
-          })),
-          limit,
-          false,
-        )
+      ? await searchIndexedPages(principal, query, targetSpaces, { limit, onePerUrl: false })
       : null;
   if (indexed) {
     builtSpaceIds.push(...indexed.spaceIds);
@@ -148,6 +142,8 @@ async function search(
         anchor,
         type: result.type,
         text: result.content,
+        pageId: result.pageId,
+        citationUrl: result.citationUrl,
       });
     }
   }
@@ -169,6 +165,8 @@ async function search(
         anchor,
         type: result.type,
         text: result.content,
+        pageId: page.docId!,
+        citationUrl: citationUrl(page.docId!, page.version, anchor),
       });
     }
   }
@@ -391,7 +389,8 @@ export function createDocsMcpServer(principal: Principal) {
   mcp.registerTool(
     'search_docs',
     {
-      description: 'Full text search over the documents this key may read across authorized spaces',
+      description:
+        'Full text search over the documents this key may read across authorized spaces. Each hit has a citationUrl that pins the page ID and version and keeps working after renames and moves.',
       inputSchema: z.object({
         query: z.string().min(1).max(200),
         pathPrefix: z

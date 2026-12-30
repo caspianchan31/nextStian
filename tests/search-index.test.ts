@@ -1,20 +1,25 @@
 import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { GET as statusGet, POST as statusPost } from '@/app/api/search/status/route';
 import * as principalMod from '@/lib/auth/principal';
+import { SearchIndexPanel } from '@/components/search-index-panel';
 import { ANONYMOUS_PRINCIPAL, createApiKeyPrincipal, createUserPrincipal, type Principal } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema, type AppDb } from '@/lib/db';
 import { updatePageAccess } from '@/lib/docs/page-permissions';
 import { clearSearchCacheForTests, searchReadableSpaces } from '@/lib/docs/source';
 import { createDocsMcpServer } from '@/lib/mcp/server';
+import { parseSearchFilters } from '@/lib/search/facets';
 import {
   getSearchIndexHealth,
   INLINE_SYNC_LIMIT,
   rebuildSearchIndex,
   waitForSearchRebuild,
 } from '@/lib/search/indexer';
+import { getRetrievalStatus, registerVectorProvider } from '@/lib/search/retrieval';
 import { parseSearchQuery, toTsVector } from '@/lib/search/tokenize';
 
 const owner = createUserPrincipal({ id: 'search-owner', email: 'owner@example.com', name: 'Owner', role: 'owner' });
@@ -124,11 +129,64 @@ describe('indexed CJK search', () => {
     expect(await searchReadableSpaces(ANONYMOUS_PRINCIPAL, '分页', undefined, { limit: 3 })).toHaveLength(3);
   });
 
+  it('does not let query words reach the content type markers', async () => {
+    await insertDoc('plain', '普通页面', '正文');
+    await insertDoc('word', 'Kind words', 'A kind reminder.');
+    expect(await urls('kind')).toEqual(['/docs/main/word']);
+  });
+
+  it('needs every part of an identifier, but any of several CJK words', async () => {
+    await insertDoc('exact', '甲', 'PRIVATE_LAUNCH_TOKEN');
+    await insertDoc('partial', '乙', 'PUBLIC_TOKEN 归档');
+    expect(await urls('PRIVATE_LAUNCH_TOKEN')).toEqual(['/docs/main/exact']);
+    expect((await urls('PRIVATE_LAUNCH_TOKEN 归档')).sort()).toEqual(['/docs/main/exact', '/docs/main/partial']);
+  });
+
+  it('rejects dates PostgreSQL cannot hold', () => {
+    for (const value of ['0000-01-01', '9999-12-31T23:00:00-05:00', 'yesterday']) {
+      expect(() => parseSearchFilters(new URLSearchParams({ updatedAfter: value }))).toThrow('ISO 8601');
+    }
+    expect(parseSearchFilters(new URLSearchParams({ updatedAfter: '2026-01-01' })).updatedAfter).toBeInstanceOf(Date);
+  });
+
+  it('keeps serving indexed rows while a forced rebuild is unfinished', async () => {
+    await insertDoc('forced', '重建中', '仍可检索的内容');
+    await rebuildSearchIndex(db);
+    await rebuildSearchIndex(db, { force: true, maxDocuments: 0 });
+    expect((await getSearchIndexHealth(db)).indexed).toBe(0);
+    expect(await urls('仍可检索')).toEqual(['/docs/main/forced']);
+  });
+
+  it('adds vector candidates only behind the flag, and falls back when the provider fails', async () => {
+    await insertDoc('native', '原生', '语义测试关键词');
+    await insertDoc('near', '近义', '完全不同的表述');
+    await insertDoc('hidden', '隐藏', '也很接近', { accessMode: 'restricted' });
+    const search = vi.fn(async () => ['hidden', 'near', 'unknown']);
+    registerVectorProvider({ name: 'fake', search });
+
+    expect(await urls('语义测试关键词')).toEqual(['/docs/main/native']);
+    expect(search).not.toHaveBeenCalled();
+    expect(getRetrievalStatus()).toMatchObject({ mode: 'native', vector: { fallback: 'disabled' } });
+
+    vi.stubEnv('NEXTSTIAN_SEARCH_VECTOR', 'pgvector');
+    expect((await urls('语义测试关键词')).sort()).toEqual(['/docs/main/native', '/docs/main/near']);
+    expect(getRetrievalStatus().mode).toBe('hybrid');
+
+    search.mockRejectedValue(new Error('provider down'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await urls('语义测试关键词')).toEqual(['/docs/main/native']);
+    expect(getRetrievalStatus()).toMatchObject({ mode: 'native', vector: { fallback: 'provider_error' } });
+    registerVectorProvider(undefined);
+  });
+
   it('follows edits and deletions without a rebuild', async () => {
     await insertDoc('live', '草稿', '旧的暗号');
     expect(await urls('旧的暗号')).toEqual(['/docs/main/live']);
 
-    await db.update(schema.documents).set({ content: '新的口令', contentHash: 'live-2' }).where(eq(schema.documents.id, 'live'));
+    await db
+      .update(schema.documents)
+      .set({ content: '新的口令', contentHash: 'live-2', updatedAt: new Date() })
+      .where(eq(schema.documents.id, 'live'));
     expect(await urls('旧的暗号')).toEqual([]);
     expect(await urls('新的口令')).toEqual(['/docs/main/live']);
 
@@ -217,6 +275,14 @@ describe('search index status route', () => {
   it('requires an administrator', async () => {
     expect((await statusGet(request('GET'))).status).toBe(401);
     expect((await statusPost(request('POST'))).status).toBe(401);
+  });
+
+  it('shows the settings panel to site administrators only', () => {
+    const render = (siteRole: 'owner' | 'admin' | 'member') =>
+      renderToStaticMarkup(createElement(SearchIndexPanel, { siteRole }));
+    expect(render('member')).toBe('');
+    expect(render('admin')).toContain('重建索引');
+    expect(render('owner')).toContain('搜索索引');
   });
 
   it('reports health and starts a rebuild', async () => {

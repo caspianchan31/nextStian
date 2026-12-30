@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { ProposalStatus } from '@/lib/auth/types';
-import { formatTime } from '@/lib/client/api';
+import { ApiError, formatTime } from '@/lib/client/api';
 import {
   PROPOSAL_ACTION_LABELS,
   approveProposal,
@@ -38,6 +38,7 @@ import {
   type SpaceNavItem,
 } from '@/lib/client/spaces';
 import { refreshStats } from '@/lib/client/stats';
+import { ConflictDialog } from './collab/conflict-dialog';
 import { DiffViewer, type DiffViewMode } from './diff-viewer';
 import { PrimaryActionButton, SegmentedControl } from './ui/liquid-primitives';
 
@@ -164,6 +165,7 @@ export function ProposalsView({
   const [diffMode, setDiffMode] = useState<DiffViewMode>('split');
   const [reviewNote, setReviewNote] = useState('');
   const [actionBusy, setActionBusy] = useState<'approve' | 'reject' | null>(null);
+  const [conflict, setConflict] = useState<{ documentId: string; baseVersion: number } | null>(null);
   const [listError, setListError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -307,9 +309,13 @@ export function ProposalsView({
         setProposals((prev) =>
           prev.map((item) => (item.id === result.proposal.id ? { ...item, ...result.proposal } : item)),
         );
-        toast.warning('基准版本已过期，提案已标记为 Stale', {
-          description: result.message,
+        toast.warning('提案没有合并', {
+          description:
+            result.proposal.action === 'create'
+              ? '目标路径已经有页面了。请让提交者读取最新内容后重新提交。'
+              : '目标页面在提案之后发生了变化。请让提交者基于最新版本重新提交。',
         });
+        explainConflict(result.proposal);
         await Promise.all([loadList(true), refreshStats(spaceSlug)]);
         return;
       }
@@ -322,10 +328,27 @@ export function ProposalsView({
       await Promise.all([loadList(true), refreshStats(spaceSlug)]);
       router.refresh();
     } catch (error) {
-      toast.error((error as Error).message || '批准合并失败');
+      if (!(await refreshHandledProposal(error))) toast.error((error as Error).message || '批准合并失败');
     } finally {
       setActionBusy(null);
     }
+  }
+
+  function explainConflict(proposal: ProposalDetail) {
+    if (proposal.documentId && proposal.baseVersion !== null) {
+      setConflict({ documentId: proposal.documentId, baseVersion: proposal.baseVersion });
+    }
+  }
+
+  /** Someone else reviewed the proposal first. Says so and shows where it stands now. */
+  async function refreshHandledProposal(error: unknown): Promise<boolean> {
+    if (!detail || !(error instanceof ApiError) || error.body.error !== 'version_conflict') return false;
+    toast.error('这个提案刚刚已被别人处理', { description: '已刷新到最新状态，请确认后再操作。' });
+    await Promise.all([
+      loadList(true),
+      fetchProposal(detail.id).then(setDetail, () => setDetail(null)),
+    ]);
+    return true;
   }
 
   async function handleReject() {
@@ -345,7 +368,7 @@ export function ProposalsView({
       });
       await Promise.all([loadList(true), refreshStats(spaceSlug)]);
     } catch (error) {
-      toast.error((error as Error).message || '驳回提案失败');
+      if (!(await refreshHandledProposal(error))) toast.error((error as Error).message || '驳回提案失败');
     } finally {
       setActionBusy(null);
     }
@@ -748,6 +771,11 @@ export function ProposalsView({
                     </>
                   )}
                 </span>
+                {detail.documentId && detail.baseVersion !== null && (
+                  <button type="button" className="lg-btn !h-9 shrink-0" onClick={() => explainConflict(detail)}>
+                    查看是谁改的
+                  </button>
+                )}
               </div>
             )}
 
@@ -856,6 +884,8 @@ export function ProposalsView({
           </>
         )}
       </section>
+
+      {conflict && <ConflictDialog {...conflict} operation="proposal" onClose={() => setConflict(null)} />}
     </div>
   );
 }

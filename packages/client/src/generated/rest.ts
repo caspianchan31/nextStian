@@ -21,6 +21,7 @@ export type DeletedPage = ApiVersionField &
     deleted: true;
   };
 export type SearchResults = SearchResult[];
+export type ContentKind = "openapi" | "mermaid" | "math" | "code" | "text";
 
 export interface paths {
   "/api/v1/meta": {
@@ -144,6 +145,9 @@ export interface components {
     SearchResult: SearchResult;
     SearchResults: SearchResults;
     SearchPage: SearchPage;
+    ContentKind: ContentKind;
+    FacetValue: FacetValue;
+    SearchFacets: SearchFacets;
     PageAction: PageAction;
     PageActionList: PageActionList;
     RunPageActionRequest: RunPageActionRequest;
@@ -266,6 +270,19 @@ export interface SearchResult {
   url: string;
   breadcrumbs?: string[];
   table?: string;
+  pageId: string;
+  /**
+   * The revision this hit was read from.
+   */
+  version: number;
+  /**
+   * Pins the page ID and version, and survives renames and moves.
+   */
+  citationUrl: string;
+  /**
+   * UTF-16 offsets into content.
+   */
+  highlights: number[][];
 }
 export interface SearchPage {
   query: string;
@@ -278,6 +295,36 @@ export interface SearchPage {
   total: number;
   hasMore: boolean;
   totalIsExact: boolean;
+  facets?: SearchFacets;
+}
+export interface SearchFacets {
+  space: FacetValue[];
+  ancestor: FacetValue[];
+  /**
+   * Absent for anonymous callers.
+   */
+  author?: FacetValue[];
+  updated: {
+    value: "7d" | "30d" | "365d";
+    count: number;
+  }[];
+  contentType: {
+    value: ContentKind;
+    count: number;
+  }[];
+  /**
+   * False when more pages matched than are counted.
+   */
+  complete: boolean;
+}
+export interface FacetValue {
+  value: string;
+  label: string;
+  count: number;
+  /**
+   * Space slug, on ancestor values.
+   */
+  space?: string;
 }
 export interface PageAction {
   id: string;
@@ -567,6 +614,30 @@ export interface operations {
         format?: "notion";
         page?: number;
         pageSize?: number;
+        /**
+         * A page ID: that page and everything below it.
+         */
+        ancestor?: string;
+        /**
+         * ID of whoever made the latest change. Not for anonymous callers.
+         */
+        author?: string;
+        /**
+         * ISO 8601 date or date-time.
+         */
+        updatedAfter?: string;
+        /**
+         * ISO 8601 date or date-time.
+         */
+        updatedBefore?: string;
+        /**
+         * Pages containing any of these.
+         */
+        contentType?: ContentKind[];
+        /**
+         * "1" adds facet counts to the paged response.
+         */
+        facets?: "1";
       };
       header?: never;
       path?: never;

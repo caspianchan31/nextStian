@@ -123,7 +123,7 @@ export function createRestClient(options: RestClientOptions) {
       request<PageActionList>('GET', `/api/v1/pages/${segment(id)}/actions`, { query }),
     runPageAction: (id: string, actionId: string, body: RunPageActionRequest = {}) =>
       request<PageActionRun>('POST', `/api/v1/pages/${segment(id)}/actions/${segment(actionId)}`, { body }),
-    search: (query: Omit<SearchQuery, 'format' | 'page' | 'pageSize'>) =>
+    search: (query: Omit<SearchQuery, 'format' | 'page' | 'pageSize' | 'facets'>) =>
       request<SearchResults>('GET', '/api/search', { query }),
     searchPaged: (query: Omit<SearchQuery, 'format' | 'limit'>) =>
       request<SearchPage>('GET', '/api/search', { query: { ...query, format: 'notion' } }),

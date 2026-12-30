@@ -21,7 +21,7 @@
     },
     "SearchHit": {
       "type": "object",
-      "required": ["space", "path", "url", "version", "type", "text"],
+      "required": ["space", "path", "url", "version", "type", "text", "pageId", "citationUrl"],
       "properties": {
         "space": { "type": "string" },
         "path": { "type": "string" },
@@ -29,7 +29,9 @@
         "version": { "type": "integer" },
         "anchor": { "type": "string" },
         "type": { "type": "string", "enum": ["page", "heading", "text"] },
-        "text": { "type": "string" }
+        "text": { "type": "string" },
+        "pageId": { "type": "string" },
+        "citationUrl": { "type": "string" }
       }
     },
     "WriteOrProposal": {

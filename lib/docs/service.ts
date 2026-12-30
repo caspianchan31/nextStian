@@ -30,6 +30,7 @@ import {
 import type { DocumentRow, FolderMetaRow, SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
 import { createProposal } from '../proposals/service';
+import { notifyProposalChange } from '../collab/events';
 import {
   emitSpaceWebhookEvent,
   emitSpaceWebhookEvents,
@@ -4505,6 +4506,9 @@ export async function batchWriteDocs(
 
     if (postCommitEvents.length > 0) {
       void emitSpaceWebhookEvents(postCommitEvents);
+    }
+    for (const event of postCommitEvents) {
+      if (event.event === 'proposal.created') await notifyProposalChange(String(event.data.proposalId));
     }
 
     return result;

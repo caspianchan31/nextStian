@@ -125,7 +125,13 @@
           { "name": "locale", "in": "query", "schema": { "type": "string" } },
           { "name": "format", "in": "query", "description": "\"notion\", page or pageSize switch to the paged response.", "schema": { "type": "string", "enum": ["notion"] } },
           { "name": "page", "in": "query", "schema": { "type": "integer" } },
-          { "name": "pageSize", "in": "query", "schema": { "type": "integer" } }
+          { "name": "pageSize", "in": "query", "schema": { "type": "integer" } },
+          { "name": "ancestor", "in": "query", "description": "A page ID: that page and everything below it.", "schema": { "type": "string" } },
+          { "name": "author", "in": "query", "description": "ID of whoever made the latest change. Not for anonymous callers.", "schema": { "type": "string" } },
+          { "name": "updatedAfter", "in": "query", "description": "ISO 8601 date or date-time.", "schema": { "type": "string" } },
+          { "name": "updatedBefore", "in": "query", "description": "ISO 8601 date or date-time.", "schema": { "type": "string" } },
+          { "name": "contentType", "in": "query", "explode": false, "description": "Pages containing any of these.", "schema": { "type": "array", "items": { "$ref": "#/components/schemas/ContentKind" } } },
+          { "name": "facets", "in": "query", "description": "\"1\" adds facet counts to the paged response.", "schema": { "type": "string", "enum": ["1"] } }
         ],
         "responses": {
           "200": {
@@ -311,14 +317,22 @@
       },
       "SearchResult": {
         "type": "object",
-        "required": ["id", "type", "content", "url"],
+        "required": ["id", "type", "content", "url", "pageId", "version", "citationUrl", "highlights"],
         "properties": {
           "id": { "type": "string" },
           "type": { "type": "string", "enum": ["page", "heading", "text"] },
           "content": { "type": "string" },
           "url": { "type": "string" },
           "breadcrumbs": { "type": "array", "items": { "type": "string" } },
-          "table": { "type": "string" }
+          "table": { "type": "string" },
+          "pageId": { "type": "string" },
+          "version": { "type": "integer", "description": "The revision this hit was read from." },
+          "citationUrl": { "type": "string", "description": "Pins the page ID and version, and survives renames and moves." },
+          "highlights": {
+            "type": "array",
+            "description": "UTF-16 offsets into content.",
+            "items": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }
+          }
         }
       },
       "SearchResults": { "type": "array", "items": { "$ref": "#/components/schemas/SearchResult" } },
@@ -332,7 +346,55 @@
           "pageSize": { "type": "integer" },
           "total": { "type": "integer", "description": "Exact when totalIsExact, otherwise the number of inspected hits." },
           "hasMore": { "type": "boolean" },
-          "totalIsExact": { "type": "boolean" }
+          "totalIsExact": { "type": "boolean" },
+          "facets": { "$ref": "#/components/schemas/SearchFacets" }
+        }
+      },
+      "ContentKind": { "type": "string", "enum": ["openapi", "mermaid", "math", "code", "text"] },
+      "FacetValue": {
+        "type": "object",
+        "required": ["value", "label", "count"],
+        "properties": {
+          "value": { "type": "string" },
+          "label": { "type": "string" },
+          "count": { "type": "integer" },
+          "space": { "type": "string", "description": "Space slug, on ancestor values." }
+        }
+      },
+      "SearchFacets": {
+        "type": "object",
+        "required": ["space", "ancestor", "updated", "contentType", "complete"],
+        "properties": {
+          "space": { "type": "array", "items": { "$ref": "#/components/schemas/FacetValue" } },
+          "ancestor": { "type": "array", "items": { "$ref": "#/components/schemas/FacetValue" } },
+          "author": {
+            "type": "array",
+            "description": "Absent for anonymous callers.",
+            "items": { "$ref": "#/components/schemas/FacetValue" }
+          },
+          "updated": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["value", "count"],
+              "properties": {
+                "value": { "type": "string", "enum": ["7d", "30d", "365d"] },
+                "count": { "type": "integer" }
+              }
+            }
+          },
+          "contentType": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["value", "count"],
+              "properties": {
+                "value": { "$ref": "#/components/schemas/ContentKind" },
+                "count": { "type": "integer" }
+              }
+            }
+          },
+          "complete": { "type": "boolean", "description": "False when more pages matched than are counted." }
         }
       },
       "PageAction": {

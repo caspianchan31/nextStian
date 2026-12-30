@@ -9,10 +9,26 @@ if [[ -z "$input" || "$input" == -* || "$confirmation" != "--confirm" || ! -f "$
   exit 2
 fi
 
+# 动数据库之前先确认备份读得完整，并且是 NextStian 的备份。
+refuse() {
+  echo "$1，没有改动数据库。" >&2
+  exit 1
+}
+listing="$(docker compose exec -T postgres pg_restore --list <"$input")" ||
+  refuse "读不出备份目录（需要 pg_dump --format=custom 生成的文件）"
+docker compose exec -T postgres pg_restore -f /dev/null <"$input" || refuse "备份文件不完整或已损坏"
+grep -q ' TABLE public documents ' <<<"$listing" || refuse "备份里没有 documents 表"
+
 echo "即将把 $input 恢复到当前 Compose PostgreSQL"
 # 搜索索引是可重建的派生数据。它引用 documents，早于 0013 的备份不认识它，会导致 --clean 删不掉旧表。
+tables="document_search_index"
+# 早于 0014 的备份不认识协作与评审表，同样要先删，其中的记录会丢失。较新的备份由 --clean 自己处理。
+if ! grep -q ' TABLE public comment_threads ' <<<"$listing"; then
+  echo "这份备份早于协作与评审功能，现有的评论、评审和通知会被删除。"
+  tables="$tables, comments, comment_threads, review_items, review_reviewers, review_events, review_bundles, notifications, collaboration_settings"
+fi
 docker compose exec -T postgres sh -c \
-  'psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" -c "DROP TABLE IF EXISTS document_search_index"'
+  'psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" -c "DROP TABLE IF EXISTS $1"' sh "$tables"
 docker compose exec -T postgres sh -c \
   'pg_restore -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" --clean --if-exists --no-owner --no-privileges' < "$input"
 echo "恢复完成。请重新执行 docker compose up -d，并检查 /api/health/ready。"

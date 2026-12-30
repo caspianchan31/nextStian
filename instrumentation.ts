@@ -4,5 +4,7 @@ export async function register() {
     const { startTelemetry } = await import('./lib/telemetry/export');
     startRuntimeMetrics();
     startTelemetry();
+    const { startRetentionSweeper } = await import('./lib/collab/retention');
+    startRetentionSweeper();
   }
 }

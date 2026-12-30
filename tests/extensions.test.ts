@@ -7,7 +7,7 @@ import { issueKey, verifyToken } from '@/lib/auth/keys';
 import { createUserPrincipal, type UserPrincipal } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, ensureDbReady, resetDbForTests, schema } from '@/lib/db';
 import { createDoc } from '@/lib/docs/service';
-import { searchIndexedPages, searchReadableSpaces } from '@/lib/docs/source';
+import { searchIndexedPages, searchReadableSpaces, searchReadableSpacesPaged } from '@/lib/docs/source';
 import { listPageActions, runPageAction } from '@/lib/extensions/page-actions';
 import { setExtensionsForTests } from '@/lib/extensions/registry';
 import { runWithTimeout } from '@/lib/extensions/run';
@@ -179,9 +179,33 @@ describe('search provider', () => {
     for (const search of failing) {
       setExtensionsForTests({ searchProvider: { id: 'broken', search } });
       expect((await searchReadableSpaces(viewer, 'Alpha')).map((hit) => hit.url)).toEqual(builtIn);
-      expect(await searchIndexedPages(viewer, 'Alpha', [{ slug: 'main' }])).toBeNull();
+      const indexed = await searchIndexedPages(viewer, 'Alpha', [{ slug: 'main' }]);
+      expect(indexed?.hits.map((hit) => hit.url)).toEqual(builtIn);
     }
     expect(JSON.stringify(log.mock.calls)).not.toContain('PROVIDER_SECRET');
+  });
+
+  it('applies filters before the provider and counts facets over what it returns', async () => {
+    let offered: string[] = [];
+    setExtensionsForTests({
+      searchProvider: {
+        id: 'fake',
+        async search({ pages }) {
+          offered = pages.map((item) => item.pageId);
+          return [{ pageId: ids.hidden }, { pageId: ids.open, anchor: 'intro' }, { pageId: ids.area }];
+        },
+      },
+    });
+
+    const found = await searchReadableSpacesPaged(viewer, 'Alpha', 'main', {
+      filters: { ancestor: ids.open },
+      facets: true,
+    });
+    expect(offered).toEqual([ids.open]);
+    expect(found.results).toMatchObject([
+      { pageId: ids.open, version: 1, citationUrl: `/cite/${ids.open}/1#intro`, highlights: [] },
+    ]);
+    expect(found.facets).toMatchObject({ space: [{ value: 'main', count: 1 }], complete: true });
   });
 
   it('is skipped for tag filters and blank queries', async () => {

@@ -121,7 +121,7 @@
   },
   {
     "name": "search_docs",
-    "description": "Full text search over the documents this key may read across authorized spaces",
+    "description": "Full text search over the documents this key may read across authorized spaces. Each hit has a citationUrl that pins the page ID and version and keeps working after renames and moves.",
     "inputSchema": {
       "type": "object",
       "properties": {

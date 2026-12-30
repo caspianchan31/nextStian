@@ -69,6 +69,7 @@ import {
   type RecentPagePreference,
 } from '@/lib/client/page-preferences';
 import { AssetDrawer } from './asset-drawer';
+import { ConflictDialog } from './collab/conflict-dialog';
 import { LiveSync } from './live-sync';
 import { useShell } from './providers';
 import { SidebarMetrics } from './sidebar-metrics';
@@ -774,6 +775,7 @@ function PageActionDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [widerAccess, setWiderAccess] = useState<string[] | null>(null);
+  const [conflictCode, setConflictCode] = useState<'version_conflict' | 'not_found' | null>(null);
   const title = PAGE_ACTION_TITLES[action];
   useEffect(() => {
     setMoveChoice(startChoice);
@@ -839,6 +841,9 @@ function PageActionDialog({
       const code = err instanceof ApiError ? err.body.error : undefined;
       if (code === 'confirmation_required') {
         setWiderAccess((err as ApiError).body.reasons ?? []);
+      } else if (node.id && node.version !== undefined && (code === 'version_conflict' || code === 'not_found')) {
+        // A page moved or deleted by someone else answers `not_found` by its old path.
+        setConflictCode(code);
       } else {
         setWiderAccess(null);
         setError(
@@ -850,6 +855,21 @@ function PageActionDialog({
     } finally {
       setBusy(false);
     }
+  }
+
+  if (conflictCode && node.id && node.version !== undefined) {
+    // The tree is out of date either way, so both buttons refresh it.
+    const refresh = () => onCompleted({});
+    return (
+      <ConflictDialog
+        documentId={node.id}
+        baseVersion={node.version}
+        operation={action}
+        refusedAsMissing={conflictCode === 'not_found'}
+        onRefresh={refresh}
+        onClose={refresh}
+      />
+    );
   }
 
   return (

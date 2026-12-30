@@ -221,6 +221,15 @@ export async function runContractScenario({ sdk, fetch, baseUrl, setupToken, con
     await api.search({ query: QUERY_MARKER });
     assert.ok((await api.search({ query: 'Contract', space: 'main', limit: 5 })).length > 0);
     assert.ok((await api.searchPaged({ query: 'Contract', page: 1, pageSize: 1 })).results.length > 0);
+    const filtered = await api.searchPaged({
+      query: 'Contract',
+      facets: '1',
+      ancestor: parent.docId,
+      contentType: ['text'],
+      updatedAfter: '2000-01-01',
+      updatedBefore: '2999-01-01',
+    });
+    assert.ok(filtered.results.length > 0 && filtered.facets.space.length > 0);
     await anonymous.search({ query: 'Contract' });
 
     const { actions } = await api.listPageActions(parent.docId, { space: 'main' });

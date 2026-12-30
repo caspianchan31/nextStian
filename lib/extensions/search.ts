@@ -1,5 +1,7 @@
 import type { DocSummary } from '../docs/service';
-import type { IndexedHit, IndexedPage } from '../search/query';
+import { highlightRanges } from '../search/highlight';
+import { citationUrl, type IndexedHit, type IndexedPage } from '../search/query';
+import { parseSearchQuery } from '../search/tokenize';
 import { describeFailure, runWithTimeout } from './run';
 import type { SearchProvider, SearchProviderPage } from './types';
 
@@ -16,7 +18,7 @@ export async function queryProvider(
   provider: SearchProvider,
   query: string,
   readable: ReadonlyMap<string, IndexedPage>,
-  summaries: ReadonlyMap<string, DocSummary>,
+  summaries: ReadonlyMap<string, Pick<DocSummary, 'spaceSlug' | 'version'>>,
   limit: number,
 ): Promise<IndexedHit[] | null> {
   if (readable.size === 0) return [];
@@ -30,6 +32,7 @@ export async function queryProvider(
     );
     if (!Array.isArray(results)) return null;
 
+    const needles = parseSearchQuery(query)?.needles ?? [];
     const hits: IndexedHit[] = [];
     const seen = new Set<string>();
     for (const { pageId, anchor } of results) {
@@ -37,8 +40,19 @@ export async function queryProvider(
       const page = readable.get(pageId);
       if (!page || seen.has(pageId)) continue;
       seen.add(pageId);
-      const url = typeof anchor === 'string' && ANCHOR_PATTERN.test(anchor) ? `${page.url}#${anchor}` : page.url;
-      hits.push({ id: page.url, type: 'page', content: page.title, url, breadcrumbs: page.breadcrumbs });
+      const target = typeof anchor === 'string' && ANCHOR_PATTERN.test(anchor) ? anchor : undefined;
+      const { version } = summaries.get(page.url)!;
+      hits.push({
+        id: page.url,
+        type: 'page',
+        content: page.title,
+        url: target ? `${page.url}#${target}` : page.url,
+        breadcrumbs: page.breadcrumbs,
+        pageId,
+        version,
+        citationUrl: citationUrl(pageId, version, target),
+        highlights: highlightRanges(page.title, needles),
+      });
     }
     return hits;
   } catch (error) {

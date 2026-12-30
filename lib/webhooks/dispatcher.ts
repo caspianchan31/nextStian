@@ -8,6 +8,7 @@ import { isValidWebhookEvent, type ActorType, type WebhookEvent } from '@/lib/au
 import { ensureDbReady, getActiveDbIfReady, schema } from '@/lib/db';
 import type { WebhookDeliveryRow } from '@/lib/db/schema';
 import { DocsError } from '@/lib/errors';
+import { notifyWebhookFailure } from '@/lib/collab/events';
 import { hasWebhookSinks, runWebhookSinks } from '@/lib/extensions/sinks';
 import { observeDuration } from '@/lib/metrics/registry';
 import { withSpan } from '@/lib/telemetry';
@@ -579,6 +580,9 @@ export async function deliverWebhook(input: DeliverWebhookInput): Promise<Webhoo
     await trimSpaceDeliveries(input.spaceId);
     if (!outcome.ok && !input.suppressOutbox) {
       await enqueueWebhookRetry(input, message, sanitizedError);
+      if (input.event !== 'webhook.ping') {
+        await notifyWebhookFailure({ spaceId: input.spaceId, webhookId: input.webhookId });
+      }
     }
     return inserted ? serializeDeliveryRow(inserted) : fallbackItem;
   } catch (error) {
@@ -679,8 +683,16 @@ export async function processWebhookOutbox(
         ...(terminal ? { completedAt: now } : {}),
       })
       .where(eq(schema.webhookOutbox.id, claimed.id));
-    if (terminal) result.deadLettered += 1;
-    else result.retried += 1;
+    if (terminal) {
+      result.deadLettered += 1;
+      await notifyWebhookFailure({
+        spaceId: claimed.spaceId,
+        webhookId: claimed.webhookId,
+        deadLetterId: claimed.id,
+      });
+    } else {
+      result.retried += 1;
+    }
   }
   return result;
 }

@@ -27,6 +27,8 @@ export interface SearchHit {
   anchor?: string;
   type: "page" | "heading" | "text";
   text: string;
+  pageId: string;
+  citationUrl: string;
 }
 export interface BatchWritten {
   index: number;
@@ -176,7 +178,7 @@ export interface McpToolInputs {
     space?: string;
   };
   /**
-   * Full text search over the documents this key may read across authorized spaces
+   * Full text search over the documents this key may read across authorized spaces. Each hit has a citationUrl that pins the page ID and version and keeps working after renames and moves.
    */
   search_docs: {
     query: string;
