@@ -78,3 +78,10 @@ jobs:
           cp check/scripts/search-bench.ts scripts/search-bench.ts
           rm -rf check
           npx tsx --expose-gc scripts/search-bench.ts
+
+      - name: Run the reindex command
+        if: matrix.target == 'head' && matrix.size == 300
+        env:
+          DATABASE_URL: ${{ matrix.engine == 'postgres' && 'postgresql://nextstian:nextstian_ci_password@127.0.0.1:5432/nextstian_ci' || '' }}
+          NEXTSTIAN_DATA_DIR: ${{ runner.temp }}/nextstian-reindex
+        run: npm run search:reindex -- --force
