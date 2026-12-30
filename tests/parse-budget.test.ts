@@ -2,8 +2,18 @@ import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
-const budgets = vi.hoisted(() => ({ read: 12_000 }));
+const budgets = vi.hoisted(() => ({ read: 12_000, openApiDelay: 0 }));
 vi.mock('server-only', () => ({}));
+vi.mock('@/lib/docs/openapi', async (original) => {
+  const actual = await original<typeof import('@/lib/docs/openapi')>();
+  return {
+    ...actual,
+    validateOpenApiBlockInDocument: (...args: Parameters<typeof actual.validateOpenApiBlockInDocument>) => {
+      for (const until = performance.now() + budgets.openApiDelay; performance.now() < until; );
+      return actual.validateOpenApiBlockInDocument(...args);
+    },
+  };
+});
 vi.mock('@/lib/docs/parse-budget', async (original) => ({
   ...(await original<typeof import('@/lib/docs/parse-budget')>()),
   get READ_PARSE_BUDGET_MS() {
@@ -17,7 +27,7 @@ import { searchStructure } from '@/lib/docs/search-structure';
 import { listSections } from '@/lib/docs/sections';
 import {
   MAX_FRONTMATTER_BYTES,
-  MAX_HEADING_BLANKS,
+  MAX_HEADING_LENGTH,
   MAX_MATH_LENGTH,
   MAX_REFERENCED_CHARS,
   MAX_TABLE_CELLS,
@@ -114,6 +124,16 @@ describe('the parse budget', () => {
     expect(run).not.toHaveBeenCalled();
     expect(withParseBudget(1000, () => 'other', 'other work')).toBe('other');
   });
+
+  it('times the Markdown parser only, not the checks of an API description', () => {
+    const block = '```openapi\nopenapi: 3.1.0\ninfo:\n  title: a\npaths: {}\n```';
+    budgets.openApiDelay = 400;
+    try {
+      expect(() => validateDocument(page(block), 'mdx', 300)).not.toThrow();
+    } finally {
+      budgets.openApiDelay = 0;
+    }
+  });
 });
 
 describe('checks that read the source directly stay linear', () => {
@@ -141,15 +161,17 @@ describe('checks that read the source directly stay linear', () => {
     );
   });
 
-  it('limits table cells and blank runs in headings, on writes and on rendering', async () => {
+  it('limits table cells and heading length, on writes and on rendering', async () => {
     const columns = 500;
     const rows = Math.ceil(MAX_TABLE_CELLS / columns);
     const wide = `${'|a'.repeat(columns)}|\n${'|-'.repeat(columns)}|\n${'|b|\n'.repeat(rows)}`;
     expect(() => validateDocument(page(wide), 'md')).toThrow(/table/i);
     await expect(renderMarkdown(wide, 'md')).rejects.toThrow(/table/i);
-    const heading = `## 甲${' '.repeat(MAX_HEADING_BLANKS + 1)}乙`;
-    expect(() => validateDocument(page(heading), 'md')).toThrow(/blanks in a row/);
-    expect(() => validateDocument(page(`## 甲${' '.repeat(MAX_HEADING_BLANKS)}乙`), 'md')).not.toThrow();
+    for (const heading of [`## 甲${' '.repeat(MAX_HEADING_LENGTH)}乙`, `${'长段落'.repeat(MAX_HEADING_LENGTH / 2)}\n---`]) {
+      expect(() => validateDocument(page(heading), 'md')).toThrow(/heading exceeds/);
+      await expect(renderMarkdown(heading, 'md')).rejects.toThrow(/heading exceeds/);
+    }
+    expect(() => validateDocument(page(`## ${'长'.repeat(MAX_HEADING_LENGTH)}`), 'md')).not.toThrow();
   });
 
   it('limits frontmatter and single math expressions', async () => {

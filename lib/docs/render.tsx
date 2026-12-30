@@ -404,17 +404,12 @@ export async function renderMarkdown(source: string, format: 'md' | 'mdx'): Prom
     })
     .use(rehypeSafeUrls)
     .use(rehypeMermaidBlocks)
-    .use(rehypeOpenApiBlocks);
-  /* Highlighting is asynchronous, so it runs after the part that shares one time budget. */
-  const highlighter = unified().use(rehypeCode, { fallbackLanguage: 'text' });
+    .use(rehypeOpenApiBlocks)
+    .use(rehypeCode, { fallbackLanguage: 'text' });
 
   const vfile = new VFile({ value: normalizedSource });
-  const prepared = withParseBudget(
-    READ_PARSE_BUDGET_MS,
-    () => processor.runSync(processor.parse(vfile), vfile),
-    `render ${format}\n${source}`,
-  );
-  const tree = (await highlighter.run(prepared as never, vfile)) as never;
+  const parsed = withParseBudget(READ_PARSE_BUDGET_MS, () => processor.parse(vfile), `render ${format}\n${source}`);
+  const tree = await processor.run(parsed, vfile);
   const toc = ((vfile.data as { toc?: TOCItemType[] }).toc ?? []).map((item) => ({ ...item }));
   const body = toJsxRuntime(tree, {
     Fragment,

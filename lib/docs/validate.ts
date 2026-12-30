@@ -29,8 +29,8 @@ export const MAX_MATH_LENGTH = 16_000;
 export const MAX_TABLE_CELLS = 50_000;
 /** A reference repeats the address and title of its definition wherever it is used. */
 export const MAX_REFERENCED_CHARS = 1024 * 1024;
-/** Heading ids are read with a pattern that retries at every blank of a long run. */
-export const MAX_HEADING_BLANKS = 1_000;
+/** Heading ids are read with a pattern whose cost grows with the square of the heading. */
+export const MAX_HEADING_LENGTH = 4_000;
 const MAX_DEPTH = 40;
 
 export function containsNul(value: unknown, depth = 0): boolean {
@@ -233,6 +233,12 @@ export function assertRenderSize(tree: SizedNode): void {
   const references: string[] = [];
   const visit = (node: SizedNode) => {
     if (node.type === 'table') cells += (node.align?.length ?? 0) * (node.children?.length ?? 0);
+    if (node.type === 'heading' && plainText(node as MdNode).length > MAX_HEADING_LENGTH) {
+      throw new DocsError(
+        'invalid_content',
+        `A heading exceeds ${MAX_HEADING_LENGTH} characters. A paragraph directly above "---" becomes a heading`,
+      );
+    }
     if (node.type === 'definition' && !definitions.has(node.identifier!)) {
       definitions.set(node.identifier!, (node.url?.length ?? 0) + (node.title?.length ?? 0));
     }
@@ -257,11 +263,6 @@ function checkNode(node: MdNode, depth: number, lineOffset: number, state: Check
   const has = (target: MdNode | undefined, key: string) => target?.attributes?.some((item) => item.name === key);
 
   switch (node.type) {
-    case 'heading':
-      if (plainText(node).split(/\S+/).some((blanks) => blanks.length > MAX_HEADING_BLANKS)) {
-        reject(node, `a heading has more than ${MAX_HEADING_BLANKS} blanks in a row`, lineOffset);
-      }
-      break;
     case 'math':
     case 'inlineMath': {
       if ((node.value?.length ?? 0) > MAX_MATH_LENGTH) {
@@ -377,15 +378,15 @@ export function validateDocument(
     throw new DocsError('invalid_content', `Document exceeds ${MAX_DOC_BYTES / 1024} KiB`);
   }
   assertNoNul(source, 'Document');
-  return withParseBudget(budget, () => checkDocument(source, format));
-}
-
-function checkDocument(source: string, format: 'md' | 'mdx'): { data: Frontmatter; body: string } {
   const { yaml, body } = splitFrontmatter(source);
   const data = checkFrontmatter(readFrontmatter(yaml));
   const lineOffset = source.slice(0, source.length - body.length).split('\n').length - 1;
-  assertBalancedDoubleDollarDelimiters(body, lineOffset);
-  const tree = parseBody(body, format);
+  /* Only the parsing is timed. Checking a large API description takes long for good reason and
+     has limits of its own. */
+  const tree = withParseBudget(budget, () => {
+    assertBalancedDoubleDollarDelimiters(body, lineOffset);
+    return parseBody(body, format);
+  });
   checkNode(tree, 0, lineOffset, {
     mathCount: 0,
     openapiCount: 0,

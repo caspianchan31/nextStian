@@ -18,7 +18,9 @@ const overBudget = new Map<string, number>();
 type Sandbox = { run?: () => unknown };
 
 /* Looked up at run time, so this module can still be bundled for a browser, where it only runs. */
-const vm = typeof window === 'undefined' ? process.getBuiltinModule?.('node:vm') : undefined;
+const server = typeof window === 'undefined' ? process : undefined;
+const vm = server?.getBuiltinModule?.('node:vm');
+const crypto = server?.getBuiltinModule?.('node:crypto');
 const sandbox: Sandbox = {};
 const context = vm?.createContext(sandbox);
 const script = vm ? new vm.Script('run()') : undefined;
@@ -36,7 +38,8 @@ export class ParseBudgetError extends DocsError {
  */
 export function withParseBudget<T>(milliseconds: number, run: () => T, remember?: string): T {
   if (!context || !script || active) return run();
-  if (remember !== undefined && overBudget.size && (overBudget.get(remember) ?? 0) > Date.now()) {
+  const key = () => crypto!.createHash('sha256').update(remember!).digest('base64url');
+  if (remember !== undefined && overBudget.size && (overBudget.get(key()) ?? 0) > Date.now()) {
     throw new ParseBudgetError();
   }
   active = true;
@@ -46,8 +49,9 @@ export function withParseBudget<T>(milliseconds: number, run: () => T, remember?
   } catch (error) {
     if ((error as { code?: string }).code !== 'ERR_SCRIPT_EXECUTION_TIMEOUT') throw error;
     if (remember !== undefined) {
-      overBudget.delete(remember);
-      overBudget.set(remember, Date.now() + REMEMBER_MS);
+      const failed = key();
+      overBudget.delete(failed);
+      overBudget.set(failed, Date.now() + REMEMBER_MS);
       if (overBudget.size > REMEMBER_ENTRIES) overBudget.delete(overBudget.keys().next().value!);
     }
     throw new ParseBudgetError();
