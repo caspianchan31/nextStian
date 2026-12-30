@@ -30,7 +30,7 @@ describe('v0.7 structured audit events', () => {
     resetAuthCache();
     resetRateLimitsForTests();
     await resetDbForTests({ dataDir: 'memory://' });
-  }, 20_000);
+  });
 
   afterEach(() => {
     for (const key of ENV_KEYS) {

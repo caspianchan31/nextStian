@@ -61,7 +61,7 @@ describe('v0.8 session device management', () => {
     resetAuthCache();
     resetRateLimitsForTests();
     await resetDbForTests({ dataDir: 'memory://' });
-  }, 20_000);
+  });
 
   afterEach(() => {
     for (const key of ENV_KEYS) {
