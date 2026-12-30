@@ -195,6 +195,9 @@ export async function DELETE(request: Request) {
       docPath = assertNoNul(rawPath, 'path');
       const rawSpace = params.get('space')?.trim();
       space = rawSpace ? assertNoNul(rawSpace, 'space') : undefined;
+      const rawVersion = params.get('expectedVersion');
+      expectedVersion =
+        rawVersion === null ? undefined : int({ expectedVersion: Number(rawVersion || NaN) }, 'expectedVersion');
     }
 
     const result = await deleteDoc(principal, {

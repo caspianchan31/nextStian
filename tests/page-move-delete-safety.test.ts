@@ -150,6 +150,27 @@ describe('deleting a page with child pages', () => {
     await expect(response.json()).resolves.toMatchObject({ error: 'has_children' });
   });
 
+  it('checks expectedVersion passed as a query parameter over REST', async () => {
+    const target = await page('versioned.mdx');
+    const key = await scopedKey(['*']);
+    const remove = (version: string) =>
+      adminDocDelete(
+        new Request(`http://127.0.0.1:3000/api/admin/doc?path=versioned.mdx&space=main&expectedVersion=${version}`, {
+          method: 'DELETE',
+          headers: { host: '127.0.0.1:3000', authorization: `Bearer ${key.token}` },
+        }),
+      );
+
+    const stale = await remove(String(target.version + 1));
+    expect(stale.status).toBe(409);
+    await expect(stale.json()).resolves.toMatchObject({ error: 'version_conflict' });
+    for (const invalid of ['', 'abc', '1.5']) expect((await remove(invalid)).status).toBe(400);
+    expect(await livePaths()).toContain('versioned.mdx');
+
+    expect((await remove(String(target.version))).status).toBe(200);
+    expect(await livePaths()).not.toContain('versioned.mdx');
+  });
+
   it('does not create a child under a parent deleted after the pre-check', async () => {
     const parent = await page('race-parent.mdx');
     await beforeNextWrite(() => deleteDoc(owner, { space: 'main', path: parent.path }));
