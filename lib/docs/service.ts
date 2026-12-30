@@ -3124,9 +3124,12 @@ export async function restoreRevision(
   }
   assertNoNul(input.space, 'Space');
   const db = await ensureDbReady();
-  const { space, docPath } = await authorizeDoc(db, principal, 'admin', input.path, {
+  const viaMcp = options?.viaMcp ?? input.viaMcp;
+  // Signed-in editors may undo a deletion; rolling back to an older revision stays admin-only.
+  const mayUndelete = principal.kind === 'user' && !viaMcp;
+  const { space, docPath } = await authorizeDoc(db, principal, mayUndelete ? 'delete' : 'admin', input.path, {
     spaceSlug: input.space,
-    viaMcp: options?.viaMcp ?? input.viaMcp,
+    viaMcp,
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
 
@@ -3136,15 +3139,12 @@ export async function restoreRevision(
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
     assertWithinSpacePrefixes(space, doc.path, principal);
-    await assertPageAccess(
-      tx,
-      principal,
-      space,
-      await getPrincipalMemberRole(tx, principal, space.id),
-      doc,
-      'manage',
-      doc.path,
-    );
+    const memberRole = await getPrincipalMemberRole(tx, principal, space.id);
+    await assertPageAccess(tx, principal, space, memberRole, doc, 'manage', doc.path);
+    const undeleting = doc.deletedAt !== null && input.version === doc.version;
+    if (mayUndelete && !undeleting && !canWriteSpaceWithRole(principal, space, 'admin', memberRole)) {
+      throw new DocsError('forbidden', 'This principal lacks the "admin" scope', { requiredScope: 'admin' });
+    }
 
     checkVersion(
       principal,

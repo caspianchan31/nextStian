@@ -150,6 +150,37 @@ describe('page ACL write audit', () => {
     })).resolves.toMatchObject({ path: page.path, version: page.version + 1 });
   });
 
+
+  it('lets an editor undo a deletion but not roll content back', async () => {
+    const page = await createPage(owner, 'acl-undelete.mdx', 'ACL undelete');
+    const updated = await docs.patchSection(owner, {
+      space: 'main', path: page.path, heading: 'Intro', content: 'second', expectedVersion: page.version,
+    });
+    const forbidden = { code: 'forbidden' } satisfies Partial<DocsError>;
+    await expect(docs.restoreRevision(editor, { space: 'main', path: page.path, version: 1 })).rejects.toMatchObject(forbidden);
+    await expect(
+      docs.restoreRevision(editor, { space: 'main', path: page.path, version: updated.version }),
+    ).rejects.toMatchObject(forbidden);
+
+    const deleted = await docs.deleteDoc(editor, { space: 'main', path: page.path, expectedVersion: updated.version });
+    await expect(docs.restoreRevision(editor, { space: 'main', path: page.path, version: 1 })).rejects.toMatchObject(forbidden);
+    await expect(
+      docs.restoreRevision(viewer, { space: 'main', path: page.path, version: deleted.version }),
+    ).rejects.toMatchObject(forbidden);
+    await expect(
+      docs.restoreRevision(editor, { space: 'main', path: page.path, version: deleted.version, viaMcp: true }),
+    ).rejects.toMatchObject(forbidden);
+    await expect(
+      docs.restoreRevision(editor, { space: 'main', path: page.path, version: deleted.version }),
+    ).resolves.toMatchObject({ version: deleted.version + 1 });
+  });
+
+  it('keeps a restricted deleted page hidden from an editor without a grant', async () => {
+    const page = await createPage(owner, 'acl-undelete-restricted.mdx', 'ACL undelete restricted');
+    await setRestricted(activeDb, page.docId);
+    const deleted = await docs.deleteDoc(owner, { space: 'main', path: page.path, expectedVersion: page.version });
+    await expectNotFound(docs.restoreRevision(editor, { space: 'main', path: page.path, version: deleted.version }));
+  });
   it('blocks edits to a child when its restricted ancestor is hidden', async () => {
     const parent = await createPage(owner, 'acl-parent.mdx', 'ACL parent');
     const child = await createPage(owner, 'acl-parent/child.mdx', 'ACL child', parent.docId);
