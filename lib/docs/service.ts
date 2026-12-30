@@ -64,7 +64,7 @@ import {
 } from './revisions';
 import { findSection, listSections, patchSectionBody, type PatchMode } from './sections';
 import { contentSignature } from './signature';
-import { assertNoNul, splitFrontmatter, validateDocument } from './validate';
+import { assertNoNul, firstSubheading, splitFrontmatter, validateDocument } from './validate';
 import {
   assertPageAccess,
   canReadPage,
@@ -97,10 +97,7 @@ function targetParentDirectory(docPath: string): string {
   return path.posix.dirname(stem).replace(/^\.\/?$/, '');
 }
 
-const firstHeadingOf = (source: string): string | undefined => {
-  const { body } = splitFrontmatter(source);
-  return /^#{2,6}[ \t]+(.+?)[ \t]*$/m.exec(body)?.[1];
-};
+const firstHeadingOf = (source: string): string | undefined => firstSubheading(splitFrontmatter(source).body);
 
 function getPgErrorCode(error: unknown): string | undefined {
   let current: unknown = error;
