@@ -6,6 +6,7 @@ import remarkStringify from 'remark-stringify';
 import { remarkStrictMath } from '../docs/math-plugin';
 import type { MdNode } from '../docs/validate';
 import { markKey, unixLines, type Block, type Inline, type Mark } from './canonical';
+import { splitTypedLinks } from './typed-links';
 
 export type BlockFormat = 'md' | 'mdx';
 
@@ -199,6 +200,15 @@ export function blockToJson(node: SourceNode, source: string): JSONContent | nul
 // Canonical blocks -> Markdown
 // ---------------------------------------------------------------------------
 
+/** The character the output so far ends with; a mark closes on a delimiter. */
+function lastWritten(node: SourceNode | undefined): string {
+  if (!node) return '';
+  if (node.type === 'text' || node.type === 'html') return (node.value ?? '').slice(-1);
+  if (node.type === 'break') return '\n';
+  if (node.type === 'inlineCode') return '`';
+  return node.type === 'link' ? ')' : '*';
+}
+
 function inlineToMdast(items: Inline[], applied: ReadonlySet<string> = new Set()): SourceNode[] {
   const out: SourceNode[] = [];
   const pending = (item: Inline) => item.marks.filter((m) => m.type !== 'code' && !applied.has(markKey(m)));
@@ -209,7 +219,8 @@ function inlineToMdast(items: Inline[], applied: ReadonlySet<string> = new Set()
       if (item.kind === 'break') out.push({ type: 'break' });
       else if (item.kind === 'opaque') out.push({ type: 'html', value: item.raw });
       else if (item.marks.some((m) => m.type === 'code')) out.push({ type: 'inlineCode', value: item.text });
-      else out.push({ type: 'text', value: item.text });
+      else if (item.marks.some((m) => m.type === 'link')) out.push({ type: 'text', value: item.text });
+      else out.push(...splitTypedLinks(item.text, lastWritten(out[out.length - 1])));
       index += 1;
       continue;
     }
@@ -317,15 +328,17 @@ function textHandler(node: SourceNode, _parent: unknown, state: TextState, info:
     .map((part, index) => {
       if (!part) return '';
       if (index % 2) return part;
-      const before = parts.slice(0, index).join('').slice(-1) || (info.before as string);
-      const after = parts.slice(index + 1).join('').slice(0, 1) || (info.after as string);
-      const escaped = unescapeIntraword(state.safe(part, { ...info, before, after }));
-      /* A bare URL swallows what follows it, so a backslash there would become part of the address. */
-      const followsUrl = index > 0 && !parts[index - 1].startsWith('[#') && !/^\s/.test(part);
-      return showNonBreaking(followsUrl ? escaped.replace(/^\\/, '') : escaped);
+      /* Matches are never empty, so the neighbour is at most two parts away. */
+      const before = (parts[index - 1] || parts[index - 2] || '').slice(-1) || (info.before as string);
+      const after = (parts[index + 1] || parts[index + 2] || '').slice(0, 1) || (info.after as string);
+      return showNonBreaking(unescapeIntraword(state.safe(part, { ...info, before, after })));
     })
     .join('');
 }
+
+/* Inside a list `---` could be read as a setext underline or, after a bullet, as the whole line. */
+const thematicBreakHandler = (_node: unknown, _parent: unknown, state: TextState) =>
+  state.stack.includes('list') ? '___' : '---';
 
 function createStringifier(format: BlockFormat) {
   let processor: any = unified()
@@ -336,11 +349,10 @@ function createStringifier(format: BlockFormat) {
       strong: '*',
       fence: '`',
       fences: true,
-      rule: '-',
       listItemIndent: 'one',
       resourceLink: true,
       unsafe: [{ character: '$', inConstruct: 'phrasing' }],
-      handlers: { text: textHandler as never },
+      handlers: { text: textHandler as never, thematicBreak: thematicBreakHandler as never },
     })
     .use(remarkGfm, { tablePipeAlign: false })
     .use(remarkStrictMath);
@@ -358,8 +370,10 @@ export function blockToMarkdown(
   if (block.type === 'opaqueBlock') return block.text ?? '';
   if (block.type === 'paragraph' && !block.inline?.length) return '';
   const processor = (stringifiers[format] ??= createStringifier(format));
-  let output = String(processor.stringify({ type: 'root', children: [toMdast(block)] } as never))
-    .replace(/\n+$/, '');
+  let output = String(processor.stringify({ type: 'root', children: [toMdast(block)] } as never));
+  let end = output.length;
+  while (output[end - 1] === '\n') end -= 1;
+  output = output.slice(0, end);
   if (options.bullet === '*' && /List$/.test(block.type)) output = output.replace(/^- /gm, '* ');
   if (options.delimiter === ')' && block.type === 'orderedList') output = output.replace(/^(\d+)\. /gm, '$1) ');
   /* At the start of an MDX line these words would begin an ESM statement. */

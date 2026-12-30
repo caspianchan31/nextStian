@@ -1078,6 +1078,8 @@ export function Editor({
   function checkedBlocks(handle: BlockEditorHandle): string | null {
     const result = handle.check();
     if (!result.ok) {
+      /* What the block editor cannot save may still be saved from source, as a source save. */
+      blockOutput.current = null;
       toast.error('无法保存为 MDX', { description: result.reason, duration: 10000 });
       return null;
     }
@@ -1093,6 +1095,7 @@ export function Editor({
     if (handle && next !== 'blocks') {
       const result = handle.check();
       if (!result.ok && !window.confirm(`${result.reason}\n仍要离开块编辑吗？离开后请在源码里检查这一处。`)) return;
+      if (!result.ok) blockOutput.current = null;
     }
     setMode(next);
   }
@@ -1163,11 +1166,13 @@ export function Editor({
         expectedVersion: doc.version,
         ...(fromBlocks ? { editor: 'blocks' } : {}),
       });
+      blockHandle.current?.saved();
       discardDraft();
       await afterWrite(relPath);
       toast.success('保存成功', { description: `${spaceSlug}/${relPath} 已写入 v${result.version}` });
     } catch (error) {
       // A moved or deleted page answers `not_found` to a save by path.
+      if (error instanceof ApiError && error.body.error === 'invalid_content') blockOutput.current = null;
       if (doc.docId && error instanceof ApiError && ['version_conflict', 'not_found'].includes(error.body.error ?? '')) {
         setConflict({
           operation: 'save',

@@ -25,10 +25,16 @@ export interface Block {
 
 const MARK_ORDER: Mark['type'][] = ['link', 'bold', 'italic', 'strike', 'code'];
 
-export const markKey = (mark: Mark) => JSON.stringify([mark.type, mark.href ?? '', mark.title ?? '']);
+const markKeys = new WeakMap<Mark, string>();
+
+export function markKey(mark: Mark): string {
+  let key = markKeys.get(mark);
+  if (key === undefined) markKeys.set(mark, (key = JSON.stringify([mark.type, mark.href ?? '', mark.title ?? ''])));
+  return key;
+}
 
 const sameMarks = (a: Mark[], b: Mark[]) =>
-  a.length === b.length && a.every((mark, index) => markKey(mark) === markKey(b[index]));
+  a === b || (a.length === b.length && a.every((mark, index) => markKey(mark) === markKey(b[index])));
 
 export const unixLines = (value: string) => value.replace(/\r\n?/g, '\n');
 
@@ -37,7 +43,15 @@ export const unixLines = (value: string) => value.replace(/\r\n?/g, '\n');
  * non-breaking spaces, which are content.
  */
 export const isBlank = (value: string) => /^[ \t\r\n]*$/.test(value);
-export const trimBlank = (value: string) => value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+
+/* A loop, because a regular expression anchored at the end retries at every blank of a long run. */
+export function trimBlank(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && isBlank(value[start])) start += 1;
+  while (end > start && isBlank(value[end - 1])) end -= 1;
+  return value.slice(start, end);
+}
 
 /** GFM turns a bare URL into a link on its own, so such a link and plain text are the same content. */
 export function isLiteralLink(text: string, mark: Mark): boolean {
@@ -47,15 +61,21 @@ export function isLiteralLink(text: string, mark: Mark): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text) && mark.href === `mailto:${text}`;
 }
 
+/* The nodes of one link share its attributes, so a long address is only serialized once. */
+const linkMarks = new WeakMap<object, Mark>();
+
+function readLink(attrs: Record<string, unknown>): Mark {
+  let mark = linkMarks.get(attrs);
+  if (!mark) {
+    mark = { type: 'link', href: String(attrs.href ?? ''), ...(attrs.title ? { title: String(attrs.title) } : {}) };
+    linkMarks.set(attrs, mark);
+  }
+  return mark;
+}
+
 function readMarks(node: JSONContent): Mark[] {
   const marks: Mark[] = (node.marks ?? []).map((mark) =>
-    mark.type === 'link'
-      ? {
-          type: 'link',
-          href: String(mark.attrs?.href ?? ''),
-          ...(mark.attrs?.title ? { title: String(mark.attrs.title) } : {}),
-        }
-      : { type: mark.type as Mark['type'] },
+    mark.type === 'link' ? readLink(mark.attrs ?? mark) : { type: mark.type as Mark['type'] },
   );
   return marks.sort((a, b) => MARK_ORDER.indexOf(a.type) - MARK_ORDER.indexOf(b.type));
 }
@@ -203,14 +223,16 @@ export function linkTargets(block: Block, out: string[] = []): string[] {
 
 /**
  * Whether a block of a list item would be read as part of the one above without a blank line: a
- * paragraph continues a paragraph, quote, list or table, and `---` turns a paragraph into a heading.
+ * paragraph continues a paragraph, quote, list or table, and so does the header of a table after a
+ * quote or a list.
  */
 function needsBlankLine(block: Block, index: number, blocks: Block[]): boolean {
   if (index === 0) return false;
-  if (block.type === 'table' || block.type === 'horizontalRule') return true;
+  const previous = blocks[index - 1].type;
+  if (block.type === 'table') return !['paragraph', 'codeBlock', 'heading', 'horizontalRule'].includes(previous);
   /* An ordered list may only interrupt a paragraph when it starts at 1. */
-  if (block.type === 'orderedList' && block.attrs?.start !== 1) return blocks[index - 1].type === 'paragraph';
-  return block.type === 'paragraph' && !['codeBlock', 'heading', 'horizontalRule'].includes(blocks[index - 1].type);
+  if (block.type === 'orderedList' && block.attrs?.start !== 1) return previous === 'paragraph';
+  return block.type === 'paragraph' && !['codeBlock', 'heading', 'horizontalRule'].includes(previous);
 }
 
 /** `null` for a node that carries no content, such as the empty line a writer leaves behind. */

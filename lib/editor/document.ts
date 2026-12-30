@@ -13,6 +13,7 @@ import {
 } from './canonical';
 import { blockToJson, blockToMarkdown, opaqueLabel, type BlockFormat, type SourceNode } from './markdown';
 import { blockSchema } from './schema';
+import { findTypedLinks } from './typed-links';
 
 export type { BlockFormat };
 
@@ -23,6 +24,15 @@ export const BLOCK_EDITOR_MAX_BLOCKS = 1000;
 export const BLOCK_EDITOR_MAX_NODES = 6000;
 /** Link and footnote definitions make Markdown parsing grow faster than the page does. */
 export const BLOCK_EDITOR_MAX_DEFINITIONS = 100;
+/** GFM's autolink pass is quadratic in the length of one bracketed label. */
+export const BLOCK_EDITOR_MAX_LINK_TEXT = 2048;
+/** Pairing `*`, `_`, `~` and `]` is quadratic in how many one paragraph holds. */
+export const BLOCK_EDITOR_MAX_DELIMITERS = 1000;
+/** Bounds the parse even if the split into paragraphs below is wrong about some page. */
+export const BLOCK_EDITOR_MAX_TOTAL_DELIMITERS = 12_000;
+
+const LONG_LINK = `超过 ${BLOCK_EDITOR_MAX_LINK_TEXT} 个字符的链接文字或裸网址`;
+const DENSE = '页面里的格式过于密集，请用源码模式编辑。';
 
 export interface BlockDocument {
   source: string;
@@ -56,6 +66,79 @@ const schema = () => (cachedSchema ??= blockSchema());
 
 const refuse = (reason: string): OpenResult => ({ ok: false, reason });
 
+const cells = (line: string) =>
+  line
+    .replace(/^[ \t>]*/, '')
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split(/(?<!\\)\|/).length;
+
+/**
+ * Why a body would take the parser far too long, found by one pass before parsing it: a paragraph
+ * that keeps a `[` open for very long, or very many delimiters. Fenced code is not
+ * parsed that way, and list items and table rows are each their own run of text.
+ */
+function parseHazard(body: string): string | null {
+  let fence = '';
+  let previous = '';
+  let depth = 0;
+  let open = 0;
+  let delimiters = 0;
+  let total = 0;
+  let code = false;
+  let list = false;
+  let table = false;
+  const newRun = () => {
+    depth = delimiters = 0;
+    code = false;
+  };
+  for (const line of body.split('\n')) {
+    /* A backtick fence cannot carry a backtick in its info string, and a closing one carries none. */
+    const [, marker, info] = /^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})(.*)/.exec(line) ?? [];
+    if (marker && (fence ? marker.startsWith(fence) && isBlank(info) : marker[0] === '~' || !info.includes('`'))) {
+      fence = fence ? '' : marker;
+      newRun();
+      continue;
+    }
+    if (fence) continue;
+    if (/^[ \t>\r]*$/.test(line)) {
+      newRun();
+      list = table = false;
+    }
+    /* Only a bullet or a list that starts at 1 may interrupt a paragraph. */
+    const item = /^[ \t>]*(?:[-*+]|(\d{1,9})[.)])[ \t]+[^ \t\r]/.exec(line);
+    if (item && (list || !item[1] || item[1] === '1')) {
+      newRun();
+      list = true;
+    }
+    if (table) newRun();
+    table ||=
+      /^[ \t>]*(?:\|[ \t]*)?:?-+:?[ \t]*\|[-:| \t\r]*$/.test(line) && cells(line) === cells(previous);
+    previous = line;
+    let escaped = false;
+    let last = '';
+    for (const character of line) {
+      if (!escaped) {
+        if (character === '[') depth += 1;
+        /* A `]` inside inline code closes nothing. */
+        else if (character === ']' && depth && !code) depth -= 1;
+        else if (character === '`' && last !== '`') code = !code;
+      }
+      if (character === ']' || character === '*' || character === '_' || character === '~') {
+        delimiters += 1;
+        total += 1;
+      }
+      escaped = !escaped && character === '\\';
+      last = character;
+      open = depth ? open + 1 : 0;
+      if (open > BLOCK_EDITOR_MAX_LINK_TEXT * 4) return `页面里有${LONG_LINK}，请用源码模式编辑。`;
+      if (delimiters > BLOCK_EDITOR_MAX_DELIMITERS || total > BLOCK_EDITOR_MAX_TOTAL_DELIMITERS) return DENSE;
+    }
+  }
+  return null;
+}
+
 function segmentBody(body: string, format: BlockFormat): Segment[] | null {
   const root = parseBody(body, format) as SourceNode;
   const segments: Segment[] = [];
@@ -76,12 +159,30 @@ function segmentBody(body: string, format: BlockFormat): Segment[] | null {
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-/** Whether `written` reads as `expected`, with every link still leading where it led. */
+/** The addresses the writer typed as plain text, which are written as links. */
+function typedTargets(block: Block, out = new Set<string>()): Set<string> {
+  for (const item of block.inline ?? []) {
+    if (item.kind === 'text') for (const link of findTypedLinks(item.text)) out.add(link.href);
+  }
+  block.blocks?.forEach((child) => typedTargets(child, out));
+  return out;
+}
+
+/**
+ * Whether `written` reads as `expected`, with every link still leading where it led. A link that
+ * appears on top of those may only be an address as typed, never one that took in the text after it.
+ */
 function readsAs(written: Block, expected: Block): boolean {
   if (!same(comparable(written), comparable(expected))) return false;
   const found = linkTargets(written);
+  const targets = linkTargets(expected);
   let from = 0;
-  return linkTargets(expected).every((target) => (from = found.indexOf(target, from) + 1) > 0);
+  if (!targets.every((target) => (from = found.indexOf(target, from) + 1) > 0)) return false;
+  const known = new Set(targets);
+  let typed: Set<string> | undefined;
+  return found.every(
+    (target) => known.has(target) || /^[\x21-\x7e]*$/.test(target) || (typed ??= typedTargets(expected)).has(target),
+  );
 }
 
 /** Stand-ins for the definitions one block refers to, so its references resolve on their own. */
@@ -93,13 +194,39 @@ function definitionsFor(node: SourceNode, out = new Set<string>()): Set<string> 
   return out;
 }
 
-function measure(nodes: SourceNode[], out = { nodes: 0, definitions: 0 }) {
+function labelLength(node: SourceNode): number {
+  if (node.type === 'image' || node.type === 'imageReference') return ((node as { alt?: string }).alt ?? '').length;
+  if (node.type !== 'link' && node.type !== 'linkReference') return 0;
+  const start = node.children?.[0]?.position?.start.offset;
+  const end = node.children?.at(-1)?.position?.end.offset;
+  return start === undefined || end === undefined ? 0 : end - start;
+}
+
+function measure(nodes: SourceNode[], out = { nodes: 0, definitions: 0, label: 0 }) {
   for (const node of nodes) {
     out.nodes += 1;
     if (node.type === 'definition' || node.type === 'footnoteDefinition') out.definitions += 1;
+    out.label = Math.max(out.label, labelLength(node));
     measure(node.children ?? [], out);
   }
   return out;
+}
+
+/** Whether a link about to be written has a label too long to parse back in reasonable time. */
+function hasLongLink(block: Block): boolean {
+  let open: string | undefined;
+  let length = 0;
+  for (const item of block.inline ?? []) {
+    const href = item.marks.find((mark) => mark.type === 'link')?.href;
+    if (href !== undefined) {
+      length = (href === open ? length : 0) + (item.kind === 'text' ? item.text.length : 1);
+      if (length > BLOCK_EDITOR_MAX_LINK_TEXT) return true;
+    } else if (item.kind === 'text') {
+      if (findTypedLinks(item.text).some(({ start, end }) => end - start > BLOCK_EDITOR_MAX_LINK_TEXT)) return true;
+    }
+    open = href;
+  }
+  return block.blocks?.some(hasLongLink) === true;
 }
 
 /**
@@ -133,6 +260,8 @@ export function openBlockDocument(source: string, format: BlockFormat): OpenResu
   const { body: fullBody } = splitFrontmatter(source);
   const body = fullBody.replace(/^(?:[ \t]*\r?\n)+/, '');
   const head = source.slice(0, source.length - body.length);
+  const hazard = parseHazard(body);
+  if (hazard) return refuse(hazard);
 
   let segments: Segment[] | null;
   try {
@@ -145,12 +274,11 @@ export function openBlockDocument(source: string, format: BlockFormat): OpenResu
     return refuse(`页面超过 ${BLOCK_EDITOR_MAX_BLOCKS} 个内容块，请用源码模式编辑。`);
   }
   const size = measure(segments.map(({ node }) => node));
-  if (size.nodes > BLOCK_EDITOR_MAX_NODES) {
-    return refuse('页面里的格式过于密集，请用源码模式编辑。');
-  }
+  if (size.nodes > BLOCK_EDITOR_MAX_NODES) return refuse(DENSE);
   if (size.definitions > BLOCK_EDITOR_MAX_DEFINITIONS) {
     return refuse(`页面里的链接引用和脚注定义超过 ${BLOCK_EDITOR_MAX_DEFINITIONS} 条，请用源码模式编辑。`);
   }
+  if (size.label > BLOCK_EDITOR_MAX_LINK_TEXT) return refuse(`页面里有${LONG_LINK}，请用源码模式编辑。`);
 
   const raws = segments.map(({ start, end }) => body.slice(start, end));
   const gaps = segments.slice(1).map(({ start }, index) => body.slice(segments[index].end, start));
@@ -177,11 +305,19 @@ export function openBlockDocument(source: string, format: BlockFormat): OpenResu
   });
 
   /** Rewrites every editable block at once and reads the result back. */
-  const rewritesCleanly = (document: BlockDocument, doc: ProseNode) =>
-    mismatch(serializeBlockDocument({ ...document, originals: new Map() }, doc), format, canonicalDocument(document.content)) < 0;
+  const rewritesCleanly = (document: BlockDocument, doc: ProseNode) => {
+    try {
+      const written = serializeBlockDocument({ ...document, originals: new Map() }, doc);
+      return mismatch(written, format, canonicalDocument(document.content)) < 0;
+    } catch {
+      /* One block that writes unparsable MDX is found by checking the blocks one by one. */
+      return false;
+    }
+  };
 
   try {
     let document = build();
+    if (canonicalDocument(document.content).some(hasLongLink)) return refuse(`页面里有${LONG_LINK}，请用源码模式编辑。`);
     let doc = document.schema.nodeFromJSON(document.content);
     doc.check();
     if (!rewritesCleanly(document, doc)) {
@@ -210,19 +346,27 @@ function mismatch(source: string, format: BlockFormat, expected: Block[]): numbe
   const body = splitFrontmatter(source).body.replace(/^(?:[ \t]*\r?\n)+/, '');
   const segments = segmentBody(body, format);
   if (!segments) return 0;
-  const index = expected.findIndex((block, position) => {
-    const segment = segments[position];
-    if (!segment) return true;
-    if (block.type === 'opaqueBlock') return trimBlank(unixLines(body.slice(segment.start, segment.end))) !== block.text;
+  /* A segment with no content of its own, such as a lone `&#x20;`, has no block to match. */
+  const written = segments.flatMap((segment) => {
     const json = blockToJson(segment.node, body);
-    const reread = json && canonicalBlock(json);
+    const block = json && canonicalBlock(json);
+    return json && !block ? [] : [{ segment, block }];
+  });
+  const index = expected.findIndex((block, position) => {
+    if (!written[position]) return true;
+    const { segment, block: reread } = written[position];
+    if (block.type === 'opaqueBlock') return trimBlank(unixLines(body.slice(segment.start, segment.end))) !== block.text;
     return !reread || !readsAs(reread, block);
   });
   if (index >= 0) return index;
-  return segments.length === expected.length ? -1 : expected.length;
+  return written.length === expected.length ? -1 : expected.length;
 }
 
-const listMarker = (raw: string) => /^\s*(?:([-*+])|\d{1,9}([.)]))(?:\s|$)/.exec(raw);
+const listMarker = (raw: string) =>
+  /* `- - -` and `* * *` are rules, not lists. */
+  /^\s*([-*_])[ \t]*(?:\1[ \t]*){2,}(?:\r?\n|$)/.test(raw)
+    ? null
+    : /^\s*(?:([-*+])|\d{1,9}([.)]))(?:\s|$)/.exec(raw);
 
 /**
  * The MDX for an editor state. Untouched blocks, and the spacing between untouched neighbours,
@@ -288,8 +432,13 @@ export function verifyBlockDocument(document: BlockDocument, doc: ProseNode): Ve
   let source: string;
   let index: number;
   try {
+    const blocks = canonicalDocument(doc.toJSON() as JSONContent);
+    const long = blocks.findIndex(hasLongLink);
+    if (long >= 0) return { ok: false, reason: `第 ${long + 1} 个内容块里有${LONG_LINK}，请切换到源码模式。` };
     source = serializeBlockDocument(document, doc);
-    index = mismatch(source, document.format, canonicalDocument(doc.toJSON() as JSONContent));
+    const hazard = parseHazard(splitFrontmatter(source).body);
+    if (hazard) return { ok: false, reason: hazard };
+    index = mismatch(source, document.format, blocks);
   } catch (error) {
     return { ok: false, reason: `写出的 MDX 无法解析：${(error as Error).message}` };
   }

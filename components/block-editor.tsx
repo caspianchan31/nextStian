@@ -12,7 +12,7 @@ import {
 } from 'react';
 import { Extension, type Editor as TiptapEditor } from '@tiptap/core';
 import { DragHandle } from '@tiptap/extension-drag-handle-react';
-import { NodeSelection, TextSelection } from '@tiptap/pm/state';
+import type { Transaction } from '@tiptap/pm/state';
 import { EditorContent, ReactRenderer, useEditor, useEditorState } from '@tiptap/react';
 import { Suggestion, type SuggestionOptions, type SuggestionProps } from '@tiptap/suggestion';
 import {
@@ -29,6 +29,7 @@ import {
   Undo2,
 } from 'lucide-react';
 import { canonicalDocument } from '@/lib/editor/canonical';
+import { insertImageTransaction, moveBlockTransaction } from '@/lib/editor/commands';
 import {
   openBlockDocument,
   removedOpaque,
@@ -44,6 +45,8 @@ export interface BlockEditorHandle {
   /** The verified MDX, or why it cannot be written; `removed` lists read only content that is gone. */
   check: () => { ok: true; source: string; removed: string[] } | { ok: false; reason: string };
   insertImage: (markdown: string) => void;
+  /** The editor's content is now on the server, so later removals are counted from it. */
+  saved: () => void;
 }
 
 interface BlockEditorProps {
@@ -196,23 +199,10 @@ const SlashCommands = Extension.create({
   },
 });
 
-function moveBlock(editor: TiptapEditor, step: -1 | 1) {
-  const { state, view } = editor;
-  const { selection } = state;
-  const index = selection.$from.index(0);
-  const target = index + step;
-  if (index >= state.doc.childCount || target < 0 || target >= state.doc.childCount) return;
-  let position = 0;
-  for (let i = 0; i < index; i += 1) position += state.doc.child(i).nodeSize;
-  const node = state.doc.child(index);
-  const offset = selection.from - position;
-  const next = step < 0 ? position - state.doc.child(target).nodeSize : position + state.doc.child(target).nodeSize;
-  const tr = state.tr.delete(position, position + node.nodeSize).insert(next, node);
-  tr.setSelection(
-    selection instanceof NodeSelection ? NodeSelection.create(tr.doc, next) : TextSelection.near(tr.doc.resolve(next + offset)),
-  );
-  view.dispatch(tr.scrollIntoView());
-  view.focus();
+function apply(editor: TiptapEditor, tr: Transaction | null) {
+  if (!tr) return;
+  editor.view.dispatch(tr.scrollIntoView());
+  editor.view.focus();
 }
 
 function deleteBlock(editor: TiptapEditor) {
@@ -338,10 +328,10 @@ function Toolbar({ editor }: { editor: TiptapEditor }) {
         <ToolButton label="链接" active={state.link} onClick={() => setLink(editor)}>
           <Link2 className="h-4 w-4" />
         </ToolButton>
-        <ToolButton label="上移内容块" onClick={() => moveBlock(editor, -1)}>
+        <ToolButton label="上移内容块" onClick={() => apply(editor, moveBlockTransaction(editor.state, -1))}>
           <ArrowUp className="h-4 w-4" />
         </ToolButton>
-        <ToolButton label="下移内容块" onClick={() => moveBlock(editor, 1)}>
+        <ToolButton label="下移内容块" onClick={() => apply(editor, moveBlockTransaction(editor.state, 1))}>
           <ArrowDown className="h-4 w-4" />
         </ToolButton>
         <ToolButton label="删除内容块" onClick={() => deleteBlock(editor)}>
@@ -453,8 +443,9 @@ function BlockSurface({
         const result = verifyBlockDocument(baseRef.current, editor.state.doc);
         return result.ok ? { ...result, removed: removedOpaque(baseRef.current, editor.state.doc) } : result;
       },
-      insertImage: (markdown) => {
-        editor.chain().focus().insertContent({ type: 'opaqueInline', attrs: { raw: markdown, label: '图片' } }).run();
+      insertImage: (markdown) => apply(editor, insertImageTransaction(editor.state, markdown)),
+      saved: () => {
+        baseRef.current = { ...baseRef.current, content: editor.getJSON() };
       },
     };
     return () => {
