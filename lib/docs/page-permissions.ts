@@ -63,16 +63,6 @@ function hasSpaceCapability(
   action: PagePermissionAction,
 ): boolean {
   if (action === 'read') return canReadSpaceWithRole(principal, space, memberRole);
-  if (action === 'manage' && principal.kind === 'api_key') {
-    // Structural MCP operations use `tree`, destructive operations use `delete`,
-    // and revision restoration uses `admin`. All three still require a page-level
-    // manager grant when the page is restricted.
-    return intersectSpaceKeyScopes(
-      principal,
-      { ...space, allowMcpWrite: space.allowMcpWrite ?? true },
-      memberRole,
-    ).some((scope) => scope === 'tree' || scope === 'delete' || scope === 'admin');
-  }
   if (principal.kind === 'api_key' && principal.writeMode === 'propose') {
     // Propose-mode keys may prepare edits for human approval when their original
     // key scope includes write. They still need a matching page grant below and
@@ -85,6 +75,16 @@ function hasSpaceCapability(
         memberRole,
       ).includes('write')
     );
+  }
+  if (action === 'manage' && principal.kind === 'api_key') {
+    // Structural MCP operations use `tree`, destructive operations use `delete`,
+    // and revision restoration uses `admin`. All three still require a page-level
+    // manager grant when the page is restricted.
+    return intersectSpaceKeyScopes(
+      principal,
+      { ...space, allowMcpWrite: space.allowMcpWrite ?? true },
+      memberRole,
+    ).some((scope) => scope === 'tree' || scope === 'delete' || scope === 'admin');
   }
   return canWriteSpaceWithRole(principal, { ...space, allowMcpWrite: space.allowMcpWrite ?? true }, action === 'manage' ? 'delete' : 'write', memberRole);
 }

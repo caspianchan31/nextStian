@@ -268,6 +268,52 @@ describe('page ACL permissions HTTP contract', () => {
     expect(editorUpdate.status).toBe(404);
   });
 
+  it.each(['restricted', 'inherit'] as const)('applies the key write mode to page management (%s page)', async (accessMode) => {
+    const db = await resetDbForTests({ dataDir: 'memory://', forcePglite: true });
+    await seedAclUsers(db);
+    await insertAclDoc(db);
+    await db.update(schema.documents).set({ accessMode }).where(eq(schema.documents.id, 'doc_acl'));
+    const key = (writeMode: 'direct' | 'propose', scope: 'tree' | 'delete') =>
+      createApiKeyPrincipal({
+        keyId: `key_${writeMode}_${scope}`,
+        keyName: `${writeMode} ${scope}`,
+        userId: 'acl-editor',
+        userRole: 'member',
+        scopes: ['read', 'write', scope],
+        pathPrefixes: [''],
+        spaceIds: [DEFAULT_SPACE_ID],
+        writeMode,
+      });
+    const keys = [key('propose', 'tree'), key('propose', 'delete'), key('direct', 'tree')];
+    await db.insert(schema.documentPermissions).values(
+      keys.map((principal) => ({
+        spaceId: DEFAULT_SPACE_ID,
+        documentId: 'doc_acl',
+        subjectType: 'api_key' as const,
+        subjectId: principal.keyId,
+        role: 'manager' as const,
+      })),
+    );
+    const update = (principal: Principal) =>
+      withPrincipal(principal, () =>
+        permissionsPut(
+          trustedRequest('http://127.0.0.1:3000/api/admin/doc/permissions?space=main&documentId=doc_acl', {
+            method: 'PUT',
+            body: { accessMode: 'inherit', grants: [] },
+          }),
+        ),
+      );
+
+    const [proposeTree, proposeDelete, directTree] = keys;
+    expect((await update(proposeTree)).status).toBe(404);
+    expect((await update(proposeDelete)).status).toBe(404);
+    const [unchanged] = await db.select().from(schema.documents).where(eq(schema.documents.id, 'doc_acl'));
+    expect(unchanged.accessMode).toBe(accessMode);
+    expect(await db.select().from(schema.documentPermissions)).toHaveLength(keys.length);
+
+    expect((await update(directTree)).status).toBe(200);
+  });
+
   it('keeps API-key path prefixes as an upper bound for permission reads', async () => {
     const db = await resetDbForTests({ dataDir: 'memory://', forcePglite: true });
     await insertAclDoc(db, 'allowed/acl.mdx');
