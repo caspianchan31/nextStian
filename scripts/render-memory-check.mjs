@@ -38,11 +38,43 @@ function largeReference() {
   return { label: 'large-reference', content: range(6).map(() => block).join('\n\n'), operations: 6 * 4 * 8 };
 }
 
+/** The same shape as the large reference, spread over the 10 blocks a document may hold. */
+function nearLimitReference() {
+  const item = {
+    parameters: range(100).map((index) => ({ name: `filter_${index}`, in: 'query', schema: { type: 'string' } })),
+    ...Object.fromEntries(['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'].map((method) => [method, {}])),
+  };
+  const spec = JSON.stringify({
+    openapi: '3.1.0',
+    info: { title: 'Near-limit reference' },
+    paths: Object.fromEntries(range(4).map((index) => [`/resources-${index}`, item])),
+  });
+  const block = `<OpenAPI defaultExpanded="true">\n\n\`\`\`openapi\n${spec}\n\`\`\`\n\n</OpenAPI>`;
+  return { label: 'near-limit-openapi', content: range(10).map(() => block).join('\n\n') };
+}
+
+/** A long technical note: prose with 250 ordinary formulas, half inline and half display. */
+function nearLimitMath() {
+  const prose = 'The estimator is averaged over the window before it is compared with the baseline value. '.repeat(21);
+  const content = range(125)
+    .map((index) =>
+      [
+        `## Estimator ${index}`,
+        `${prose}For window $w_{${index}} = \\frac{n}{k}$ the bound is shown below.`,
+        `$$\n\\hat{\\mu}_{${index}} = \\frac{1}{n} \\sum_{i=1}^{n} x_i, \\qquad \\sigma^2 = \\frac{1}{n - 1} \\sum_{i=1}^{n} (x_i - \\hat{\\mu})^2\n$$`,
+      ].join('\n\n'),
+    )
+    .join('\n\n');
+  return { label: 'near-limit-math', content };
+}
+
 const extra = process.env.RENDER_MEMORY_FIXTURES
   ? (await import(pathToFileURL(path.resolve(process.env.RENDER_MEMORY_FIXTURES)).href)).default
   : [];
 const [shard, shards] = (process.env.SHARD ?? '1/1').split('/').map(Number);
-const cases = [largeReference(), ...extra].filter((_, index) => index % shards === shard - 1);
+const cases = [largeReference(), nearLimitReference(), nearLimitMath(), ...extra].filter(
+  (_, index) => index % shards === shard - 1,
+);
 
 const dataDir = mkdtempSync(path.join(os.tmpdir(), 'render-memory-'));
 const setupToken = `check-setup-${randomBytes(24).toString('hex')}`;

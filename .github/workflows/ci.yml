@@ -146,17 +146,57 @@ jobs:
             -e BETTER_AUTH_SECRET=ci-docker-smoke-secret-0123456789abcdef0123456789 \
             -e BETTER_AUTH_URL=http://127.0.0.1:3000 \
             -e NEXTSTIAN_SETUP_TOKEN=ci-docker-setup-token-0123456789abcdef \
+            -e NEXTSTIAN_METRICS_TOKEN=ci-docker-metrics-token-0123456789abcdef \
             nextstian:ci-smoke
 
-          ready=0
-          for i in $(seq 1 45); do
-            if curl -fsS http://127.0.0.1:3000/api/stats >/dev/null 2>&1; then
-              ready=1
-              break
-            fi
-            sleep 1
-          done
-          test "$ready" -eq 1
+          base=http://127.0.0.1:3000
+          wait_for() {
+            for i in $(seq 1 60); do
+              if eval "$1" >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo "Timed out waiting for: $1"
+            return 1
+          }
+          status() { curl -s --max-time 10 -o /dev/null -w '%{http_code}' "$@"; }
+          sql() { docker exec nextstian-pg psql -U nextstian -d nextstian -v ON_ERROR_STOP=1 -tAc "$1"; }
+
+          wait_for 'curl -fsS "$base/api/health/ready"'
+          wait_for 'test "$(docker inspect -f "{{.State.Health.Status}}" nextstian-app)" = healthy'
+          curl -fsS "$base/api/health/live" >/dev/null
+          curl -fsS http://127.0.0.1:3000/api/stats >/dev/null
           curl -fsS http://127.0.0.1:3000/docs/main >/dev/null
           curl -fsS http://127.0.0.1:3000/llms.txt >/dev/null
+
+          cookies="$RUNNER_TEMP/smoke-cookies"
+          curl -fsS -c "$cookies" -H 'Content-Type: application/json' "$base/api/auth/setup" -o /dev/null \
+            -d '{"setupToken":"ci-docker-setup-token-0123456789abcdef","email":"owner@example.com","name":"Owner","password":"ci-smoke-owner-password"}'
+
+          audit="$base/api/admin/spaces/main/audit"
+          test "$(status "$audit")" = 401
+          test "$(status -b "$cookies" "$audit")" = 200
+
+          test "$(status "$base/api/admin/metrics")" = 401
+          curl -fsS -H 'Authorization: Bearer ci-docker-metrics-token-0123456789abcdef' "$base/api/admin/metrics" \
+            | grep nextstian_http_request_duration_seconds_count >/dev/null
+
+          # A private address is refused at send time, so the delivery fails without network access.
+          sql "INSERT INTO webhooks (id, space_id, name, url, secret, events) VALUES ('wh_smoke', 'space_main', 'smoke', 'https://10.0.0.1/hook', 'ci-smoke-webhook-secret', '[\"doc.created\"]'::jsonb)"
+          curl -fsS -b "$cookies" -H 'Content-Type: application/json' "$base/api/v1/pages" -o /dev/null \
+            -d '{"space":"main","path":"smoke-outbox.mdx","title":"Smoke","content":"Queued."}'
+          wait_for 'test "$(sql "SELECT attempts FROM webhook_outbox WHERE webhook_id = '"'"'wh_smoke'"'"'")" = 1'
+
+          docker restart nextstian-app
+          wait_for 'curl -fsS "$base/api/health/ready"'
+          sql "UPDATE webhook_outbox SET next_attempt_at = now() WHERE webhook_id = 'wh_smoke'"
+          wait_for 'test "$(sql "SELECT attempts FROM webhook_outbox WHERE webhook_id = '"'"'wh_smoke'"'"'")" = 2'
+
+          test "$(status -X POST "$base/api/admin/webhooks/outbox")" = 401
+          test "$(status -X POST -b "$cookies" "$base/api/admin/webhooks/outbox")" = 200
+
+          docker stop nextstian-pg
+          wait_for 'test "$(status "$base/api/health/ready")" = 503'
+          test "$(status "$base/api/health/live")" = 200
           echo "Docker container boot, migration, and HTTP smoke check passed!"

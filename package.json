@@ -42,6 +42,8 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx scripts/db-migrate.ts",
     "admin:recover": "tsx scripts/admin-recover.ts",
+    "pglite:backup": "tsx scripts/pglite-backup.ts backup",
+    "pglite:restore": "tsx scripts/pglite-backup.ts restore",
     "search:reindex": "tsx scripts/search-reindex.ts",
     "docs:import": "tsx scripts/docs-import.ts",
     "docs:export": "tsx scripts/docs-export.ts",
