@@ -27,6 +27,7 @@ import {
   safeParseOpenApiSpec,
 } from './openapi';
 import { READ_PARSE_BUDGET_MS, withParseBudget } from './parse-budget';
+import { limitRender } from './render-limit';
 import { ALLOWED_COMPONENTS, MAX_MATH_LENGTH, assertRenderSize, isSafeUrl } from './validate';
 
 interface AnyNode {
@@ -48,6 +49,11 @@ const KATEX_SAFE_OPTIONS = {
   maxExpand: 1000,
   maxSize: 50,
 };
+
+/** Server-rendered math HTML per document; formulas past it are shown as source. */
+export const MAX_MATH_SERVER_HTML_BYTES = 2 * 1024 * 1024;
+/** User macros let a short formula expand to any size, so they are never passed to KaTeX. */
+const MATH_MACRO_DEFINITION_RE = /\\(?:(?:g|e|x)?def|(?:re)?newcommand|providecommand|let|futurelet|global|long)(?![a-zA-Z])/;
 
 /**
  * Renders LaTeX on the server with `trust: false` so dangerous commands
@@ -123,12 +129,28 @@ function toComponent(state: { all: (node: any) => any[] }, node: AnyNode) {
 
 function createMathHandlers() {
   let renderedCount = 0;
+  let remainingBytes = MAX_MATH_SERVER_HTML_BYTES;
+
+  /** Returns `undefined` when the formula must be shown as source instead. */
+  const render = (latex: string, displayMode: boolean): string | undefined => {
+    renderedCount += 1;
+    if (renderedCount > MAX_MATH_EXPRESSIONS || remainingBytes <= 0) return undefined;
+    if (latex.length > MAX_MATH_LENGTH || MATH_MACRO_DEFINITION_RE.test(latex)) return undefined;
+    const html = renderKatexHtml(latex, displayMode);
+    const bytes = Buffer.byteLength(html, 'utf8');
+    if (bytes > remainingBytes) {
+      remainingBytes = 0;
+      return undefined;
+    }
+    remainingBytes -= bytes;
+    return html;
+  };
 
   return {
     math(_state: unknown, node: AnyNode) {
       const raw = node.value ?? '';
-      renderedCount += 1;
-      if (renderedCount > MAX_MATH_EXPRESSIONS || raw.length > MAX_MATH_LENGTH) {
+      const html = render(raw, true);
+      if (html === undefined) {
         return {
           type: 'element',
           tagName: 'pre',
@@ -139,14 +161,14 @@ function createMathHandlers() {
       return {
         type: 'element',
         tagName: 'NextstianMathBlock',
-        properties: { html: renderKatexHtml(raw, true) },
+        properties: { html },
         children: [],
       };
     },
     inlineMath(_state: unknown, node: AnyNode) {
       const raw = node.value ?? '';
-      renderedCount += 1;
-      if (renderedCount > MAX_MATH_EXPRESSIONS || raw.length > MAX_MATH_LENGTH) {
+      const html = render(raw, false);
+      if (html === undefined) {
         return {
           type: 'element',
           tagName: 'span',
@@ -157,7 +179,7 @@ function createMathHandlers() {
       return {
         type: 'element',
         tagName: 'NextstianMathInline',
-        properties: { html: renderKatexHtml(raw, false) },
+        properties: { html },
         children: [],
       };
     },
@@ -381,7 +403,11 @@ export interface Rendered {
  * expressions and ESM are dropped, raw HTML is ignored, math is rendered via KaTeX
  * (`trust: false`), and Mermaid fences render via `<MermaidBlock />` (`securityLevel: 'strict'`).
  */
-export async function renderMarkdown(source: string, format: 'md' | 'mdx'): Promise<Rendered> {
+export function renderMarkdown(source: string, format: 'md' | 'mdx'): Promise<Rendered> {
+  return limitRender(() => runPipeline(source, format));
+}
+
+async function runPipeline(source: string, format: 'md' | 'mdx'): Promise<Rendered> {
   const mathHandlers = createMathHandlers();
   const normalizedSource = normalizeUnpairedDoubleDollarDelimiters(source);
   let parser: any = unified().use(remarkParse).use(remarkGfm).use(remarkStrictMath);

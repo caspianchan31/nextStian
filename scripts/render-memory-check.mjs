@@ -38,6 +38,21 @@ function largeReference() {
   return { label: 'large-reference', content: range(6).map(() => block).join('\n\n'), operations: 6 * 4 * 8 };
 }
 
+/** Content size for the near-limit cases: the 256 KiB document limit, less room for frontmatter. */
+const nearLimitBytes = 255 * 1024;
+
+/** Repeats `section(index)` until the next one would pass the document limit. */
+function fillDocument(section) {
+  const parts = [];
+  let bytes = 0;
+  for (let index = 0; ; index += 1) {
+    const part = section(index);
+    bytes += Buffer.byteLength(part) + 2;
+    if (bytes > nearLimitBytes) return parts.join('\n\n');
+    parts.push(part);
+  }
+}
+
 /** The same shape as the large reference, spread over the 10 blocks a document may hold. */
 function nearLimitReference() {
   const item = {
@@ -68,11 +83,25 @@ function nearLimitMath() {
   return { label: 'near-limit-math', content };
 }
 
+/** Headings, prose, lists, tables and highlighted code. */
+function nearLimitMarkdown() {
+  const content = fillDocument((index) =>
+    [
+      `## Section ${index}`,
+      `A paragraph with **bold**, *emphasis*, \`inline code\` and a [link](https://example.com/${index}). `.repeat(8),
+      range(6).map((item) => `- item ${item} with \`value_${item}\``).join('\n'),
+      `| name | type | note |\n| --- | --- | --- |\n${range(6).map((row) => `| field_${row} | string | row ${row} |`).join('\n')}`,
+      `\`\`\`ts\nexport function handler${index}(input: string): number {\n  return input.length + ${index};\n}\n\`\`\``,
+    ].join('\n\n'),
+  );
+  return { label: 'near-limit-markdown', content };
+}
+
 const extra = process.env.RENDER_MEMORY_FIXTURES
   ? (await import(pathToFileURL(path.resolve(process.env.RENDER_MEMORY_FIXTURES)).href)).default
   : [];
 const [shard, shards] = (process.env.SHARD ?? '1/1').split('/').map(Number);
-const cases = [largeReference(), nearLimitReference(), nearLimitMath(), ...extra].filter(
+const cases = [largeReference(), nearLimitReference(), nearLimitMath(), nearLimitMarkdown(), ...extra].filter(
   (_, index) => index % shards === shard - 1,
 );
 
