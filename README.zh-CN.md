@@ -171,9 +171,9 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
 | `write` | `update_frontmatter` | 设置或移除（传 `null`）Frontmatter 字段，支持可选乐观锁校验（`propose` 模式创建提案）。 |
 | `write` | `batch_write` | 单次原子事务批量执行 1–20 项 `create` / `patch_section` / `replace` / `update_frontmatter` 变更（总载荷 ≤ 2 MiB），任一错误整体回滚；`propose` 模式下整批生成待审提案。 |
 | `write` | `create_asset_upload` | 为目标空间签发一次性短链上传地址（`PUT /api/assets/upload/[token]`，`PNG/JPEG/WebP/GIF/AVIF ≤ 10MB`）及 Markdown 引用。 |
-| `tree` | `move_doc` | 在同一空间内原子移动或重命名文档并保留完整修订历史。旧的 `{ from, to }` 路径调用继续兼容，也可传可选 `parentId` 选择父页面，传 `null` 表示空间根目录。使用 `parentId` 时目标路径由父页面路径加被移动页面名称生成，子树同步跟随新目录。移动到自身或后代返回 `400`，源页面或父页面不存在/无权时统一返回 `404`，目标已占用返回 `409`。 |
+| `tree` | `move_doc` | 在同一空间内原子移动或重命名文档并保留完整修订历史。旧的 `{ from, to }` 路径调用继续兼容，也可传可选 `parentId` 选择父页面，传 `null` 表示空间根目录。使用 `parentId` 时目标路径由父页面加被移动页面名称生成，子树同步跟随新目录；移动目录首页 `index` 会搬动整个目录。移动到自身或后代返回 `400`，源页面或父页面不存在/无权时统一返回 `404`，子树里有你无权移动的页面返回 `403`，目标已占用返回 `409`。移动会让更多人或 API Key 读到页面时返回 `409 confirmation_required`，带 `confirmWiderAccess: true` 重试后才执行（MCP 与 `PATCH /api/admin/doc`）。 |
 | `tree` | `reorder_tree` | 更新指定目录的导航排序（`folder_meta` / `meta.json` 结构），支持可选 `expectedVersion` 校验。 |
-| `delete` | `delete_doc` | 软删除文档，后续仍可通过 `restore_revision` 找回。 |
+| `delete` | `delete_doc` | 软删除文档，后续仍可通过 `restore_revision` 找回。还有子页面时返回 `409 has_children`。 |
 | `admin` | `restore_revision` | 将文档（含已软删文档）原子恢复为新的历史版本。 |
 
 **MCP Resources 与内置 Prompts（需 `read` 权限）：**

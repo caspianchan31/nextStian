@@ -4,6 +4,8 @@ export type ErrorCode =
   | 'forbidden'
   | 'not_found'
   | 'already_exists'
+  | 'has_children'
+  | 'confirmation_required'
   | 'version_conflict'
   | 'invalid_content';
 
@@ -13,6 +15,8 @@ const statusByCode: Record<ErrorCode, number> = {
   forbidden: 403,
   not_found: 404,
   already_exists: 409,
+  has_children: 409,
+  confirmation_required: 409,
   version_conflict: 409,
   invalid_content: 422,
 };

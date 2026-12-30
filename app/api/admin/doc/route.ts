@@ -118,6 +118,9 @@ export async function PATCH(request: Request) {
     const principal = await requireAuthenticated(request);
     assertRestWriteAllowed(principal);
     const body = await readBody(request);
+    if (body.confirmWiderAccess !== undefined && typeof body.confirmWiderAccess !== 'boolean') {
+      throw new DocsError('bad_request', '"confirmWiderAccess" must be a boolean');
+    }
     const syncTitle = body.syncTitle === true;
     let synchronizedTitle: string | undefined;
     if (syncTitle) {
@@ -132,6 +135,7 @@ export async function PATCH(request: Request) {
       parentId: optionalParentField(body),
       space: optionalSpaceField(body),
       expectedVersion: body.expectedVersion === undefined ? undefined : int(body, 'expectedVersion'),
+      confirmWiderAccess: body.confirmWiderAccess === true,
       ...(synchronizedTitle ? { syncTitle: synchronizedTitle } : {}),
     });
     return Response.json(result, {

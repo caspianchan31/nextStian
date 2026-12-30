@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
-import { and, asc, desc, eq, isNotNull, isNull, ne, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import { parseDocument, stringify } from 'yaml';
 import {
   canAccessFolderInSpace,
@@ -65,10 +65,20 @@ import {
   canReadPageChain,
   listPagePermissionsForSpace,
 } from './page-permissions';
+import { findWiderAccessReasonsTx } from './move-access';
 
 export const NOT_FOUND_MESSAGE = 'Document or space not found';
 
 const formatOf = (docPath: string): 'md' | 'mdx' => (docPath.endsWith('.md') ? 'md' : 'mdx');
+
+/** A document path without its `.md` / `.mdx` extension. */
+function pageStem(docPath: string): string {
+  return docPath.replace(/\.mdx?$/i, '');
+}
+
+function isIndexPage(docPath: string): boolean {
+  return path.posix.basename(pageStem(docPath)).toLowerCase() === 'index';
+}
 
 /** The directory represented by a page, treating `dir/index.mdx` as `dir`. */
 function pageDirectory(docPath: string): string {
@@ -1147,6 +1157,22 @@ export async function createDoc(
 
   const created = await runWriteTx(db, space.id, async (tx) => {
     const now = new Date();
+    if (parentId) {
+      const [parent] = await tx
+        .select({ id: schema.documents.id, spaceId: schema.documents.spaceId, accessMode: schema.documents.accessMode, path: schema.documents.path })
+        .from(schema.documents)
+        .where(
+          and(
+            eq(schema.documents.id, parentId),
+            eq(schema.documents.spaceId, space.id),
+            isNull(schema.documents.deletedAt),
+          ),
+        )
+        .limit(1);
+      if (!parent) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      const memberRole = await getPrincipalMemberRole(tx, principal, space.id);
+      await assertPageAccess(tx, principal, space, memberRole, parent, 'edit', parent.path);
+    }
     await assertStemFreeTx(tx, space.id, docPath);
 
     const stem = docPath.replace(/\.mdx?$/i, '').toLowerCase();
@@ -1860,6 +1886,8 @@ export async function moveDoc(
     expectedVersion?: number;
     viaMcp?: boolean;
     syncTitle?: string;
+    /** Set only after the user accepted that the move lets more people or API keys read a page. */
+    confirmWiderAccess?: boolean;
   },
   options?: WriteOptions,
 ): Promise<WriteResult> {
@@ -1876,97 +1904,48 @@ export async function moveDoc(
     spaceSlug: input.space,
     viaMcp,
   });
-  const pageMemberRole = await getPrincipalMemberRole(db, principal, sourceAuth.space.id);
+  const space = sourceAuth.space;
   const livePageRows = await db
-    .select({ id: schema.documents.id, parentId: schema.documents.parentId, path: schema.documents.path })
+    .select({ path: schema.documents.path })
     .from(schema.documents)
-    .where(and(eq(schema.documents.spaceId, sourceAuth.space.id), isNull(schema.documents.deletedAt)));
+    .where(and(eq(schema.documents.spaceId, space.id), isNull(schema.documents.deletedAt)));
   const requestedSourcePath = sourceAuth.docPath.toLowerCase();
+  const requestedIndexStem = `${pageStem(requestedSourcePath)}/index`;
   const sourcePage =
     livePageRows.find((entry) => entry.path.toLowerCase() === requestedSourcePath) ??
     livePageRows
-      .filter((entry) => {
-        const entryStem = entry.path.replace(/\.mdx?$/i, '').toLowerCase();
-        const requestedStem = sourceAuth.docPath.replace(/\.mdx?$/i, '').toLowerCase();
-        return entryStem === `${requestedStem}/index`;
-      })
+      .filter((entry) => pageStem(entry.path).toLowerCase() === requestedIndexStem)
       .sort((a, b) => (a.path.toLowerCase().endsWith('.mdx') ? -1 : b.path.toLowerCase().endsWith('.mdx') ? 1 : 0))[0];
   const canonicalSourcePath = sourcePage?.path ?? sourceAuth.docPath;
   const requestedParentId =
     input.parentId === undefined ? undefined : input.parentId?.trim() || null;
   if (requestedParentId !== undefined) assertNoNul(requestedParentId ?? '', 'Parent page ID');
 
-  let targetPath = input.to;
-  let targetParent: { id: string; path: string; accessMode: 'inherit' | 'restricted' } | null = null;
-  if (requestedParentId !== undefined && requestedParentId !== null) {
-    const [parent] = await db
-      .select({
-        id: schema.documents.id,
-        spaceId: schema.documents.spaceId,
-        path: schema.documents.path,
-        accessMode: schema.documents.accessMode,
-      })
-      .from(schema.documents)
-      .where(
-        and(
-          eq(schema.documents.id, requestedParentId),
-          eq(schema.documents.spaceId, sourceAuth.space.id),
-          isNull(schema.documents.deletedAt),
-        ),
-      )
-      .limit(1);
-    if (!parent) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
-    await assertPageAccess(
-      db,
-      principal,
-      sourceAuth.space,
-      pageMemberRole,
-      parent,
-      'edit',
-      parent.path,
-    );
-    targetParent = parent;
-    const childName = path.posix.basename(canonicalSourcePath);
-    targetPath = `${parent.path.replace(/\.mdx?$/i, '')}/${childName}`;
-  } else if (requestedParentId === null) {
-    targetPath = path.posix.basename(canonicalSourcePath);
+  let legacyTargetPath = '';
+  if (requestedParentId === undefined) {
+    const targetAuth = await authorizeDoc(db, principal, 'tree', input.to, {
+      spaceSlug: input.space,
+      viaMcp,
+      requireExistingMainFolder: true,
+      rejectDuplicateSpacePrefix: true,
+    });
+    if (targetAuth.space.id !== space.id) {
+      throw new DocsError('bad_request', 'Cannot move documents across spaces');
+    }
+    if (formatOf(canonicalSourcePath) !== formatOf(targetAuth.docPath)) {
+      throw new DocsError('bad_request', 'move_doc cannot change the file extension');
+    }
+    legacyTargetPath = targetAuth.docPath;
   }
+  options?.onAuthorizedSpace?.(space.id);
 
-  const targetAuth =
-    requestedParentId !== undefined
-      ? { space: sourceAuth.space, docPath: targetPath }
-      : await authorizeDoc(db, principal, 'tree', targetPath, {
-          spaceSlug: input.space,
-          viaMcp,
-          requireExistingMainFolder: true,
-          rejectDuplicateSpacePrefix: true,
-        });
-  assertWithinSpacePrefixes(sourceAuth.space, targetAuth.docPath, principal);
-
-  if (sourceAuth.space.id !== targetAuth.space.id) {
-    throw new DocsError('bad_request', 'Cannot move documents across spaces');
-  }
-
-  if (formatOf(canonicalSourcePath) !== formatOf(targetAuth.docPath)) {
-    throw new DocsError('bad_request', 'move_doc cannot change the file extension');
-  }
-  const legacyTargetParent =
-    requestedParentId === undefined
-      ? livePageRows.find(
-          (entry) =>
-            pageDirectory(entry.path).toLowerCase() === targetParentDirectory(targetAuth.docPath).toLowerCase(),
-        ) ?? null
-      : null;
-  const cycleTargetParent = targetParent ?? legacyTargetParent;
-  options?.onAuthorizedSpace?.(sourceAuth.space.id);
-
-  const moved = await runWriteTx(db, sourceAuth.space.id, async (tx) => {
+  const moved = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
       .from(schema.documents)
       .where(
         and(
-          eq(schema.documents.spaceId, sourceAuth.space.id),
+          eq(schema.documents.spaceId, space.id),
           sql`lower(${schema.documents.path}) = lower(${canonicalSourcePath})`,
           isNull(schema.documents.deletedAt),
         ),
@@ -1977,119 +1956,171 @@ export async function moveDoc(
     if (!row) {
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     }
-    assertWithinSpacePrefixes(sourceAuth.space, row.path, principal);
-    await assertPageAccess(tx, principal, sourceAuth.space, pageMemberRole, row, 'manage', row.path);
+    assertWithinSpacePrefixes(space, row.path, principal);
+    const memberRole = await getPrincipalMemberRole(tx, principal, space.id);
+    await assertPageAccess(tx, principal, space, memberRole, row, 'manage', row.path);
 
-    if (cycleTargetParent) {
-      const hierarchyRows = await tx
-        .select({ id: schema.documents.id, parentId: schema.documents.parentId })
-        .from(schema.documents)
-        .where(and(eq(schema.documents.spaceId, sourceAuth.space.id), isNull(schema.documents.deletedAt)));
-      const parentById = new Map(hierarchyRows.map((entry) => [entry.id, entry.parentId]));
-      let currentId: string | null | undefined = cycleTargetParent.id;
+    const allRows = await tx
+      .select()
+      .from(schema.documents)
+      .where(and(eq(schema.documents.spaceId, space.id), isNull(schema.documents.deletedAt)))
+      .orderBy(asc(schema.documents.path))
+      .for('update');
+    const documentsById = new Map(allRows.map((entry) => [entry.id, entry]));
+
+    const sourceIsIndex = isIndexPage(row.path);
+    const sourceDirectory = pageDirectory(row.path);
+    let targetPath = legacyTargetPath;
+    let targetParent: DocumentRow | null = null;
+    if (requestedParentId !== undefined) {
+      if (requestedParentId !== null) {
+        targetParent = documentsById.get(requestedParentId) ?? null;
+        if (!targetParent) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+        await assertPageAccess(tx, principal, space, memberRole, targetParent, 'edit', targetParent.path);
+      }
+      if (sourceIsIndex && !sourceDirectory) {
+        if (targetParent) {
+          throw new DocsError('bad_request', 'The space home page cannot be moved under another page');
+        }
+        targetPath = row.path;
+      } else {
+        targetPath = path.posix.join(
+          targetParent ? pageDirectory(targetParent.path) : '',
+          sourceIsIndex ? path.posix.basename(sourceDirectory) : '',
+          path.posix.basename(row.path),
+        );
+      }
+      assertWithinSpacePrefixes(space, targetPath, principal);
+    }
+
+    const targetDirectory = targetParentDirectory(targetPath).toLowerCase();
+    const parentCandidates =
+      requestedParentId === undefined
+        ? allRows.filter(
+            (entry) => entry.id !== row.id && pageDirectory(entry.path).toLowerCase() === targetDirectory,
+          )
+        : targetParent
+          ? [targetParent]
+          : [];
+    for (const candidate of parentCandidates) {
       const seen = new Set<string>();
-      while (currentId) {
-        if (currentId === row.id) {
+      let current: DocumentRow | undefined = candidate;
+      while (current && !seen.has(current.id)) {
+        if (current.id === row.id) {
           throw new DocsError('bad_request', 'Cannot move a page into its own subtree');
         }
-        if (seen.has(currentId)) break;
-        seen.add(currentId);
-        currentId = parentById.get(currentId);
+        seen.add(current.id);
+        current = current.parentId ? documentsById.get(current.parentId) : undefined;
       }
     }
 
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
-    if (
-      sourceAuth.space.id === targetAuth.space.id &&
-      row.path.toLowerCase() === targetAuth.docPath.toLowerCase()
-    ) {
-      throw new DocsError('already_exists', `A document already exists at ${targetAuth.docPath}`);
+    const relocates = row.path.toLowerCase() !== targetPath.toLowerCase();
+    if (!relocates) {
+      if (requestedParentId === undefined || requestedParentId === row.parentId) {
+        throw new DocsError('already_exists', `A document already exists at ${targetPath}`);
+      }
+      targetPath = row.path;
     }
 
-    const sourceRootStem = pageDirectory(row.path);
-    const targetRootStem = pageDirectory(targetAuth.docPath);
-    const sourceChildPrefix = `${sourceRootStem}/`;
-    const targetChildPrefix = `${targetRootStem}/`;
-    const targetParentPath = targetParentDirectory(targetAuth.docPath);
-    if (
-      (sourceRootStem &&
-        (targetParentPath.toLowerCase() === sourceRootStem.toLowerCase() ||
-          targetParentPath.toLowerCase().startsWith(sourceChildPrefix.toLowerCase()))) ||
-      (cycleTargetParent && cycleTargetParent.id === row.id)
-    ) {
+    // Legacy from/to moves carry the pages under the file stem. Parent-picker moves treat
+    // `dir/index` as the whole directory and also carry descendants linked only by parentId.
+    const sourceRoot = requestedParentId === undefined ? pageStem(row.path) : sourceDirectory;
+    const targetRoot = requestedParentId === undefined ? pageStem(targetPath) : pageDirectory(targetPath);
+    const sourceChildPrefix = `${sourceRoot}/`.toLowerCase();
+    if (relocates && `${path.posix.dirname(targetRoot)}/`.toLowerCase().startsWith(sourceChildPrefix)) {
       throw new DocsError('bad_request', 'Cannot move a page into its own subtree');
     }
 
-    const allRows = await tx
-      .select()
-      .from(schema.documents)
-      .where(
-        and(
-          eq(schema.documents.spaceId, sourceAuth.space.id),
-          isNull(schema.documents.deletedAt),
-        ),
-      )
-      .orderBy(asc(schema.documents.path))
-      .for('update');
-    const movingIds = new Set<string>([row.id]);
-    if (sourceRootStem) {
-      const lowerPrefix = sourceChildPrefix.toLowerCase();
-      for (const entry of allRows) {
-        if (entry.path.toLowerCase().startsWith(lowerPrefix)) movingIds.add(entry.id);
+    const movedRows = [{ row, nextPath: targetPath }];
+    if (relocates) {
+      const descendants = new Set<string>([row.id]);
+      let grew = requestedParentId !== undefined;
+      while (grew) {
+        grew = false;
+        for (const entry of allRows) {
+          if (!descendants.has(entry.id) && entry.parentId && descendants.has(entry.parentId)) {
+            descendants.add(entry.id);
+            grew = true;
+          }
+        }
       }
-    }
-    let changed = true;
-    while (changed) {
-      changed = false;
       for (const entry of allRows) {
-        if (!movingIds.has(entry.id) && entry.parentId && movingIds.has(entry.parentId)) {
-          movingIds.add(entry.id);
-          changed = true;
+        if (entry.id === row.id) continue;
+        if (entry.path.toLowerCase().startsWith(sourceChildPrefix)) {
+          movedRows.push({ row: entry, nextPath: `${targetRoot}/${entry.path.slice(sourceChildPrefix.length)}` });
+        } else if (descendants.has(entry.id) && !isIndexPage(entry.path)) {
+          movedRows.push({ row: entry, nextPath: `${targetRoot}/${path.posix.basename(entry.path)}` });
         }
       }
     }
-    const subtreeRows = allRows.filter((entry) => movingIds.has(entry.id));
-    const movedRows = subtreeRows.map((entry) => ({
-      row: entry,
-      nextPath:
-        entry.id === row.id
-          ? targetAuth.docPath
-          : (() => {
-              const lowerPath = entry.path.toLowerCase();
-              const lowerPrefix = sourceChildPrefix.toLowerCase();
-              const relative = sourceRootStem && lowerPath.startsWith(lowerPrefix)
-                ? entry.path.slice(sourceChildPrefix.length)
-                : sourceRootStem
-                  ? path.posix.basename(entry.path)
-                  : entry.path;
-              return targetRootStem ? `${targetChildPrefix}${relative}` : relative;
-            })(),
-    }));
-    const existingRows = await tx
-      .select({ id: schema.documents.id, path: schema.documents.path })
-      .from(schema.documents)
-      .where(and(eq(schema.documents.spaceId, sourceAuth.space.id), isNull(schema.documents.deletedAt)));
-    for (const movedRow of movedRows) {
-      if (existingRows.some((entry) => !movingIds.has(entry.id) && entry.path.toLowerCase() === movedRow.nextPath.toLowerCase())) {
-        throw new DocsError('already_exists', `A document already exists at ${movedRow.nextPath}`);
-      }
-      await assertStemFreeTx(tx, targetAuth.space.id, movedRow.nextPath, movedRow.row.id);
+
+    const grants = await listPagePermissionsForSpace(tx, space.id);
+    // Pages already orphaned by an earlier delete stay unreadable wherever they are, so judge
+    // them by their live links instead of letting them block the whole subtree.
+    const liveChains = new Map(
+      allRows.map((entry) => [
+        entry.id,
+        entry.parentId && !documentsById.has(entry.parentId) ? { ...entry, parentId: null } : entry,
+      ]),
+    );
+    const includesForbiddenPage = movedRows.some(
+      ({ row: entry, nextPath }) =>
+        !isPathAllowedInSpace(principal, space.id, entry.path) ||
+        !isPathAllowedInSpace(principal, space.id, nextPath) ||
+        !canReadPageChain(principal, space, memberRole, liveChains.get(entry.id)!, grants, liveChains, entry.path, 'manage'),
+    );
+    if (includesForbiddenPage) {
+      throw new DocsError('forbidden', 'This move includes pages you are not allowed to move');
     }
 
-    const fromRawDir = path.posix.dirname(row.path);
+    const movingIds = new Set(movedRows.map((entry) => entry.row.id));
+    for (const movedRow of movedRows) {
+      if (allRows.some((entry) => !movingIds.has(entry.id) && entry.path.toLowerCase() === movedRow.nextPath.toLowerCase())) {
+        throw new DocsError('already_exists', `A document already exists at ${movedRow.nextPath}`);
+      }
+      await assertStemFreeTx(tx, space.id, movedRow.nextPath, movedRow.row.id);
+    }
+
+    if (input.confirmWiderAccess !== true) {
+      const after = new Map(documentsById);
+      for (const movedRow of movedRows) {
+        after.set(movedRow.row.id, { ...movedRow.row, path: movedRow.nextPath });
+      }
+      if (requestedParentId !== undefined) {
+        after.set(row.id, { ...row, path: targetPath, parentId: requestedParentId });
+      }
+      const reasons = await findWiderAccessReasonsTx(tx, {
+        space,
+        rootId: row.id,
+        movedIds: movedRows.map((entry) => entry.row.id),
+        before: documentsById,
+        after,
+        grants,
+      });
+      if (reasons.length > 0) {
+        throw new DocsError(
+          'confirmation_required',
+          'This move would let more people or API keys read the page. Ask the user to confirm, then retry with confirmWiderAccess: true',
+          { confirm: 'confirmWiderAccess', reasons },
+        );
+      }
+    }
+
+    // A folder index moved by parent ID is listed in its parent folder under the directory name.
+    const movesDirectory = requestedParentId !== undefined && sourceIsIndex;
+    const listedSource = movesDirectory ? `${sourceRoot}.mdx` : row.path;
+    const listedTarget = movesDirectory ? `${targetRoot}.mdx` : targetPath;
+    const fromRawDir = path.posix.dirname(listedSource);
     const fromFolder = fromRawDir === '.' ? '' : fromRawDir;
-    const toRawDir = path.posix.dirname(targetAuth.docPath);
+    const toRawDir = path.posix.dirname(listedTarget);
     const toFolder = toRawDir === '.' ? '' : toRawDir;
 
-    const foldersToLock: Array<{ spaceId: string; folder: string }> = [
-      { spaceId: sourceAuth.space.id, folder: fromFolder },
-      ...ancestorEntriesForDoc(targetAuth.docPath).map((entry) => ({
-        spaceId: targetAuth.space.id,
-        folder: entry.folder,
-      })),
-    ];
-    const lockedMeta = await lockFolderMetaRowsTx(tx, foldersToLock);
+    const lockedMeta = await lockFolderMetaRowsTx(tx, [
+      { spaceId: space.id, folder: fromFolder },
+      ...ancestorEntriesForDoc(targetPath).map((entry) => ({ spaceId: space.id, folder: entry.folder })),
+    ]);
 
     const now = new Date();
     const nextVersion = row.version + 1;
@@ -2100,7 +2131,6 @@ export async function moveDoc(
         await tx
           .update(schema.documents)
           .set({
-            spaceId: targetAuth.space.id,
             path: movedRow.nextPath,
             ...(movedRow.row.id === row.id && requestedParentId !== undefined
               ? { parentId: requestedParentId }
@@ -2120,7 +2150,7 @@ export async function moveDoc(
           );
 
         await insertRevisionTx(tx, {
-          spaceId: targetAuth.space.id,
+          spaceId: space.id,
           documentId: movedRow.row.id,
           path: movedRow.nextPath,
           title: movedRow.row.title,
@@ -2137,115 +2167,116 @@ export async function moveDoc(
       }
     } catch (error) {
       if (isUniqueViolation(error)) {
-        throw new DocsError('already_exists', `A document already exists at ${targetAuth.docPath}`);
+        throw new DocsError('already_exists', `A document already exists at ${targetPath}`);
       }
       throw error;
     }
 
-    // Keep folder metadata aligned with the page subtree's new path. This is
-    // separate from the root page listing handled below because child folders
-    // can have their own meta.json rows.
-    const folderMetaRows = await tx
-      .select()
-      .from(schema.folderMeta)
-      .where(eq(schema.folderMeta.spaceId, sourceAuth.space.id))
-      .for('update');
-    const movingFolderRows = folderMetaRows.filter(
-      (metaRow) =>
-        metaRow.folder === sourceRootStem || metaRow.folder.startsWith(`${sourceRootStem}/`),
-    );
-    const movingFolderNames = new Set(movingFolderRows.map((metaRow) => metaRow.folder));
-    for (const metaRow of movingFolderRows) {
-      const nextFolder = `${targetRootStem}${metaRow.folder.slice(sourceRootStem.length)}`;
-      if (nextFolder === metaRow.folder) continue;
-      const destination = folderMetaRows.find(
-        (candidate) => candidate.folder === nextFolder && !movingFolderNames.has(candidate.folder),
+    if (relocates) {
+      // Keep folder metadata aligned with the page subtree's new path. This is
+      // separate from the root page listing handled below because child folders
+      // can have their own meta.json rows.
+      const folderMetaRows = await tx
+        .select()
+        .from(schema.folderMeta)
+        .where(eq(schema.folderMeta.spaceId, space.id))
+        .for('update');
+      const movingFolderRows = folderMetaRows.filter(
+        (metaRow) => metaRow.folder === sourceRoot || metaRow.folder.startsWith(`${sourceRoot}/`),
       );
-      if (destination) {
-        const sourceMeta = sanitizeFolderMeta(metaRow.meta);
-        const destinationMeta = sanitizeFolderMeta(destination.meta);
-        const sourcePages = Array.isArray(sourceMeta.pages) ? sourceMeta.pages : [];
-        const destinationPages = Array.isArray(destinationMeta.pages) ? destinationMeta.pages : [];
-        const mergedPages = [
-          ...destinationPages,
-          ...sourcePages.filter((pageName) => !destinationPages.includes(pageName)),
-        ];
-        await tx
-          .update(schema.folderMeta)
-          .set({
-            meta: validateFolderMeta({ ...destinationMeta, pages: mergedPages }),
-            version: destination.version + 1,
-            updatedAt: now,
-          })
-          .where(
-            and(
-              eq(schema.folderMeta.spaceId, destination.spaceId),
-              eq(schema.folderMeta.folder, destination.folder),
-            ),
-          );
-        await tx
-          .delete(schema.folderMeta)
-          .where(
-            and(
-              eq(schema.folderMeta.spaceId, metaRow.spaceId),
-              eq(schema.folderMeta.folder, metaRow.folder),
-            ),
-          );
-      } else {
-        await tx
-          .update(schema.folderMeta)
-          .set({ folder: nextFolder, updatedAt: now })
-          .where(
-            and(
-              eq(schema.folderMeta.spaceId, metaRow.spaceId),
-              eq(schema.folderMeta.folder, metaRow.folder),
-            ),
-          );
-      }
-    }
-
-    if (sourceAuth.space.id === targetAuth.space.id && fromFolder === toFolder) {
-      const key = folderLockKey(sourceAuth.space.id, fromFolder);
-      const metaRow = lockedMeta.get(key);
-      if (metaRow) {
-        const baseMeta = sanitizeFolderMeta(metaRow.meta);
-        if (Array.isArray(baseMeta.pages)) {
-          const oldName = path.posix.basename(row.path).replace(/\.mdx?$/i, '');
-          const newName = path.posix.basename(targetAuth.docPath).replace(/\.mdx?$/i, '');
-          let changed = false;
-          let nextPages = [...baseMeta.pages];
-          if (nextPages.includes(oldName)) {
-            if (nextPages.includes(newName)) {
-              nextPages = nextPages.filter((entry) => entry !== oldName);
-            } else {
-              nextPages = nextPages.map((entry) => (entry === oldName ? newName : entry));
-            }
-            changed = true;
-          } else if (!nextPages.some((entry) => entry === newName || entry === '...' || entry === 'z...a')) {
-            nextPages.push(newName);
-            changed = true;
-          }
-          if (changed) {
-            const nextMeta = validateFolderMeta({ ...baseMeta, pages: nextPages });
-            await tx
-              .update(schema.folderMeta)
-              .set({
-                meta: nextMeta,
-                version: metaRow.version + 1,
-                updatedAt: now,
-              })
-              .where(
-                and(
-                  eq(schema.folderMeta.spaceId, sourceAuth.space.id),
-                  eq(schema.folderMeta.folder, fromFolder),
-                ),
-              );
-          }
+      const movingFolderNames = new Set(movingFolderRows.map((metaRow) => metaRow.folder));
+      for (const metaRow of movingFolderRows) {
+        const nextFolder = `${targetRoot}${metaRow.folder.slice(sourceRoot.length)}`;
+        if (nextFolder === metaRow.folder) continue;
+        const destination = folderMetaRows.find(
+          (candidate) => candidate.folder === nextFolder && !movingFolderNames.has(candidate.folder),
+        );
+        if (destination) {
+          const sourceMeta = sanitizeFolderMeta(metaRow.meta);
+          const destinationMeta = sanitizeFolderMeta(destination.meta);
+          const sourcePages = Array.isArray(sourceMeta.pages) ? sourceMeta.pages : [];
+          const destinationPages = Array.isArray(destinationMeta.pages) ? destinationMeta.pages : [];
+          const mergedPages = [
+            ...destinationPages,
+            ...sourcePages.filter((pageName) => !destinationPages.includes(pageName)),
+          ];
+          await tx
+            .update(schema.folderMeta)
+            .set({
+              meta: validateFolderMeta({ ...destinationMeta, pages: mergedPages }),
+              version: destination.version + 1,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(schema.folderMeta.spaceId, destination.spaceId),
+                eq(schema.folderMeta.folder, destination.folder),
+              ),
+            );
+          await tx
+            .delete(schema.folderMeta)
+            .where(
+              and(
+                eq(schema.folderMeta.spaceId, metaRow.spaceId),
+                eq(schema.folderMeta.folder, metaRow.folder),
+              ),
+            );
+        } else {
+          await tx
+            .update(schema.folderMeta)
+            .set({ folder: nextFolder, updatedAt: now })
+            .where(
+              and(
+                eq(schema.folderMeta.spaceId, metaRow.spaceId),
+                eq(schema.folderMeta.folder, metaRow.folder),
+              ),
+            );
         }
       }
-    } else {
-      await removeFromFolderMetaTx(tx, sourceAuth.space.id, row.path, now, lockedMeta);
-      await ensureListedTx(tx, targetAuth.space.id, targetAuth.docPath, now, lockedMeta);
+
+      if (fromFolder === toFolder) {
+        const key = folderLockKey(space.id, fromFolder);
+        const metaRow = lockedMeta.get(key);
+        if (metaRow) {
+          const baseMeta = sanitizeFolderMeta(metaRow.meta);
+          if (Array.isArray(baseMeta.pages)) {
+            const oldName = path.posix.basename(listedSource).replace(/\.mdx?$/i, '');
+            const newName = path.posix.basename(listedTarget).replace(/\.mdx?$/i, '');
+            let changed = false;
+            let nextPages = [...baseMeta.pages];
+            if (nextPages.includes(oldName)) {
+              if (nextPages.includes(newName)) {
+                nextPages = nextPages.filter((entry) => entry !== oldName);
+              } else {
+                nextPages = nextPages.map((entry) => (entry === oldName ? newName : entry));
+              }
+              changed = true;
+            } else if (!nextPages.some((entry) => entry === newName || entry === '...' || entry === 'z...a')) {
+              nextPages.push(newName);
+              changed = true;
+            }
+            if (changed) {
+              const nextMeta = validateFolderMeta({ ...baseMeta, pages: nextPages });
+              await tx
+                .update(schema.folderMeta)
+                .set({
+                  meta: nextMeta,
+                  version: metaRow.version + 1,
+                  updatedAt: now,
+                })
+                .where(
+                  and(
+                    eq(schema.folderMeta.spaceId, space.id),
+                    eq(schema.folderMeta.folder, fromFolder),
+                  ),
+                );
+            }
+          }
+        }
+      } else {
+        await removeFromFolderMetaTx(tx, space.id, listedSource, now, lockedMeta);
+        await ensureListedTx(tx, space.id, targetPath, now, lockedMeta);
+      }
     }
 
     let resultVersion = nextVersion;
@@ -2254,7 +2285,7 @@ export async function moveDoc(
       const document = parseDocument(yaml);
       document.set('title', synchronizedTitle);
       const nextContent = `---\n${document.toString()}---\n${body.startsWith('\n') ? '' : '\n'}${body}`;
-      const { data: fm } = validateDocument(nextContent, formatOf(targetAuth.docPath));
+      const { data: fm } = validateDocument(nextContent, formatOf(targetPath));
       const description = typeof fm.description === 'string' ? fm.description : '';
       const contentHash = hashContent(nextContent);
       const titleVersion = nextVersion + 1;
@@ -2281,12 +2312,12 @@ export async function moveDoc(
         )
         .returning({ id: schema.documents.id });
       if (updated.length === 0) {
-        throw new DocsError('version_conflict', `Version conflict on ${targetAuth.docPath}`);
+        throw new DocsError('version_conflict', `Version conflict on ${targetPath}`);
       }
       await insertRevisionTx(tx, {
-        spaceId: targetAuth.space.id,
+        spaceId: space.id,
         documentId: row.id,
-        path: targetAuth.docPath,
+        path: targetPath,
         title: fm.title,
         description,
         content: nextContent,
@@ -2301,15 +2332,12 @@ export async function moveDoc(
       resultVersion = titleVersion;
     }
 
-    const spaceIds = [...new Set([sourceAuth.space.id, targetAuth.space.id])].sort();
-    for (const spaceId of spaceIds) {
-      await bumpSpaceStatsTx(tx, spaceId, now);
-    }
+    await bumpSpaceStatsTx(tx, space.id, now);
 
     return {
       result: {
-        path: targetAuth.docPath,
-        url: spaceDocUrl(targetAuth.docPath, targetAuth.space.slug),
+        path: targetPath,
+        url: spaceDocUrl(targetPath, space.slug),
         version: resultVersion,
         docId: row.id,
       },
@@ -2319,8 +2347,8 @@ export async function moveDoc(
   });
 
   void emitSpaceWebhookEvent({
-    spaceId: targetAuth.space.id,
-    spaceSlug: targetAuth.space.slug,
+    spaceId: space.id,
+    spaceSlug: space.slug,
     event: 'doc.updated',
     actor: principal.actor,
     data: {
@@ -2538,6 +2566,21 @@ export async function deleteDoc(
     await assertPageAccess(tx, principal, space, pageMemberRole, row, 'manage', row.path);
 
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
+
+    const [liveChild] = await tx
+      .select({ id: schema.documents.id })
+      .from(schema.documents)
+      .where(
+        and(
+          eq(schema.documents.spaceId, space.id),
+          eq(schema.documents.parentId, row.id),
+          isNull(schema.documents.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (liveChild) {
+      throw new DocsError('has_children', `${row.path} has child pages; move or delete them first`);
+    }
 
     const now = new Date();
     const nextVersion = row.version + 1;

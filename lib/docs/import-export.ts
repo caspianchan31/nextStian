@@ -623,6 +623,20 @@ async function applyImport(
 
       if (mode === 'replace') {
         const incomingLowerPaths = new Set(docs.map((doc) => doc.path.toLowerCase()));
+        const removedIds = new Set(
+          existingLiveDocs
+            .filter((doc) => !incomingLowerPaths.has(doc.path.toLowerCase()))
+            .map((doc) => doc.id),
+        );
+        const strandedChild = existingLiveDocs.find(
+          (doc) => !removedIds.has(doc.id) && doc.parentId !== null && removedIds.has(doc.parentId),
+        );
+        if (strandedChild) {
+          throw new DocsError(
+            'has_children',
+            `Replace import would remove the parent page of "${strandedChild.path}"; include the parent page or move the child first`,
+          );
+        }
         for (const existing of existingLiveDocs) {
           if (incomingLowerPaths.has(existing.path.toLowerCase())) continue;
           const nextVersion = existing.version + 1;
