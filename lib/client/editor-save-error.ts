@@ -3,13 +3,14 @@ import { ApiError } from './api';
 export type SaveFailure =
   | { kind: 'conflict'; currentVersion?: number }
   | { kind: 'blocks_disabled' }
-  | { kind: 'blocked'; message: string }
+  /* `uncertain`: the write may have happened, only the answer is missing. */
+  | { kind: 'blocked'; message: string; uncertain?: true }
   | { kind: 'other'; message: string };
 
 /** Why a write from the editor was refused. The server decides; this only words it for the writer. */
 export function describeSaveFailure(error: unknown): SaveFailure {
   /* `fetch` rejects with a TypeError when the request never got an answer. */
-  if (error instanceof TypeError) return { kind: 'blocked', message: '网络不可用' };
+  if (error instanceof TypeError) return { kind: 'blocked', message: '网络中断', uncertain: true };
   if (!(error instanceof ApiError)) return { kind: 'other', message: (error as Error).message };
   if (error.body.error === 'version_conflict') return { kind: 'conflict', currentVersion: error.body.currentVersion };
   if (error.body.blockEditor === 'disabled') return { kind: 'blocks_disabled' };

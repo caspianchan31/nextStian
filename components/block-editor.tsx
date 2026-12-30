@@ -13,7 +13,7 @@ import {
 } from 'react';
 import { Extension, type Editor as TiptapEditor } from '@tiptap/core';
 import { DragHandle } from '@tiptap/extension-drag-handle-react';
-import type { Transaction } from '@tiptap/pm/state';
+import { PluginKey, type Transaction } from '@tiptap/pm/state';
 import { EditorContent, ReactRenderer, useEditor, useEditorState } from '@tiptap/react';
 import { Suggestion, type SuggestionOptions, type SuggestionProps } from '@tiptap/suggestion';
 import {
@@ -31,11 +31,11 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
-  BLOCK_TYPES,
   applyBlockType,
   deleteBlockTransaction,
   deleteLabel,
   insertableTypes,
+  offeredTypes,
   type BlockType,
 } from '@/lib/editor/block-types';
 import { canonicalDocument } from '@/lib/editor/canonical';
@@ -49,8 +49,9 @@ import {
   type BlockDocument,
   type BlockFormat,
 } from '@/lib/editor/document';
-import { cleanPastedHtml, pasteMarkdown } from '@/lib/editor/paste';
-import { blockExtensions } from '@/lib/editor/schema';
+import { keepSerializable, typedSlash } from '@/lib/editor/guard';
+import { pasteProps } from '@/lib/editor/paste';
+import { BLOCK_EDITOR_RULES, blockExtensions } from '@/lib/editor/schema';
 import { normalizeLink } from '@/lib/editor/shortcuts';
 import { isSafeUrl } from '@/lib/docs/validate';
 
@@ -134,13 +135,18 @@ const SlashMenu = forwardRef<SlashMenuHandle, Pick<SuggestionProps<BlockType>, '
   );
 });
 
+const slashKey = new PluginKey('slashCommands');
+
 const SlashCommands = Extension.create({
   name: 'slashCommands',
   addProseMirrorPlugins() {
     return [
       Suggestion<BlockType, BlockType>({
         editor: this.editor,
+        pluginKey: slashKey,
         findSuggestionMatch: matchSlash,
+        /* `editor.state` is still the one before this change, so it says whether the menu is open. */
+        shouldShow: ({ editor, transaction }) => slashKey.getState(editor.state)?.active === true || typedSlash(transaction),
         items: ({ editor, query }) => {
           const text = query.toLowerCase();
           return insertableTypes(editor.state).filter(
@@ -263,7 +269,7 @@ function Toolbar({ editor }: { editor: TiptapEditor }) {
     { taskList: 'task', bulletList: 'bullet', orderedList: 'ordered', blockquote: 'quote', codeBlock: 'code' }[
       state.blockType as string
     ] ?? state.blockType;
-  const known = BLOCK_TYPES.some((item) => item.id === selectValue);
+  const known = offeredTypes(editor.state).some((item) => item.id === selectValue);
 
   return (
     <div className="ns-toolbar" role="toolbar" aria-label="块编辑工具栏">
@@ -277,7 +283,7 @@ function Toolbar({ editor }: { editor: TiptapEditor }) {
           onChange={(event) => chooseBlockType(editor, event.target.value)}
         >
           {(!known || state.table) && <option value="">{state.table ? '单元格' : '当前内容块'}</option>}
-          {BLOCK_TYPES.map((item) => (
+          {offeredTypes(editor.state).map((item) => (
             <option key={item.id} value={item.id}>
               {item.label}
             </option>
@@ -376,6 +382,24 @@ function Toolbar({ editor }: { editor: TiptapEditor }) {
 }
 
 /**
+ * The top bar wraps onto more lines at some widths, so its height is measured for what has to stick
+ * below it.
+ */
+function useTopBarHeight(): void {
+  useEffect(() => {
+    const bar = document.querySelector<HTMLElement>('[data-top-bar]');
+    if (!bar) return;
+    const root = document.documentElement;
+    const observer = new ResizeObserver(() => root.style.setProperty('--ns-top-bar', `${bar.offsetHeight}px`));
+    observer.observe(bar);
+    return () => {
+      observer.disconnect();
+      root.style.removeProperty('--ns-top-bar');
+    };
+  }, []);
+}
+
+/**
  * On a narrow screen the whole page scrolls, under the sticky top bar and toolbar. The caret has to
  * be kept below them; `top` is read at each scroll.
  */
@@ -398,6 +422,7 @@ const pageScroll = { scrollMargin: around(5), scrollThreshold: around(0) };
 
 function BlockSurface({
   initial,
+  format,
   readOnly,
   onChange,
   baseRef,
@@ -406,6 +431,7 @@ function BlockSurface({
   handleRef,
 }: {
   initial: BlockDocument;
+  format: BlockFormat;
   readOnly: boolean;
   onChange: (source: string) => void;
   baseRef: MutableRefObject<BlockDocument>;
@@ -413,11 +439,22 @@ function BlockSurface({
   editorRef: MutableRefObject<TiptapEditor | null>;
   handleRef: MutableRefObject<BlockEditorHandle | null>;
 }) {
-  const extensions = useMemo(() => [...blockExtensions(), SlashCommands], []);
+  const extensions = useMemo(
+    () => [
+      ...blockExtensions(format),
+      SlashCommands,
+      keepSerializable(
+        () => baseRef.current,
+        () => toast.error('这一步改动无法写成 Markdown，已取消', { id: 'block-editor-unwritable' }),
+      ),
+    ],
+    [baseRef, format],
+  );
   const live = useRef<TiptapEditor | null>(null);
 
   const editor = useEditor({
     extensions,
+    ...BLOCK_EDITOR_RULES,
     content: initial.content,
     editable: !readOnly,
     immediatelyRender: false,
@@ -438,15 +475,11 @@ function BlockSurface({
         setLink(current);
         return true;
       },
-      transformPastedHTML: (html) => {
-        const cleaned = cleanPastedHtml(html);
-        if (cleaned.droppedImages) {
-          toast.warning(`有 ${cleaned.droppedImages} 张图片无法粘贴，请从附件库上传后插入。`);
-        }
-        return cleaned.html;
-      },
-      handlePaste: (view, event) =>
-        live.current !== null && pasteMarkdown(live.current, view, event.clipboardData, baseRef.current),
+      ...pasteProps(
+        () => live.current,
+        () => baseRef.current,
+        (count) => toast.warning(`有 ${count} 张图片无法粘贴，请从附件库上传后插入。`),
+      ),
       ...pageScroll,
     },
     onUpdate: ({ editor: current }) => {
@@ -502,6 +535,7 @@ export function BlockEditor({ value, saved, format, readOnly, onChange, onExit, 
   const baseRef = useRef<BlockDocument>(null as unknown as BlockDocument);
   const opened = session.opened;
   if (opened.ok && !baseRef.current) baseRef.current = opened.document;
+  useTopBarHeight();
 
   /* Parsed only when asked, and once for each version of the page. */
   const savedRef = useRef({ saved, format });
@@ -557,6 +591,7 @@ export function BlockEditor({ value, saved, format, readOnly, onChange, onExit, 
       <BlockSurface
         key={session.id}
         initial={opened.document}
+        format={format}
         readOnly={readOnly}
         onChange={(source) => {
           if (source === emitted.current) return;

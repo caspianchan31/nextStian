@@ -18,6 +18,7 @@ const latest = `${opened}\n别人追加\n`;
 let blockEditor = true;
 let level = 'manager';
 let writes: Array<{ content: string; editor?: string }> = [];
+let offline = false;
 let root: Root;
 let container: HTMLElement;
 
@@ -27,11 +28,13 @@ beforeEach(() => {
   blockEditor = true;
   level = 'manager';
   writes = [];
+  offline = false;
   sessionStorage.clear();
   vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
     const url = new URL(input, 'http://test.local');
     const answer = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
     if (init?.method === 'PUT') {
+      if (offline) throw new TypeError('Failed to fetch');
       writes.push(JSON.parse(String(init.body)));
       return answer({ version: 3 });
     }
@@ -123,5 +126,18 @@ describe('a draft written in the block editor', () => {
     render();
     await until(() => container.textContent?.includes('你已经看不到这个页面'));
     expect(container.textContent).not.toContain('只有查看权限');
+  });
+});
+
+describe('a save that gets no answer', () => {
+  it('does not claim nothing was written', async () => {
+    offline = true;
+    keepDraft(2);
+    vi.stubGlobal('confirm', () => true);
+    render();
+    (await until(saveButton)).click();
+    const notice = await until(() => container.querySelector('[role="alert"]')?.textContent);
+    expect(notice).toContain('不确定这次操作是否已经生效');
+    expect(notice).not.toContain('没有写入');
   });
 });

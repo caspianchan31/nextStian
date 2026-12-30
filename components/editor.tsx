@@ -765,7 +765,7 @@ export function Editor({
   const [busy, setBusy] = useState(false);
   /* The server's page next to the writer's draft. `stored`: the draft is only in storage so far. */
   const [compare, setCompare] = useState<{ latest: Doc; mine: EditorDraft; stored: boolean } | null>(null);
-  const [refusal, setRefusal] = useState<string | null>(null);
+  const [refusal, setRefusal] = useState<{ message: string; uncertain?: boolean } | null>(null);
   const writtenDraftKey = useRef<string | null>(null);
   const [createOpen, setCreateOpen] = useState(startCreate);
   const [createBusy, setCreateBusy] = useState(false);
@@ -1164,7 +1164,7 @@ export function Editor({
     const failure = describeSaveFailure(error);
     if (failure.kind === 'other') return void toast.error(failure.message, { id: SAVE_REFUSED_TOAST });
     if (failure.kind !== 'blocked') return fail(error);
-    setRefusal(failure.message);
+    setRefusal(failure);
     toast.error(failure.message, { id: SAVE_REFUSED_TOAST });
   }
 
@@ -1637,7 +1637,9 @@ export function Editor({
         >
           <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={2} />
           <span className="min-w-0 flex-1">
-            {refusal}。这次操作没有写入任何内容{dirty ? '，未保存的草稿仍保留在本标签页' : ''}。
+            {refusal.message}。
+            {refusal.uncertain ? '不确定这次操作是否已经生效，请刷新确认' : '这次操作没有写入任何内容'}
+            {dirty ? '，未保存的草稿仍保留在本标签页' : ''}。
           </span>
           {dirty && (
             <button

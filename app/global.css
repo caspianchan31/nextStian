@@ -1425,12 +1425,7 @@ body {
     background: var(--lg-surface);
   }
 
-  /* On a phone the page itself scrolls, under the sticky top bar. */
   @media (max-width: 639px) {
-    .ns-toolbar {
-      top: 88px;
-    }
-
     .ns-toolbar-row > .lg-btn {
       min-height: 36px;
       min-width: 56px;
@@ -1502,14 +1497,19 @@ body {
     overflow-y: auto;
   }
 
-  /* One scroller on a narrow screen, so nothing is typed behind the sticky bars. */
+  /* One scroller on a narrow screen, so nothing is typed behind the sticky bars. The toolbar sticks
+     under the top bar, whose height is measured. */
   @media (max-width: 1023px) {
+    .ns-toolbar {
+      top: var(--ns-top-bar, 88px);
+    }
+
     .ns-blocks-body {
       overflow: visible;
     }
 
     html:has(.ns-blocks) {
-      scroll-padding-top: 180px;
+      scroll-padding-top: calc(var(--ns-top-bar, 88px) + 92px);
     }
   }
 

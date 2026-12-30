@@ -1,7 +1,9 @@
 import type { Editor, JSONContent } from '@tiptap/core';
-import type { Node as ProseNode } from '@tiptap/pm/model';
+import type { Node as ProseNode, ResolvedPos } from '@tiptap/pm/model';
+import { Selection, type Transaction } from '@tiptap/pm/state';
 import type { EditorView } from '@tiptap/pm/view';
 import { isSafeUrl, parseBody } from '../docs/validate';
+import { inTable } from './cells';
 import { verifyBlockDocument, type BlockDocument } from './document';
 import { blockToJson, type SourceNode } from './markdown';
 
@@ -10,20 +12,24 @@ const PASTABLE_IMAGE = /^(?:https?:\/\/|\/(?!\/))[^\s<>()]*$/i;
 const MAX_PASTED_MARKDOWN = 20_000;
 
 /**
- * Makes HTML from a web page or a word processor fit the editor: a table cell is one line, and an
- * image is either kept as Markdown or named as missing. Needs a DOM.
+ * Makes HTML from a web page, a word processor or another editor fit: a table cell is one line, and
+ * an image is either kept as Markdown or named as missing. Needs a DOM.
  */
-export function cleanPastedHtml(html: string): { html: string; droppedImages: number } {
+export function cleanPastedHtml(
+  html: string,
+  { callouts = true }: { callouts?: boolean } = {},
+): { html: string; droppedImages: number } {
   const parsed = new DOMParser().parseFromString(html, 'text/html');
   const { body } = parsed;
-
-  /* The editor's own copies already fit, and their newlines are soft line breaks. */
-  if (body.querySelector('[data-pm-slice]')) return { html, droppedImages: 0 };
+  /* A ProseMirror copy, this editor's or another's: its newlines are soft line breaks. */
+  const slice = body.querySelector('[data-pm-slice]') !== null;
 
   /* Everyone else's line wrapping means nothing. */
-  const walker = parsed.createTreeWalker(body, 4);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (!node.parentElement?.closest('pre')) node.textContent = node.textContent!.replace(/[ \t\r\n\f]+/g, ' ');
+  if (!slice) {
+    const walker = parsed.createTreeWalker(body, 4);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!node.parentElement?.closest('pre')) node.textContent = node.textContent!.replace(/[ \t\r\n\f]+/g, ' ');
+    }
   }
 
   let droppedImages = 0;
@@ -43,7 +49,21 @@ export function cleanPastedHtml(html: string): { html: string; droppedImages: nu
     image.replaceWith(kept);
   });
 
+  /* A callout copied into a page that has none becomes its title and content. */
+  if (!callouts) {
+    body.querySelectorAll('[data-callout]').forEach((callout) => {
+      const title = callout.getAttribute('data-title');
+      if (title) {
+        const heading = parsed.createElement('p');
+        heading.textContent = title;
+        callout.prepend(heading);
+      }
+    });
+  }
+
   body.querySelectorAll('td,th').forEach((cell) => {
+    /* The editor's own cells are already one paragraph. */
+    if (slice && cell.querySelectorAll(BLOCKS_IN_CELL).length <= 1) return;
     cell.querySelectorAll(BLOCKS_IN_CELL).forEach((block) => block.replaceWith(' ', ...block.childNodes, ' '));
     cell.normalize();
     cell.childNodes.forEach((node) => {
@@ -53,7 +73,6 @@ export function cleanPastedHtml(html: string): { html: string; droppedImages: nu
 
   return { html: body.innerHTML, droppedImages };
 }
-
 const looksLikeMarkdown = (text: string) =>
   /^(?:#{1,6} |[-*+] |```)/.test(text) || /\n(?:#{1,6} |[-*+] |\d{1,9}\. |> |```|\|.*\|[ \t]*(?:\n|$))/.test(text);
 
@@ -94,17 +113,59 @@ function copiedLanguage(data: DataTransfer): string {
   }
 }
 
+/** The empty list item the cursor is in, when it holds nothing else: where its list starts. */
+function emptyItem({ $from, empty }: Selection & { $from: ResolvedPos }): number | null {
+  if (!empty || $from.depth < 3 || $from.parent.content.size) return null;
+  const item = $from.node(-1);
+  return /^(?:listItem|taskItem)$/.test(item.type.name) && item.childCount === 1 ? $from.depth - 2 : null;
+}
+
 /**
- * Inserts the content only if the page can still be saved with it, and every list, quote or callout
+ * Puts blocks where an empty list item is. A list of the same kind gives it its items; anything else
+ * goes between the two halves of the list. An item cannot start with a list or a heading, so put
+ * inside the item it would keep an empty line, or an empty checkbox, above it.
+ */
+function replaceItem(tr: Transaction, depth: number, blocks: ProseNode[]): void {
+  const { $from } = tr.selection;
+  const list = $from.node(depth);
+  const before = list.content.cut(0, $from.before(depth + 1) - $from.start(depth));
+  const after = list.content.cut($from.after(depth + 1) - $from.start(depth));
+  const out: ProseNode[] = before.childCount ? [list.copy(before)] : [];
+  const add = (node: ProseNode) => {
+    const last = out.at(-1);
+    if (last && last.type === list.type && node.type === list.type) out[out.length - 1] = last.copy(last.content.append(node.content));
+    else out.push(node);
+  };
+  blocks.forEach(add);
+  const end = out.reduce((size, node) => size + node.nodeSize, $from.before(depth));
+  /* The end of what was pasted, before the items that followed join it. */
+  const tail = out.at(-1)!.type === list.type ? end - 1 : end;
+  if (after.childCount) add(list.copy(after));
+  tr.replaceWith($from.before(depth), $from.after(depth), out);
+  tr.setSelection(Selection.near(tr.doc.resolve(tail), -1));
+}
+
+/**
+ * Inserts the content only if the page can still be saved with it, and every callout or quote
  * around the cursor still holds it.
  */
 export function insertInPlace(editor: Editor, base: BlockDocument, content: JSONContent[]): boolean {
-  const { $from } = editor.state.selection;
+  const { selection, schema } = editor.state;
+  const { $from } = selection;
+  const list = emptyItem(selection);
   const around: { at: number; node: ProseNode }[] = [];
-  for (let depth = 1; depth < $from.depth; depth += 1) around.push({ at: $from.before(depth), node: $from.node(depth) });
-  return editor
-    .chain()
-    .insertContent(content)
+  for (let depth = 1; depth < (list ?? $from.depth); depth += 1) {
+    around.push({ at: $from.before(depth), node: $from.node(depth) });
+  }
+  const chain = editor.chain();
+  if (list === null) chain.insertContent(content);
+  else {
+    chain.command(({ tr }) => {
+      replaceItem(tr, list, content.map((node) => schema.nodeFromJSON(node)));
+      return true;
+    });
+  }
+  return chain
     .command(({ tr }) => {
       const kept = around.every(({ at, node }) => {
         const now = tr.doc.nodeAt(at);
@@ -116,7 +177,6 @@ export function insertInPlace(editor: Editor, base: BlockDocument, content: JSON
     })
     .run();
 }
-
 /**
  * Pastes plain text written in Markdown as the blocks it describes. Returns `false` to leave the
  * paste to the editor.
@@ -127,12 +187,31 @@ export function pasteMarkdown(editor: Editor, view: EditorView, data: DataTransf
   const language = copiedLanguage(data);
   const prose = ['markdown', 'mdx', 'plaintext'].includes(language);
   /* Code copied from VS Code stays a code block; anything else that brings HTML is pasted as HTML. */
-  if (!prose && (language || data.types.includes('text/html'))) return false;
+  if (!prose && !(language && inTable($from)) && (language || data.types.includes('text/html'))) return false;
   const text = data.getData('text/plain');
-  let inCell = false;
-  for (let depth = 1; depth <= $from.depth; depth += 1) inCell ||= $from.node(depth).type.name === 'table';
-  const content = inCell ? null : markdownToContent(text);
+  /* A cell takes one line of text. Code copied into one must not become a code block, which would cut the table. */
+  if (inTable($from)) return view.pasteText(text);
+  const content = markdownToContent(text);
   if (content && insertInPlace(editor, base, content)) return true;
   /* Left alone, a Markdown copy from VS Code would become a code block. */
   return prose && view.pasteText(text);
+}
+
+/** The paste handling of the block editor, for its `editorProps`. */
+export function pasteProps(
+  editor: () => Editor | null,
+  base: () => BlockDocument,
+  droppedImages: (count: number) => void,
+) {
+  return {
+    transformPastedHTML: (html: string) => {
+      const cleaned = cleanPastedHtml(html, { callouts: !!editor()?.schema.nodes.callout });
+      if (cleaned.droppedImages) droppedImages(cleaned.droppedImages);
+      return cleaned.html;
+    },
+    handlePaste: (view: EditorView, event: ClipboardEvent) => {
+      const current = editor();
+      return current !== null && pasteMarkdown(current, view, event.clipboardData, base());
+    },
+  };
 }

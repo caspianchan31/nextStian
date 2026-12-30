@@ -1,12 +1,16 @@
-import { Extension, Node, getSchema, mergeAttributes, type Extensions } from '@tiptap/core';
+import { Extension, Node, getSchema, markInputRule, mergeAttributes, type Extensions } from '@tiptap/core';
+import { Bold, starInputRegex } from '@tiptap/extension-bold';
 import { Code } from '@tiptap/extension-code';
 import { TaskItem, TaskList } from '@tiptap/extension-list';
 import { Paragraph } from '@tiptap/extension-paragraph';
 import { TableCell, TableHeader, TableKit } from '@tiptap/extension-table';
+import type { Node as ProseNode } from '@tiptap/pm/model';
 import { Plugin } from '@tiptap/pm/state';
 import StarterKit from '@tiptap/starter-kit';
 import { isSafeUrl } from '../docs/validate';
+import { fitCells } from './cells';
 import { HoldTab, ReadOnlyBlocks, SplitAtSoftBreak } from './keys';
+import { findTypedLinks } from './typed-links';
 
 const dataAttribute = (name: string, fallback: string | boolean | null) => ({
   default: fallback,
@@ -102,17 +106,22 @@ export const flattenLineBreaks = () =>
   new Plugin({
     appendTransaction: (transactions, _before, state) => {
       if (!transactions.some((transaction) => transaction.docChanged)) return null;
-      const breaks: number[] = [];
+      const breaks: { at: number; node: ProseNode }[] = [];
       state.doc.descendants((node, position) => {
         if (!SINGLE_LINE.has(node.type.name)) return true;
         node.descendants((child, offset) => {
-          if (child.type.name === 'hardBreak') breaks.push(position + 1 + offset);
+          if (child.type.name === 'hardBreak' || child.text?.includes('\n')) {
+            breaks.push({ at: position + 1 + offset, node: child });
+          }
         });
         return false;
       });
       if (!breaks.length) return null;
       const tr = state.tr;
-      for (const position of breaks.reverse()) tr.replaceWith(position, position + 1, state.schema.text(' '));
+      for (const { at, node } of breaks.reverse()) {
+        const text = node.text ? node.text.replace(/\n/g, ' ') : ' ';
+        tr.replaceWith(at, at + node.nodeSize, state.schema.text(text, node.marks));
+      }
       return tr;
     },
   });
@@ -134,20 +143,55 @@ const SingleLineText = Extension.create({
     };
     return { 'Shift-Enter': swallow, 'Mod-Enter': swallow };
   },
-  addProseMirrorPlugins: () => [flattenLineBreaks()],
+  addProseMirrorPlugins: () => [flattenLineBreaks(), fitCells()],
 });
 
 const cellContent = { content: 'paragraph' };
 
-export function blockExtensions(): Extensions {
+/* A rule fires on the closing mark, before the writer is done: `*.ts` and `__init__` are not styles. */
+const StarBold = Bold.extend({
+  addInputRules() {
+    return [markInputRule({ find: starInputRegex, type: this.type })];
+  },
+});
+
+/**
+ * How the editor treats what is typed and pasted: block shortcuts and the marks that read back as
+ * typed stay; italic has none, and pasted text is never rewritten.
+ */
+export const BLOCK_EDITOR_RULES = {
+  enablePasteRules: false,
+  enableInputRules: [
+    'heading',
+    'bulletList',
+    'orderedList',
+    'taskItem',
+    'blockquote',
+    'codeBlock',
+    'horizontalRule',
+    'bold',
+    'strike',
+    'code',
+  ],
+};
+
+const isWholeAddress = (value: string) => {
+  const [link] = findTypedLinks(value);
+  return link?.start === 0 && link.end === value.length;
+};
+
+/** `.md` has no components, so a `.md` page's editor has no callout to make. */
+export function blockExtensions(format: 'md' | 'mdx' = 'mdx'): Extensions {
   return [
     StarterKit.configure({
       document: false,
       code: false,
       underline: false,
+      bold: false,
       paragraph: false,
       codeBlock: { enableTabIndentation: true },
-      link: { openOnClick: false, autolink: false, linkOnPaste: true },
+      /* Otherwise a file name such as README.md pasted over a selection would become a link. */
+      link: { openOnClick: false, autolink: false, linkOnPaste: true, shouldAutoLink: isWholeAddress },
     }),
     Node.create({ name: 'doc', topNode: true, content: '(block | topBlock)+' }),
     /* A soft line break is a newline in the text. Without this, re-reading the DOM after a keystroke
@@ -156,6 +200,7 @@ export function blockExtensions(): Extensions {
     HoldTab,
     SplitAtSoftBreak,
     ReadOnlyBlocks,
+    StarBold,
     /* Markdown allows bold or linked inline code; the stock mark excludes every other mark. */
     Code.extend({ excludes: '' }),
     TaskList,
@@ -163,7 +208,7 @@ export function blockExtensions(): Extensions {
     TableKit.configure({ tableCell: false, tableHeader: false, table: { resizable: false } }),
     TableCell.extend(cellContent),
     TableHeader.extend(cellContent),
-    Callout,
+    ...(format === 'mdx' ? [Callout] : []),
     OpaqueBlock,
     OpaqueInline,
     MarkdownAttributes,
