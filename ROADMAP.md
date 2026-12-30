@@ -97,6 +97,8 @@ SCIM provisioning stays in evaluation until a real team workflow requires it. Th
 
 Exit criteria require tests for login, callback failures, group-to-role mapping, revoked users, and cross-space isolation. Existing local authentication, API keys, MCP permissions, and proposal approval must behave the same for users who do not enable OIDC.
 
+Not implemented: mapping verified email domains to spaces. Only group claims are mapped. Setup is described in [`docs/guides/oidc.md`](docs/guides/oidc.md) and the threat model in [`docs/security/oidc-threat-model.md`](docs/security/oidc-threat-model.md).
+
 ### v0.9 — Search and Retrieval *(Completed across v1.0.0, v1.2.0 and v1.3.0)*
 
 This release improves search quality while keeping local, privacy-preserving operation as the default.
