@@ -1,0 +1,78 @@
+name: Search benchmark
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - lib/search/**
+      - lib/docs/source.ts
+      - scripts/search-bench.ts
+      - .github/workflows/search-bench.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: search-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: ${{ matrix.target }} ${{ matrix.engine }} ${{ matrix.size }} pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [head, base]
+        engine: [pglite, postgres]
+        size: [300, 1000, 3000]
+
+    services:
+      postgres:
+        image: postgres:19-alpine
+        env:
+          POSTGRES_DB: nextstian_ci
+          POSTGRES_USER: nextstian
+          POSTGRES_PASSWORD: nextstian_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U nextstian -d nextstian_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    steps:
+      - name: Checkout app (PR head, or its base for comparison)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.target == 'base' && github.event.pull_request.base.sha || github.sha }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Checkout the benchmark script
+        uses: actions/checkout@v4
+        with:
+          path: check
+
+      - name: Run benchmark
+        env:
+          DATABASE_URL: ${{ matrix.engine == 'postgres' && 'postgresql://nextstian:nextstian_ci_password@127.0.0.1:5432/nextstian_ci' || '' }}
+          NEXTSTIAN_PGLITE_DATA_DIR: "memory://"
+          NODE_OPTIONS: --max-old-space-size=4096
+          SIZE: ${{ matrix.size }}
+          LABEL: ${{ matrix.target }}
+        run: |
+          mkdir -p scripts
+          cp check/scripts/search-bench.ts scripts/search-bench.ts
+          rm -rf check
+          npx tsx --expose-gc scripts/search-bench.ts
