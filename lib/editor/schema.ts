@@ -6,6 +6,7 @@ import { TableCell, TableHeader, TableKit } from '@tiptap/extension-table';
 import { Plugin } from '@tiptap/pm/state';
 import StarterKit from '@tiptap/starter-kit';
 import { isSafeUrl } from '../docs/validate';
+import { HoldTab, ReadOnlyBlocks, SplitAtSoftBreak } from './keys';
 
 const dataAttribute = (name: string, fallback: string | boolean | null) => ({
   default: fallback,
@@ -152,6 +153,9 @@ export function blockExtensions(): Extensions {
     /* A soft line break is a newline in the text. Without this, re-reading the DOM after a keystroke
        turns it into a hard break. */
     Paragraph.extend({ whitespace: 'pre' }),
+    HoldTab,
+    SplitAtSoftBreak,
+    ReadOnlyBlocks,
     /* Markdown allows bold or linked inline code; the stock mark excludes every other mark. */
     Code.extend({ excludes: '' }),
     TaskList,

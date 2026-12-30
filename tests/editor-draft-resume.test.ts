@@ -1,0 +1,127 @@
+// @vitest-environment happy-dom
+import { createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Editor } from '@/components/editor';
+import { editorDraftKey } from '@/lib/client/editor-drafts';
+
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ replace: () => {}, push: () => {} }),
+  usePathname: () => '/edit/main',
+}));
+
+const opened = '---\ntitle: 页面\n---\n\n<Steps>\n  <Step>只读步骤</Step>\n</Steps>\n\n正文\n';
+/* What the block editor had written after the Steps block was deleted. */
+const draft = '---\ntitle: 页面\n---\n\n正文改过\n';
+const latest = `${opened}\n别人追加\n`;
+
+let blockEditor = true;
+let level = 'manager';
+let writes: Array<{ content: string; editor?: string }> = [];
+let root: Root;
+let container: HTMLElement;
+
+const doc = { path: 'page.mdx', docId: 'doc-1', title: '页面', description: '', version: 2, content: latest };
+
+beforeEach(() => {
+  blockEditor = true;
+  level = 'manager';
+  writes = [];
+  sessionStorage.clear();
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+    const url = new URL(input, 'http://test.local');
+    const answer = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+    if (init?.method === 'PUT') {
+      writes.push(JSON.parse(String(init.body)));
+      return answer({ version: 3 });
+    }
+    if (url.pathname === '/api/admin/spaces/main') return answer({ space: { slug: 'main', blockEditor } });
+    if (url.pathname === '/api/admin/doc/permissions') return answer({ effective: { viewer: { level } } });
+    if (url.pathname === '/api/admin/revisions') return answer({ revisions: [] });
+    if (url.pathname === '/api/stats') return answer({ docs: [] });
+    if (url.searchParams.has('path')) return answer(doc);
+    return answer({ docs: [{ path: 'page.mdx', url: '/docs/main', title: '页面', version: 2 }], deleted: [] });
+  });
+  container = document.body.appendChild(document.createElement('div'));
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  root.unmount();
+  container.remove();
+  vi.unstubAllGlobals();
+});
+
+function keepDraft(baseVersion: number) {
+  sessionStorage.setItem(
+    editorDraftKey('main', doc),
+    JSON.stringify({ baseVersion, content: draft, title: '页面', description: '', blocks: true }),
+  );
+}
+
+const render = () => root.render(createElement(Editor, { initialUrl: '/docs/main', canRollback: true }));
+
+const button = (label: string) =>
+  [...container.querySelectorAll('button')].find((item) => item.textContent?.trim() === label);
+
+async function until<T>(read: () => T): Promise<NonNullable<T>> {
+  return vi.waitFor(
+    () => {
+      const value = read();
+      if (!value) throw new Error(`not there yet: ${container.textContent?.slice(0, 200)}`);
+      return value;
+    },
+    { timeout: 10_000, interval: 20 },
+  );
+}
+
+const prose = () => container.querySelector('.ns-prose');
+const saveButton = () => {
+  const found = button('保存快照');
+  return found && !found.disabled ? found : undefined;
+};
+
+describe('a draft written in the block editor', () => {
+  it('returns there after a newer version, and asks before saving its removals', async () => {
+    keepDraft(1);
+    const asked: string[] = [];
+    let agree = true;
+    vi.stubGlobal('confirm', (message: string) => {
+      asked.push(message);
+      return agree;
+    });
+    render();
+
+    (await until(() => button('用草稿继续编辑'))).click();
+    await until(prose);
+    expect(button('块编辑')?.getAttribute('aria-pressed')).toBe('true');
+
+    agree = false;
+    (await until(saveButton)).click();
+    await until(() => asked.length === 2);
+    expect(asked[1]).toContain('<Steps>');
+    expect(writes).toEqual([]);
+
+    agree = true;
+    (await until(saveButton)).click();
+    await until(() => writes.length === 1);
+    expect(writes[0]).toMatchObject({ editor: 'blocks', content: draft });
+  });
+
+  it('opens as source, with a view button lit, when the space has turned block editing off', async () => {
+    blockEditor = false;
+    keepDraft(2);
+    render();
+
+    await until(() => container.querySelector('textarea#doc-source'));
+    await until(() => container.querySelector('[aria-label="编辑视图模式"] [aria-pressed="true"]'));
+    expect(button('块编辑')).toBeUndefined();
+  });
+
+  it('says the page is out of sight, not merely read only, when access is gone', async () => {
+    level = 'none';
+    render();
+    await until(() => container.textContent?.includes('你已经看不到这个页面'));
+    expect(container.textContent).not.toContain('只有查看权限');
+  });
+});

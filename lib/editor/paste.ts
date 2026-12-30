@@ -1,5 +1,8 @@
-import type { JSONContent } from '@tiptap/core';
-import { parseBody } from '../docs/validate';
+import type { Editor, JSONContent } from '@tiptap/core';
+import type { Node as ProseNode } from '@tiptap/pm/model';
+import type { EditorView } from '@tiptap/pm/view';
+import { isSafeUrl, parseBody } from '../docs/validate';
+import { verifyBlockDocument, type BlockDocument } from './document';
 import { blockToJson, type SourceNode } from './markdown';
 
 const BLOCKS_IN_CELL = 'p,div,ul,ol,li,h1,h2,h3,h4,h5,h6,blockquote,pre,br';
@@ -54,8 +57,12 @@ export function cleanPastedHtml(html: string): { html: string; droppedImages: nu
 const looksLikeMarkdown = (text: string) =>
   /^(?:#{1,6} |[-*+] |```)/.test(text) || /\n(?:#{1,6} |[-*+] |\d{1,9}\. |> |```|\|.*\|[ \t]*(?:\n|$))/.test(text);
 
+/** An image is read only too, but pasting one adds it rather than hiding something to edit. */
+const isImage = (node: JSONContent) =>
+  node.type === 'opaqueInline' && node.attrs?.label === '图片' && isSafeUrl(/\]\(\s*<?([^\s<>()]+)/.exec(node.attrs.raw)?.[1] ?? '');
+
 const readOnly = (node: JSONContent): boolean =>
-  node.type === 'opaqueInline' || node.type === 'opaqueBlock' || (node.content?.some(readOnly) ?? false);
+  (!isImage(node) && (node.type === 'opaqueInline' || node.type === 'opaqueBlock')) || (node.content?.some(readOnly) ?? false);
 
 /**
  * Plain text written in Markdown, as editor content. `null` pastes it as it is, which is also what
@@ -76,4 +83,56 @@ export function markdownToContent(text: string): JSONContent[] | null {
   } catch {
     return null;
   }
+}
+
+/** What an editor that copies source, such as VS Code, says the language of the copy is. */
+function copiedLanguage(data: DataTransfer): string {
+  try {
+    return String(JSON.parse(data.getData('vscode-editor-data')).mode ?? '');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Inserts the content only if the page can still be saved with it, and every list, quote or callout
+ * around the cursor still holds it.
+ */
+export function insertInPlace(editor: Editor, base: BlockDocument, content: JSONContent[]): boolean {
+  const { $from } = editor.state.selection;
+  const around: { at: number; node: ProseNode }[] = [];
+  for (let depth = 1; depth < $from.depth; depth += 1) around.push({ at: $from.before(depth), node: $from.node(depth) });
+  return editor
+    .chain()
+    .insertContent(content)
+    .command(({ tr }) => {
+      const kept = around.every(({ at, node }) => {
+        const now = tr.doc.nodeAt(at);
+        return now?.type === node.type && tr.selection.to <= at + now.nodeSize;
+      });
+      const fits = kept && verifyBlockDocument(base, tr.doc).ok;
+      if (!fits) tr.setMeta('preventDispatch', true);
+      return fits;
+    })
+    .run();
+}
+
+/**
+ * Pastes plain text written in Markdown as the blocks it describes. Returns `false` to leave the
+ * paste to the editor.
+ */
+export function pasteMarkdown(editor: Editor, view: EditorView, data: DataTransfer | null, base: BlockDocument): boolean {
+  const { $from } = view.state.selection;
+  if (!data || $from.parent.type.spec.code) return false;
+  const language = copiedLanguage(data);
+  const prose = ['markdown', 'mdx', 'plaintext'].includes(language);
+  /* Code copied from VS Code stays a code block; anything else that brings HTML is pasted as HTML. */
+  if (!prose && (language || data.types.includes('text/html'))) return false;
+  const text = data.getData('text/plain');
+  let inCell = false;
+  for (let depth = 1; depth <= $from.depth; depth += 1) inCell ||= $from.node(depth).type.name === 'table';
+  const content = inCell ? null : markdownToContent(text);
+  if (content && insertInPlace(editor, base, content)) return true;
+  /* Left alone, a Markdown copy from VS Code would become a code block. */
+  return prose && view.pasteText(text);
 }

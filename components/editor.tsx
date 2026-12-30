@@ -778,8 +778,9 @@ export function Editor({
   const [createParentId, setCreateParentId] = useState(parentId ?? '');
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const [blockSpace, setBlockSpace] = useState(false);
-  const blocks = mode === 'blocks' && blockSpace;
+  /* `null` until the server says. */
+  const [blockSpace, setBlockSpace] = useState<boolean | null>(null);
+  const blocks = mode === 'blocks' && blockSpace === true;
   const blockHandle = useRef<BlockEditorHandle | null>(null);
   /* The last source the block editor wrote; a save of exactly that text is still a block save. */
   const blockOutput = useRef<string | null>(null);
@@ -788,19 +789,26 @@ export function Editor({
 
   useEffect(() => {
     let active = true;
-    setBlockSpace(false);
+    setBlockSpace(null);
     fetchSpace(spaceSlug).then(
-      (space) => {
-        if (!active) return;
-        setBlockSpace(space.blockEditor === true);
-        if (space.blockEditor !== true) setMode((current) => (current === 'blocks' ? 'edit' : current));
-      },
-      () => undefined,
+      (space) => active && setBlockSpace(space.blockEditor === true),
+      () => active && setBlockSpace(false),
     );
     return () => {
       active = false;
     };
   }, [spaceSlug]);
+
+  /* A draft may ask for the block editor after the space turned it off. */
+  useEffect(() => {
+    if (blockSpace === false && mode === 'blocks') setMode('edit');
+  }, [blockSpace, mode]);
+
+  /** A draft written in the block editor goes back there, so removals are still asked about. */
+  const reopenDraft = useCallback((mine: EditorDraft) => {
+    if (mine.blocks) setMode('blocks');
+    handEdited.current = !mine.blocks;
+  }, []);
   const [pageAccess, setPageAccess] = useState<{ documentId: string; level: string } | null>(null);
 
   const createParentOptions = useMemo(() => {
@@ -989,8 +997,7 @@ export function Editor({
       if (kept.content === next.content && kept.title === title && kept.description === description) {
         removeEditorDraft(key);
       } else if (kept.baseVersion === next.version) {
-        if (kept.blocks) setMode('blocks');
-        handEdited.current = !kept.blocks;
+        reopenDraft(kept);
         setDraft(kept.content);
         setPageTitle(kept.title);
         setPageDescription(kept.description);
@@ -1012,7 +1019,7 @@ export function Editor({
         setCompare({ latest: next, mine: kept, stored: true });
       }
     },
-    [spaceSlug],
+    [reopenDraft, spaceSlug],
   );
 
   useEffect(() => {
@@ -1195,6 +1202,7 @@ export function Editor({
     setDraft(mine.content);
     setPageTitle(mine.title);
     setPageDescription(mine.description);
+    reopenDraft(mine);
     blockOutput.current = null;
     setCompare(null);
     setRefusal(null);
@@ -1616,7 +1624,9 @@ export function Editor({
           role="status"
           className="border-b border-[var(--lg-hairline)] bg-[var(--lg-amber-soft)] px-5 py-2.5 text-[12.5px] text-[var(--lg-amber)]"
         >
-          你对本页只有查看权限，修改无法保存。需要编辑请联系页面管理者。
+          {accessLevel === 'none'
+            ? '你已经看不到这个页面（权限被收回，或页面已删除），修改无法保存。需要保留请先复制内容。'
+            : '你对本页只有查看权限，修改无法保存。需要编辑请联系页面管理者。'}
         </div>
       )}
 
@@ -1658,6 +1668,7 @@ export function Editor({
                 void openCompare({
                   baseVersion: doc.version,
                   content: draft,
+                  ...(mode === 'blocks' ? { blocks: true } : {}),
                   title: pageTitle,
                   description: pageDescription,
                 });
@@ -1718,7 +1729,12 @@ export function Editor({
                 </span>
               </div>
 
-              <div className="relative flex min-h-[480px] flex-1 max-lg:h-[calc(100dvh-270px)] max-lg:min-h-[320px] max-lg:flex-none lg:min-h-[240px]">
+              {/* On a narrow screen the block editor grows with its page, so the window is the only scroller. */}
+              <div
+                className={`relative flex min-h-[480px] flex-1 max-lg:flex-none lg:min-h-[240px] ${
+                  blocks ? '' : 'max-lg:h-[calc(100dvh-270px)] max-lg:min-h-[320px]'
+                }`}
+              >
                 {blocks ? (
                   <BlockEditor
                     key={doc.docId ?? doc.path}

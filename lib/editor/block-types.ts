@@ -1,7 +1,7 @@
 import type { Editor } from '@tiptap/core';
 import { createTable } from '@tiptap/extension-table';
 import type { Node as ProseNode } from '@tiptap/pm/model';
-import { NodeSelection, TextSelection, type EditorState, type Transaction } from '@tiptap/pm/state';
+import { NodeSelection, Selection, TextSelection, type EditorState, type Transaction } from '@tiptap/pm/state';
 
 export interface BlockType {
   id: string;
@@ -105,6 +105,46 @@ function breakLines(editor: Editor): void {
   editor.view.dispatch(tr);
 }
 
+/** Select-all also takes in the empty paragraph kept at the end, which is not part of the text. */
+function trimEmptyEnd(editor: Editor): void {
+  const { doc, selection } = editor.state;
+  const last = doc.lastChild!;
+  const start = doc.content.size - last.nodeSize;
+  if (selection.empty || last.type.name !== 'paragraph' || last.content.size) return;
+  if (selection.to <= start || selection.from >= start) return;
+  const to = Selection.findFrom(doc.resolve(start), -1, true)?.to;
+  const from = Selection.findFrom(doc.resolve(selection.from), 1, true)?.from;
+  if (from !== undefined && to !== undefined && from <= to) editor.commands.setTextSelection({ from, to });
+}
+
+/** Turns each run of selected lines into one code block, not one block for every line. */
+function codeFromLines(editor: Editor): boolean {
+  const { selection, schema } = editor.state;
+  const range = selection.$from.blockRange(selection.$to);
+  if (!range || range.endIndex - range.startIndex < 2) return false;
+  const nodes: ProseNode[] = [];
+  let lines: string[] = [];
+  const flush = () => {
+    const text = lines.join('\n');
+    if (lines.length) nodes.push(schema.nodes.codeBlock.create(null, text ? schema.text(text) : null));
+    lines = [];
+  };
+  for (let index = range.startIndex; index < range.endIndex; index += 1) {
+    const node = range.parent.child(index);
+    if (node.isTextblock) {
+      lines.push(node.textBetween(0, node.content.size, '', (leaf) => (leaf.type.name === 'hardBreak' ? '\n' : '')));
+    } else {
+      flush();
+      nodes.push(node);
+    }
+  }
+  flush();
+  const tr = editor.state.tr.replaceWith(range.start, range.end, nodes);
+  editor.view.dispatch(tr.setSelection(TextSelection.near(tr.doc.resolve(range.start + 1))).scrollIntoView());
+  editor.view.focus();
+  return true;
+}
+
 /** Turns the selection into, or adds, a block of this type. Returns why not, when it cannot. */
 export function applyBlockType(editor: Editor, id: string): string | null {
   const { state } = editor;
@@ -131,6 +171,7 @@ export function applyBlockType(editor: Editor, id: string): string | null {
     return null;
   }
   if (id === 'code' && holdsInlineAtoms(state)) return '代码块里放不了图片、公式等内容。';
+  trimEmptyEnd(editor);
   if (callout) {
     const { $from } = state.selection;
     /* A plain paragraph of the callout turned into body text is the one way out of it. */
@@ -145,6 +186,7 @@ export function applyBlockType(editor: Editor, id: string): string | null {
     /* Lines of code stay lines: in body text a bare newline would be joined to the next. */
     if (fromCode && id === 'paragraph') breakLines(editor);
   }
+  if (id === 'code' && codeFromLines(editor)) return null;
   if (/^h[1-3]$/.test(id)) chain().setHeading({ level: Number(id[1]) as 1 | 2 | 3 }).run();
   else if (id === 'bullet') chain().toggleBulletList().run();
   else if (id === 'ordered') chain().toggleOrderedList().run();

@@ -49,7 +49,7 @@ import {
   type BlockDocument,
   type BlockFormat,
 } from '@/lib/editor/document';
-import { cleanPastedHtml, markdownToContent } from '@/lib/editor/paste';
+import { cleanPastedHtml, pasteMarkdown } from '@/lib/editor/paste';
 import { blockExtensions } from '@/lib/editor/schema';
 import { normalizeLink } from '@/lib/editor/shortcuts';
 import { isSafeUrl } from '@/lib/docs/validate';
@@ -375,6 +375,27 @@ function Toolbar({ editor }: { editor: TiptapEditor }) {
   );
 }
 
+/**
+ * On a narrow screen the whole page scrolls, under the sticky top bar and toolbar. The caret has to
+ * be kept below them; `top` is read at each scroll.
+ */
+function coveredTop(fallback: number): number {
+  if (!window.matchMedia('(max-width: 1023px)').matches) return fallback;
+  const toolbar = document.querySelector('.ns-blocks .ns-toolbar');
+  return toolbar ? toolbar.getBoundingClientRect().bottom + 8 : fallback;
+}
+
+const around = (side: number) => ({
+  get top() {
+    return coveredTop(side);
+  },
+  right: side,
+  bottom: side,
+  left: side,
+});
+
+const pageScroll = { scrollMargin: around(5), scrollThreshold: around(0) };
+
 function BlockSurface({
   initial,
   readOnly,
@@ -401,7 +422,12 @@ function BlockSurface({
     editable: !readOnly,
     immediatelyRender: false,
     editorProps: {
-      attributes: { class: 'ns-prose', 'aria-label': '块编辑正文', spellcheck: 'false' },
+      attributes: {
+        class: 'ns-prose',
+        'aria-label': '块编辑正文',
+        'aria-description': '按 Esc 再按 Tab 离开编辑区',
+        spellcheck: 'false',
+      },
       /* With nothing to link, Ctrl+K stays the command palette. */
       handleKeyDown: (_view, event) => {
         const current = live.current;
@@ -419,15 +445,9 @@ function BlockSurface({
         }
         return cleaned.html;
       },
-      handlePaste: (view, event) => {
-        const data = event.clipboardData;
-        const { $from } = view.state.selection;
-        if (!data || data.types.includes('text/html') || $from.parent.type.spec.code || $from.depth !== 1) return false;
-        const content = markdownToContent(data.getData('text/plain'));
-        if (!content) return false;
-        live.current?.commands.insertContent(content);
-        return true;
-      },
+      handlePaste: (view, event) =>
+        live.current !== null && pasteMarkdown(live.current, view, event.clipboardData, baseRef.current),
+      ...pageScroll,
     },
     onUpdate: ({ editor: current }) => {
       onChange(serializeBlockDocument(baseRef.current, current.state.doc));

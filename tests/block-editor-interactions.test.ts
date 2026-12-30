@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { Editor } from '@tiptap/core';
-import { TextSelection } from '@tiptap/pm/state';
-import { afterEach, describe, expect, it } from 'vitest';
+import { NodeSelection, TextSelection } from '@tiptap/pm/state';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BLOCK_TYPES,
   applyBlockType,
@@ -10,7 +10,7 @@ import {
   insertableTypes,
 } from '@/lib/editor/block-types';
 import { openBlockDocument, removedOpaque, serializeBlockDocument, verifyBlockDocument } from '@/lib/editor/document';
-import { cleanPastedHtml, markdownToContent } from '@/lib/editor/paste';
+import { cleanPastedHtml, markdownToContent, pasteMarkdown } from '@/lib/editor/paste';
 import { blockExtensions } from '@/lib/editor/schema';
 import { isSaveShortcut, normalizeLink } from '@/lib/editor/shortcuts';
 
@@ -249,5 +249,151 @@ describe('images and removed content', () => {
     expect(removedOpaque(draft.document, draft.editor.state.doc)).toEqual([]);
     expect(removedOpaque(saved.document, draft.editor.state.doc)).toHaveLength(1);
     expect(serializeBlockDocument(draft.document, draft.editor.state.doc)).toBe('正文');
+  });
+});
+
+describe('Tab stays in the editor', () => {
+  const key = (editor: Editor, name: string, init: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true, ...init });
+    editor.view.dom.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+
+  it.each([
+    ['a paragraph', '正文', '正文'],
+    ['a heading', '## 标题', '标题'],
+    ['the first list item', '- 首项\n- 次项', '首项'],
+    ['a quote', '> 引文', '引文'],
+  ])('swallows Tab and Shift+Tab in %s', (_name, body, needle) => {
+    const { editor, save } = mount(body);
+    at(editor, needle);
+    expect(key(editor, 'Tab')).toBe(true);
+    if (needle !== '首项') expect(key(editor, 'Tab', { shiftKey: true })).toBe(true);
+    expect(save()).toBe(body);
+  });
+
+  it('still indents a list item that has one above it', () => {
+    const { editor, save } = mount('- 首项\n- 次项');
+    at(editor, '次项');
+    expect(key(editor, 'Tab')).toBe(true);
+    expect(save()).toBe('- 首项\n  - 次项');
+  });
+
+  it('lets Tab leave right after Escape, and only then', () => {
+    const { editor } = mount('正文');
+    at(editor, '正文');
+    key(editor, 'Escape');
+    key(editor, 'Shift', { shiftKey: true });
+    expect(key(editor, 'Tab', { shiftKey: true })).toBe(false);
+    key(editor, 'Escape');
+    key(editor, 'ArrowLeft');
+    expect(key(editor, 'Tab')).toBe(true);
+  });
+});
+
+describe('Enter beside a soft line break', () => {
+  it.each([
+    ['at the start of the second line', '乙'],
+    ['at the end of the first line', '甲'],
+  ])('leaves no empty line %s', (_name, side) => {
+    const { editor, save } = mount('前甲\n乙后');
+    if (side === '甲') at(editor, '前甲');
+    else {
+      at(editor, '乙后', true);
+      editor.commands.setTextSelection(editor.state.selection.from);
+    }
+    press(editor, 'Enter');
+    expect(save()).toBe('前甲\n\n乙后');
+  });
+});
+
+describe('converting everything selected', () => {
+  it('makes one code block of the lines, without an empty one', () => {
+    const { editor, save } = mount('开头一段\n\n结尾一段');
+    editor.commands.selectAll();
+    expect(applyBlockType(editor, 'code')).toBeNull();
+    expect(save()).toBe('```\n开头一段\n结尾一段\n```');
+  });
+
+  it.each(['code', 'bullet'])('leaves out the empty paragraph kept at the end for %s', (type) => {
+    const { editor, save } = mount('- 甲\n- 乙');
+    editor.commands.insertContentAt(editor.state.doc.content.size, { type: 'paragraph' });
+    editor.commands.selectAll();
+    expect(applyBlockType(editor, type)).toBeNull();
+    expect(save()).not.toMatch(/- *(\n|$)|```\n```/);
+  });
+});
+
+describe('pasting Markdown into a nested block', () => {
+  const clipboard = (values: Record<string, string>) =>
+    ({ types: Object.keys(values), getData: (type: string) => values[type] ?? '' }) as unknown as DataTransfer;
+  const pasteAfter = (body: string, needle: string, values: Record<string, string>) => {
+    const mounted = mount(body);
+    at(mounted.editor, needle);
+    mounted.editor.commands.splitBlock();
+    const taken = pasteMarkdown(mounted.editor, mounted.editor.view, clipboard(values), mounted.document);
+    return { ...mounted, taken };
+  };
+
+  it.each([
+    ['a callout', '<Callout>\n  框内\n</Callout>', '框内', /<Callout>[\s\S]*## 小标题[\s\S]*- 项一[\s\S]*<\/Callout>/],
+    ['a quote', '> 引文', '引文', /> ## 小标题[\s\S]*> - 项一/],
+    ['a list item', '- 首项', '首项', /## 小标题[\s\S]*- 项一/],
+  ])('keeps it as blocks inside %s', (_name, body, needle, expected) => {
+    const { save, taken } = pasteAfter(body, needle, { 'text/plain': '## 小标题\n\n- 项一\n- 项二' });
+    expect(taken).toBe(true);
+    expect(save()).toMatch(expected);
+    expect(save()).not.toContain('\\#');
+  });
+
+  it('keeps an image among the pasted text', () => {
+    const { save, taken } = pasteAfter('前', '前', { 'text/plain': '## 图\n\n![示例](/a.png)' });
+    expect(taken).toBe(true);
+    expect(save()).toContain('## 图\n\n![示例](/a.png)');
+  });
+
+  it('reads a Markdown copy from VS Code as Markdown, not as a code block', () => {
+    const { save, taken } = pasteAfter('前', '前', {
+      'text/plain': '## 小标题\n\n- 项一',
+      'text/html': '<div>## 小标题</div>',
+      'vscode-editor-data': '{"mode":"markdown"}',
+    });
+    expect(taken).toBe(true);
+    expect(save()).toBe('前\n\n## 小标题\n\n- 项一');
+  });
+
+  it('leaves code from VS Code and other HTML to the editor', () => {
+    expect(pasteAfter('前', '前', { 'text/plain': '# a', 'vscode-editor-data': '{"mode":"python"}' }).taken).toBe(false);
+    expect(pasteAfter('前', '前', { 'text/plain': '# a', 'text/html': '<h1>a</h1>' }).taken).toBe(false);
+  });
+});
+
+describe('clicking a read only block', () => {
+  it('selects it each time, so that delete removes that block', () => {
+    const { editor } = mount('开头\n\n<Cards>\n  <Card title="甲" />\n</Cards>\n\n正文');
+    const position = editor.state.doc.firstChild!.nodeSize;
+    const node = editor.state.doc.nodeAt(position)!;
+    /* happy-dom reads the page's selection back wrongly, so the transaction is checked unapplied. */
+    const dispatch = vi.spyOn(editor.view, 'dispatch').mockImplementation(() => {});
+    vi.spyOn(editor.view, 'hasFocus').mockReturnValue(true);
+    for (let click = 0; click < 2; click += 1) {
+      const handled = editor.view.someProp('handleClickOn', (handle) =>
+        handle(editor.view, position, node, position, new MouseEvent('click'), true),
+      );
+      expect(handled).toBe(true);
+    }
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    const selected = editor.state.apply(dispatch.mock.calls[1][0]);
+    expect(selected.selection).toBeInstanceOf(NodeSelection);
+    expect(deleteLabel(selected)).toBe('删除内容块');
+    expect(selected.apply(deleteBlockTransaction(selected)!).doc.textContent).toBe('开头正文');
+  });
+});
+
+describe('opening a page that starts with a read only block', () => {
+  it('puts the cursor in the text, so deleting does not start from that block', async () => {
+    const { editor, save } = mount('<Cards>\n  <Card title="甲" />\n</Cards>\n\n- 正文');
+    await vi.waitFor(() => expect(editor.state.selection).toBeInstanceOf(TextSelection));
+    expect(save()).toBe('<Cards>\n  <Card title="甲" />\n</Cards>\n\n- 正文');
   });
 });
