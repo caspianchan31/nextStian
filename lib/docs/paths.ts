@@ -469,6 +469,33 @@ export function spaceDocUrl(relativePath: string, spaceSlug: string = DEFAULT_SP
 }
 
 /**
+ * The part of a page URL after `/docs/<space>/`, lowercased. This is the key of an old-link redirect:
+ * `Guides/Intro.mdx` -> `guides/intro`, `guides/index.mdx` -> `guides`, `index.mdx` -> `""`.
+ */
+export function redirectSlug(relativePath: string): string {
+  const segments = relativePath
+    .normalize('NFC')
+    .replace(/\.mdx?$/i, '')
+    .toLowerCase()
+    .split('/')
+    .filter((segment) => segment !== '' && !/^\(.+\)$/.test(segment));
+  if (segments[segments.length - 1] === 'index') segments.pop();
+  return segments.join('/');
+}
+
+/** A readable file stem built from a page title. Always a legal path segment. */
+export function slugifyTitle(title: string): string {
+  const cleaned = title
+    .normalize('NFKC')
+    .replace(/\.mdx?\s*$/i, '')
+    .replace(/[^\p{L}\p{N}_-]+/gu, '-')
+    .replace(/-+/g, '-');
+  const stem =
+    Array.from(cleaned.replace(/^-+/, '')).slice(0, 60).join('').replace(/-+$/, '') || 'page';
+  return stem.toLowerCase() === 'index' || reservedWindowsName.test(stem) ? `${stem}-page` : stem;
+}
+
+/**
  * Legacy helper: `mcp/overview.mdx` -> `/docs/mcp/overview` (or `/docs/<space>/mcp/overview` when `spaceSlug` is given).
  */
 export function docUrl(relativePath: string, spaceSlug?: string): string {

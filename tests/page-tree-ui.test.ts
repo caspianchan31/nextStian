@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   collectPageNodes,
   findPageBreadcrumbs,
+  MOVE_TO_ROOT,
   nestPageChildren,
+  pageLink,
+  resolveMoveChoice,
+  splitPageLink,
   type PageTreeNode,
 } from '@/lib/client/page-tree';
 
@@ -48,5 +52,41 @@ describe('Notion-style page tree projection', () => {
     ]);
     expect(findPageBreadcrumbs(nested, '/docs/main/root/child')).toEqual(['Root', 'Child']);
     expect(findPageBreadcrumbs(nested, '/edit/main/root/child')).toEqual(['Root', 'Child']);
+  });
+});
+
+describe('move dialog choice', () => {
+  const nested = { path: 'guides/intro.mdx', parentId: 'guides' };
+  const legacyFolderPage = { path: 'guides/intro.mdx', parentId: null };
+
+  it('does nothing until a destination is chosen', () => {
+    expect(resolveMoveChoice(nested, '')).toBeNull();
+    expect(resolveMoveChoice(legacyFolderPage, '')).toBeNull();
+  });
+
+  it('does nothing for the current location', () => {
+    expect(resolveMoveChoice(nested, 'guides')).toBeNull();
+    expect(resolveMoveChoice({ path: 'intro.mdx' }, MOVE_TO_ROOT)).toBeNull();
+    expect(resolveMoveChoice({ path: 'guides/index.mdx' }, MOVE_TO_ROOT)).toBeNull();
+  });
+
+  it('moves to the root only when the root is picked', () => {
+    expect(resolveMoveChoice(nested, MOVE_TO_ROOT)).toEqual({ parentId: null });
+    expect(resolveMoveChoice(legacyFolderPage, MOVE_TO_ROOT)).toEqual({ parentId: null });
+    expect(resolveMoveChoice(nested, 'other')).toEqual({ parentId: 'other' });
+  });
+});
+
+describe('page links', () => {
+  it('builds the URL shown to the user', () => {
+    expect(pageLink('main', 'guides/intro.mdx')).toBe('/docs/main/guides/intro');
+    expect(pageLink('main', 'guides/index.mdx', '/edit')).toBe('/edit/main/guides');
+    expect(pageLink('main', 'index.mdx')).toBe('/docs/main');
+  });
+
+  it('splits off the editable last segment and fixes the home page link', () => {
+    expect(splitPageLink('a/b/c.md')).toEqual({ folder: 'a/b', slug: 'c' });
+    expect(splitPageLink('guides/index.mdx')).toEqual({ folder: '', slug: 'guides' });
+    expect(splitPageLink('index.mdx')).toBeNull();
   });
 });

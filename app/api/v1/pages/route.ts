@@ -35,7 +35,7 @@ export async function POST(request: Request) {
     const principal = await requireAuthenticated(request);
     const body = await readBody(request);
     const result = await createDoc(principal, {
-      path: str(body, 'path'),
+      path: body.path === undefined ? undefined : str(body, 'path'),
       space: optionalText(body, 'space'),
       parentId: optionalText(body, 'parentId'),
       title: optionalText(body, 'title'),

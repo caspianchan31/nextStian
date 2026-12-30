@@ -6,7 +6,7 @@ import { EmbeddedToc } from '@/components/embedded-toc';
 import { resolvePrincipal } from '@/lib/auth/principal';
 import { parseDocsRouteSlug } from '@/lib/docs/paths';
 import { renderMarkdown } from '@/lib/docs/render';
-import { listVisibleSpaceSlugs } from '@/lib/docs/service';
+import { listVisibleSpaceSlugs, resolvePageRedirect } from '@/lib/docs/service';
 import { getSource, type Loader } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
 
@@ -45,9 +45,17 @@ async function loadPageForRoute(slug: readonly string[] | undefined) {
   return { principal, parsed, source };
 }
 
+/** Sends an old link to the page's current one. Unreadable and unknown links get the same 404. */
+async function redirectOrNotFound({ principal, parsed }: Awaited<ReturnType<typeof loadPageForRoute>>): Promise<never> {
+  const moved = await resolvePageRedirect(principal, parsed.spaceSlug, parsed.docSlug);
+  if (moved) redirect(moved.url);
+  notFound();
+}
+
 export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   const { slug } = await props.params;
-  const { principal, parsed, source } = await loadPageForRoute(slug);
+  const route = await loadPageForRoute(slug);
+  const { principal, parsed, source } = route;
 
   if (!parsed.hasExplicitSpace) {
     if (parsed.docSlug.length === 0) {
@@ -56,7 +64,7 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
     // Only redirect legacy default-space URLs when the page actually exists in the default space;
     // otherwise return 404 identically for both invisible private spaces and non-existent paths.
     const legacyPage = source.getPage(parsed.docSlug);
-    if (!legacyPage) notFound();
+    if (!legacyPage) return redirectOrNotFound(route);
     const target = ['/docs', parsed.spaceSlug, ...parsed.docSlug.map((segment) => encodeURIComponent(segment))].join(
       '/',
     );
@@ -64,7 +72,7 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   }
 
   const page = source.getPage(parsed.docSlug);
-  if (!page) notFound();
+  if (!page) return redirectOrNotFound(route);
 
   const { summary, body, format } = page.data;
   const slugPath = page.url.replace(/^\/docs/, '');
@@ -152,8 +160,8 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
 
 export async function generateMetadata(props: PageProps<'/docs/[[...slug]]'>): Promise<Metadata> {
   const { slug } = await props.params;
-  const { parsed, source } = await loadPageForRoute(slug);
-  const page = source.getPage(parsed.docSlug);
-  if (!page) notFound();
+  const route = await loadPageForRoute(slug);
+  const page = route.source.getPage(route.parsed.docSlug);
+  if (!page) return redirectOrNotFound(route);
   return { title: page.data.title, description: page.data.description };
 }

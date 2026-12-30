@@ -375,10 +375,12 @@ export function createDocsMcpServer(principal: Principal) {
   mcp.registerTool(
     'create_doc',
     {
-      description: 'Create a new .mdx or .md document. Fails if it exists or if MCP writes are disabled.',
+      description:
+        'Create a page. Prefer passing only title, content and (for a child page) parentId; the server builds a free .mdx path and returns it with url, title and generatedPath. Pass path only to choose the file yourself; then it fails if a document already exists there. Fails if MCP writes are disabled.',
       inputSchema: z.object({
-        path,
+        path: path.optional(),
         space: optionalSpace,
+        parentId: z.string().trim().min(1).optional().describe('docId of the parent page'),
         title: z.string().optional().describe('Required unless content starts with frontmatter'),
         description: z.string().optional(),
         content: z.string(),
@@ -522,7 +524,7 @@ export function createDocsMcpServer(principal: Principal) {
     'move_doc',
     {
       description:
-        'Move or rename a document within the same space. Pass optional parentId for a parent-page move. Use null for the space root. With parentId, the destination path is generated from the parent page plus the moved page name and its subtree follows that directory. Legacy from/to path calls remain supported; self/descendant targets return 400 and missing or unauthorized pages return 404. A move that would let more people or API keys read the page fails with "confirmation_required"; ask the user, and only after they agree retry with confirmWiderAccess: true.',
+        'Move a document or change its link within the same space. To change only the title, use update_frontmatter instead. Pass optional parentId for a parent-page move. Use null for the space root. With parentId, the destination path is generated from the parent page plus the moved page name and its subtree follows that directory. Legacy from/to path calls remain supported; self/descendant targets return 400 and missing or unauthorized pages return 404. Old page links redirect to the new ones. A move that would let more people or API keys read the page fails with "confirmation_required"; ask the user, and only after they agree retry with confirmWiderAccess: true.',
       inputSchema: z.object({
         from: path,
         to: path,

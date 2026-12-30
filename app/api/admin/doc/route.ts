@@ -3,7 +3,17 @@ import { assertTrustedRequest } from '@/lib/auth/network';
 import { cacheControlFor, requireAuthenticated } from '@/lib/auth/principal';
 import type { Principal } from '@/lib/auth/types';
 import { DEFAULT_SPACE_SLUG } from '@/lib/docs/paths';
-import { createDoc, deleteDoc, listDeleted, moveDoc, readDoc, replaceDoc, summaries } from '@/lib/docs/service';
+import {
+  createDoc,
+  deleteDoc,
+  listDeleted,
+  moveDoc,
+  previewMove,
+  readDoc,
+  replaceDoc,
+  summaries,
+  updateFrontmatter,
+} from '@/lib/docs/service';
 import { DocsError } from '@/lib/errors';
 
 export const dynamic = 'force-dynamic';
@@ -63,7 +73,7 @@ export async function POST(request: Request) {
     assertRestWriteAllowed(principal);
     const body = await readBody(request);
     const result = await createDoc(principal, {
-      path: str(body, 'path'),
+      path: body.path === undefined ? undefined : str(body, 'path'),
       space: optionalSpaceField(body),
       parentId: optionalParentField(body) ?? undefined,
       title: body.title === undefined ? undefined : str(body, 'title'),
@@ -121,29 +131,44 @@ export async function PATCH(request: Request) {
     if (body.confirmWiderAccess !== undefined && typeof body.confirmWiderAccess !== 'boolean') {
       throw new DocsError('bad_request', '"confirmWiderAccess" must be a boolean');
     }
+    const headers = {
+      'Cache-Control': cacheControlFor(principal),
+      Vary: 'Authorization, Cookie',
+    };
+    const expectedVersion = body.expectedVersion === undefined ? undefined : int(body, 'expectedVersion');
+    // Title-only rename: { path, title }. The path, and with it the link, stays as it is.
+    if (body.from === undefined && body.to === undefined && body.path !== undefined) {
+      const title = str(body, 'title').trim();
+      if (!title) throw new DocsError('bad_request', 'Missing "title"');
+      const renamed = await updateFrontmatter(principal, {
+        path: str(body, 'path'),
+        space: optionalSpaceField(body),
+        set: { title },
+        expectedVersion,
+      });
+      return Response.json(renamed, { headers });
+    }
     const syncTitle = body.syncTitle === true;
     let synchronizedTitle: string | undefined;
     if (syncTitle) {
       const explicitTitle = typeof body.title === 'string' ? str(body, 'title').trim() : '';
-      const fallbackTitle = str(body, 'to').split('/').pop()?.replace(/\.mdx?$/i, '') ?? '';
+      const fallbackTitle =
+        body.to === undefined ? '' : (str(body, 'to').split('/').pop()?.replace(/\.mdx?$/i, '') ?? '');
       synchronizedTitle = explicitTitle || fallbackTitle;
       if (!synchronizedTitle) throw new DocsError('bad_request', 'Missing title for synchronized rename');
     }
-    const result = await moveDoc(principal, {
+    const move = {
       from: str(body, 'from'),
-      to: str(body, 'to'),
+      to: body.to === undefined ? undefined : str(body, 'to'),
+      slug: body.slug === undefined ? undefined : str(body, 'slug'),
       parentId: optionalParentField(body),
       space: optionalSpaceField(body),
-      expectedVersion: body.expectedVersion === undefined ? undefined : int(body, 'expectedVersion'),
+      expectedVersion,
       confirmWiderAccess: body.confirmWiderAccess === true,
       ...(synchronizedTitle ? { syncTitle: synchronizedTitle } : {}),
-    });
-    return Response.json(result, {
-      headers: {
-        'Cache-Control': cacheControlFor(principal),
-        Vary: 'Authorization, Cookie',
-      },
-    });
+    };
+    const result = body.preview === true ? await previewMove(principal, move) : await moveDoc(principal, move);
+    return Response.json(result, { headers });
   } catch (error) {
     return errorResponse(error);
   }

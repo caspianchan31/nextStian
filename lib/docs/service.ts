@@ -39,11 +39,16 @@ import { registerStarterDocsBootstrap } from './bootstrap';
 import { sanitizeFolderMeta, validateFolderMeta } from './meta-schema';
 import {
   hasRepeatedSpacePrefix,
+  normalizeDocPath,
   normalizeSpaceSlug,
+  redirectSlug,
   resolveSpaceDocTarget,
   resolveSpaceFolderTarget,
+  slugifyTitle,
   spaceDocUrl,
+  toSegments,
 } from './paths';
+import { recordRedirectsTx, releaseRedirectsTx } from './redirects';
 
 registerStarterDocsBootstrap();
 import {
@@ -1065,7 +1070,8 @@ export async function readSection(
 }
 
 export interface CreateInput {
-  path: string;
+  /** Omit to let the server build one from the title and parent page. */
+  path?: string;
   space?: string;
   /** Stable parent page ID for Notion-style nested pages. */
   parentId?: string;
@@ -1076,39 +1082,130 @@ export interface CreateInput {
   viaMcp?: boolean;
 }
 
+export type CreateResult = WriteResult & {
+  title: string;
+  /** True when the server chose `path` because the caller did not pass one. */
+  generatedPath: boolean;
+};
+
+/** The space of a path-less create: explicit, else the parent page's, else the default space. */
+async function createTargetSpaceSlug(
+  db: AppDbOrTx,
+  principal: Principal,
+  space: string | undefined,
+  parentId: string | null,
+): Promise<string> {
+  if (space?.trim()) return space;
+  if (parentId) {
+    const [parent] = await db
+      .select({ slug: schema.spaces.slug })
+      .from(schema.documents)
+      .innerJoin(schema.spaces, eq(schema.documents.spaceId, schema.spaces.id))
+      .where(and(eq(schema.documents.id, parentId), isNull(schema.documents.deletedAt)))
+      .limit(1);
+    if (!parent) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    return parent.slug;
+  }
+  if (principal.kind === 'api_key' && principal.spaceIds.length > 1) {
+    throw new DocsError('bad_request', 'Pass "space" or "parentId" when "path" is omitted');
+  }
+  return DEFAULT_SPACE_SLUG;
+}
+
+/**
+ * A free `.mdx` path in the parent page's directory, built from the title. URLs used by live pages,
+ * folders, recoverable deleted pages and old-link redirects are all treated as taken.
+ */
+async function generateDocPath(
+  db: AppDbOrTx,
+  space: { id: string; slug: string },
+  parentPath: string | null,
+  title: string,
+): Promise<string> {
+  const directory = parentPath ? pageDirectory(parentPath) : '';
+  const documents = await db
+    .select({ path: schema.documents.path, deletedAt: schema.documents.deletedAt })
+    .from(schema.documents)
+    .where(eq(schema.documents.spaceId, space.id));
+  const redirects = await db
+    .select({ fromSlug: schema.documentRedirects.fromSlug })
+    .from(schema.documentRedirects)
+    .where(eq(schema.documentRedirects.spaceId, space.id));
+  const taken = new Set(redirects.map((row) => row.fromSlug));
+  // A root page named after the space would be mistaken for the "<space>/" prefix.
+  if (!directory) taken.add(space.slug.toLowerCase());
+  for (const document of documents) {
+    taken.add(redirectSlug(document.path));
+    if (document.deletedAt) continue;
+    const folders = document.path.toLowerCase().split('/').slice(0, -1);
+    for (let depth = 1; depth <= folders.length; depth++) taken.add(folders.slice(0, depth).join('/'));
+  }
+
+  // The first page of an empty space becomes its home page, so /docs/<space> resolves.
+  if (!parentPath && documents.every((document) => document.deletedAt) && !taken.has('')) {
+    return 'index.mdx';
+  }
+
+  const stem = slugifyTitle(title);
+  for (let attempt = 1; attempt <= documents.length + redirects.length + 2; attempt++) {
+    const name = `${attempt === 1 ? stem : `${stem}-${attempt}`}.mdx`;
+    const candidate = directory ? `${directory}/${name}` : name;
+    if (!taken.has(redirectSlug(candidate))) return normalizeDocPath(candidate);
+  }
+  throw new DocsError('already_exists', 'Could not find a free path for this title; pass "path"');
+}
+
 export async function createDoc(
   principal: UserPrincipal,
   input: CreateInput,
   options?: WriteOptions,
-): Promise<WriteResult>;
+): Promise<CreateResult>;
 export async function createDoc(
   principal: Principal,
   input: CreateInput,
   options?: WriteOptions,
-): Promise<DocWriteResult>;
+): Promise<CreateResult>;
 export async function createDoc(
   principal: Principal,
   input: CreateInput,
   options?: WriteOptions,
-): Promise<DocWriteResult> {
+): Promise<CreateResult> {
   assertNoNul(input.path, 'Document path');
   assertNoNul(input.space, 'Space');
   assertNoNul(input.title, 'Title');
   assertNoNul(input.description, 'Description');
   assertNoNul(input.content, 'Document content');
 
-  const db = await ensureDbReady();
-  const { space, docPath } = await authorizeDoc(db, principal, 'write', input.path, {
-    spaceSlug: input.space,
-    viaMcp: options?.viaMcp ?? input.viaMcp,
-    requireExistingMainFolder: true,
-    rejectDuplicateSpacePrefix: true,
-    onAuthorizedSpace: options?.onAuthorizedSpace,
-  });
+  const generatedPath = input.path === undefined;
   const parentId = input.parentId?.trim() || null;
+  if (parentId) assertNoNul(parentId, 'Parent page ID');
+  const hasFrontmatter = input.content.startsWith('---');
+  if (generatedPath && !hasFrontmatter && !input.title?.trim()) {
+    throw new DocsError('bad_request', 'Pass "title" when "path" is omitted');
+  }
+
+  const db = await ensureDbReady();
+  const viaMcp = options?.viaMcp ?? input.viaMcp;
+  let space: SpaceRow;
+  let requestedPath = '';
+  if (input.path === undefined) {
+    const spaceSlug = await createTargetSpaceSlug(db, principal, input.space, parentId);
+    space = await resolveAuthorizedSpace(db, principal, spaceSlug, 'write', { viaMcp });
+    options?.onAuthorizedSpace?.(space.id);
+  } else {
+    const authorized = await authorizeDoc(db, principal, 'write', input.path, {
+      spaceSlug: input.space,
+      viaMcp,
+      requireExistingMainFolder: true,
+      rejectDuplicateSpacePrefix: true,
+      onAuthorizedSpace: options?.onAuthorizedSpace,
+    });
+    space = authorized.space;
+    requestedPath = authorized.docPath;
+  }
   const pageMemberRole = await getPrincipalMemberRole(db, principal, space.id);
+  let parentPath: string | null = null;
   if (parentId) {
-    assertNoNul(parentId, 'Parent page ID');
     const [parent] = await db
       .select({ id: schema.documents.id, spaceId: schema.documents.spaceId, accessMode: schema.documents.accessMode, path: schema.documents.path })
       .from(schema.documents)
@@ -1122,11 +1219,15 @@ export async function createDoc(
       .limit(1);
     if (!parent) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     await assertPageAccess(db, principal, space, pageMemberRole, parent, 'edit', parent.path);
+    parentPath = parent.path;
   }
-  const source = input.content.startsWith('---')
+  const source = hasFrontmatter
     ? input.content
     : `---\n${stringify({ title: input.title, ...(input.description ? { description: input.description } : {}) })}---\n\n${input.content.trim()}\n`;
-  const { data: fm } = validateDocument(source, formatOf(docPath));
+  const { data: fm } = validateDocument(source, generatedPath ? 'mdx' : formatOf(requestedPath));
+  if (generatedPath && input.title?.trim() && input.title.trim() !== fm.title.trim()) {
+    throw new DocsError('bad_request', '"title" differs from the frontmatter title; pass one of them');
+  }
   const description = typeof fm.description === 'string' ? fm.description : '';
   const contentHash = hashContent(source);
 
@@ -1134,6 +1235,10 @@ export async function createDoc(
     if (parentId) {
       throw new DocsError('bad_request', 'Propose-mode API keys cannot create child pages yet');
     }
+    const docPath = generatedPath
+      ? await generateDocPath(db, space, null, fm.title)
+      : requestedPath;
+    assertWithinSpacePrefixes(space, docPath, principal);
     await assertStemFreeTx(db, space.id, docPath);
     const proposal = await createProposal(principal, {
       spaceSlug: space.slug,
@@ -1145,18 +1250,23 @@ export async function createDoc(
       proposedContent: source,
       summary: '新建文档',
     });
-    return asProposedWriteResult({
-      proposed: true,
-      proposalId: proposal.id,
-      status: 'pending',
-      baseVersion: null,
-      path: proposal.path,
-      space: space.slug,
-    });
+    return {
+      ...asProposedWriteResult({
+        proposed: true,
+        proposalId: proposal.id,
+        status: 'pending',
+        baseVersion: null,
+        path: proposal.path,
+        space: space.slug,
+      }),
+      title: fm.title,
+      generatedPath,
+    };
   }
 
   const created = await runWriteTx(db, space.id, async (tx) => {
     const now = new Date();
+    let lockedParentPath = parentPath;
     if (parentId) {
       const [parent] = await tx
         .select({ id: schema.documents.id, spaceId: schema.documents.spaceId, accessMode: schema.documents.accessMode, path: schema.documents.path })
@@ -1172,7 +1282,12 @@ export async function createDoc(
       if (!parent) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
       const memberRole = await getPrincipalMemberRole(tx, principal, space.id);
       await assertPageAccess(tx, principal, space, memberRole, parent, 'edit', parent.path);
+      lockedParentPath = parent.path;
     }
+    const docPath = generatedPath
+      ? await generateDocPath(tx, space, lockedParentPath, fm.title)
+      : requestedPath;
+    assertWithinSpacePrefixes(space, docPath, principal);
     await assertStemFreeTx(tx, space.id, docPath);
 
     const stem = docPath.replace(/\.mdx?$/i, '').toLowerCase();
@@ -1246,6 +1361,7 @@ export async function createDoc(
     });
 
     await ensureListedTx(tx, space.id, docPath, now);
+    await releaseRedirectsTx(tx, space.id, [docPath]);
     await bumpSpaceStatsTx(tx, space.id, now);
 
     return {
@@ -1253,6 +1369,8 @@ export async function createDoc(
       url: spaceDocUrl(docPath, space.slug),
       version: startVersion,
       docId,
+      title: fm.title,
+      generatedPath,
     };
   });
 
@@ -1875,22 +1993,114 @@ export async function updateFrontmatter(
   return updatedFm.result;
 }
 
+export interface MoveInput {
+  from: string;
+  /** Destination path. Ignored when `parentId` or `slug` decides the destination. */
+  to?: string;
+  /** Stable parent page ID for Notion-style moves. Omitted keeps legacy path behavior. */
+  parentId?: string | null;
+  /** New last URL segment. The page stays where it is in the hierarchy. */
+  slug?: string;
+  space?: string;
+  expectedVersion?: number;
+  viaMcp?: boolean;
+  syncTitle?: string;
+  /** Set only after the user accepted that the move lets more people or API keys read a page. */
+  confirmWiderAccess?: boolean;
+}
+
+export interface LinkChangePreview {
+  from: string;
+  to: string;
+  oldUrl: string;
+  newUrl: string;
+  /** Every page whose link changes, the requested one first. Old links redirect. */
+  pages: Array<{ title: string; oldUrl: string; newUrl: string }>;
+  /** Readable pages whose content links to one of the old URLs. */
+  referencedBy: Array<{ title: string; url: string }>;
+}
+
 export async function moveDoc(
   principal: Principal,
-  input: {
-    from: string;
-    to: string;
-    /** Stable parent page ID for Notion-style moves. Omitted keeps legacy path behavior. */
-    parentId?: string | null;
-    space?: string;
-    expectedVersion?: number;
-    viaMcp?: boolean;
-    syncTitle?: string;
-    /** Set only after the user accepted that the move lets more people or API keys read a page. */
-    confirmWiderAccess?: boolean;
-  },
+  input: MoveInput,
   options?: WriteOptions,
 ): Promise<WriteResult> {
+  return (await runMove(principal, input, options, false)) as WriteResult;
+}
+
+/** What `moveDoc` would change, after the same permission and conflict checks. Writes nothing. */
+export async function previewMove(
+  principal: Principal,
+  input: MoveInput,
+  options?: WriteOptions,
+): Promise<LinkChangePreview> {
+  return (await runMove(principal, input, options, true)) as LinkChangePreview;
+}
+
+function assertLinkSlug(input: string): string {
+  const segments = toSegments(input.trim());
+  if (segments.length !== 1 || /\.mdx?$/i.test(segments[0]) || segments[0].toLowerCase() === 'index') {
+    throw new DocsError(
+      'bad_request',
+      'The new link must be a single segment without "/", a file extension, or the name "index"',
+    );
+  }
+  return segments[0];
+}
+
+async function linkPreviewTx(
+  tx: AppTx,
+  principal: Principal,
+  space: SpaceRow,
+  memberRole: SpaceRole | null,
+  liveRows: readonly DocumentRow[],
+  movedRows: ReadonlyArray<{ row: DocumentRow; nextPath: string }>,
+): Promise<LinkChangePreview> {
+  const pages = movedRows
+    .map(({ row, nextPath }) => ({
+      title: row.title,
+      oldUrl: spaceDocUrl(row.path, space.slug),
+      newUrl: spaceDocUrl(nextPath, space.slug),
+    }))
+    .filter((page) => page.oldUrl !== page.newUrl);
+  const oldUrls = pages.flatMap((page) => {
+    const short =
+      space.slug === DEFAULT_SPACE_SLUG ? [page.oldUrl.replace(`/docs/${space.slug}/`, '/docs/')] : [];
+    return [page.oldUrl, ...short].flatMap((url) => [url, decodeURI(url)]);
+  });
+  const linkPattern = oldUrls.length
+    ? new RegExp(
+        `(?:${oldUrls.map((url) => url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?=$|[\\s)\\]"'<>#?]|\\.md\\b)`,
+        'i',
+      )
+    : null;
+  const grants = await listPagePermissionsForSpace(tx, space.id);
+  const documentsById = new Map(liveRows.map((entry) => [entry.id, entry]));
+  const referencedBy = liveRows
+    .filter(
+      (entry) =>
+        linkPattern?.test(entry.content) &&
+        isPathAllowedInSpace(principal, space.id, entry.path) &&
+        canReadPageChain(principal, space, memberRole, entry, grants, documentsById, entry.path),
+    )
+    .map((entry) => ({ title: entry.title, url: spaceDocUrl(entry.path, space.slug) }));
+  const [root] = movedRows;
+  return {
+    from: root.row.path,
+    to: root.nextPath,
+    oldUrl: spaceDocUrl(root.row.path, space.slug),
+    newUrl: spaceDocUrl(root.nextPath, space.slug),
+    pages,
+    referencedBy,
+  };
+}
+
+async function runMove(
+  principal: Principal,
+  input: MoveInput,
+  options: WriteOptions | undefined,
+  preview: boolean,
+): Promise<WriteResult | LinkChangePreview> {
   assertNotProposeOnlyKey(principal);
   assertNoNul(input.space, 'Space');
   assertNoNul(input.syncTitle, 'Title');
@@ -1920,9 +2130,15 @@ export async function moveDoc(
   const requestedParentId =
     input.parentId === undefined ? undefined : input.parentId?.trim() || null;
   if (requestedParentId !== undefined) assertNoNul(requestedParentId ?? '', 'Parent page ID');
+  assertNoNul(input.slug, 'Link');
+  const linkSlug = input.slug === undefined ? undefined : assertLinkSlug(input.slug);
+  if (linkSlug !== undefined && requestedParentId !== undefined) {
+    throw new DocsError('bad_request', 'Pass either "slug" or "parentId", not both');
+  }
 
   let legacyTargetPath = '';
-  if (requestedParentId === undefined) {
+  if (requestedParentId === undefined && linkSlug === undefined) {
+    if (input.to === undefined) throw new DocsError('bad_request', 'Missing "to"');
     const targetAuth = await authorizeDoc(db, principal, 'tree', input.to, {
       spaceSlug: input.space,
       viaMcp,
@@ -1991,6 +2207,14 @@ export async function moveDoc(
         );
       }
       assertWithinSpacePrefixes(space, targetPath, principal);
+    } else if (linkSlug !== undefined) {
+      if (sourceIsIndex && !sourceDirectory) {
+        throw new DocsError('bad_request', 'The space home page link cannot be changed');
+      }
+      targetPath = sourceIsIndex
+        ? path.posix.join(path.posix.dirname(sourceDirectory), linkSlug, path.posix.basename(row.path))
+        : path.posix.join(path.posix.dirname(row.path), `${linkSlug}${path.posix.extname(row.path)}`);
+      assertWithinSpacePrefixes(space, targetPath, principal);
     }
 
     const targetDirectory = targetParentDirectory(targetPath).toLowerCase();
@@ -2024,10 +2248,12 @@ export async function moveDoc(
       targetPath = row.path;
     }
 
-    // Legacy from/to moves carry the pages under the file stem. Parent-picker moves treat
-    // `dir/index` as the whole directory and also carry descendants linked only by parentId.
-    const sourceRoot = requestedParentId === undefined ? pageStem(row.path) : sourceDirectory;
-    const targetRoot = requestedParentId === undefined ? pageStem(targetPath) : pageDirectory(targetPath);
+    // Legacy from/to moves carry the pages under the file stem. Parent-picker moves and link
+    // changes treat `dir/index` as the whole directory; parent-picker moves also carry
+    // descendants linked only by parentId.
+    const directoryMove = requestedParentId !== undefined || linkSlug !== undefined;
+    const sourceRoot = directoryMove ? sourceDirectory : pageStem(row.path);
+    const targetRoot = directoryMove ? pageDirectory(targetPath) : pageStem(targetPath);
     const sourceChildPrefix = `${sourceRoot}/`.toLowerCase();
     if (relocates && `${path.posix.dirname(targetRoot)}/`.toLowerCase().startsWith(sourceChildPrefix)) {
       throw new DocsError('bad_request', 'Cannot move a page into its own subtree');
@@ -2083,6 +2309,10 @@ export async function moveDoc(
       await assertStemFreeTx(tx, space.id, movedRow.nextPath, movedRow.row.id);
     }
 
+    if (preview) {
+      return { preview: await linkPreviewTx(tx, principal, space, memberRole, allRows, movedRows) };
+    }
+
     if (input.confirmWiderAccess !== true) {
       const after = new Map(documentsById);
       for (const movedRow of movedRows) {
@@ -2109,7 +2339,7 @@ export async function moveDoc(
     }
 
     // A folder index moved by parent ID is listed in its parent folder under the directory name.
-    const movesDirectory = requestedParentId !== undefined && sourceIsIndex;
+    const movesDirectory = directoryMove && sourceIsIndex;
     const listedSource = movesDirectory ? `${sourceRoot}.mdx` : row.path;
     const listedTarget = movesDirectory ? `${targetRoot}.mdx` : targetPath;
     const fromRawDir = path.posix.dirname(listedSource);
@@ -2332,6 +2562,14 @@ export async function moveDoc(
       resultVersion = titleVersion;
     }
 
+    if (relocates) {
+      await recordRedirectsTx(
+        tx,
+        space.id,
+        movedRows.map((entry) => ({ documentId: entry.row.id, from: entry.row.path, to: entry.nextPath })),
+        now,
+      );
+    }
     await bumpSpaceStatsTx(tx, space.id, now);
 
     return {
@@ -2345,6 +2583,8 @@ export async function moveDoc(
       title: synchronizedTitle || row.title,
     };
   });
+
+  if (moved.preview) return moved.preview;
 
   void emitSpaceWebhookEvent({
     spaceId: space.id,
@@ -2360,6 +2600,52 @@ export async function moveDoc(
   });
 
   return moved.result;
+}
+
+/**
+ * The page an old link now points at, or `null` when there is none or `principal` may not read it.
+ * Callers turn `null` into the same 404 as a link that never existed.
+ */
+export async function resolvePageRedirect(
+  principal: Principal,
+  spaceSlug: string,
+  docSlug: readonly string[],
+): Promise<{ path: string; url: string } | null> {
+  const db = await ensureDbReady();
+  try {
+    const { space, memberRole } = await resolveAuthorizedSpaceWithRole(db, principal, spaceSlug, 'read');
+    const [target] = await db
+      .select({
+        id: schema.documents.id,
+        spaceId: schema.documents.spaceId,
+        accessMode: schema.documents.accessMode,
+        path: schema.documents.path,
+      })
+      .from(schema.documentRedirects)
+      .innerJoin(
+        schema.documents,
+        and(
+          eq(schema.documents.id, schema.documentRedirects.documentId),
+          eq(schema.documents.spaceId, schema.documentRedirects.spaceId),
+          isNull(schema.documents.deletedAt),
+        ),
+      )
+      .where(
+        and(
+          eq(schema.documentRedirects.spaceId, space.id),
+          eq(schema.documentRedirects.fromSlug, redirectSlug(docSlug.join('/'))),
+        ),
+      )
+      .limit(1);
+    if (!target || !isPathAllowedInSpace(principal, space.id, target.path)) return null;
+    await assertPageAccess(db, principal, space, memberRole, target, 'read', target.path);
+    return { path: target.path, url: spaceDocUrl(target.path, space.slug) };
+  } catch (error) {
+    if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 /** Sets the `pages` order of a folder's `folder_meta` row with optional optimistic locking. */
@@ -2902,6 +3188,7 @@ export async function restoreRevision(
 
     if (wasDeleted) {
       await ensureListedTx(tx, space.id, doc.path, now);
+      await releaseRedirectsTx(tx, space.id, [doc.path]);
     }
     await bumpSpaceStatsTx(tx, space.id, now);
 
@@ -3946,6 +4233,7 @@ export async function batchWriteDocs(
           });
 
           await ensureListedTx(tx, space.id, item.docPath, now, lockedMeta);
+          await releaseRedirectsTx(tx, space.id, [item.docPath]);
 
           results.push({
             index: item.index,

@@ -3,6 +3,7 @@ import { assertTrustedRequest } from '@/lib/auth/network';
 import { cacheControlFor, requireAuthenticated } from '@/lib/auth/principal';
 import { errorResponse, readBody, str } from '@/lib/auth/guard';
 import { ensureDbReady, schema } from '@/lib/db';
+import { describeEffectiveAccess } from '@/lib/docs/effective-access';
 import {
   assertPageAccess,
   listPagePermissions,
@@ -43,10 +44,11 @@ async function loadPage(request: Request) {
 export async function GET(request: Request) {
   try {
     assertTrustedRequest(request.headers);
-    const { principal, db, document } = await loadPage(request);
+    const { principal, db, space, memberRole, document } = await loadPage(request);
     const grants = await listPagePermissions(db, document.spaceId, document.id);
+    const effective = await describeEffectiveAccess(db, { principal, space, memberRole, documentId: document.id });
     return Response.json(
-      { documentId: document.id, accessMode: document.accessMode, grants },
+      { documentId: document.id, accessMode: document.accessMode, grants, effective },
       { headers: { 'Cache-Control': cacheControlFor(principal), Vary: 'Authorization, Cookie' } },
     );
   } catch (error) {

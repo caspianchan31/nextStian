@@ -31,8 +31,13 @@ import {
 import {
   collectPageNodes,
   findPageBreadcrumbs,
+  MOVE_TO_ROOT,
+  pageLink,
+  resolveMoveChoice,
+  splitPageLink,
   type PageTreeNode,
 } from '@/lib/client/page-tree';
+import type { AccessSubject, EffectiveAccess } from '@/lib/docs/effective-access';
 import {
   emptyPagePreferences,
   pagePreferenceKey,
@@ -53,7 +58,7 @@ import { APPLE_SPRING, GlassTooltip, PrimaryActionButton } from './ui/liquid-pri
 
 export type NavNode = PageTreeNode;
 
-export type PageActionKind = 'permissions' | 'rename' | 'move' | 'delete';
+export type PageActionKind = 'permissions' | 'rename' | 'link' | 'move' | 'delete';
 export type PageActionNode = Extract<NavNode, { type: 'page' }>;
 type PageLinkNode = Pick<PageActionNode, 'name' | 'url' | 'path'>;
 
@@ -246,6 +251,15 @@ function SidebarTree({
                       >
                         重命名
                       </button>
+                      {splitPageLink(node.path) && (
+                        <button
+                          type="button"
+                          className="rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)]"
+                          onClick={() => onPageAction('link', node)}
+                        >
+                          修改链接
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)]"
@@ -544,6 +558,36 @@ function SidebarBody({
   );
 }
 
+type PageActionOutcome = { nextPath?: string; title?: string; deleted?: true };
+
+type LinkPreview = {
+  to: string;
+  oldUrl: string;
+  newUrl: string;
+  pages: Array<{ title: string; oldUrl: string; newUrl: string }>;
+  referencedBy: Array<{ title: string; url: string }>;
+};
+
+const PAGE_ACTION_TITLES: Record<Exclude<PageActionKind, 'permissions'>, string> = {
+  rename: '重命名页面',
+  link: '修改链接',
+  move: '移动页面',
+  delete: '删除页面',
+};
+
+const LINK_ERRORS: Record<string, string> = {
+  bad_request: '链接只能使用文字、数字、“-”“_”和“.”，不能带空格、“/”、扩展名，也不能叫 index。',
+  already_exists: '这个链接已被其他页面占用，请换一个。',
+};
+
+const readableUrl = (url: string) => {
+  try {
+    return decodeURI(url);
+  } catch {
+    return url;
+  }
+};
+
 function PageActionDialog({
   space,
   tree,
@@ -554,68 +598,80 @@ function PageActionDialog({
 }: {
   space: string;
   tree: NavNode[];
-  action: PageActionKind;
+  action: Exclude<PageActionKind, 'permissions'>;
   node: PageActionNode;
   onClose: () => void;
-  onCompleted: (nextPath?: string) => void;
+  onCompleted: (outcome: PageActionOutcome) => void;
 }) {
-  const [targetPath, setTargetPath] = useState(node.path);
-  const [targetParentId, setTargetParentId] = useState<string | null>(node.parentId ?? null);
-  const [syncTitle, setSyncTitle] = useState(action === 'rename');
+  const link = useMemo(() => splitPageLink(node.path), [node.path]);
+  const [pageTitle, setPageTitle] = useState(node.name);
+  const [slug, setSlug] = useState(link?.slug ?? '');
+  const [preview, setPreview] = useState<LinkPreview | null>(null);
+  const [moveChoice, setMoveChoice] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [widerAccess, setWiderAccess] = useState<string[] | null>(null);
-  const structural = action === 'rename' || action === 'move';
-  const title = action === 'rename' ? '重命名页面' : action === 'move' ? '移动页面' : '删除页面';
+  const title = PAGE_ACTION_TITLES[action];
   useEffect(() => {
-    setTargetParentId(node.parentId ?? null);
-    setTargetPath(node.path);
+    setMoveChoice('');
     setWiderAccess(null);
   }, [node.id, node.parentId, node.path, tree]);
   const parentOptions = useMemo(
     () => (action === 'move' ? pageParentOptions(tree, node) : null),
     [action, node, tree],
   );
-  const targetParent =
-    targetParentId && parentOptions
-      ? parentOptions.pages.find((page) => page.id === targetParentId) ?? null
-      : null;
-  const moveTargetPath = action === 'move' ? pagePathForParent(node, targetParent) : targetPath;
+  const move = action === 'move' ? resolveMoveChoice(node, moveChoice) : null;
+  const targetParent = move?.parentId
+    ? (parentOptions?.pages.find((page) => page.id === move.parentId) ?? null)
+    : null;
+  const moveTargetPath = move ? pagePathForParent(node, targetParent) : node.path;
   const moveTargetBreadcrumb = targetParent
     ? `${parentOptions?.breadcrumbs.get(targetParent.id ?? '') ?? targetParent.name} / ${node.name}`
     : `根目录 / ${node.name}`;
+  const atRoot = resolveMoveChoice(node, MOVE_TO_ROOT) === null;
+  const currentLocation = node.parentId
+    ? (parentOptions?.breadcrumbs.get(node.parentId) ?? '当前父页面')
+    : atRoot
+      ? '根目录'
+      : `目录 ${link?.folder}`;
+  const blocked =
+    (action === 'move' && !move) ||
+    (action === 'rename' && (!pageTitle.trim() || pageTitle.trim() === node.name)) ||
+    (action === 'link' && (!slug.trim() || slug.trim() === link?.slug));
+  const linkRequest = { space, from: node.path, slug: slug.trim() };
 
   async function submit(confirmWiderAccess = false) {
     setBusy(true);
     setError(null);
+    const version = node.version === undefined ? {} : { expectedVersion: node.version };
+    const confirmed = confirmWiderAccess ? { confirmWiderAccess: true } : {};
     try {
-      const expectedVersion = node.version;
-      let nextPath: string | undefined;
       if (action === 'delete') {
-        await api('/api/admin/doc', 'DELETE', {
-          space,
-          path: node.path,
-          ...(expectedVersion === undefined ? {} : { expectedVersion }),
-        });
-      } else {
-        const cleanTarget =
-          action === 'move'
-            ? moveTargetPath.trim().replace(/^\/+|\/+$/g, '')
-            : targetPath.trim().replace(/^\/+|\/+$/g, '');
-        if (!cleanTarget) throw new Error('请输入目标路径');
-        const result = await api<{ path?: string }>('/api/admin/doc', 'PATCH', {
+        await api('/api/admin/doc', 'DELETE', { space, path: node.path, ...version });
+        toast.success('页面已删除');
+        onCompleted({ deleted: true });
+      } else if (action === 'rename') {
+        await api('/api/admin/doc', 'PATCH', { space, path: node.path, title: pageTitle.trim(), ...version });
+        toast.success('页面已重命名，链接未变');
+        onCompleted({ title: pageTitle.trim() });
+      } else if (action === 'link' && !preview) {
+        setPreview(await api<LinkPreview>('/api/admin/doc', 'PATCH', { ...linkRequest, preview: true, ...version }));
+      } else if (action === 'link' && preview) {
+        const result = await api<{ path: string }>('/api/admin/doc', 'PATCH', { ...linkRequest, ...version, ...confirmed });
+        toast.success('链接已修改，旧链接会自动跳转');
+        onCompleted({ nextPath: result.path });
+      } else if (move) {
+        const result = await api<{ path: string }>('/api/admin/doc', 'PATCH', {
           space,
           from: node.path,
-          to: cleanTarget,
-          ...(action === 'move' ? { parentId: targetParentId } : {}),
-          ...(action === 'rename' && syncTitle ? { syncTitle: true } : {}),
-          ...(confirmWiderAccess ? { confirmWiderAccess: true } : {}),
-          ...(expectedVersion === undefined ? {} : { expectedVersion }),
+          to: moveTargetPath,
+          parentId: move.parentId,
+          ...version,
+          ...confirmed,
         });
-        nextPath = result.path ?? cleanTarget;
+        toast.success('页面已移动');
+        onCompleted({ nextPath: result.path });
       }
-      toast.success(action === 'rename' ? '页面已重命名' : action === 'move' ? '页面已移动' : '页面已删除');
-      onCompleted(nextPath);
     } catch (err) {
       const code = err instanceof ApiError ? err.body.error : undefined;
       if (code === 'confirmation_required') {
@@ -625,7 +681,7 @@ function PageActionDialog({
         setError(
           code === 'has_children'
             ? '这个页面还有子页面（可能包括你看不到的受限页面）。请先移动或删除子页面，再删除它。'
-            : (err as Error).message || `${title}失败`,
+            : (action === 'link' && code && LINK_ERRORS[code]) || (err as Error).message || `${title}失败`,
         );
       }
     } finally {
@@ -641,11 +697,11 @@ function PageActionDialog({
             确认扩大可见范围
           </h2>
           <p className="mt-1 break-all text-[12.5px] text-[var(--lg-text-2)]">
-            {node.path} → {action === 'move' ? moveTargetPath : targetPath}
+            {node.path} → {action === 'link' ? preview?.to : moveTargetPath}
           </p>
           <div id="wider-access-body" className="mt-4 flex flex-col gap-1.5 rounded-[10px] bg-[var(--lg-red-soft)] px-3 py-2.5 text-[12.5px] text-[var(--lg-red)]">
             {widerAccess.map((reason) => (
-              <p key={reason}>{WIDER_ACCESS_REASONS[reason] ?? '移动后会有更多人能看到这个页面。'}</p>
+              <p key={reason}>{WIDER_ACCESS_REASONS[reason] ?? '操作后会有更多人能看到这个页面。'}</p>
             ))}
           </div>
           <div className="mt-5 flex justify-end gap-2.5">
@@ -653,7 +709,7 @@ function PageActionDialog({
               返回
             </button>
             <PrimaryActionButton loading={busy} onClick={() => void submit(true)}>
-              {action === 'rename' ? '仍要重命名' : '仍要移动'}
+              {action === 'link' ? '仍要修改链接' : '仍要移动'}
             </PrimaryActionButton>
           </div>
         </div>
@@ -669,87 +725,125 @@ function PageActionDialog({
           <h2 id="page-action-title" className="mt-1 text-[17px] font-semibold text-[var(--lg-text)]">
             {title}
           </h2>
-          <p className="mt-1 break-all text-[12.5px] text-[var(--lg-text-2)]">{node.path}</p>
+          <p className="mt-1 break-all text-[12.5px] text-[var(--lg-text-2)]">{node.name}</p>
         </div>
 
-        {structural ? (
+        {action === 'rename' && (
           <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
-            {action === 'move' ? '目标父页面' : '目标路径'}
-            {action === 'move' ? (
-              <>
-                <select
-                  className="lg-input"
-                  value={targetParentId ?? ''}
-                  onChange={(event) => setTargetParentId(event.target.value || null)}
-                  autoFocus
-                >
-                  <option value="">根目录</option>
-                  {parentOptions?.pages
-                    .filter((page) => page.id && page.id !== node.id && !parentOptions.descendants.has(page.id))
-                    .map((page) => (
-                      <option key={page.id} value={page.id} disabled={page.canEdit === false}>
-                        {parentOptions.breadcrumbs.get(page.id!) ?? page.name}
-                        {page.canEdit === false ? '（无写权限）' : ''}
-                      </option>
-                    ))}
-                </select>
-                <span className="text-[11.5px] font-normal text-[var(--lg-text-2)]">
-                  目标层级预览：{moveTargetBreadcrumb}
-                </span>
-                <span className="break-all text-[11.5px] font-normal text-[var(--lg-text-3)]">
-                  URL 预览：{moveTargetPath}
-                </span>
-              </>
-            ) : (
-              <>
-                <input
-                  className="lg-input lg-mono"
-                  value={targetPath}
-                  onChange={(event) => setTargetPath(event.target.value)}
-                  placeholder="guides/getting-started.mdx"
-                  autoFocus
-                />
-                <span className="text-[11.5px] font-normal text-[var(--lg-text-3)]">
-                  路径相对当前空间，重命名或移动会保留原文件扩展名。
-                </span>
-              </>
-            )}
-            {action === 'rename' && (
-              <label className="mt-2 inline-flex items-center gap-2 text-[12px] font-normal text-[var(--lg-text-2)]">
-                <input
-                  type="checkbox"
-                  checked={syncTitle}
-                  onChange={(event) => setSyncTitle(event.target.checked)}
-                  className="h-3.5 w-3.5 accent-[var(--lg-ink)]"
-                />
-                同步更新页面标题和文件名
-              </label>
+            页面标题
+            <input className="lg-input" value={pageTitle} onChange={(event) => setPageTitle(event.target.value)} autoFocus />
+            <span className="break-all text-[11.5px] font-normal text-[var(--lg-text-3)]">
+              只改标题。链接保持 {readableUrl(pageLink(space, node.path))}，要改链接请用“修改链接”。
+            </span>
+          </label>
+        )}
+
+        {action === 'link' && !preview && (
+          <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
+            链接最后一段
+            <input className="lg-input lg-mono" value={slug} onChange={(event) => setSlug(event.target.value)} autoFocus />
+            <span className="break-all text-[11.5px] font-normal text-[var(--lg-text-3)]">
+              当前链接：{readableUrl(pageLink(space, node.path))}
+            </span>
+          </label>
+        )}
+
+        {action === 'link' && preview && (
+          <div className="flex flex-col gap-3 text-[12.5px] text-[var(--lg-text-2)]">
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5">
+              <dt>旧链接</dt>
+              <dd className="lg-mono break-all">{readableUrl(preview.oldUrl)}</dd>
+              <dt>新链接</dt>
+              <dd className="lg-mono break-all font-medium text-[var(--lg-text)]">{readableUrl(preview.newUrl)}</dd>
+            </dl>
+            <ul className="flex list-disc flex-col gap-1.5 rounded-[10px] bg-[var(--lg-accent-soft)] py-2.5 pe-3 ps-7">
+              <li>
+                {preview.pages.length > 1
+                  ? `本页和 ${preview.pages.length - 1} 个子页面的链接会改变。`
+                  : '只有本页的链接会改变。'}
+              </li>
+              <li>旧链接会跳转到新链接。没有查看权限的人打开旧链接仍是 404。</li>
+              <li>
+                {preview.referencedBy.length > 0
+                  ? `本空间有 ${preview.referencedBy.length} 个页面引用了旧链接：${preview.referencedBy
+                      .slice(0, 5)
+                      .map((page) => page.title)
+                      .join('、')}${preview.referencedBy.length > 5 ? ' 等' : ''}。`
+                  : '本空间里你能看到的页面没有引用旧链接。'}
+              </li>
+              <li>API 和 MCP 按文件路径访问，旧路径会失效；按路径前缀授权的 Key 可能需要调整。</li>
+            </ul>
+          </div>
+        )}
+
+        {action === 'move' && (
+          <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
+            目标父页面
+            <select className="lg-input" value={moveChoice} onChange={(event) => setMoveChoice(event.target.value)} autoFocus>
+              <option value="" disabled>
+                请选择目标位置…
+              </option>
+              <option value={MOVE_TO_ROOT} disabled={atRoot}>
+                根目录{atRoot ? '（当前位置）' : ''}
+              </option>
+              {parentOptions?.pages
+                .filter((page) => page.id && page.id !== node.id && !parentOptions.descendants.has(page.id))
+                .map((page) => (
+                  <option key={page.id} value={page.id} disabled={page.canEdit === false || page.id === node.parentId}>
+                    {parentOptions.breadcrumbs.get(page.id!) ?? page.name}
+                    {page.id === node.parentId ? '（当前位置）' : page.canEdit === false ? '（无写权限）' : ''}
+                  </option>
+                ))}
+            </select>
+            <span className="text-[11.5px] font-normal text-[var(--lg-text-2)]">
+              {move ? `移动后：${moveTargetBreadcrumb}` : `当前位置：${currentLocation}`}
+            </span>
+            {move && (
+              <span className="break-all text-[11.5px] font-normal text-[var(--lg-text-3)]">
+                新链接：{readableUrl(pageLink(space, moveTargetPath))}
+                {moveTargetPath !== node.path ? '（旧链接会跳转过来）' : ''}
+              </span>
             )}
           </label>
-        ) : (
+        )}
+
+        {action === 'delete' && (
           <p className="rounded-[10px] bg-[var(--lg-red-soft)] px-3 py-2.5 text-[12.5px] text-[var(--lg-red)]">
-            页面会被软删除，并从目录中移除。之后仍可在编辑器的修订时间轴中恢复。
+            页面会被软删除，并从目录中移除。恢复需要空间 admin 或 owner，在编辑器的回收站中操作。
           </p>
         )}
 
         {error && <p className="mt-3 text-[12px] text-[var(--lg-red)]">{error}</p>}
         <div className="mt-5 flex justify-end gap-2.5">
+          {action === 'link' && preview && (
+            <button type="button" className="lg-btn me-auto" onClick={() => setPreview(null)} disabled={busy}>
+              上一步
+            </button>
+          )}
           <button type="button" className="lg-btn" onClick={onClose} disabled={busy}>
             取消
           </button>
           <PrimaryActionButton
             loading={busy}
+            disabled={blocked}
             onClick={() => void submit()}
             className={action === 'delete' ? '!bg-[var(--lg-red)] !text-white' : ''}
           >
-            {action === 'delete' ? '删除页面' : action === 'rename' ? '保存重命名' : '移动页面'}
+            {action === 'delete'
+              ? '删除页面'
+              : action === 'rename'
+                ? '保存标题'
+                : action === 'link'
+                  ? preview
+                    ? '确认修改链接'
+                    : '查看影响'
+                  : '移动页面'}
           </PrimaryActionButton>
         </div>
       </div>
     </div>
   );
 }
-
 type PageAccessMode = 'inherit' | 'restricted';
 type PagePermissionRole = 'viewer' | 'editor' | 'manager';
 type PagePermissionSubjectType = 'user' | 'api_key';
@@ -758,6 +852,56 @@ type PagePermissionGrantState = {
   subjectId: string;
   role: PagePermissionRole;
 };
+
+const ACCESS_LEVELS = { none: '无法访问', viewer: '可查看', editor: '可编辑', manager: '可管理' } as const;
+
+function accessReason(subject: AccessSubject): string {
+  if (subject.reason === 'space_admin') return '空间管理员，不受页面限制';
+  if (subject.reason === 'page_grant') return '本页授权';
+  if (subject.reason === 'space_role') return `空间角色 ${subject.spaceRole ?? '（非成员）'}`;
+  if (!subject.blockedBy) return '空间角色或 Key 范围不允许';
+  return subject.blockedBy.self ? '本页限制未授权' : `被父页面「${subject.blockedBy.title}」的限制挡住`;
+}
+
+function EffectiveAccessSummary({ effective }: { effective: EffectiveAccess }) {
+  const { viewer, restrictions, subjects } = effective;
+  const parents = restrictions.filter((item) => !item.self);
+  return (
+    <section aria-label="继承来源和最终有效权限" className="mb-4 rounded-[10px] bg-[var(--lg-surface-subtle)] px-3 py-3 text-[12px] leading-relaxed text-[var(--lg-text-2)]">
+      <h3 className="font-medium text-[var(--lg-text)]">继承来源</h3>
+      <p>
+        {parents.length > 0
+          ? `继承父页面的限制：${parents.map((item) => `「${item.title}」`).join(' → ')}${restrictions.some((item) => item.self) ? '，本页另有限制' : ''}。`
+          : restrictions.length > 0
+            ? '本页单独限制。'
+            : '没有页面限制，按空间权限访问。'}
+        {parents.length > 0 && '能打开本页须通过每一层限制；能否编辑只看本页设置和空间角色。'}
+      </p>
+      <h3 className="mt-2.5 font-medium text-[var(--lg-text)]">最终有效权限</h3>
+      <p>
+        你：<strong className="font-semibold text-[var(--lg-text)]">{ACCESS_LEVELS[viewer.level]}</strong>
+      </p>
+      {subjects && (
+        <ul className="mt-1.5 flex max-h-44 flex-col divide-y divide-[var(--lg-hairline)] overflow-y-auto">
+          {subjects.map((subject) => (
+            <li key={`${subject.subjectType}:${subject.subjectId}`} className="flex items-start justify-between gap-3 py-1.5">
+              <span className="min-w-0 break-words">
+                <span className="text-[var(--lg-text)]">{subject.name}</span>
+                {subject.subjectType === 'api_key' ? '（API Key）' : ''}
+                <span className="block text-[11px] text-[var(--lg-text-3)]">{accessReason(subject)}</span>
+              </span>
+              <span className="shrink-0 font-medium text-[var(--lg-text)]">{ACCESS_LEVELS[subject.level]}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="mt-1.5 text-[11px] text-[var(--lg-text-3)]">
+        按已保存的设置计算。
+        {subjects && '名单含空间成员和本页授权对象，不含公开访问者和只在父页面授权的对象。API Key 还受 scope 和路径范围限制。'}
+      </p>
+    </section>
+  );
+}
 
 function PagePermissionDialog({
   space,
@@ -770,6 +914,7 @@ function PagePermissionDialog({
 }) {
   const [accessMode, setAccessMode] = useState<PageAccessMode>('inherit');
   const [grants, setGrants] = useState<PagePermissionGrantState[]>([]);
+  const [effective, setEffective] = useState<EffectiveAccess | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -782,13 +927,14 @@ function PagePermissionDialog({
     }
     let cancelled = false;
     setLoading(true);
-    void api<{ accessMode: PageAccessMode; grants: PagePermissionGrantState[] }>(
+    void api<{ accessMode: PageAccessMode; grants: PagePermissionGrantState[]; effective?: EffectiveAccess }>(
       `/api/admin/doc/permissions?space=${encodeURIComponent(space)}&documentId=${encodeURIComponent(node.id)}`,
     )
       .then((result) => {
         if (cancelled) return;
         setAccessMode(result.accessMode);
         setGrants(result.grants ?? []);
+        setEffective(result.effective ?? null);
         setError(null);
       })
       .catch((err) => {
@@ -842,6 +988,7 @@ function PagePermissionDialog({
           <p className="rounded-[10px] bg-[var(--lg-accent-soft)] px-3 py-3 text-[12.5px] text-[var(--lg-text-2)]">正在读取当前权限…</p>
         ) : (
           <>
+            {effective && <EffectiveAccessSummary effective={effective} />}
             <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
               访问模式
               <select
@@ -850,7 +997,7 @@ function PagePermissionDialog({
                 value={accessMode}
                 onChange={(event) => setAccessMode(event.target.value as PageAccessMode)}
               >
-                <option value="inherit">继承空间权限</option>
+                <option value="inherit">继承（跟随父页面和空间权限）</option>
                 <option value="restricted">仅限下方授权对象</option>
               </select>
             </label>
@@ -1285,10 +1432,19 @@ export function AppShell({
             action={pageAction.action}
             node={pageAction.node}
             onClose={() => setPageAction(null)}
-            onCompleted={(nextPath) => {
+            onCompleted={({ nextPath, title, deleted }) => {
               const currentPage = pageAction.node;
+              const action = pageAction.action;
               updatePagePreferences((previous) => {
                 const fromKey = pagePreferenceKey(activeSpace, currentPage.path);
+                if (title) {
+                  return {
+                    ...previous,
+                    recent: previous.recent.map((item) =>
+                      pagePreferenceKey(item.space, item.path) === fromKey ? { ...item, name: title } : item,
+                    ),
+                  };
+                }
                 if (nextPath) {
                   const toKey = pagePreferenceKey(activeSpace, nextPath);
                   return {
@@ -1301,17 +1457,23 @@ export function AppShell({
                     ),
                   };
                 }
+                if (!deleted) return previous;
                 return {
                   ...previous,
                   favorites: previous.favorites.filter((item) => item !== fromKey),
                   recent: previous.recent.filter((item) => pagePreferenceKey(item.space, item.path) !== fromKey),
                 };
               });
-              const editedPath = `/edit${pageAction.node.url.replace(/^\/docs/, '')}`;
+              const editedPath = `/edit${currentPage.url.replace(/^\/docs/, '')}`;
               setPageAction(null);
-              if (nextPath) {
+              if (nextPath && action === 'link') {
+                // Other pages stay put: a moved descendant is redirected by the server on refresh.
+                if (pathname === currentPage.url) router.push(pageLink(activeSpace, nextPath));
+                else if (pathname === editedPath) router.push(pageLink(activeSpace, nextPath, '/edit'));
+                else router.refresh();
+              } else if (nextPath) {
                 router.push(editorPathForDocument(activeSpace, nextPath));
-              } else if (pathname === editedPath) {
+              } else if (deleted && pathname === editedPath) {
                 router.push(`/edit/${encodeURIComponent(activeSpace)}`);
               } else {
                 router.refresh();

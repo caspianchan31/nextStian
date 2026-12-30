@@ -20,6 +20,7 @@ import {
   listVisibleSpaceSlugs,
   NOT_FOUND_MESSAGE,
   resolveAuthorizedSpaceWithRole,
+  resolvePageRedirect,
   type DocSummary,
 } from './service';
 import { assertNoNul, splitFrontmatter } from './validate';
@@ -361,6 +362,10 @@ export async function serveLlmsMarkdown(
   const source = await buildSource(principal, spaceSlug);
   const response = await createLlms(() => Promise.resolve(source)).serve(canonicalMdPath);
   if (!response) {
+    const moved = await resolvePageRedirect(principal, spaceSlug, docSlug);
+    if (moved) {
+      return new Response(null, { status: 307, headers: { Location: `${moved.url}.md` } });
+    }
     throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
   return response;
