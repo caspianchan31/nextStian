@@ -3261,16 +3261,36 @@ export async function listDeleted(
   spaceSlug: string = DEFAULT_SPACE_SLUG,
 ): Promise<Array<{ path: string; version: number; updatedAt: string; lastActor: ActorInfo }>> {
   const db = await ensureDbReady();
-  const space = await resolveAuthorizedSpace(db, principal, spaceSlug, 'read');
+  const { space, memberRole } = await resolveAuthorizedSpaceWithRole(db, principal, spaceSlug, 'read');
 
-  const liveRows = await db
-    .select({ path: schema.documents.path })
-    .from(schema.documents)
-    .where(and(eq(schema.documents.spaceId, space.id), isNull(schema.documents.deletedAt)));
-  const liveLower = new Set(liveRows.map((row) => row.path.toLowerCase()));
+  // Mirrors restoreRevision, so the list only offers pages this principal can restore.
+  const restoreScope = principal.kind === 'user' ? 'delete' : 'admin';
+  if (isProposeOnlyApiKey(principal) || !canWriteSpaceWithRole(principal, space, restoreScope, memberRole)) {
+    return [];
+  }
+
+  const [liveRows, grantsByDocument] = await Promise.all([
+    db
+      .select({
+        id: schema.documents.id,
+        spaceId: schema.documents.spaceId,
+        parentId: schema.documents.parentId,
+        accessMode: schema.documents.accessMode,
+        path: schema.documents.path,
+      })
+      .from(schema.documents)
+      .where(and(eq(schema.documents.spaceId, space.id), isNull(schema.documents.deletedAt))),
+    listPagePermissionsForSpace(db, space.id),
+  ]);
+  const liveById = new Map(liveRows.map((row) => [row.id, row]));
+  const liveStems = new Set(liveRows.map((row) => pageStem(row.path).toLowerCase()));
 
   const deletedRows = await db
     .select({
+      id: schema.documents.id,
+      spaceId: schema.documents.spaceId,
+      parentId: schema.documents.parentId,
+      accessMode: schema.documents.accessMode,
       path: schema.documents.path,
       version: schema.documents.version,
       updatedAt: schema.documents.updatedAt,
@@ -3286,9 +3306,10 @@ export async function listDeleted(
   const out: Array<{ path: string; version: number; updatedAt: string; lastActor: ActorInfo }> = [];
   for (const row of deletedRows) {
     const key = row.path.toLowerCase();
-    if (liveLower.has(key) || seen.has(key)) continue;
-    if (!isPathAllowedInSpace(principal, space.id, row.path)) continue;
+    if (liveStems.has(pageStem(key)) || seen.has(key)) continue;
+    // restoreRevision acts on the newest deletion of a path, so older rows never stand in for it.
     seen.add(key);
+    if (!canReadPageChain(principal, space, memberRole, row, grantsByDocument, liveById, row.path, 'manage')) continue;
     out.push({
       path: row.path,
       version: row.version,
