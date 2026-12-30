@@ -130,7 +130,7 @@ export async function POST(request: Request) {
 
 默认的记录放在进程内存里，重启后清空。多进程或多实例接收时传入自己的 `store`，实现 `claim`、`complete`、`release`。`claim` 必须是原子操作，例如数据库唯一键插入或 Redis `SET NX`。
 
-事件名以返回的 `envelope.event` 为准，`X-NextStian-Event` 请求头不在签名范围内。请求头和投递规则见 [Webhook 文档](../../content/docs/architecture/webhooks.mdx)。
+事件名以返回的 `envelope.event` 为准，`X-NextStian-Event` 请求头不在签名范围内。请求头和投递规则见 [Webhook 文档](webhooks.md)。
 
 ### 不装客户端，直接用现成库
 

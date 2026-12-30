@@ -390,8 +390,8 @@ curl http://127.0.0.1:3000/llms.txt
 curl http://127.0.0.1:3000/llms-full.txt
 
 # 单页 Markdown（默认空间 main，支持 .md 后缀或 Accept 请求头）
-curl http://127.0.0.1:3000/docs/main/mcp/overview.md
-curl -H "Accept: text/markdown" http://127.0.0.1:3000/docs/main/mcp/overview
+curl http://127.0.0.1:3000/docs/main/connect-ai.md
+curl -H "Accept: text/markdown" http://127.0.0.1:3000/docs/main/connect-ai
 ```
 
 ---

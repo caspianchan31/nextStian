@@ -1,7 +1,4 @@
----
-title: 技术写作增强（MDX、Mermaid、KaTeX 与 OpenAPI）
-description: 覆盖白名单 MDX 交互组件、双模 Mermaid 严格沙箱图表、服务端 KaTeX 数学公式与内联 OpenAPI 接口参考卡片的完整写法。
----
+# 技术写作增强（MDX、Mermaid、KaTeX 与 OpenAPI）
 
 ## 白名单 MDX 交互组件
 
@@ -16,9 +13,9 @@ NextStian 在服务端使用自定义白名单 AST 校验器（`lib/docs/validat
 | `Accordions` / `Accordion` | `type` / `title`、`id`、`value` | 可折叠 FAQ 与深度说明 |
 | `OpenAPI` | `title`、`defaultExpanded`、`spec` | 原生交互式 OpenAPI 3.0 / 3.1 接口卡片（与 `openapi` 围栏代码块等价） |
 
-<Callout type="info" title="书写避坑提示">
-在正文中提到 `<space>`、`{id}` 或 `$NEXTSTIAN_API_KEY` 等符号时，请用反引号包裹为行内代码，避免被 MDX 解析器识别为未声明 JSX 标签、JS 表达式或数学公式边界。
-</Callout>
+> **书写避坑提示**
+>
+> 在正文中提到 `<space>`、`{id}` 或 `$NEXTSTIAN_API_KEY` 等符号时，请用反引号包裹为行内代码，避免被 MDX 解析器识别为未声明 JSX 标签、JS 表达式或数学公式边界。
 
 ## 双模 Mermaid 架构图（严格沙箱）
 
@@ -62,7 +59,7 @@ $$
 - **纯 React 安全渲染**：绝不使用 `dangerouslySetInnerHTML`。
 - **大规范分批渲染**：整篇的服务端 HTML 超过约 `4 MiB` 时，其余端点由浏览器继续渲染（需启用 JavaScript）。Markdown 原文与 `/llms-full.txt` 始终包含完整规范。
 
-```openapi
+```yaml
 openapi: 3.1.0
 info:
   title: NextStian MCP Batch Endpoint

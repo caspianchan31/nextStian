@@ -528,6 +528,13 @@ try {
   // 4. Routes, starter auto-seed, Cache-Control & uniform 404 isolation
   // -------------------------------------------------------------------------
   await check('docs/main routes, .md, llms.txt, search, stats, Cache-Control, and uniform 404 isolation work', async () => {
+    const nestedDoc = await jsonReq('/api/admin/doc', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { space: 'main', path: 'mcp/overview.mdx', title: 'MCP Overview', content: '## MCP\n\nMCP overview body.' },
+    });
+    assert.equal(nestedDoc.status, 201, nestedDoc.text);
+
     const rootDocs = await fetch(`${base}/docs`, { redirect: 'manual' });
     assert.ok(rootDocs.status === 307 || rootDocs.status === 308, `expected redirect on /docs, got ${rootDocs.status}`);
     assert.match(rootDocs.headers.get('location') ?? '', /\/docs\/main$/);

@@ -1,4 +1,15 @@
 {
-  "title": "NextStian 官方手册",
-  "pages": ["index", "guides", "mcp", "ai", "architecture", "..."]
+  "title": "NextStian 使用手册",
+  "pages": [
+    "index",
+    "reading",
+    "editing",
+    "organizing",
+    "collaboration",
+    "sharing",
+    "connect-ai",
+    "ai-changes",
+    "for-admins",
+    "..."
+  ]
 }

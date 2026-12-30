@@ -25,7 +25,7 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-function createSampleV01Fixture() {
+function createSampleV01Fixture(livePath = 'mcp/overview.mdx') {
   const root = makeTempDir('nextstian-v01-fixture-');
   const docsRoot = path.join(root, 'content', 'docs');
   const mcpDir = path.join(docsRoot, 'mcp');
@@ -48,7 +48,7 @@ function createSampleV01Fixture() {
     JSON.stringify({ title: 'Docs', pages: ['index', 'mcp'] }, null, 2),
     'utf8',
   );
-  writeFileSync(path.join(mcpDir, 'overview.mdx'), mcpV2Content, 'utf8');
+  writeFileSync(path.join(docsRoot, livePath), mcpV2Content, 'utf8');
   writeFileSync(
     path.join(mcpDir, 'meta.json'),
     JSON.stringify({ title: 'MCP', pages: ['overview'] }, null, 2),
@@ -58,7 +58,7 @@ function createSampleV01Fixture() {
   // v0.1 revisions manifest + per-version JSON snapshots
   const manifest = {
     [liveDocId]: {
-      path: 'mcp/overview.mdx',
+      path: livePath,
       version: 2,
       hash: sha256Hex(mcpV2Content),
       deleted: false,
@@ -84,7 +84,7 @@ function createSampleV01Fixture() {
       {
         id: `${liveDocId}@1`,
         docId: liveDocId,
-        path: 'mcp/overview.mdx',
+        path: livePath,
         version: 1,
         action: 'create',
         actor: { type: 'human', name: 'Founder' },
@@ -103,7 +103,7 @@ function createSampleV01Fixture() {
       {
         id: `${liveDocId}@2`,
         docId: liveDocId,
-        path: 'mcp/overview.mdx',
+        path: livePath,
         version: 2,
         action: 'patch_section',
         actor: { type: 'agent', name: 'Claude Agent', keyId: 'key_active01' },
@@ -441,7 +441,7 @@ describe('migrate-v01 CLI', () => {
   it('backfills full v0.1 revision history when v0.2 starter docs were seeded first (both diverging and identical contentHash), without losing history', async () => {
     process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
     const db = await resetDbForTests({ dataDir: 'memory://' });
-    const fixture = createSampleV01Fixture();
+    const fixture = createSampleV01Fixture('reading.mdx');
 
     await db.insert(schema.user).values({
       id: 'u_owner_starter',
@@ -451,7 +451,7 @@ describe('migrate-v01 CLI', () => {
       role: 'owner',
     });
 
-    // Simulate booting v0.2 first: starter docs are auto-seeded (including index.mdx and mcp/overview.mdx)
+    // Simulate booting v0.2 first: starter docs are auto-seeded (including index.mdx and reading.mdx)
     delete process.env.NEXTSTIAN_SKIP_STARTER_SEED;
     const seeded = await seedStarterDocsIfEmpty(db);
     expect(seeded).not.toBeNull();
@@ -460,21 +460,21 @@ describe('migrate-v01 CLI', () => {
     const [starterMcp] = await db
       .select()
       .from(schema.documents)
-      .where(and(eq(schema.documents.path, 'mcp/overview.mdx'), isNull(schema.documents.deletedAt)));
+      .where(and(eq(schema.documents.path, 'reading.mdx'), isNull(schema.documents.deletedAt)));
     expect(starterMcp).toBeDefined();
     expect(starterMcp.id).not.toBe(fixture.liveDocId);
     expect(starterMcp.updatedByType).toBe('system');
 
     // Now run migrate:v01 on top of the starter-seeded database
     const report = await migrateV01({ fromDir: fixture.root, db });
-    expect(report.updatedDocs).toBe(2); // index.mdx and mcp/overview.mdx cleanly synced from starter docs
-    expect(report.importedRevisions).toBe(5); // 1 for index.mdx + 2 for mcp/overview.mdx + 2 for deleted legacy/old.mdx
+    expect(report.updatedDocs).toBe(2); // index.mdx and reading.mdx cleanly synced from starter docs
+    expect(report.importedRevisions).toBe(5); // 1 for index.mdx + 2 for reading.mdx + 2 for deleted legacy/old.mdx
 
-    // Verify mcp/overview.mdx has v0.1's content, docId, version=2, and BOTH historical v0.1 revisions
+    // Verify reading.mdx has v0.1's content, docId, version=2, and BOTH historical v0.1 revisions
     const [migratedMcp] = await db
       .select()
       .from(schema.documents)
-      .where(and(eq(schema.documents.path, 'mcp/overview.mdx'), isNull(schema.documents.deletedAt)));
+      .where(and(eq(schema.documents.path, 'reading.mdx'), isNull(schema.documents.deletedAt)));
     expect(migratedMcp.id).toBe(fixture.liveDocId);
     expect(migratedMcp.version).toBe(2);
     expect(migratedMcp.content).toContain('Version 2 body.');
@@ -518,7 +518,7 @@ describe('migrate-v01 CLI', () => {
     });
     await docsService.createDoc(ownerPrincipal, {
       space: 'main',
-      path: 'mcp/overview.mdx',
+      path: 'reading.mdx',
       content: '---\ntitle: MCP Overview\ndescription: Updated\n---\n\nVersion 2 body.',
     });
 
@@ -537,7 +537,7 @@ describe('migrate-v01 CLI', () => {
   it('aborts with version_conflict (non-zero) when a target path was genuinely edited in v0.2 with diverging content', async () => {
     process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
     const db = await resetDbForTests({ dataDir: 'memory://' });
-    const fixture = createSampleV01Fixture();
+    const fixture = createSampleV01Fixture('reading.mdx');
 
     await db.insert(schema.user).values({
       id: 'u_owner_conflict',
@@ -550,7 +550,7 @@ describe('migrate-v01 CLI', () => {
     delete process.env.NEXTSTIAN_SKIP_STARTER_SEED;
     await seedStarterDocsIfEmpty(db);
 
-    // Human edits mcp/overview.mdx in v0.2 before running migrate:v01
+    // Human edits reading.mdx in v0.2 before running migrate:v01
     const ownerPrincipal = createUserPrincipal({
       id: 'u_owner_conflict',
       email: 'owner@example.com',
@@ -558,7 +558,7 @@ describe('migrate-v01 CLI', () => {
       role: 'owner',
     });
     await docsService.replaceDoc(ownerPrincipal, {
-      path: 'mcp/overview.mdx',
+      path: 'reading.mdx',
       content: '---\ntitle: MCP Overview Edited in v0.2\n---\n\nImportant human edit in v0.2.',
       expectedVersion: 1,
       summary: 'Human edit in v0.2',
@@ -577,14 +577,14 @@ describe('migrate-v01 CLI', () => {
       caught = error;
     }
     expect(caught).toBeInstanceOf(Error);
-    expect((caught as Error).message).toContain('mcp/overview.mdx');
+    expect((caught as Error).message).toContain('reading.mdx');
     expect((caught as Error).message).toContain('Alice Owner');
 
     // Atomic abort: human edit must remain intact and no v0.1 deleted docs or API keys were partially written
     const [intactMcp] = await db
       .select()
       .from(schema.documents)
-      .where(and(eq(schema.documents.path, 'mcp/overview.mdx'), isNull(schema.documents.deletedAt)));
+      .where(and(eq(schema.documents.path, 'reading.mdx'), isNull(schema.documents.deletedAt)));
     expect(intactMcp.content).toContain('Important human edit in v0.2.');
     expect(intactMcp.version).toBe(2);
     expect(await db.select().from(schema.apiKeys)).toHaveLength(0);

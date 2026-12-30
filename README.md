@@ -391,8 +391,8 @@ curl http://127.0.0.1:3000/llms.txt
 curl http://127.0.0.1:3000/llms-full.txt
 
 # Single-page Markdown via .md suffix or HTTP Accept header (default space: main)
-curl http://127.0.0.1:3000/docs/main/mcp/overview.md
-curl -H "Accept: text/markdown" http://127.0.0.1:3000/docs/main/mcp/overview
+curl http://127.0.0.1:3000/docs/main/connect-ai.md
+curl -H "Accept: text/markdown" http://127.0.0.1:3000/docs/main/connect-ai
 ```
 
 ---

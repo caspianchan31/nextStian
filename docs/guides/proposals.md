@@ -1,7 +1,4 @@
----
-title: 分级写入与 AI Proposal 审批流
-description: 通过 API Key write_mode 控制直写或提案草稿模式，利用乐观锁基线检测、Stale 清理与双操作者审计保障 AI 协作品质。
----
+# 分级写入与 AI Proposal 审批流
 
 ## `direct` 与 `propose` 分级写入模型
 
@@ -12,9 +9,9 @@ description: 通过 API Key write_mode 控制直写或提案草稿模式，利�
 | **`direct`（直写）** | 个人知识库、受信任内部 CI 机器人 | 全部已授权的 MCP 与 REST 写入工具 | 校验通过后立即原子写入并生成新版本 |
 | **`propose`（仅提议草稿）** | 日常 Coding Agent、外部自动化助手 | 仅限经 `/api/mcp` 调用 `create_doc`、`patch_section`、`replace_doc`、`update_frontmatter`、`batch_write` | 自动创建 `pending` Proposal 进入 `/proposals` 队列，**不修改线上正文** |
 
-<Callout type="warn" title="propose 模式的严格收口">
-处于 `write_mode = 'propose'` 的 API Key 调用任何破坏性或绕过审批的操作——包括 `move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`、`create_asset_upload` 以及 REST 写接口 `/api/admin/doc`——均会被服务端强制返回 `403`。
-</Callout>
+> **propose 模式的严格收口**
+>
+> 处于 `write_mode = 'propose'` 的 API Key 调用任何破坏性或绕过审批的操作——包括 `move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`、`create_asset_upload` 以及 REST 写接口 `/api/admin/doc`——均会被服务端强制返回 `403`。
 
 ## Proposal 状态机与乐观锁基线检测
 
@@ -32,12 +29,12 @@ stateDiagram-v2
 ```
 
 - **防静默覆盖（`409 version_conflict`）**：批准事务内按固定锁顺序（`spaces` → `proposals` → `documents`）复核线上版本；一旦发现文档已被他人修改或删除，先将提案状态持久化为 `stale` 再返回 `409`，绝不覆盖最新线上内容。
-- **过期提案清理（v0.5 增强）**：处于 `stale` 状态的提案会持续禁用「批准并合并」按钮，但开放「驳回 / 关闭清理」与审批备注框，便于管理员随时将其归档为 `rejected`，保持审阅队列清爽。
+- **过期提案清理**：处于 `stale` 状态的提案会持续禁用「批准并合并」按钮，但开放「驳回 / 关闭清理」与审批备注框，便于管理员随时将其归档为 `rejected`，保持审阅队列清爽。
 - **双操作者审计追踪**：合并成功后，文档修订历史同时记录审批人（人类用户）与原始提议者（AI Agent Key 名称），完整保留审批意见与基线版本。
 
 ## Proposal 审批接口参考（OpenAPI）
 
-```openapi
+```yaml
 openapi: 3.1.0
 info:
   title: NextStian Proposals Review API

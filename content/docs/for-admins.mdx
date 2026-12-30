@@ -1,0 +1,33 @@
+---
+title: 给管理员
+description: 成员、空间、导入导出，以及备份和部署文档。
+---
+
+## 成员
+
+站点 Owner 或 Admin 在“API Key”页的“成员与一次性邀请管理”里操作：
+
+- 点“生成邀请链接”，把链接发给对方。链接只能用一次。
+- 重置密码、停用或删除账号。
+- 只有 Owner 能邀请或指定 Admin。
+
+受邀的普通成员会自动成为 `main` 空间的 Editor，可以编辑 `main` 里的页面。不希望这样，请在空间设置里调低角色。
+
+## 空间
+
+- 站点 Owner 或 Admin 可以在左侧空间切换器里“新建知识空间”。新空间默认私有。
+- “空间设置”里管理名称、可见性、成员、AI 写入开关、评论与评审记录和操作记录。
+- 删除空间不能恢复。`main` 不能删除。
+
+## 导入和导出
+
+“API Key”页底部可以下载或导入 Markdown 的 ZIP 包。ZIP 不含图片附件、历史版本和页面权限，不能当备份用。
+
+## 备份、部署和升级
+
+这些在服务器上操作，文档在代码仓库里：
+
+- [生产部署与运维](https://github.com/caspianchan31/nextStian/blob/main/README.zh-CN.md#docker-compose-生产部署与运维)
+- [数据库备份与恢复](https://github.com/caspianchan31/nextStian/blob/main/README.zh-CN.md#4-postgresql-备份与恢复)
+- [反向代理等部署补充](https://github.com/caspianchan31/nextStian/blob/main/docs/guides/deployment.md)
+- [版本发布说明](https://github.com/caspianchan31/nextStian/releases)

@@ -180,7 +180,7 @@ export function buildPlaygroundTemplate(
     get_doc_outline: { space, path },
     read_doc: { space, path },
     read_section: { space, path, heading },
-    search_docs: { space, query: '乐观锁', limit: 5 },
+    search_docs: { space, query: '评审', limit: 5 },
     list_pages: { space },
     get_page: { space, url: docUrl },
     list_revisions: { space, path },
@@ -278,7 +278,7 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
   const [key, setKey] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [tool, setTool] = useState<ToolName>('get_tree');
-  const [readPath, setReadPath] = useState('mcp/overview.mdx');
+  const [readPath, setReadPath] = useState('index.mdx');
   const [writePath, setWritePath] = useState('');
   const [pendingWrite, setPendingWrite] = useState<{ body: unknown; tool: ToolName; targets: string[] } | null>(
     null,

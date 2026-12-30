@@ -1,65 +1,26 @@
 ---
-title: NextStian 官方手册
-description: 面向 AI Agent 与工程团队的开源文档知识库平台：PostgreSQL 19 事务内核、20 个分权 MCP 工具、AI Proposal 审批与 Outbound Webhooks。
+title: NextStian 使用手册
+description: 团队一起写文档、查文档的地方，你的 AI 助手也能读写。
 ---
 
-## 为什么选择 NextStian
+## 这是什么
 
-**NextStian** 是基于 **Fumadocs 17**、**Next.js 16 App Router**、**PostgreSQL + Drizzle ORM** 与 **Better Auth** 构建的开源（AGPL-3.0）AI 原生文档与知识库平台。
+NextStian 是团队的在线知识库。文档按“空间”分开放，页面可以套子页面。网页上的人和你接入的 AI 读写的是同一份内容，每次保存都留有历史版本。
 
-不同于只开放只读检索的静态文档站或强依赖浏览器 OAuth 的传统 Wiki，NextStian 让**人类成员**与 **AI Coding Agents**（Claude Code、Cursor、Windsurf、Codex）在同一套事务级 PostgreSQL 语料库上安全协作：
+## 第一次用
 
-- **双运行态单一内核**：未配置 `DATABASE_URL` 时自动启用内置 **PGlite**（PostgreSQL 19.0）实现零配置启动；生产环境通过 Docker Compose 无缝切换至 **PostgreSQL 19**，两套引擎共享同一份 Drizzle Schema 与 SQL 迁移。
-- **20 个分权 MCP 工具 + Resources + Prompts**：经 Streamable HTTP（`/api/mcp`）开放目录树、单章读取、全文检索、原子批量写入 `batch_write`、`nextstian://<space>/<path>` 资源订阅与内置协作提示词。
-- **多空间隔离与分级审批**：支持 `public`、`internal`、`private` 三级可见性与空间 RBAC 角色；API Key 支持 `direct` 直写与 `propose` 提案模式，让 AI 改动进入并排 Diff 审批队列。
-- **安全技术排版与事件联动**：白名单 MDX 渲染、严格沙箱 Mermaid 架构图、服务端 KaTeX 数学公式、内联 OpenAPI 接口参考卡，以及带 HMAC-SHA256 签名与 SSRF 防护的 Outbound Webhooks。
+1. 账号靠邀请链接开通，没有自助注册。向管理员要一个链接，打开后点“创建账号并登录”。
+2. 公开空间的页面不登录也能看。评论、编辑和接入 AI 需要登录。
+3. 忘记密码时，请管理员帮你重置。
 
-<Callout type="info" title="实时生效 · 零构建等待">
-所有通过网页编辑器、MCP 工具或 ZIP 导入提交的变更，都会在单一 PostgreSQL 事务内同步更新正文、修订快照与空间版本号；阅读页（`/docs/<space>/...`）、`/llms.txt`、本地检索与 Outbound Webhooks 均即时生效。
-</Callout>
-
-## 系统架构全景
-
-```mermaid
-flowchart LR
-  Human["人类团队（浏览器 / Liquid Glass UI）"] -->|Better Auth Session| Core["NextStian App Router + 强制 Principal"]
-  Agent["AI Agent（Claude Code / Cursor / Windsurf）"] -->|Bearer sk_doc_...| Core
-  Core --> MCP["/api/mcp（20 Tools · Resources · Prompts）"]
-  Core --> AI["/llms.txt · *.md · 本地全文索引"]
-  Core --> Hooks["Outbound Webhooks（HMAC-SHA256 + SSRF 防护）"]
-  Core --> DB[("PostgreSQL 19 / 内置 PGlite")]
-  Core --> Assets["附件媒体库（本地卷 / S3 · R2）"]
-```
-
-## 核心设计哲学
-
-<Accordions type="single">
-  <Accordion title="100% 开源，无企业版功能阉割">
-
-多空间 RBAC、AI Proposal 审批流、附件媒体库、Outbound Webhooks 与完整 20 个 MCP 工具均以 **GNU AGPL-3.0** 完整开源，不将核心安全与协作能力锁进闭源付费层。
-
-  </Accordion>
-  <Accordion title="零内置大模型锁定">
-
-网页端 `Ask AI` 与 `/api/search` 基于本地 PostgreSQL 全文索引运行，不强制绑定外部 LLM API Key，也不依赖 `pgvector`，把推理控制权完整交还给你偏好的 AI Agent。
-
-  </Accordion>
-  <Accordion title="纵深防御优先">
-
-默认绑定 `127.0.0.1`、禁止未鉴权首启抢注、MDX 白名单 AST 渲染杜绝任意 JS 执行、未授权私有空间全链路统一返回 `404`、Webhooks 连接层拦截全部内网与云元数据 IP。
-
-  </Accordion>
-</Accordions>
-
-## 手册导航
+## 我要做什么
 
 <Cards>
-  <Card title="快速开始与双引擎" href="/docs/main/guides/quickstart" description="零配置 PGlite 本地启动、初始化 Owner 与 Markdown/MDX 导入导出。" />
-  <Card title="多空间治理与 RBAC" href="/docs/main/architecture/spaces-rbac" description="三级可见性、角色权限矩阵与 Key ∩ Creator 实时交集模型。" />
-  <Card title="MCP 协议与 20 个工具" href="/docs/main/mcp/overview" description="Streamable HTTP 接入、batch_write 原子事务、Resources 与 Prompts。" />
-  <Card title="AI Proposal 审批流" href="/docs/main/ai/proposals" description="propose 分级写入、乐观锁基准检测与并排 Diff 审阅合并。" />
-  <Card title="技术写作增强" href="/docs/main/guides/rich-authoring" description="白名单 MDX、Mermaid 图表、KaTeX 公式与内联 OpenAPI 接口卡。" />
-  <Card title="Outbound Webhooks" href="/docs/main/architecture/webhooks" description="7 类变更事件、HMAC-SHA256 验签代码与 SSRF 全网段防御。" />
-  <Card title="附件媒体库与短链上传" href="/docs/main/guides/media-assets" description="本地持久卷 / S3 / Cloudflare R2 存储与 MCP 5 分钟一次性上传令牌。" />
-  <Card title="生产部署与升级备份" href="/docs/main/architecture/deployment" description="Docker Compose、PostgreSQL 19、反代 HTTPS 与 v0.1 迁移指南。" />
+  <Card title="找资料" href="/docs/main/reading" description="浏览页面、搜索、收藏。" />
+  <Card title="写页面" href="/docs/main/editing" description="新建、编辑、插图、找回旧版本。" />
+  <Card title="整理页面" href="/docs/main/organizing" description="改标题、改链接、移动、删除和恢复。" />
+  <Card title="和同事讨论" href="/docs/main/collaboration" description="评论、评审、通知。" />
+  <Card title="控制谁能看" href="/docs/main/sharing" description="空间可见性、角色、单页权限。" />
+  <Card title="让 AI 帮忙" href="/docs/main/connect-ai" description="复制一段提示词，接入你的 AI。" />
+  <Card title="我是管理员" href="/docs/main/for-admins" description="成员、空间、备份和部署。" />
 </Cards>

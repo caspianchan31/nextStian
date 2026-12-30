@@ -65,7 +65,7 @@ export const mySink: WebhookSink = {
 ```
 
 - 接收端收到**所有空间**（包括私有空间）的全部文档与提案事件，不受空间页面上 Webhook 订阅的影响。转发到外部前请自行按 `event.space` 过滤。
-- `event` 是 Webhook 信封里与单次投递无关的部分，字段见 [Outbound Webhooks](../../content/docs/architecture/webhooks.mdx)。`data` 经过与 Webhook 相同的清理，不含正文和密钥。每个接收端拿到独立副本。
+- `event` 是 Webhook 信封里与单次投递无关的部分，字段见 [Outbound Webhooks](webhooks.md)。`data` 经过与 Webhook 相同的清理，不含正文和密钥。每个接收端拿到独立副本。
 - 进程内尽力投递：单次超时 5 秒，失败只记日志，不重试，不进入 outbox。进程退出时未完成的事件会丢失。需要可靠投递时请用 HTTP Webhook。
 - 测试 Ping 和 outbox 重试不会发给接收端。
 

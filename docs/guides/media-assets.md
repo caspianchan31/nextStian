@@ -1,7 +1,4 @@
----
-title: 附件媒体库与 MCP 短链上传
-description: 本地持久化卷与 S3/Cloudflare R2 原生 SigV4 双后端、5 种光栅图片魔数校验、5 分钟一次性 MCP 上传令牌与沙箱下载头。
----
+# 附件媒体库与 MCP 短链上传
 
 ## 支持的图片格式与安全红线
 
@@ -16,24 +13,22 @@ NextStian 为每个知识空间提供独立的附件媒体库，所有上传（�
 | `AVIF` | ISO BMFF `ftypavif` / `ftypavis` | `10 MiB` | 允许 |
 | `SVG` / 其他 | XML 脚本载体 | — | **严格禁止**（防止内联 XSS 攻击） |
 
-<Callout type="warn" title="附件下载响应沙箱">
-所有图片读取路由（`GET /api/spaces/<space>/assets/<id>`）均强制附加 `X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: default-src 'none'; sandbox`；对于非 `public` 空间或携带鉴权凭据的请求，同时下发 `Cache-Control: private, no-store` 且对无权主体统一返回 `404`。
-</Callout>
+> **附件下载响应沙箱**
+>
+> 所有图片读取路由（`GET /api/spaces/<space>/assets/<id>`）均强制附加 `X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: default-src 'none'; sandbox`；对于非 `public` 空间或携带鉴权凭据的请求，同时下发 `Cache-Control: private, no-store` 且对无权主体统一返回 `404`。
 
 ## 存储后端配置：本地卷 vs S3 / Cloudflare R2
 
 默认情况下，NextStian 直接将附件写入本地持久化卷（无需额外部署 MinIO）；当配置 `NEXTSTIAN_S3_*` 环境变量后，自动切换至 **Node 原生 AWS SigV4 + `fetch`** 直连 S3 兼容对象存储（零臃肿 AWS SDK 依赖）。
 
-<Tabs items="本地持久化卷（默认）, S3 / Cloudflare R2">
-  <Tab value="本地持久化卷（默认）">
+### 本地持久化卷（默认）
 
 ```dotenv
 # 默认目录：.nextstian/assets（Docker Compose 已挂载独立持久化卷）
 NEXTSTIAN_ASSETS_DIR=/app/.nextstian/assets
 ```
 
-  </Tab>
-  <Tab value="S3 / Cloudflare R2">
+### S3 / Cloudflare R2
 
 ```dotenv
 NEXTSTIAN_S3_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com
@@ -46,10 +41,7 @@ NEXTSTIAN_S3_PREFIX=spaces
 NEXTSTIAN_S3_FORCE_PATH_STYLE=true
 ```
 
-  </Tab>
-</Tabs>
-
-## 网页端液态玻璃附件库抽屉
+## 网页端附件库
 
 在阅读页或在线编辑页点击顶栏右侧 **附件库** 胶囊即可唤起右侧非模态悬浮抽屉：
 
@@ -62,27 +54,21 @@ NEXTSTIAN_S3_FORCE_PATH_STYLE=true
 
 由于 JSON-RPC 文本协议不适合直接传输多兆字节 Base64 二进制，AI Agent 上传图片采用两步**短链令牌（Short-Lived Single-Use Upload URL）**工作流：
 
-<Steps>
-  <Step>
+**步骤 1**
 
 Agent 调用 MCP 工具 `create_asset_upload`（需具备目标空间的 `write` 权限，且 Key 的 `write_mode` 必须为 `direct`），声明 `space`、`filename` 与 `contentType`。
 
-  </Step>
-  <Step>
+**步骤 2**
 
 服务端在数据库签发一枚 **5 分钟有效、单次防重放** 的加密上传令牌，返回 `uploadUrl`（`PUT /api/assets/upload/<token>`）与预生成 Markdown 引用。
 
-  </Step>
-  <Step>
+**步骤 3**
 
 Agent 向 `uploadUrl` 直接发送原始图片二进制流；服务端原子校验令牌未过期、未被消费且文件魔数与体积合规后落盘，立刻将令牌标记已消耗，防止重放上传。
 
-  </Step>
-</Steps>
-
 ## 短链上传接口参考（OpenAPI）
 
-```openapi
+```yaml
 openapi: 3.1.0
 info:
   title: NextStian Asset Upload API

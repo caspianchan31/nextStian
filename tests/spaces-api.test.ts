@@ -2154,7 +2154,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
         .where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
       expect(mainSpace?.seededAt).toBeNull();
 
-      for (const collidingSlug of ['mcp', 'index', 'ai', 'architecture']) {
+      for (const collidingSlug of ['connect-ai', 'index', 'reading', 'sharing']) {
         const res = await createSpaceRoute(
           makeRequest('/api/admin/spaces', {
             cookie: owner.cookie,
@@ -2174,7 +2174,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       expect(okRes.status).toBe(201);
 
       // 2. Even when `main` already contains unrelated live documents (`hello.mdx`),
-      // NEXTSTIAN_SKIP_STARTER_SEED=1 must skip the starter content/docs guard and allow creating `mcp`,
+      // NEXTSTIAN_SKIP_STARTER_SEED=1 must skip the starter content/docs guard and allow creating `reading`,
       // while still blocking slugs that collide with an ACTUAL live document in `main` (`hello`).
       process.env.NEXTSTIAN_SKIP_STARTER_SEED = '1';
       const now = new Date();
@@ -2192,14 +2192,14 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
         updatedAt: now,
       });
 
-      const mcpSpaceRes = await createSpaceRoute(
+      const readingSpaceRes = await createSpaceRoute(
         makeRequest('/api/admin/spaces', {
           cookie: owner.cookie,
-          body: { slug: 'mcp', name: 'MCP Space' },
+          body: { slug: 'reading', name: 'Reading Space' },
         }),
       );
-      expect(mcpSpaceRes.status).toBe(201);
-      expect((await mcpSpaceRes.json()).space.slug).toBe('mcp');
+      expect(readingSpaceRes.status).toBe(201);
+      expect((await readingSpaceRes.json()).space.slug).toBe('reading');
 
       // Actual live document `hello.mdx` in `main` still blocks creating space `hello` with 409
       const helloConflictRes = await createSpaceRoute(

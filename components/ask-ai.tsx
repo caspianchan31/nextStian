@@ -11,7 +11,7 @@ import { useCurrentSpace } from './use-current-space';
 import { highlighted, highlightUrl, useSearchState } from './use-search';
 import { APPLE_SPRING } from './ui/liquid-primitives';
 
-const SUGGESTIONS = ['乐观锁', 'Scoped API Key', 'llms.txt', '回滚'];
+const SUGGESTIONS = ['评审', 'API Key', '分享', '回滚'];
 
 /** Retrieval drawer. No model is wired in: it finds passages and hands them to your own AI. */
 export function AskAI({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -210,7 +210,7 @@ export function AskAI({ open, onClose }: { open: boolean; onClose: () => void })
                       <p className="text-[12.5px] text-[var(--lg-text-3)]">正在扫描最新知识库索引…</p>
                     ) : hits.length === 0 ? (
                       <p className="text-[12.5px] text-[var(--lg-text-2)]">
-                        {failed ? '请清空后重试。' : '可以换一个关键词，例如「乐观锁」「MCP」或「llms.txt」。'}
+                        {failed ? '请清空后重试。' : '可以换一个关键词，例如「评审」「分享」或「回滚」。'}
                       </p>
                     ) : (
                       <div className="flex flex-col gap-2">
@@ -254,7 +254,7 @@ export function AskAI({ open, onClose }: { open: boolean; onClose: () => void })
                 autoFocus
                 className="lg-input !rounded-full !py-2 !text-[13px]"
                 aria-label="输入检索问题"
-                placeholder="输入关键词，例如：乐观锁…"
+                placeholder="输入关键词，例如：评审…"
                 value={input}
                 onChange={(event) => setInput(event.target.value)}
               />

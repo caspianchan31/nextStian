@@ -196,8 +196,7 @@ describe('import/export engine — directory & ZIP roundtrip', () => {
     expect(entries).toEqual([...entries].sort((a, b) => a.localeCompare(b)));
     expect(entries).toContain('index.mdx');
     expect(entries).toContain('meta.json');
-    expect(entries).toContain('mcp/overview.mdx');
-    expect(entries).toContain('mcp/meta.json');
+    expect(entries).toContain('connect-ai.mdx');
 
     await resetDbForTests({ dataDir: 'memory://' });
     const reimported = await importFromZip(zipBytes, {
