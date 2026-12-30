@@ -213,6 +213,17 @@ export async function buildSource(
       typeof doc.frontmatter?.full === 'boolean'
         ? doc.frontmatter.full
         : /^full:\s*true\s*$/m.test(yaml);
+    const allows = (action: 'edit' | 'manage') =>
+      canReadPageChain(
+        principal,
+        space,
+        memberRole,
+        documentsById.get(doc.id)!,
+        permissionMap,
+        documentsById,
+        doc.path,
+        action,
+      );
     const summary: DocSummary = {
       path: doc.path,
       url: spaceDocUrl(doc.path, space.slug),
@@ -222,16 +233,8 @@ export async function buildSource(
       version: doc.version,
       docId: doc.id,
       parentId: doc.parentId,
-      canEdit: canReadPageChain(
-        principal,
-        space,
-        memberRole,
-        documentsById.get(doc.id)!,
-        permissionMap,
-        documentsById,
-        doc.path,
-        'edit',
-      ),
+      canEdit: allows('edit'),
+      canManage: allows('manage'),
       updatedAt: doc.updatedAt.toISOString(),
       lastActor: rowToActor(doc.updatedByType, doc.updatedById, doc.updatedByName),
       lastAction: doc.lastAction ?? 'create',

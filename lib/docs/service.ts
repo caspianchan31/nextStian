@@ -814,6 +814,7 @@ export interface DocSummary {
   parentId?: string | null;
   /** Whether the requesting principal may edit this page and its inherited ACL chain. */
   canEdit?: boolean;
+  canManage?: boolean;
   updatedAt: string;
   lastActor: ActorInfo;
   lastAction: string;

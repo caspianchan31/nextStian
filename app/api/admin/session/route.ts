@@ -138,6 +138,7 @@ export async function DELETE(request: Request) {
       headers: request.headers,
       asResponse: true,
     });
+    if (!signOutResponse.ok) throw new Error('Sign-out failed');
 
     const headers = new Headers({ 'Cache-Control': 'private, no-store' });
     copySetCookieHeaders(signOutResponse.headers, headers);
