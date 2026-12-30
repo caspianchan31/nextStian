@@ -272,6 +272,8 @@ export const revisions = pgTable(
     actorId: text('actor_id'),
     actorName: text('actor_name').notNull(),
     restoredFrom: text('restored_from'),
+    /** Written by a block editor save, which the rollback command undoes. Audit events expire. */
+    blockSaved: boolean('block_saved').notNull().default(false),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [

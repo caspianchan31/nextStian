@@ -1,6 +1,7 @@
 import { and, asc, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PUT as adminDocPut } from '@/app/api/admin/doc/route';
+import { purgeAuditEvents } from '@/lib/audit/retention';
 import { issueKey } from '@/lib/auth/keys';
 import { createUserPrincipal, type UserPrincipal } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, ensureDbReady, resetDbForTests, schema } from '@/lib/db';
@@ -11,6 +12,20 @@ import { rollbackBlockEditor } from '@/lib/editor/rollback';
 import { getSpaceForPrincipal, updateSpace } from '@/lib/spaces/service';
 
 const order = vi.hoisted(() => [] as string[]);
+/** The revision action whose insert fails, to break a write transaction partway. */
+const fault = vi.hoisted(() => ({ action: '' }));
+
+vi.mock('@/lib/docs/revisions', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/lib/docs/revisions')>();
+  return {
+    ...original,
+    insertRevisionTx: (...args: Parameters<typeof original.insertRevisionTx>) => {
+      order.push(`revision:${args[1].action}`);
+      if (args[1].action === fault.action) throw new Error('injected failure');
+      return original.insertRevisionTx(...args);
+    },
+  };
+});
 
 vi.mock('@/lib/editor/document', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/editor/document')>();
@@ -141,7 +156,27 @@ describe('block save', () => {
     await blockSave(docId, '新段落。');
 
     spy.mockRestore();
-    expect(order).toEqual(['parse', 'parse', 'transaction']);
+    expect(order.filter((step) => !step.startsWith('revision:'))).toEqual(['parse', 'parse', 'transaction']);
+  });
+
+  it('rolls back the page, the snapshot and the audit event when the write fails partway', async () => {
+    await enable();
+    const { docId } = await page('fault.mdx');
+    const db = await ensureDbReady();
+    await db.delete(schema.revisions).where(eq(schema.revisions.documentId, docId));
+    const before = await row(docId);
+    order.length = 0;
+    fault.action = 'replace';
+    try {
+      await expect(blockSave(docId, '新段落。')).rejects.toThrow('injected failure');
+    } finally {
+      fault.action = '';
+    }
+
+    /* The snapshot and the page update had already happened inside the transaction. */
+    expect(order.filter((step) => step.startsWith('revision:'))).toEqual(['revision:baseline', 'revision:replace']);
+    await expectUntouched(docId, before);
+    expect(await revisionsOf(docId)).toHaveLength(0);
   });
 
   it('refuses to record a save checked against content that has since changed', async () => {
@@ -362,6 +397,30 @@ describe('rollback', () => {
     ]);
     expect(await counts()).toEqual(before);
     expect((await getSpaceForPrincipal(owner, 'main')).blockEditor).toBe(true);
+  });
+
+  it('still finds block saves after their audit events have expired', async () => {
+    const { chain } = await history();
+    const original = (await revisionsOf(chain))[0].content;
+    const db = await ensureDbReady();
+    await db.update(schema.auditEvents).set({ createdAt: new Date(Date.now() - 90 * 24 * 60 * 60 * 1000) });
+    const retention = process.env.NEXTSTIAN_AUDIT_RETENTION_DAYS;
+    process.env.NEXTSTIAN_AUDIT_RETENTION_DAYS = '30';
+    try {
+      expect((await purgeAuditEvents()).events).toBeGreaterThan(0);
+    } finally {
+      if (retention === undefined) delete process.env.NEXTSTIAN_AUDIT_RETENTION_DAYS;
+      else process.env.NEXTSTIAN_AUDIT_RETENTION_DAYS = retention;
+    }
+    expect(await blockEvents()).toHaveLength(0);
+
+    const report = await rollbackBlockEditor({ space: 'main', restorePages: true });
+
+    expect(report.pages.find((entry) => entry.path === 'a-chain.mdx')).toMatchObject({
+      status: 'restored',
+      targetVersion: 1,
+    });
+    expect((await readDoc(owner, 'a-chain.mdx', 'main')).content).toBe(original);
   });
 
   it('turns the space off and lists block saved pages without restoring them', async () => {

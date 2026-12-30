@@ -79,18 +79,35 @@ describe('block editor round trip: syntax fixtures', () => {
     ['empty body', '---\ntitle: a\n---\n', 'mdx'] as const,
   ];
 
-  it.each(cases)('%s: unchanged output equals the source, or the page is refused', (name, source, format) => {
-    const result = openBlockDocument(source, format);
-    if (!result.ok) {
-      expect(result.reason).toMatch(/无法|不一致|超出/);
-      return;
-    }
-    const document = result.document;
-    expect(serializeBlockDocument(document, document.schema.nodeFromJSON(document.content))).toBe(source);
+  /* Every fixture must open. These are the ones with blocks kept read only, and how many. */
+  const readOnlyBlocks: Record<string, number> = {
+    cjk: 1,
+    mixedTasks: 1,
+    unevenTable: 1,
+    blockMath: 1,
+    footnote: 1,
+    reference: 1,
+    nestedComponents: 1,
+    cards: 1,
+    steps: 1,
+    tabs: 1,
+    accordions: 1,
+    openapiComponent: 1,
+    componentInList: 1,
+    unknownJsx: 1,
+    expression: 1,
+    esm: 2,
+    htmlBlock: 1,
+    comment: 1,
+  };
+
+  it.each(cases)('%s: opens, and unchanged output equals the source', (name, source, format) => {
+    const { document, doc } = open(source, format);
+    expect(document.opaque.length).toBe(readOnlyBlocks[name] ?? 0);
+    expect(serializeBlockDocument(document, doc)).toBe(source);
   });
 
   it.each(cases)('%s: adding a paragraph leaves the existing bytes alone', (_name, source, format) => {
-    if (!openBlockDocument(source, format).ok) return;
     const { document, doc } = open(source, format);
     const added = edit(doc, (tr) =>
       tr.insert(tr.doc.content.size, document.schema.node('paragraph', null, document.schema.text('新增段落'))),

@@ -122,10 +122,10 @@ async function openPage() {
     space: 'main',
     path: 'child.mdx',
     title: '子页面',
-    content: '第一版。',
+    content: '## 机密大纲一\n\n机密正文一。',
     parentId: parent.docId,
   });
-  await replaceDoc(owner.principal, { space: 'main', path: 'child.mdx', content: '---\ntitle: 子页面\n---\n\n第二版。\n', expectedVersion: 1 });
+  await replaceDoc(owner.principal, { space: 'main', path: 'child.mdx', content: '---\ntitle: 子页面\n---\n\n## 机密大纲二\n\n机密正文二。\n', expectedVersion: 1 });
   return { parentId: parent.docId, docId: child.docId, version: 2 };
 }
 
@@ -233,6 +233,7 @@ describe('access revoked while the editor is open', () => {
     for (const run of [(p: Page, h: Record<string, string>) => save(p, h, 'blocks'), save, upload, restore]) {
       const response = await run(page, { cookie: writer.cookie });
       expect([401, 403, 404, 409]).toContain(response.status);
+      expect(await response.clone().text()).not.toMatch(/机密/);
       const failure = await failureOf(response);
       /* A deleted page has moved on a version, so a restore there reads as a conflict. */
       expect(['blocked', 'conflict']).toContain(failure?.kind);
@@ -252,9 +253,70 @@ describe('access revoked while the editor is open', () => {
     const before = await stored(page);
 
     for (const run of [save, upload, restore]) {
-      expect((await run(page, { authorization: `Bearer ${key.token}` })).status).toBe(401);
+      const response = await run(page, { authorization: `Bearer ${key.token}` });
+      expect(response.status).toBe(401);
+      expect(await response.text()).not.toMatch(/机密/);
     }
     expect(await stored(page)).toEqual(before);
+  });
+});
+
+const grantExpiries: Record<string, (page: Page) => Promise<() => Promise<unknown>>> = {
+  'the space grant': async () => {
+    const db = await ensureDbReady();
+    const grants = schema.spaceMemberGrants;
+    const own = and(eq(grants.spaceId, DEFAULT_SPACE_ID), eq(grants.userId, writer.principal.userId));
+    const set = (expiresAt: Date) => db.update(grants).set({ expiresAt }).where(own);
+    await set(new Date(Date.now() + 60 * 60 * 1000));
+    return () => set(new Date(Date.now() - 1000));
+  },
+  'the page grant': async (page) => {
+    await setRole('editor');
+    const db = await ensureDbReady();
+    await updatePageAccess(
+      db,
+      owner.principal,
+      { id: DEFAULT_SPACE_ID, visibility: 'public' },
+      null,
+      { id: page.docId, spaceId: DEFAULT_SPACE_ID, parentId: page.parentId, accessMode: 'inherit' },
+      {
+        accessMode: 'restricted',
+        grants: [
+          {
+            subjectType: 'user',
+            subjectId: writer.principal.userId,
+            role: 'editor',
+            expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+          },
+        ],
+      },
+    );
+    const grants = schema.documentPermissionGrants;
+    return () =>
+      db
+        .update(grants)
+        .set({ expiresAt: new Date(Date.now() - 1000) })
+        .where(and(eq(grants.documentId, page.docId), eq(grants.subjectId, writer.principal.userId)));
+  },
+};
+
+describe('a grant that expires while the editor is open', () => {
+  it.each(Object.keys(grantExpiries))('saves while %s lasts and refuses every write afterwards', async (name) => {
+    const page = await openPage();
+    const expire = await grantExpiries[name](page);
+    expect((await save(page, { cookie: writer.cookie }, 'blocks')).status).toBe(200);
+    const current = { ...page, version: page.version + 1 };
+
+    await expire();
+    const before = await stored(current);
+
+    for (const run of [(p: Page, h: Record<string, string>) => save(p, h, 'blocks'), save, upload, restore]) {
+      const response = await run(current, { cookie: writer.cookie });
+      expect([403, 404]).toContain(response.status);
+      expect(await response.clone().text()).not.toMatch(/机密/);
+      expect((await failureOf(response))?.kind).toBe('blocked');
+    }
+    expect(await stored(current)).toEqual(before);
   });
 });
 

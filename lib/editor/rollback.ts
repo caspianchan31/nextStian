@@ -9,7 +9,6 @@ import { ensureDbReady, schema, type AppDb } from '../db';
 import { getMemberRole, restoreRevision } from '../docs/service';
 import { DocsError } from '../errors';
 import { updateSpace } from '../spaces/service';
-import { BLOCK_SAVE_EVENT } from './conversion';
 
 export interface BlockEditorRollbackOptions {
   space: string;
@@ -66,24 +65,18 @@ async function loadActor(db: AppDb, email?: string): Promise<UserPrincipal> {
   });
 }
 
-/** Maps each page to its block saves as `toVersion -> fromVersion`. */
+/**
+ * The versions of each page that block saves wrote. Read from the history itself, because audit
+ * events are deleted once they pass the retention period.
+ */
 async function loadBlockSaves(db: AppDb, spaceId: string) {
-  const events = await db
-    .select({ targetId: schema.auditEvents.targetId, metadata: schema.auditEvents.metadata })
-    .from(schema.auditEvents)
-    .where(
-      and(
-        eq(schema.auditEvents.spaceId, spaceId),
-        eq(schema.auditEvents.eventType, BLOCK_SAVE_EVENT),
-      ),
-    );
-  const pages = new Map<string, { path: string; saves: Map<number, number> }>();
-  for (const { targetId, metadata } of events) {
-    const { path, fromVersion, toVersion } = metadata ?? {};
-    if (!targetId || typeof fromVersion !== 'number' || typeof toVersion !== 'number') continue;
-    const page = pages.get(targetId) ?? { path: String(path), saves: new Map<number, number>() };
-    page.saves.set(toVersion, fromVersion);
-    pages.set(targetId, page);
+  const rows = await db
+    .select({ documentId: schema.revisions.documentId, version: schema.revisions.version })
+    .from(schema.revisions)
+    .where(and(eq(schema.revisions.spaceId, spaceId), eq(schema.revisions.blockSaved, true)));
+  const pages = new Map<string, Set<number>>();
+  for (const { documentId, version } of rows) {
+    pages.set(documentId, (pages.get(documentId) ?? new Set()).add(version));
   }
   return pages;
 }
@@ -110,7 +103,7 @@ export async function rollbackBlockEditor(
   if (!dryRun && space.blockEditor) await updateSpace(actor, slug, { blockEditor: false });
 
   const pages: BlockEditorRollbackPage[] = [];
-  for (const [documentId, { path, saves }] of await loadBlockSaves(db, space.id)) {
+  for (const [documentId, saved] of await loadBlockSaves(db, space.id)) {
     const [doc] = await db
       .select({
         path: schema.documents.path,
@@ -121,15 +114,12 @@ export async function rollbackBlockEditor(
       .where(and(eq(schema.documents.spaceId, space.id), eq(schema.documents.id, documentId)))
       .limit(1);
     if (!doc || doc.deletedAt) {
-      pages.push({ documentId, path: doc?.path ?? path, status: 'skipped', reason: 'page is deleted' });
+      pages.push({ documentId, path: doc?.path ?? documentId, status: 'skipped', reason: 'page is deleted' });
       continue;
     }
 
     let targetVersion = doc.version;
-    for (let from = saves.get(targetVersion); from !== undefined && from < targetVersion; ) {
-      targetVersion = from;
-      from = saves.get(targetVersion);
-    }
+    while (saved.has(targetVersion)) targetVersion -= 1;
     const page = { documentId, path: doc.path, currentVersion: doc.version };
     if (targetVersion === doc.version) {
       pages.push({

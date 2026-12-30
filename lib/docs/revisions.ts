@@ -118,6 +118,7 @@ export async function insertRevisionTx(
     summary: string;
     actor: ActorInfo;
     restoredFrom?: number;
+    blockSaved?: boolean;
     createdAt: Date;
   },
 ): Promise<RevisionRow> {
@@ -140,6 +141,7 @@ export async function insertRevisionTx(
       actorId: input.actor.id,
       actorName: input.actor.name,
       restoredFrom: input.restoredFrom === undefined ? null : String(input.restoredFrom),
+      blockSaved: input.blockSaved ?? false,
       createdAt: input.createdAt,
     })
     .returning();

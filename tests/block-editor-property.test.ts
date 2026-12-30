@@ -72,7 +72,7 @@ function positions(doc: ProseNode): number[] {
 
 function check(name: string, source: string, format: BlockFormat, seed: number): number {
   const opened = openBlockDocument(source, format);
-  if (!opened.ok) return 0;
+  if (!opened.ok) throw new Error(`: ${opened.reason}`);
   const document: BlockDocument = opened.document;
   const doc = document.schema.nodeFromJSON(document.content);
   const before = facts(source, format);

@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import { canonicalDocument } from '@/lib/editor/canonical';
 import { insertImageTransaction, moveBlockTransaction } from '@/lib/editor/commands';
+import type { BlockCheck } from '@/lib/editor/leave';
 import {
   openBlockDocument,
   removedOpaque,
@@ -43,7 +44,7 @@ import { isSafeUrl } from '@/lib/docs/validate';
 
 export interface BlockEditorHandle {
   /** The verified MDX, or why it cannot be written; `removed` lists read only content that is gone. */
-  check: () => { ok: true; source: string; removed: string[] } | { ok: false; reason: string };
+  check: () => BlockCheck;
   insertImage: (markdown: string) => void;
   /** The editor's content is now on the server, so later removals are counted from it. */
   saved: () => void;
@@ -439,10 +440,10 @@ function BlockSurface({
     editorRef.current = editor;
     /* Only a page that opened has a handle, so a refused page still saves as plain source. */
     handleRef.current = editor && {
-      check: () => {
-        const result = verifyBlockDocument(baseRef.current, editor.state.doc);
-        return result.ok ? { ...result, removed: removedOpaque(baseRef.current, editor.state.doc) } : result;
-      },
+      check: () => ({
+        ...verifyBlockDocument(baseRef.current, editor.state.doc),
+        removed: removedOpaque(baseRef.current, editor.state.doc),
+      }),
       insertImage: (markdown) => apply(editor, insertImageTransaction(editor.state, markdown)),
       saved: () => {
         baseRef.current = { ...baseRef.current, content: editor.getJSON() };

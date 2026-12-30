@@ -2,7 +2,8 @@ import type { Node as ProseNode } from '@tiptap/pm/model';
 import { EditorState, NodeSelection, TextSelection, type Transaction } from '@tiptap/pm/state';
 import { describe, expect, it } from 'vitest';
 import { insertImageTransaction, moveBlockTransaction } from '@/lib/editor/commands';
-import { openBlockDocument, verifyBlockDocument, type BlockDocument } from '@/lib/editor/document';
+import { openBlockDocument, removedOpaque, verifyBlockDocument, type BlockDocument } from '@/lib/editor/document';
+import { mayLeaveBlocks, type BlockCheck } from '@/lib/editor/leave';
 import { blockExtensions, flattenLineBreaks } from '@/lib/editor/schema';
 import { page } from './helpers/block-editor-fixtures';
 
@@ -272,5 +273,47 @@ describe('toolbar commands', () => {
     const { document, doc } = open('```js\nconst a = 1;\n```');
     const tr = insertImageTransaction(state(doc, (node) => TextSelection.create(node, inside(node, 'const', 3))), '![x](/x.png)');
     expect(savedBody(document, tr.doc)).toBe('```js\nconst a = 1;\n```\n\n![x](/x.png)');
+  });
+});
+
+describe('leaving block editing', () => {
+  const afterRemoving = (index: number): BlockCheck => {
+    const { document, doc } = open('<Cards>\n  <Card title="甲" />\n</Cards>\n\n正文。');
+    let position = 0;
+    for (let i = 0; i < index; i += 1) position += doc.child(i).nodeSize;
+    const next = edit(doc, (tr) => tr.delete(position, position + doc.child(index).nodeSize));
+    return { ...verifyBlockDocument(document, next), removed: removedOpaque(document, next) };
+  };
+
+  it('asks before taking away a removal of read only content, and stays when declined', () => {
+    const questions: string[] = [];
+    const answer = (reply: boolean) => (question: string) => {
+      questions.push(question);
+      return reply;
+    };
+
+    expect(mayLeaveBlocks(afterRemoving(0), answer(false))).toBe(false);
+    expect(mayLeaveBlocks(afterRemoving(0), answer(true))).toBe(true);
+    expect(questions).toHaveLength(2);
+    expect(questions[0]).toContain('有 1 处只读内容已被删除（如：<Cards>）');
+  });
+
+  it('asks nothing when no read only content is gone', () => {
+    const ask = () => {
+      throw new Error('asked');
+    };
+    expect(mayLeaveBlocks(afterRemoving(1), ask)).toBe(true);
+  });
+
+  it('asks about both a block that cannot be written and a removal', () => {
+    const questions: string[] = [];
+    const check: BlockCheck = { ok: false, reason: '第 1 个内容块无法原样写成 MDX', removed: ['<Cards />'] };
+    expect(
+      mayLeaveBlocks(check, (question) => {
+        questions.push(question);
+        return true;
+      }),
+    ).toBe(true);
+    expect(questions).toHaveLength(2);
   });
 });

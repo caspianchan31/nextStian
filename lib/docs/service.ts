@@ -1843,6 +1843,7 @@ export async function replaceDoc(
       action: 'replace',
       summary: input.summary?.slice(0, 120) || '整篇替换',
       actor: principal.actor,
+      blockSaved: checkedContent !== undefined,
       createdAt: now,
     });
 

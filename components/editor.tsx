@@ -36,6 +36,7 @@ import { DEFAULT_SPACE_SLUG, extractSpaceFromPathname, fetchSpace } from '@/lib/
 import { refreshStats, useStats } from '@/lib/client/stats';
 import { useUnsavedGuard } from '@/lib/client/unsaved-guard';
 import type { BlockEditorHandle } from './block-editor';
+import { mayLeaveBlocks, removedQuestion } from '@/lib/editor/leave';
 import { ConflictDialog } from './collab/conflict-dialog';
 import { DiffViewer } from './diff-viewer';
 import {
@@ -1083,20 +1084,23 @@ export function Editor({
       toast.error('无法保存为 MDX', { description: result.reason, duration: 10000 });
       return null;
     }
-    if (result.removed.length) {
-      const first = result.removed[0].split('\n')[0].slice(0, 60);
-      if (!window.confirm(`有 ${result.removed.length} 处只读内容已被删除（如：${first}），确定保存？`)) return null;
-    }
+    const question = removedQuestion(result.removed, '确定保存？');
+    if (question && !window.confirm(question)) return null;
     return result.source;
   }
 
-  function changeMode(next: ViewMode) {
+  /** Before anything that takes the block editor off the screen while keeping its content. */
+  function leaveBlocks(): boolean {
     const handle = blockHandle.current;
-    if (handle && next !== 'blocks') {
-      const result = handle.check();
-      if (!result.ok && !window.confirm(`${result.reason}\n仍要离开块编辑吗？离开后请在源码里检查这一处。`)) return;
-      if (!result.ok) blockOutput.current = null;
-    }
+    if (!handle) return true;
+    const result = handle.check();
+    if (!mayLeaveBlocks(result, (question) => window.confirm(question))) return false;
+    if (!result.ok) blockOutput.current = null;
+    return true;
+  }
+
+  function changeMode(next: ViewMode) {
+    if (next !== 'blocks' && !leaveBlocks()) return;
     setMode(next);
   }
 
@@ -1582,14 +1586,15 @@ export function Editor({
             <button
               type="button"
               className="lg-btn lg-btn-sm shrink-0"
-              onClick={() =>
+              onClick={() => {
+                if (!leaveBlocks()) return;
                 void openCompare({
                   baseVersion: doc.version,
                   content: draft,
                   title: pageTitle,
                   description: pageDescription,
-                })
-              }
+                });
+              }}
             >
               对比改动
             </button>
