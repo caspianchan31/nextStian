@@ -17,6 +17,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { parse as parseYaml } from 'yaml';
 import { api, ApiError, copyText, formatTime } from '@/lib/client/api';
 import {
   registerAssetInsertHandler,
@@ -30,6 +31,7 @@ import {
   removeEditorDraft,
   writeEditorDraft,
 } from '@/lib/client/editor-drafts';
+import { pageLink } from '@/lib/client/page-tree';
 import { DEFAULT_SPACE_SLUG, extractSpaceFromPathname } from '@/lib/client/spaces';
 import { refreshStats, useStats } from '@/lib/client/stats';
 import { useUnsavedGuard } from '@/lib/client/unsaved-guard';
@@ -83,19 +85,40 @@ type PreviewBlock =
   | { type: 'cards'; cards: { title: string; description?: string }[] }
   | { type: 'p'; text: string };
 
-function parseFrontmatter(source: string): { title?: string; description?: string; body: string } {
+/** End of a top-level key: folded and block values continue on indented or blank lines. */
+function frontmatterKeyEnd(lines: readonly string[], start: number): number {
+  let end = start + 1;
+  while (end < lines.length && /^(?:\s|$)/.test(lines[end])) end += 1;
+  while (end > start + 1 && lines[end - 1].trim() === '') end -= 1;
+  return end;
+}
+
+/** `undefined` when the key is absent, `null` while its value cannot be parsed. */
+function readFrontmatterValue(lines: readonly string[], key: 'title' | 'description'): string | null | undefined {
+  const start = lines.findIndex((line) => new RegExp(`^${key}\\s*:`).test(line));
+  if (start < 0) return undefined;
+  try {
+    const block = lines.slice(start, frontmatterKeyEnd(lines, start)).join('\n');
+    const value = (parseYaml(block, { maxAliasCount: 0 }) as Record<string, unknown>)[key];
+    return value == null ? '' : String(value);
+  } catch {
+    return null;
+  }
+}
+
+export function parseEditorFrontmatter(source: string): {
+  title?: string | null;
+  description?: string | null;
+  body: string;
+} {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n*/.exec(source);
   if (!match) return { body: source };
-  let title: string | undefined;
-  let description: string | undefined;
-  for (const line of match[1].split(/\r?\n/)) {
-    const kv = /^([a-zA-Z0-9_-]+)\s*:\s*(.+)$/.exec(line.trim());
-    if (!kv) continue;
-    const val = kv[2].trim().replace(/^["']|["']$/g, '');
-    if (kv[1] === 'title') title = val;
-    else if (kv[1] === 'description') description = val;
-  }
-  return { title, description, body: source.slice(match[0].length) };
+  const lines = match[1].split(/\r?\n/);
+  return {
+    title: readFrontmatterValue(lines, 'title'),
+    description: readFrontmatterValue(lines, 'description'),
+    body: source.slice(match[0].length),
+  };
 }
 
 export function comparableDocumentUrl(url: string): string {
@@ -126,16 +149,19 @@ export function updateEditorFrontmatter(source: string, title: string, descripti
   let hasTitle = false;
   let hasDescription = false;
 
-  for (const line of lines) {
-    if (/^\s*title\s*:/i.test(line)) {
+  for (let index = 0; index < lines.length; ) {
+    const line = lines[index];
+    const key = /^(title|description)\s*:/i.exec(line)?.[1].toLowerCase();
+    if (key === 'title') {
       nextLines.push(`title: ${JSON.stringify(cleanTitle)}`);
       hasTitle = true;
-    } else if (/^\s*description\s*:/i.test(line)) {
+    } else if (key === 'description') {
       if (cleanDescription) nextLines.push(`description: ${JSON.stringify(cleanDescription)}`);
       hasDescription = true;
     } else {
       nextLines.push(line);
     }
+    index = key ? frontmatterKeyEnd(lines, index) : index + 1;
   }
 
   if (!hasTitle) nextLines.unshift(`title: ${JSON.stringify(cleanTitle)}`);
@@ -263,7 +289,7 @@ function PreviewCodeBlock({ code, lang }: { code: string; lang?: string }) {
 /** Lightweight safe preview renderer (pure React elements, zero HTML injection). */
 function SafeMarkdownPreview({ source }: { source: string }) {
   const { title, description, blocks } = useMemo(() => {
-    const { title: fmTitle, description: fmDesc, body } = parseFrontmatter(source);
+    const { title: fmTitle, description: fmDesc, body } = parseEditorFrontmatter(source);
     const lines = body.split(/\r?\n/);
     const out: PreviewBlock[] = [];
     let i = 0;
@@ -422,7 +448,7 @@ function SafeMarkdownPreview({ source }: { source: string }) {
   }
 
   return (
-    <div className="flex flex-col gap-3.5 text-[13.5px] leading-[1.75] text-[var(--lg-text-2)]">
+    <div className="flex flex-col gap-3.5 break-words text-[13.5px] leading-[1.75] text-[var(--lg-text-2)]">
       {title && (
         <div className="border-b border-[var(--lg-hairline)] pb-3">
           <h1 className="text-[1.45rem] font-bold tracking-[-0.025em] text-[var(--lg-text)]">{title}</h1>
@@ -608,13 +634,7 @@ export function buildEditorDocQuery(
 }
 
 export function buildEditorDocumentPath(spaceSlug: string, relPath: string): string {
-  const space = encodeURIComponent(spaceSlug.trim().replace(/^\/+|\/+$/g, ''));
-  const segments = normalizeEditorDocPath(relPath)
-    .replace(/\.(?:md|mdx)$/i, '')
-    .split('/')
-    .filter(Boolean)
-    .map(encodeURIComponent);
-  return `/edit/${space}${segments.length > 0 ? `/${segments.join('/')}` : ''}`;
+  return pageLink(spaceSlug.trim().replace(/^\/+|\/+$/g, ''), normalizeEditorDocPath(relPath), '/edit');
 }
 
 export function Editor({
@@ -788,7 +808,7 @@ export function Editor({
       ]);
       setDoc(next);
       setDraft(next.content);
-      const parsed = parseFrontmatter(next.content);
+      const parsed = parseEditorFrontmatter(next.content);
       const title = next.title || parsed.title || '';
       const description = next.description ?? parsed.description ?? '';
       setPageTitle(title);
@@ -903,7 +923,11 @@ export function Editor({
   );
 
   async function afterWrite(path: string) {
-    await Promise.all([loadList(), open(path), refreshStats(spaceSlug)]);
+    try {
+      await Promise.all([loadList(), open(path), refreshStats(spaceSlug)]);
+    } catch {
+      toast.warning('内容已写入，但编辑器刷新失败，请重新载入页面');
+    }
     router.refresh();
   }
 
@@ -1200,24 +1224,26 @@ export function Editor({
 
   return (
     <div className="flex min-w-0 flex-1 flex-col">
-      <div className="border-b border-[var(--lg-hairline)] px-4 py-4 sm:px-7 sm:py-5">
+      <div className="border-b border-[var(--lg-hairline)] px-4 py-2 sm:px-7 sm:py-5">
         <input
           aria-label="页面标题"
-          className="w-full bg-transparent text-[24px] font-semibold tracking-[-0.035em] text-[var(--lg-text)] outline-none placeholder:text-[var(--lg-text-3)] sm:text-[26px]"
+          className="w-full bg-transparent text-[18px] font-semibold tracking-[-0.035em] text-[var(--lg-text)] outline-none placeholder:text-[var(--lg-text-3)] sm:text-[26px]"
           value={pageTitle}
+          readOnly={busy}
           onChange={(event) => setPageTitle(event.target.value)}
           placeholder="未命名页面"
         />
         <input
           aria-label="页面描述"
-          className="mt-2 w-full bg-transparent text-[13px] text-[var(--lg-text-2)] outline-none placeholder:text-[var(--lg-text-3)]"
+          className="w-full bg-transparent text-[13px] text-[var(--lg-text-2)] outline-none placeholder:text-[var(--lg-text-3)] sm:mt-2"
           value={pageDescription}
+          readOnly={busy}
           onChange={(event) => setPageDescription(event.target.value)}
           placeholder="添加页面描述…"
         />
       </div>
       {/* Compact 1-row Editor Toolbar directly under integrated topbar (Design Master 03) */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--lg-hairline)] px-4 py-3 max-sm:flex-col max-sm:items-stretch max-sm:gap-3 sm:px-5">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--lg-hairline)] px-4 py-3 max-sm:flex-col max-sm:items-stretch max-sm:gap-2 max-sm:px-3 max-sm:py-2 sm:px-5">
         <div className="flex min-w-0 flex-wrap items-center gap-2.5 max-sm:w-full max-sm:flex-nowrap">
           <span className="lg-chip lg-mono !rounded-full !px-2.5 !py-0.5">{spaceSlug}</span>
           <select
@@ -1225,9 +1251,15 @@ export function Editor({
             className="lg-input !w-auto max-w-[260px] !rounded-[9px] !py-1.5 font-medium max-sm:min-w-0 max-sm:flex-1"
             value={doc.path}
             onChange={(event) => {
+              const next = docs.find((item) => item.path === event.target.value);
+              if (!next) return;
               if (dirty && !window.confirm('放弃未保存的修改？')) return;
-                discardDraft();
-              open(event.target.value).catch(fail);
+              discardDraft();
+              if (comparableDocumentUrl(next.url) === comparableDocumentUrl(initialUrl)) {
+                open(next.path).catch(fail);
+              } else {
+                router.replace(next.url.replace(/^\/docs/, '/edit'));
+              }
             }}
           >
             {docs.map((item) => (
@@ -1257,20 +1289,22 @@ export function Editor({
           </GlassTooltip>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 max-sm:grid max-sm:grid-cols-2 max-sm:gap-2">
+        <div className="flex flex-wrap items-center gap-2.5 max-sm:flex-nowrap max-sm:gap-2">
           <button
             type="button"
-            className="lg-btn lg-btn-sm !h-[32px] max-sm:w-full"
+            className="lg-btn lg-btn-sm !h-[32px]"
             onClick={() => beginCreate(docs.map((item) => item.path))}
           >
             <Plus className="h-3.5 w-3.5" strokeWidth={1.9} />
-            <span>新建文档</span>
+            <span>
+              新建<span className="max-sm:hidden">文档</span>
+            </span>
           </button>
           <button
             type="button"
             onClick={toggleAssetDrawer}
             aria-expanded={assetsOpen}
-            className={`lg-btn lg-btn-sm !h-[32px] max-sm:w-full ${
+            className={`lg-btn lg-btn-sm !h-[32px] max-sm:!hidden ${
               assetsOpen ? '!border-transparent !bg-[var(--lg-ink)] !text-[var(--lg-ink-fg)]' : ''
             }`}
           >
@@ -1290,7 +1324,7 @@ export function Editor({
             ]}
           />
 
-          <PrimaryActionButton loading={busy} disabled={!dirty} onClick={save} className="!h-[32px] max-sm:w-full">
+          <PrimaryActionButton loading={busy} disabled={!dirty} onClick={save} className="!h-[32px] max-sm:flex-1">
             <span>保存快照</span>
           </PrimaryActionButton>
         </div>
@@ -1320,7 +1354,7 @@ export function Editor({
 
       {/* Architectural 3-column / 2-column split separated by 1px hairline dividers (Design Master 03) */}
       <div
-        className={`grid min-h-[540px] flex-1 divide-y divide-[var(--lg-hairline)] lg:divide-x lg:divide-y-0 ${
+        className={`grid min-h-[540px] flex-1 divide-y divide-[var(--lg-hairline)] lg:h-[calc(100dvh-252px)] lg:min-h-[360px] lg:flex-none lg:grid-rows-[minmax(0,1fr)] lg:divide-x lg:divide-y-0 ${
           mode === 'split'
             ? 'lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_300px]'
             : 'lg:grid-cols-[minmax(0,1fr)_300px]'
@@ -1328,8 +1362,8 @@ export function Editor({
       >
         {/* Column 1: Markdown / MDX Source Editor with Line Number Gutter */}
         {mode !== 'preview' && (
-          <div className="flex min-w-0 flex-col">
-            <div className="flex items-center justify-between border-b border-[var(--lg-hairline)] px-5 py-2.5 text-[12px]">
+          <div className="flex min-w-0 flex-col lg:min-h-0 lg:overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-[var(--lg-hairline)] px-5 py-2.5 text-[12px] max-sm:sr-only">
               <label htmlFor="doc-source" className="font-medium text-[var(--lg-text)]">
                 Markdown / MDX 源码 · ⌘S 保存
               </label>
@@ -1338,11 +1372,11 @@ export function Editor({
               </span>
             </div>
 
-            <div className="relative flex min-h-[480px] flex-1">
+            <div className="relative flex min-h-[480px] flex-1 max-lg:h-[calc(100dvh-270px)] max-lg:min-h-[320px] max-lg:flex-none lg:min-h-[240px]">
               <div
                 ref={gutterRef}
                 aria-hidden
-                className="lg-mono hidden w-11 shrink-0 select-none overflow-hidden py-4 pe-3 text-end text-[11.5px] leading-[1.72] text-[var(--lg-text-3)] sm:block"
+                className="lg-mono hidden w-11 shrink-0 select-none overflow-hidden pb-8 pe-3 pt-4 text-end text-[11.5px] leading-[21.5px] text-[var(--lg-text-3)] sm:block"
               >
                 {lines.map((_, idx) => (
                   <div key={idx}>{idx + 1}</div>
@@ -1351,19 +1385,22 @@ export function Editor({
               <textarea
                 ref={textareaRef}
                 id="doc-source"
-                wrap="off"
-                className="lg-mono min-h-[480px] w-full flex-1 resize-none overflow-x-auto whitespace-pre bg-transparent py-4 pe-5 ps-4 text-[12.5px] leading-[1.72] text-[var(--lg-text)] outline-none sm:ps-1"
+                className="lg-mono w-full flex-1 resize-none overflow-x-auto whitespace-pre-wrap break-words bg-transparent py-4 pe-5 ps-4 text-[12.5px] leading-[21.5px] text-[var(--lg-text)] outline-none sm:whitespace-pre sm:break-normal sm:ps-1"
                 spellCheck={false}
                 value={draft}
+                readOnly={busy}
                 onScroll={(event) => {
                   if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
                 }}
                 onChange={(event) => {
                   const nextDraft = event.target.value;
-                  const parsed = parseFrontmatter(nextDraft);
+                  const before = parseEditorFrontmatter(draft);
+                  const after = parseEditorFrontmatter(nextDraft);
                   setDraft(nextDraft);
-                  setPageTitle(parsed.title ?? '');
-                  setPageDescription(parsed.description ?? '');
+                  if (after.title !== null && after.title !== before.title) setPageTitle(after.title ?? '');
+                  if (after.description !== null && after.description !== before.description) {
+                    setPageDescription(after.description ?? '');
+                  }
                 }}
               />
             </div>
@@ -1392,23 +1429,23 @@ export function Editor({
 
         {/* Column 2: Real-time Safe Preview */}
         {mode !== 'edit' && (
-          <div className="flex min-w-0 flex-col">
+          <div className="flex min-w-0 flex-col lg:min-h-0">
             <div className="border-b border-[var(--lg-hairline)] px-5 py-2.5 text-[12px] font-medium text-[var(--lg-text)]">
               实时预览
             </div>
-            <div className="min-h-[480px] flex-1 overflow-y-auto px-6 py-5">
+            <div className="min-h-[480px] flex-1 overflow-y-auto px-6 py-5 lg:min-h-0">
               <SafeMarkdownPreview source={draft} />
             </div>
           </div>
         )}
 
         {/* Column 3: Revision Timeline (Design Master 03) */}
-        <aside className="flex min-w-0 flex-col">
+        <aside className="flex min-w-0 flex-col lg:min-h-0">
           <div className="border-b border-[var(--lg-hairline)] px-5 py-2.5 text-[12px] font-medium text-[var(--lg-text)]">
             修订时间轴 · {revisions.length} 个快照
           </div>
 
-          <ol className="flex max-h-[620px] flex-1 flex-col gap-2.5 overflow-y-auto p-4">
+          <ol className="flex max-h-[620px] flex-1 flex-col gap-2.5 overflow-y-auto p-4 lg:max-h-none lg:min-h-0">
             {revisions.map((revision, index) => {
               const isAgent = revision.actor.type === 'api_key';
               const isSystem = revision.actor.type === 'system';

@@ -277,6 +277,11 @@ body {
   color: var(--lg-text-2);
 }
 
+/* Headings are flex rows, so the anchor needs to shrink before a long word can wrap. */
+.lg-prose.prose :is(h1, h2, h3, h4, h5, h6) > a {
+  min-width: 0;
+}
+
 .lg-prose.prose strong {
   color: var(--lg-text);
   font-weight: 600;

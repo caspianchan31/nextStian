@@ -1,12 +1,16 @@
 import type { Metadata } from 'next';
+import Link from 'next/link';
 import { notFound, redirect, unstable_rethrow } from 'next/navigation';
-import { ChevronRight } from 'lucide-react';
+import { ChevronRight, FilePlus2 } from 'lucide-react';
+import { flattenTree } from 'fumadocs-core/page-tree';
 import { DocActions } from '@/components/doc-actions';
 import { EmbeddedToc } from '@/components/embedded-toc';
 import { resolvePrincipal } from '@/lib/auth/principal';
+import { canWriteSpaceWithRole, type Principal } from '@/lib/auth/types';
+import { ensureDbReady } from '@/lib/db';
 import { parseDocsRouteSlug } from '@/lib/docs/paths';
 import { renderMarkdown } from '@/lib/docs/render';
-import { listVisibleSpaceSlugs, resolvePageRedirect } from '@/lib/docs/service';
+import { listVisibleSpaceSlugs, resolveAuthorizedSpaceWithRole, resolvePageRedirect } from '@/lib/docs/service';
 import { getSource, type Loader } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
 import { timeRender } from '@/lib/metrics/registry';
@@ -53,6 +57,34 @@ async function redirectOrNotFound({ principal, parsed }: Awaited<ReturnType<type
   notFound();
 }
 
+/** Shown at the root of a readable space that has no page this reader can open. */
+async function EmptySpace({ principal, spaceSlug }: { principal: Principal; spaceSlug: string }) {
+  const { space, memberRole } = await resolveAuthorizedSpaceWithRole(
+    await ensureDbReady(),
+    principal,
+    spaceSlug,
+    'read',
+  );
+  const canCreate = principal.kind === 'user' && canWriteSpaceWithRole(principal, space, 'write', memberRole);
+
+  return (
+    <div className="flex min-w-0 flex-1 flex-col items-center justify-center gap-3 px-5 py-20 text-center">
+      <span className="grid h-11 w-11 place-items-center rounded-2xl border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] text-[var(--lg-text-2)]">
+        <FilePlus2 className="h-5 w-5" strokeWidth={1.8} />
+      </span>
+      <h1 className="text-[18px] font-bold tracking-[-0.025em] text-[var(--lg-text)]">这里还没有文档</h1>
+      <p className="max-w-md break-words text-[13px] leading-relaxed text-[var(--lg-text-2)]">
+        空间 <code className="lg-mono">{space.slug}</code> 里目前没有你可以查看的页面。
+      </p>
+      {canCreate && (
+        <Link className="lg-btn lg-btn-primary mt-1" href={`/edit/${encodeURIComponent(space.slug)}?new=1`}>
+          创建第一篇文档
+        </Link>
+      )}
+    </div>
+  );
+}
+
 export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   const { slug } = await props.params;
   const route = await loadPageForRoute(slug);
@@ -73,7 +105,17 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   }
 
   const page = source.getPage(parsed.docSlug);
-  if (!page) return redirectOrNotFound(route);
+  if (!page) {
+    if (parsed.docSlug.length > 0) return redirectOrNotFound(route);
+    const moved = await resolvePageRedirect(principal, parsed.spaceSlug, parsed.docSlug);
+    if (moved) redirect(moved.url);
+    // meta.json can put external links in the tree, so only follow entries that are pages.
+    const pageUrls = source.getPages().map((item) => item.url);
+    const known = new Set(pageUrls);
+    const first = flattenTree(source.getPageTree().children).find((item) => known.has(item.url))?.url ?? pageUrls[0];
+    if (first) redirect(first);
+    return <EmptySpace principal={principal} spaceSlug={parsed.spaceSlug} />;
+  }
 
   const { summary, body, format } = page.data;
   const slugPath = page.url.replace(/^\/docs/, '');
@@ -105,16 +147,16 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   const showAgentSuffix = principal.kind !== 'anonymous' && summary.lastActor.type === 'api_key';
 
   return (
-    <div className="mx-auto flex w-full max-w-[1080px] flex-1 gap-10 px-5 py-7 sm:px-10 sm:py-9">
+    <div className="mx-auto flex w-full max-w-[1080px] flex-1 gap-10 break-words px-5 py-7 sm:px-10 sm:py-9">
       {/* Main editorial reading column */}
       <article className="min-w-0 flex-1">
         {/* Breadcrumb + inline subtle version pill (Masters 01 & 02) */}
         <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[12px] text-[var(--lg-text-3)]">
           <span className="lg-mono">{parsed.spaceSlug}</span>
           {segments.map((segment) => (
-            <span key={segment} className="inline-flex items-center gap-1">
-              <ChevronRight className="h-3 w-3 opacity-50" />
-              <span className="lg-mono text-[var(--lg-text-2)]">{segment}</span>
+            <span key={segment} className="inline-flex min-w-0 items-center gap-1">
+              <ChevronRight className="h-3 w-3 shrink-0 opacity-50" />
+              <span className="lg-mono min-w-0 text-[var(--lg-text-2)] [overflow-wrap:anywhere]">{segment}</span>
             </span>
           ))}
           <span className="lg-chip lg-mono ms-1 !rounded-full !px-2 !py-0 !text-[10.5px]">
@@ -163,6 +205,9 @@ export async function generateMetadata(props: PageProps<'/docs/[[...slug]]'>): P
   const { slug } = await props.params;
   const route = await loadPageForRoute(slug);
   const page = route.source.getPage(route.parsed.docSlug);
-  if (!page) return redirectOrNotFound(route);
+  if (!page) {
+    if (route.parsed.docSlug.length === 0) return { title: route.parsed.spaceSlug };
+    return redirectOrNotFound(route);
+  }
   return { title: page.data.title, description: page.data.description };
 }
