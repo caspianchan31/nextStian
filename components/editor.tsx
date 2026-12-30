@@ -187,6 +187,8 @@ function splitTableRow(line: string): string[] {
 }
 
 function renderInline(text: string): ReactNode[] {
+  /* The pattern below retries from every opening mark, so a very long run is shown as it is. */
+  if (text.length > 10_000) return [text];
   const tokens: ReactNode[] = [];
   const pattern = /(!\[([^\]]*)\]\(([^)]+)\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\(([^)]+)\))/g;
   let lastIndex = 0;

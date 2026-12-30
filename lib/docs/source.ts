@@ -5,7 +5,6 @@ import { connection } from 'next/server';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { loader, llms, type MetaData, type PageData, type StaticSource } from 'fumadocs-core/source';
 import { createFromSource } from 'fumadocs-core/search/server';
-import { structure } from 'fumadocs-core/mdx-plugins/remark-structure';
 import { hasScope, isPathAllowedInSpace, type Principal, type SpaceRole } from '../auth/types';
 import { DEFAULT_SPACE_SLUG, ensureDbReady, sanitizeDbErrorMessage, schema, type AppDbOrTx } from '../db';
 import type { SpaceRow } from '../db/schema';
@@ -49,7 +48,8 @@ import {
   resolvePageRedirect,
   type DocSummary,
 } from './service';
-import { assertNoNul, splitFrontmatter } from './validate';
+import { assertNoNul, firstSubheading, splitFrontmatter } from './validate';
+import { searchStructure } from './search-structure';
 import { canReadPageChain, listPagePermissionsForSpace } from './page-permissions';
 
 export interface DocPageData extends PageData {
@@ -229,7 +229,7 @@ export async function buildSource(
       url: spaceDocUrl(doc.path, space.slug),
       title: doc.title,
       ...(doc.description ? { description: doc.description } : {}),
-      heading: /^#{2,6}[ \t]+(.+?)[ \t]*$/m.exec(body)?.[1],
+      heading: firstSubheading(body),
       version: doc.version,
       docId: doc.id,
       parentId: doc.parentId,
@@ -440,7 +440,7 @@ export function searchServer(source: Loader): SearchApi {
         url: page.url,
         title: page.data.title,
         description: page.data.description,
-        structuredData: structure(page.data.body),
+        structuredData: searchStructure(page.data.body),
       }),
     });
     searchCache.set(cacheKey, server);

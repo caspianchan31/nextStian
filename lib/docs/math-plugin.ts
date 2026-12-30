@@ -278,17 +278,24 @@ function isValidFenceOpen(line: string): { char: '`' | '~'; len: number } | null
   return { char: match[1][0] as '`' | '~', len: match[1].length };
 }
 
+/* Matched one container at a time: a single repeated group could split the spaces between them in
+   exponentially many ways. */
+const CONTAINER_PREFIX_RE = /[ ]{0,3}(?:>[ \t]?|(?:[-+*]|\d{1,9}[.)])[ \t]+)/y;
+const CONTAINER_DOLLAR_RE = /[ ]{0,3}(\${2,})/y;
+
 function findContainerDollarRun(line: string): {
   offset: number;
   run: string;
   blockquoteDepth: number;
   listMarker: boolean;
 } | null {
-  const match = /^(?:(?:[ ]{0,3}>[ \t]?)|(?:[ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+))*[ ]{0,3}(\${2,})/.exec(
-    line,
-  );
-  if (!match || match.index === undefined) return null;
-  const offset = match[0].length - match[1].length;
+  let end = 0;
+  CONTAINER_PREFIX_RE.lastIndex = 0;
+  while (CONTAINER_PREFIX_RE.test(line)) end = CONTAINER_PREFIX_RE.lastIndex;
+  CONTAINER_DOLLAR_RE.lastIndex = end;
+  const match = CONTAINER_DOLLAR_RE.exec(line);
+  if (!match) return null;
+  const offset = CONTAINER_DOLLAR_RE.lastIndex - match[1].length;
   const prefix = line.slice(0, offset);
   return {
     offset,
