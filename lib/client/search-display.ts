@@ -1,0 +1,61 @@
+import { DEFAULT_SPACE_SLUG } from './spaces';
+
+export interface TrailHit {
+  type: 'page' | 'heading' | 'text';
+  url: string;
+  content: string;
+  pageId: string;
+  breadcrumbs?: string[];
+}
+
+export interface PromptPassage {
+  text: string;
+  citationUrl: string;
+  space: string;
+  spaceName: string;
+}
+
+/** Search and reader URLs are space-qualified: `/docs/<space>/<path>`. */
+export function spaceSlugOfUrl(url: string): string {
+  return url.split(/[?#]/)[0].split('/')[2] || DEFAULT_SPACE_SLUG;
+}
+
+/** The remembered space, unless the loaded list shows it is no longer readable. */
+export function resolveCurrentSpace(remembered: string, spaces: readonly { slug: string }[]): string {
+  if (spaces.length === 0 || spaces.some((space) => space.slug === remembered)) return remembered;
+  return spaces.some((space) => space.slug === DEFAULT_SPACE_SLUG) ? DEFAULT_SPACE_SLUG : spaces[0].slug;
+}
+
+export function llmsIndexPath(space: string): string {
+  return space === DEFAULT_SPACE_SLUG ? '/llms.txt' : `/llms.txt?space=${encodeURIComponent(space)}`;
+}
+
+function decodedPagePath(url: string): string {
+  const path = url.split(/[?#]/)[0].split('/').slice(3).join('/');
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
+}
+
+export function pageHitsById<T extends TrailHit>(hits: readonly T[]): Map<string, T> {
+  return new Map(hits.filter((hit) => hit.type === 'page').map((hit) => [hit.pageId, hit]));
+}
+
+/** Readable "space / folder / page" line under a search result. */
+export function hitTrail(hit: TrailHit, page: TrailHit | undefined, spaceName: string): string {
+  // The first breadcrumb is the page tree root, which the space name already stands for.
+  const trail = [spaceName, ...(page?.breadcrumbs?.slice(1) ?? [])];
+  if (hit.type !== 'page') trail.push(page?.content ?? decodedPagePath(hit.url));
+  return trail.filter((part, index) => part && part !== trail[index - 1]).join(' / ');
+}
+
+export function buildAskPrompt(question: string, origin: string, passages: readonly PromptPassage[]): string {
+  const spaces = new Map(passages.map((passage) => [passage.space, passage.spaceName]));
+  const lines = passages.map(
+    (passage) => `- [${passage.spaceName}] ${passage.text} (${origin}${passage.citationUrl})`,
+  );
+  const indexes = [...spaces].map(([space, name]) => `全文索引（${name}）：${origin}${llmsIndexPath(space)}`);
+  return `请根据以下文档片段回答问题：${question}\n\n${lines.join('\n')}\n\n${indexes.join('\n')}`;
+}

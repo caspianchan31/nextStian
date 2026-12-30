@@ -10,7 +10,6 @@ import {
   Copy,
   Eye,
   EyeOff,
-  Image as ImageIcon,
   Info,
   Plus,
   RefreshCw,
@@ -23,8 +22,6 @@ import { api, ApiError, copyText, formatTime } from '@/lib/client/api';
 import {
   registerAssetInsertHandler,
   setAssetDrawerDocumentId,
-  toggleAssetDrawer,
-  useAssetDrawerState,
 } from '@/lib/client/assets';
 import {
   editorDraftKey,
@@ -740,7 +737,6 @@ export function Editor({
   const [createParentId, setCreateParentId] = useState(parentId ?? '');
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const { open: assetsOpen } = useAssetDrawerState();
   const [blockSpace, setBlockSpace] = useState(false);
   const blocks = mode === 'blocks' && blockSpace;
   const blockHandle = useRef<BlockEditorHandle | null>(null);
@@ -758,6 +754,7 @@ export function Editor({
       active = false;
     };
   }, [spaceSlug]);
+  const [pageAccess, setPageAccess] = useState<{ documentId: string; level: string } | null>(null);
 
   const createParentOptions = useMemo(() => {
     const byParent = new Map<string, DocInfo[]>();
@@ -796,6 +793,19 @@ export function Editor({
     return trail;
   }, [createParentId, docs]);
 
+  /* Untouched paths are chosen by the server; this mirrors its parent-directory rule for the preview. */
+  const previewCreatePath = useMemo(() => {
+    if (createPathTouched || !createParentId) return createPath;
+    const parentPath = docs.find((item) => item.docId === createParentId)?.path;
+    if (!parentPath) return createPath;
+    const segments = parentPath.replace(/\.mdx?$/i, '').split('/');
+    if (segments.at(-1)?.toLowerCase() === 'index') segments.pop();
+    return suggestCreateDocPath(
+      docs.map((item) => item.path),
+      [...segments, `${slugifyDocumentName(createTitle)}.mdx`].join('/'),
+    );
+  }, [createParentId, createPath, createPathTouched, createTitle, docs]);
+
   const insertAtCursor = useCallback((markdown: string) => {
     if (blockHandle.current) {
       blockHandle.current.insertImage(markdown);
@@ -833,6 +843,26 @@ export function Editor({
     setAssetDrawerDocumentId(doc?.docId);
     return () => setAssetDrawerDocumentId(null);
   }, [doc?.docId]);
+
+  useEffect(() => {
+    const documentId = doc?.docId;
+    if (!documentId) return;
+    let active = true;
+    const query = new URLSearchParams({ space: spaceSlug, documentId });
+    api<{ effective: { viewer: { level: string } } }>(`/api/admin/doc/permissions?${query}`)
+      .then((data) => {
+        if (active) setPageAccess({ documentId, level: data.effective.viewer.level });
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [doc?.docId, spaceSlug]);
+
+  /* Unknown access keeps the controls on; the server still checks every write. */
+  const accessLevel = doc && pageAccess?.documentId === doc.docId ? pageAccess?.level : undefined;
+  const viewOnly = accessLevel === 'viewer' || accessLevel === 'none';
+  const cannotRestore = accessLevel !== undefined && accessLevel !== 'manager';
 
   const metadataDirty =
     doc !== null &&
@@ -1018,7 +1048,7 @@ export function Editor({
       toast.error('请输入页面名称');
       return;
     }
-    if (!relPath) {
+    if (createPathTouched && !relPath) {
       toast.error('请输入文件路径');
       return;
     }
@@ -1027,9 +1057,9 @@ export function Editor({
     try {
       const result = await api<{ path: string; version: number }>('/api/admin/doc', 'POST', {
         space: spaceSlug,
-        path: relPath,
+        ...(createPathTouched ? { path: relPath } : {}),
         ...(selectedParentId ? { parentId: selectedParentId } : {}),
-        title,
+        ...(!createPathTouched && createContent.startsWith('---') ? {} : { title }),
         ...(createDescription.trim() ? { description: createDescription.trim() } : {}),
         content: createContent,
       });
@@ -1115,7 +1145,7 @@ export function Editor({
   }
 
   async function save() {
-    if (!doc || busy || !dirty || compare) return;
+    if (!doc || busy || !dirty || compare || viewOnly) return;
     let content = contentForSave;
     if (blockHandle.current) {
       const source = checkedBlocks(blockHandle.current);
@@ -1182,6 +1212,7 @@ export function Editor({
     setBusy(true);
     try {
       const relPath = normalizeEditorDocPath(path);
+      const undeleting = deleted.some((item) => normalizeEditorDocPath(item.path) === relPath);
       const result = await api<{ version: number }>('/api/admin/revisions', 'POST', {
         space: spaceSlug,
         path: relPath,
@@ -1189,6 +1220,13 @@ export function Editor({
         expectedVersion,
       });
       if (doc && normalizeEditorDocPath(doc.path) === relPath) discardDraft();
+      if (undeleting) {
+        toast.success('页面已恢复', { description: `${spaceSlug}/${relPath}` });
+        await refreshStats(spaceSlug).catch(() => undefined);
+        router.replace(buildEditorDocumentPath(spaceSlug, relPath));
+        router.refresh();
+        return;
+      }
       await afterWrite(relPath);
       toast.success('版本回滚成功', {
         description: `${spaceSlug}/${relPath} 恢复自 v${version}，记录为 v${result.version}`,
@@ -1283,8 +1321,11 @@ export function Editor({
           <div className="rounded-xl border border-[var(--lg-hairline)] bg-[var(--lg-surface)] px-3.5 py-3 text-[12px] text-[var(--lg-text-2)]">
             <div className="flex items-center justify-between gap-3">
               <span>路径预览</span>
-              <code className="lg-mono text-[var(--lg-text)]">{createPath || 'new-document.mdx'}</code>
+              <code className="lg-mono break-all text-[var(--lg-text)]">{previewCreatePath || 'new-document.mdx'}</code>
             </div>
+            {!createPathTouched && (
+              <p className="mt-1 text-[11px] text-[var(--lg-text-3)]">创建时由系统生成链接，重名会自动加序号。</p>
+            )}
           </div>
 
           <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text-2)]" htmlFor="new-doc-description">
@@ -1316,7 +1357,7 @@ export function Editor({
                   <input
                     id="new-doc-path"
                     className="lg-input"
-                    value={createPath}
+                    value={previewCreatePath}
                     onChange={(event) => {
                       setCreatePathTouched(true);
                       setCreatePath(event.target.value);
@@ -1398,7 +1439,7 @@ export function Editor({
           aria-label="页面标题"
           className="w-full bg-transparent text-[18px] font-semibold tracking-[-0.035em] text-[var(--lg-text)] outline-none placeholder:text-[var(--lg-text-3)] sm:text-[26px]"
           value={pageTitle}
-          readOnly={busy || compare !== null}
+          readOnly={busy || viewOnly || compare !== null}
           onChange={(event) => setPageTitle(event.target.value)}
           placeholder="未命名页面"
         />
@@ -1406,7 +1447,7 @@ export function Editor({
           aria-label="页面描述"
           className="w-full bg-transparent text-[13px] text-[var(--lg-text-2)] outline-none placeholder:text-[var(--lg-text-3)] sm:mt-2"
           value={pageDescription}
-          readOnly={busy || compare !== null}
+          readOnly={busy || viewOnly || compare !== null}
           onChange={(event) => setPageDescription(event.target.value)}
           placeholder="添加页面描述…"
         />
@@ -1470,18 +1511,6 @@ export function Editor({
               新建<span className="max-sm:hidden">文档</span>
             </span>
           </button>
-          <button
-            type="button"
-            onClick={toggleAssetDrawer}
-            aria-expanded={assetsOpen}
-            className={`lg-btn lg-btn-sm !h-[32px] max-sm:!hidden ${
-              assetsOpen ? '!border-transparent !bg-[var(--lg-ink)] !text-[var(--lg-ink-fg)]' : ''
-            }`}
-          >
-            <ImageIcon className="h-3.5 w-3.5" strokeWidth={1.9} />
-            <span>附件库</span>
-          </button>
-
           <SegmentedControl
             value={mode}
             onChange={changeMode}
@@ -1497,7 +1526,7 @@ export function Editor({
 
           <PrimaryActionButton
             loading={busy}
-            disabled={!dirty || compare !== null}
+            disabled={!dirty || viewOnly || compare !== null}
             onClick={save}
             className="!h-[32px] max-sm:flex-1"
           >
@@ -1505,6 +1534,15 @@ export function Editor({
           </PrimaryActionButton>
         </div>
       </div>
+
+      {viewOnly && (
+        <div
+          role="status"
+          className="border-b border-[var(--lg-hairline)] bg-[var(--lg-amber-soft)] px-5 py-2.5 text-[12.5px] text-[var(--lg-amber)]"
+        >
+          你对本页只有查看权限，修改无法保存。需要编辑请联系页面管理者。
+        </div>
+      )}
 
       {refusal && (
         <div
@@ -1609,7 +1647,7 @@ export function Editor({
                     key={doc.docId ?? doc.path}
                     value={draft}
                     format={doc.path.endsWith('.md') ? 'md' : 'mdx'}
-                    readOnly={busy}
+                    readOnly={busy || viewOnly}
                     onChange={(source) => {
                       blockOutput.current = source;
                       setDraft(source);
@@ -1634,7 +1672,7 @@ export function Editor({
                       className="lg-mono w-full flex-1 resize-none overflow-x-auto whitespace-pre-wrap break-words bg-transparent py-4 pe-5 ps-4 text-[12.5px] leading-[21.5px] text-[var(--lg-text)] outline-none sm:whitespace-pre sm:break-normal sm:ps-1"
                       spellCheck={false}
                       value={draft}
-                      readOnly={busy}
+                      readOnly={busy || viewOnly}
                       onScroll={(event) => {
                         if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
                       }}
@@ -1762,7 +1800,8 @@ export function Editor({
                             className={`lg-btn lg-btn-sm !h-[26px] !px-2.5 !text-[11.5px] ${
                               isConfirming ? '!border-[var(--lg-red)] !text-[var(--lg-red)]' : ''
                             }`}
-                            disabled={busy}
+                            disabled={busy || cannotRestore}
+                            title={cannotRestore ? '需要本页的管理权限' : undefined}
                             onClick={() => {
                               if (!isConfirming) return setConfirmVersion(revision.version);
                               if (dirty && !window.confirm('回滚会丢弃未保存的草稿，继续？')) {

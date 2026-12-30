@@ -48,6 +48,7 @@ import {
   type WebhookItem,
 } from '@/lib/client/webhooks';
 import { IOSSwitch, PrimaryActionButton } from './ui/liquid-primitives';
+import { ModalDialog } from './ui/modal-dialog';
 
 const MODAL_SPRING = { type: 'spring' as const, stiffness: 420, damping: 32 };
 
@@ -699,6 +700,7 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [rotatingId, setRotatingId] = useState<string | null>(null);
+  const [rotateTarget, setRotateTarget] = useState<WebhookItem | null>(null);
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const [revealedSecret, setRevealedSecret] = useState<{
     webhookId: string;
@@ -800,6 +802,7 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
       toast.error((err as Error).message || '轮换签名密钥失败');
     } finally {
       setRotatingId(null);
+      setRotateTarget(null);
     }
   }
 
@@ -1042,7 +1045,7 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
                           setEditing(item);
                           setFormOpen(true);
                         }}
-                        onRotateSecret={() => void handleRotateSecret(item)}
+                        onRotateSecret={() => setRotateTarget(item)}
                         onDelete={() => setDeleteTarget(item)}
                       />
                     </div>
@@ -1244,6 +1247,33 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
         onClose={() => setDeleteTarget(null)}
         onConfirm={(target) => void handleConfirmDelete(target)}
       />
+
+      {rotateTarget && (
+        <ModalDialog
+          role="alertdialog"
+          labelledBy="rotate-webhook-title"
+          describedBy="rotate-webhook-body"
+          className="max-w-[420px]"
+          busy={rotatingId !== null}
+          onClose={() => setRotateTarget(null)}
+          onSubmit={() => void handleRotateSecret(rotateTarget)}
+        >
+          <h2 id="rotate-webhook-title" className="text-[16px] font-semibold text-[var(--lg-text)]">
+            轮换签名密钥？
+          </h2>
+          <p id="rotate-webhook-body" className="mt-2 break-all rounded-[10px] bg-[var(--lg-red-soft)] px-3 py-2.5 text-[12.5px] leading-relaxed text-[var(--lg-red)]">
+            「{rotateTarget.name}」的旧密钥马上作废。接收端换上新密钥之前，验签会一直失败。新密钥只显示一次。
+          </p>
+          <div className="mt-5 flex justify-end gap-2.5">
+            <button type="button" className="lg-btn" onClick={() => setRotateTarget(null)} disabled={rotatingId !== null} data-autofocus>
+              取消
+            </button>
+            <PrimaryActionButton type="submit" loading={rotatingId !== null} className="!bg-[var(--lg-red)] !bg-none !text-white">
+              确认轮换
+            </PrimaryActionButton>
+          </div>
+        </ModalDialog>
+      )}
     </section>
   );
 }

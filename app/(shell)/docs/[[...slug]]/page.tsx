@@ -13,7 +13,7 @@ import { ensureDbReady } from '@/lib/db';
 import { parseDocsRouteSlug } from '@/lib/docs/paths';
 import { renderMarkdown } from '@/lib/docs/render';
 import { listVisibleSpaceSlugs, resolveAuthorizedSpaceWithRole, resolvePageRedirect } from '@/lib/docs/service';
-import { getSource, type Loader } from '@/lib/docs/source';
+import { getSource, getSourceMeta, type Loader } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
 import { timeRender } from '@/lib/metrics/registry';
 
@@ -76,7 +76,7 @@ async function EmptySpace({ principal, spaceSlug }: { principal: Principal; spac
       </span>
       <h1 className="text-[18px] font-bold tracking-[-0.025em] text-[var(--lg-text)]">这里还没有文档</h1>
       <p className="max-w-md break-words text-[13px] leading-relaxed text-[var(--lg-text-2)]">
-        空间 <code className="lg-mono">{space.slug}</code> 里目前没有你可以查看的页面。
+        空间「{space.name}」里目前没有你可以查看的页面。
       </p>
       {canCreate && (
         <Link className="lg-btn lg-btn-primary mt-1" href={`/edit/${encodeURIComponent(space.slug)}?new=1`}>
@@ -155,7 +155,7 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
       <article className="min-w-0 flex-1">
         {/* Breadcrumb + inline subtle version pill (Masters 01 & 02) */}
         <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[12px] text-[var(--lg-text-3)]">
-          <span className="lg-mono">{parsed.spaceSlug}</span>
+          <span title={parsed.spaceSlug}>{getSourceMeta(source)?.spaceName || parsed.spaceSlug}</span>
           {segments.map((segment) => (
             <span key={segment} className="inline-flex min-w-0 items-center gap-1">
               <ChevronRight className="h-3 w-3 shrink-0 opacity-50" />
@@ -176,7 +176,11 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
           </p>
         )}
 
-        <DocActions markdownUrl={`${page.url}.md`} editUrl={`/edit${slugPath}`} />
+        {/* Anonymous readers keep the link: it leads to sign-in. */}
+        <DocActions
+          markdownUrl={`${page.url}.md`}
+          editUrl={principal.kind === 'user' && !summary.canEdit ? null : `/edit${slugPath}`}
+        />
 
         {/* Single-line crisp hairline live-sync bar (Masters 01 & 02) */}
         <div

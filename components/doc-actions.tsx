@@ -23,7 +23,8 @@ export function DocActions({
   spaceSlug,
 }: {
   markdownUrl: string;
-  editUrl: string;
+  /** `null` for a signed-in reader who may not edit this page. */
+  editUrl: string | null;
   spaceSlug?: string;
 }) {
   const [copied, setCopied] = useState(false);
@@ -62,10 +63,14 @@ export function DocActions({
         <span className="lg-mono !text-[12px]">{llmsHref}</span>
       </a>
 
-      <Link className="lg-btn lg-btn-primary" href={editUrl}>
-        <FilePenLine className="h-3.5 w-3.5" strokeWidth={1.9} />
-        <span>编辑本页</span>
-      </Link>
+      {editUrl === null ? (
+        <span className="text-[12px] text-[var(--lg-text-3)]">你没有编辑本页的权限</span>
+      ) : (
+        <Link className="lg-btn lg-btn-primary" href={editUrl}>
+          <FilePenLine className="h-3.5 w-3.5" strokeWidth={1.9} />
+          <span>编辑本页</span>
+        </Link>
+      )}
     </div>
   );
 }

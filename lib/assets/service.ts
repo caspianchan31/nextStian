@@ -410,11 +410,8 @@ export async function getAssetContent(
   };
 }
 
-export async function deleteAsset(
-  principal: Principal,
-  spaceSlug: string,
-  assetId: string,
-): Promise<{ deleted: true; id: string }> {
+/** Everything a caller must be allowed to do before removing an asset, or seeing what uses it. */
+export async function authorizeAssetDelete(principal: Principal, spaceSlug: string, assetId: string) {
   const db = await ensureDbReady();
   const { space, memberRole } = await loadReadableSpace(db, principal, spaceSlug);
 
@@ -437,6 +434,15 @@ export async function deleteAsset(
     .limit(1);
   if (!existingAsset) throw notFoundError();
   await assertAssetPageAccess(db, principal, space, memberRole, existingAsset.documentId, 'manage');
+  return { db, space };
+}
+
+export async function deleteAsset(
+  principal: Principal,
+  spaceSlug: string,
+  assetId: string,
+): Promise<{ deleted: true; id: string }> {
+  const { db, space } = await authorizeAssetDelete(principal, spaceSlug, assetId);
 
   const deletedRow = await db.transaction(async (tx) => {
     const [lockedSpace] = await tx

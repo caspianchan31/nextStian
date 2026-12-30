@@ -18,9 +18,33 @@ import {
 import { refreshStats, useStats } from '@/lib/client/stats';
 import { TOOL_CATALOG } from '@/lib/mcp/tool-names';
 import { GlassTooltip, PrimaryActionButton, SegmentedControl } from './ui/liquid-primitives';
+import { ModalDialog } from './ui/modal-dialog';
 
 type ToolName = (typeof TOOL_CATALOG)[number]['name'];
 const PLAYGROUND_TOOLS = TOOL_CATALOG;
+
+const SANDBOX_PATH = 'sandbox/hello';
+const SANDBOX_DOC_PATH = `${SANDBOX_PATH}.mdx`;
+const SANDBOX_BATCH_PATH = 'sandbox/batch-demo.mdx';
+
+/** Tools that change pages or the tree. An asset upload leaves every page as it is. */
+const PAGE_WRITE_TOOLS = new Set<ToolName>(
+  TOOL_CATALOG.filter((item) => item.scope !== 'read' && item.name !== 'create_asset_upload').map(
+    (item) => item.name,
+  ),
+);
+
+const WRITE_EFFECTS: Partial<Record<ToolName, string>> = {
+  create_doc: '会在沙盒以外新建页面。',
+  patch_section: '指定章节的内容会被修改。',
+  replace_doc: '整页内容（包括标题和属性）会被参数里的内容覆盖。',
+  update_frontmatter: '页面的标题、描述等属性会被修改。',
+  batch_write: '批量操作会一次写入下列页面。',
+  restore_revision: '页面内容会换成旧版本。',
+  move_doc: '页面的链接或位置会改变。',
+  reorder_tree: '目录顺序会改变。',
+  delete_doc: '页面会被删除。',
+};
 
 const SCOPE_DOTS = {
   read: 'bg-[#34C759] dark:bg-[#30D158]',
@@ -86,6 +110,52 @@ function renamedRelativePath(relPath: string): string {
   return `${relPath}-renamed.mdx`;
 }
 
+function isSandboxPath(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const segments = value.replace(/^\/+|\/+$/g, '').replace(/^content\/docs\//, '').split('/');
+  return segments[0] === 'sandbox' && !segments.includes('..');
+}
+
+/**
+ * Targets outside `sandbox/` that a tool call would change. Anything that cannot be proven to stay
+ * inside the sandbox of an explicitly named space is listed, so the caller asks first.
+ */
+export function realPageWriteTargets(name: ToolName, args: Record<string, unknown>): string[] {
+  if (!PAGE_WRITE_TOOLS.has(name)) return [];
+  const text = (value: unknown) => (typeof value === 'string' ? value.trim() : '');
+  const targets = new Set<string>();
+  const check = (space: string, path: unknown, hasParent = false) => {
+    if (space && isSandboxPath(path) && !hasParent) return;
+    const shown = text(path) || (hasParent ? '（父页面下的新页面）' : '（由服务器生成路径）');
+    targets.add(`${space || '（未指定空间）'} / ${shown}`);
+  };
+  const space = text(args.space);
+
+  if (name === 'batch_write') {
+    const operations = Array.isArray(args.operations) ? args.operations : [];
+    if (operations.length === 0) check(space, undefined);
+    for (const operation of operations) {
+      const item = (operation ?? {}) as Record<string, unknown>;
+      check(text(item.space) || space, item.path, Boolean(item.parentId));
+    }
+  } else if (name === 'move_doc') {
+    if (!space || !isSandboxPath(args.from) || !isSandboxPath(args.to) || args.parentId !== undefined) {
+      targets.add(`${space || '（未指定空间）'} / ${text(args.from) || '?'} → ${text(args.to) || '?'}`);
+    }
+  } else if (name === 'reorder_tree') {
+    if (!space || !isSandboxPath(args.folder)) {
+      targets.add(`${space || '（未指定空间）'} / ${text(args.folder) || '（空间根目录）'}`);
+    }
+  } else {
+    check(space, args.path, name === 'create_doc' && Boolean(args.parentId));
+  }
+  return [...targets];
+}
+
+/**
+ * `doc` is the page the user picked. Without one, read tools use the space home and write tools
+ * stay in `sandbox/`.
+ */
 export function buildPlaygroundTemplate(
   name: ToolName,
   doc: Target | undefined,
@@ -93,16 +163,17 @@ export function buildPlaygroundTemplate(
   resolvedHeading?: string,
 ): Record<string, unknown> {
   const space = spaceSlug.trim() || DEFAULT_SPACE_SLUG;
-  const path = normalizeRelativePath(doc?.path ?? 'index.mdx');
+  const sandboxed = !doc && PAGE_WRITE_TOOLS.has(name);
+  const path = normalizeRelativePath(doc?.path ?? (sandboxed ? SANDBOX_DOC_PATH : 'index.mdx'));
   const heading =
     cleanHeading(resolvedHeading) ??
     cleanHeading(doc?.heading) ??
     cleanHeading(doc?.title) ??
-    'Overview';
+    (sandboxed ? '问候' : 'Overview');
   const version = doc?.version ?? 1;
   const docUrl = doc?.url ?? `/docs/${space}`;
-  const sandboxPath = 'sandbox/hello';
   const folder = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+  const described = sandboxed || path === SANDBOX_DOC_PATH ? SANDBOX_BATCH_PATH : path;
 
   const templates: Record<ToolName, Record<string, unknown>> = {
     get_tree: { space },
@@ -114,7 +185,7 @@ export function buildPlaygroundTemplate(
     get_page: { space, url: docUrl },
     list_revisions: { space, path },
     list_proposals: { space, status: 'pending' },
-    create_doc: { space, path: sandboxPath, title: 'Hello', content: '## 问候\n\n来自 MCP 演练台。' },
+    create_doc: { space, path: SANDBOX_PATH, title: 'Hello', content: '## 问候\n\n来自 MCP 演练台。' },
     patch_section: {
       space,
       path,
@@ -131,13 +202,13 @@ export function buildPlaygroundTemplate(
       operations: [
         {
           action: 'create_doc',
-          path: 'sandbox/batch-demo.mdx',
+          path: SANDBOX_BATCH_PATH,
           title: 'Batch Demo',
           content: '## 概览\n\n通过 batch_write 原子创建。',
         },
         {
           action: 'patch_section',
-          path: 'sandbox/batch-demo.mdx',
+          path: SANDBOX_BATCH_PATH,
           heading: '\u6982\u89c8',
           mode: 'append',
           content: '\nContinued from Playground.',
@@ -145,9 +216,9 @@ export function buildPlaygroundTemplate(
         },
         {
           action: 'update_frontmatter',
-          path,
+          path: described,
           set: { description: '通过 batch_write 原子更新描述' },
-          expectedVersion: version,
+          expectedVersion: described === SANDBOX_BATCH_PATH ? 2 : version,
         },
       ],
     },
@@ -158,7 +229,7 @@ export function buildPlaygroundTemplate(
       folder,
       pages: ['...'],
     },
-    delete_doc: { space, path: sandboxPath },
+    delete_doc: { space, path: SANDBOX_PATH },
     create_asset_upload: { space, filename: 'diagram.png' },
     list_assets: { space },
   };
@@ -207,7 +278,11 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
   const [key, setKey] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [tool, setTool] = useState<ToolName>('get_tree');
-  const [docPath, setDocPath] = useState('mcp/overview.mdx');
+  const [readPath, setReadPath] = useState('mcp/overview.mdx');
+  const [writePath, setWritePath] = useState('');
+  const [pendingWrite, setPendingWrite] = useState<{ body: unknown; tool: ToolName; targets: string[] } | null>(
+    null,
+  );
   const [outlineHeadings, setOutlineHeadings] = useState<Record<string, string>>({});
   const [args, setArgs] = useState('{}');
   const [result, setResult] = useState('');
@@ -276,14 +351,22 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
     ];
   }, [spaces]);
 
-  const doc = stats?.docs.find((item) => item.path === docPath) ?? stats?.docs[0];
+  const writing = PAGE_WRITE_TOOLS.has(tool);
+  const pickedDoc = writePath ? stats?.docs.find((item) => item.path === writePath) : undefined;
+  const doc = writing
+    ? (pickedDoc ?? stats?.docs.find((item) => item.path === SANDBOX_DOC_PATH))
+    : (stats?.docs.find((item) => item.path === readPath) ?? stats?.docs[0]);
   const currentTool = PLAYGROUND_TOOLS.find((item) => item.name === tool) ?? PLAYGROUND_TOOLS[0];
   const activeDocKey = doc ? `${spaceSlug}:${doc.path}` : null;
   const resolvedHeading = activeDocKey ? outlineHeadings[activeDocKey] : undefined;
 
+  const templateKey = JSON.stringify(
+    buildPlaygroundTemplate(tool, doc && { ...doc, version: 1 }, spaceSlug, resolvedHeading),
+  );
+
   useEffect(() => {
     setArgs(JSON.stringify(buildPlaygroundTemplate(tool, doc, spaceSlug, resolvedHeading), null, 2));
-  }, [tool, doc?.path, doc?.heading, doc?.title, resolvedHeading, spaceSlug]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [tool, templateKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (
@@ -333,7 +416,7 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
   }, [tool, doc, activeDocKey, resolvedHeading, key, spaceSlug]);
 
   useEffect(() => {
-    if (!doc) return;
+    if (!doc || tool === 'batch_write') return;
     setArgs((value) =>
       value.replace(/("expectedVersion"\s*:\s*)\d+/, (_match, prefix: string) => `${prefix}${doc.version}`),
     );
@@ -414,6 +497,13 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
     }
   }
 
+  function execute() {
+    if (!key || !parsed || busy) return;
+    const targets = realPageWriteTargets(tool, parsed);
+    if (targets.length > 0) setPendingWrite({ body: request, tool, targets });
+    else void send(request, tool);
+  }
+
   return (
     <div className="flex min-w-0 flex-1 flex-col">
       {/* Compact single-row connection bar (Design Master 04 + v0.3 Space Selector) */}
@@ -449,6 +539,7 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
           onChange={(event) => {
             const next = event.target.value;
             setSpaceSlug(next);
+            setWritePath('');
             setRememberedSpace(next);
           }}
         >
@@ -462,17 +553,18 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
         <select
           aria-label="目标文档"
           className="lg-input !w-auto max-w-[240px]"
-          value={doc?.path ?? ''}
+          value={writing ? (pickedDoc?.path ?? '') : (doc?.path ?? '')}
           disabled={!stats || stats.docs.length === 0}
-          onChange={(event) => setDocPath(event.target.value)}
+          onChange={(event) => (writing ? setWritePath : setReadPath)(event.target.value)}
         >
+          {writing && <option value="">沙盒 sandbox/（默认）</option>}
           {stats && stats.docs.length > 0 ? (
             stats.docs.map((item) => (
               <option key={item.path} value={item.path}>
                 {item.path} (v{item.version})
               </option>
             ))
-          ) : (
+          ) : writing ? null : (
             <option value="">该空间暂无文档</option>
           )}
         </select>
@@ -513,7 +605,10 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
                   key={item.name}
                   type="button"
                   aria-pressed={active}
-                  onClick={() => setTool(item.name)}
+                  onClick={() => {
+                    setTool(item.name);
+                    setWritePath('');
+                  }}
                   className={`flex cursor-pointer items-center justify-between gap-2 rounded-[10px] border px-3 py-2 text-start transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--lg-focus-ring)] ${
                     active
                       ? 'border-[var(--lg-border)] bg-[var(--lg-surface-elevated)] text-[var(--lg-text)] shadow-[var(--lg-shadow-xs)]'
@@ -565,7 +660,7 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
                 loading={busy}
                 disabled={!key || !parsed}
                 className="lg-btn-sm !h-[32px]"
-                onClick={() => send(request, tool)}
+                onClick={execute}
               >
                 <Play className="h-3 w-3 fill-current" />
                 <span>执行调用</span>
@@ -592,13 +687,20 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
               value={args}
               onChange={(event) => setArgs(event.target.value)}
               onKeyDown={(event) => {
-                if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && key && parsed && !busy) {
+                if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
                   event.preventDefault();
-                  void send(request, tool);
+                  execute();
                 }
               }}
             />
           </div>
+
+          {writing && (
+            <p className="-mt-2.5 text-[12px] text-[var(--lg-text-3)]">
+              写类工具默认写到 sandbox/。参数指向其他页面时，执行前会要求确认。
+              {!doc && tool !== 'create_doc' && tool !== 'batch_write' && ' 沙盒页面还不存在时，先执行 create_doc。'}
+            </p>
+          )}
 
           {showEnvelope && <pre className="lg-code max-h-44">{JSON.stringify(request, null, 2)}</pre>}
 
@@ -693,6 +795,43 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
           </div>
         </div>
       </div>
+
+      {pendingWrite && (
+        <ModalDialog
+          role="alertdialog"
+          labelledBy="pg-write-title"
+          describedBy="pg-write-body"
+          className="max-w-[440px]"
+          onClose={() => setPendingWrite(null)}
+          onSubmit={() => {
+            setPendingWrite(null);
+            void send(pendingWrite.body, pendingWrite.tool);
+          }}
+        >
+          <h2 id="pg-write-title" className="text-[17px] font-semibold text-[var(--lg-text)]">
+            确认修改真实页面
+          </h2>
+          <div id="pg-write-body" className="mt-2 flex flex-col gap-3 text-[12.5px] text-[var(--lg-text-2)]">
+            <p>
+              <span className="lg-mono font-semibold">{pendingWrite.tool}</span> 的目标不在 sandbox/ 里。
+              {WRITE_EFFECTS[pendingWrite.tool]}
+            </p>
+            <ul className="lg-mono flex max-h-40 flex-col gap-1 overflow-y-auto rounded-[10px] bg-[var(--lg-red-soft)] px-3 py-2.5 text-[var(--lg-red)]">
+              {pendingWrite.targets.map((target) => (
+                <li key={target} className="break-all">
+                  {target}
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div className="mt-5 flex justify-end gap-2.5">
+            <button type="button" className="lg-btn" onClick={() => setPendingWrite(null)} data-autofocus>
+              返回
+            </button>
+            <PrimaryActionButton type="submit">仍要执行</PrimaryActionButton>
+          </div>
+        </ModalDialog>
+      )}
     </div>
   );
 }
