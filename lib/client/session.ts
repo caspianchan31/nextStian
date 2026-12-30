@@ -2,6 +2,8 @@
 
 import { useEffect, useSyncExternalStore } from 'react';
 import type { UserRole } from '@/lib/auth/types';
+import { api } from './api';
+import { clearEditorDrafts } from './editor-drafts';
 
 export interface SessionUser {
   id: string;
@@ -53,6 +55,16 @@ function subscribe(listener: () => void) {
   return () => {
     listeners.delete(listener);
   };
+}
+
+/**
+ * Ends the session, then loads the sign-in page in full so nothing fetched for the old session stays
+ * on screen. Throws when the server did not sign the user out.
+ */
+export async function signOut(): Promise<void> {
+  await api('/api/admin/session', 'DELETE');
+  clearEditorDrafts();
+  window.location.assign('/login');
 }
 
 export function useSessionState(initialUser?: SessionUser | null) {

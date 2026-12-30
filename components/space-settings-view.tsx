@@ -414,7 +414,7 @@ function ConfirmRemoveModal({
                 id={titleId}
                 className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--lg-text)]"
               >
-                移除空间成员？
+                移出空间？账号会保留
               </h3>
               <p className="mt-2 text-[13px] leading-relaxed text-[var(--lg-text-2)]">
                 将把 <strong className="font-semibold text-[var(--lg-text)]">{member.name}</strong>（
@@ -433,7 +433,7 @@ function ConfirmRemoveModal({
                   onClick={() => onConfirm(member)}
                   className="lg-btn-destructive !h-[34px] !px-3.5"
                 >
-                  {busy ? '移除中…' : '确认移除'}
+                  {busy ? '移出中…' : '确认移出'}
                 </button>
               </div>
             </motion.div>
@@ -904,9 +904,9 @@ export function SpaceSettingsView({
         await removeSpaceMember(space.slug, member.userId);
         setRemoveTarget(null);
         await reloadMembers();
-        toast.success('已移除空间成员', { description: member.name });
+        toast.success('已移出空间', { description: member.name });
       } catch (error) {
-        toast.error((error as Error).message || '移除成员失败');
+        toast.error((error as Error).message || '移出空间失败');
       } finally {
         setBusyMemberId(null);
       }
@@ -1057,7 +1057,7 @@ export function SpaceSettingsView({
                 onClick={() => setRemoveTarget(member)}
                 className="lg-btn-destructive !h-[28px] shrink-0 whitespace-nowrap !px-2.5"
               >
-                移除
+                移出空间
               </button>
             </div>
           );

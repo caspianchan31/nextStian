@@ -248,7 +248,8 @@ export async function updatePageAccess(
   if (input.accessMode !== 'inherit' && input.accessMode !== 'restricted') {
     throw new DocsError('bad_request', 'Invalid page access mode');
   }
-  const grants = input.grants.map((grant) => {
+  // Grants have no effect in inherit mode, so none are stored there.
+  const grants = (input.accessMode === 'restricted' ? input.grants : []).map((grant) => {
     if (!['user', 'api_key'].includes(grant.subjectType)) {
       throw new DocsError('bad_request', 'Invalid page permission subject type');
     }

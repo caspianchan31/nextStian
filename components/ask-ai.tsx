@@ -6,6 +6,8 @@ import { AnimatePresence, motion } from 'motion/react';
 import { ArrowUpRight, Check, Copy, FileText, RotateCcw, Search, Send, Sparkles, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { copyText } from '@/lib/client/api';
+import { buildAskPrompt, hitTrail, pageHitsById, spaceSlugOfUrl } from '@/lib/client/search-display';
+import { useCurrentSpace } from './use-current-space';
 import { highlighted, highlightUrl, useSearchState } from './use-search';
 import { APPLE_SPRING } from './ui/liquid-primitives';
 
@@ -16,7 +18,22 @@ export function AskAI({ open, onClose }: { open: boolean; onClose: () => void })
   const [input, setInput] = useState('');
   const [question, setQuestion] = useState('');
   const [copied, setCopied] = useState(false);
-  const { hits, loading, failed } = useSearchState(question);
+  const [allSpaces, setAllSpaces] = useState(false);
+  const space = useCurrentSpace(open);
+  const { hits, loading, failed } = useSearchState(
+    open ? question : '',
+    allSpaces ? {} : { space: space.slug },
+  );
+  const pages = pageHitsById(hits);
+  const scopeLabel = allSpaces ? '所有可读空间' : `「${space.name}」空间`;
+
+  useEffect(() => {
+    if (!open) setAllSpaces(false);
+  }, [open]);
+
+  useEffect(() => {
+    setAllSpaces(false);
+  }, [space.slug]);
 
   useEffect(() => {
     if (!open) return;
@@ -26,14 +43,17 @@ export function AskAI({ open, onClose }: { open: boolean; onClose: () => void })
   }, [open, onClose]);
 
   async function copyPrompt() {
-    const origin = window.location.origin;
-    const passages = hits.slice(0, 6).map((hit) => `- ${hit.text} (${origin}${hit.citationUrl})`);
-    const prompt = `请根据以下文档片段回答问题：${question}\n\n${passages.join('\n')}\n\n全文索引：${origin}/llms.txt`;
+    const passages = hits.slice(0, 6).map((hit) => {
+      const slug = spaceSlugOfUrl(hit.url);
+      return { text: hit.text, citationUrl: hit.citationUrl, space: slug, spaceName: space.nameOf(slug) };
+    });
+    const prompt = buildAskPrompt(question, window.location.origin, passages);
+    const names = [...new Set(passages.map((passage) => passage.spaceName))].join('、');
     try {
       await copyText(prompt);
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
-      toast.success('已复制完整提示词', { description: '可直接粘贴给 Claude、Cursor 或本地模型提问' });
+      toast.success('已复制完整提示词', { description: `内容来自：${names}` });
     } catch {
       toast.error('复制失败，浏览器拒绝了剪贴板访问');
     }
@@ -116,7 +136,24 @@ export function AskAI({ open, onClose }: { open: boolean; onClose: () => void })
             {/* Body */}
             <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto p-4">
               <div className="rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3.5 py-3 text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
-                本站不外传任何数据。输入问题后从当前知识空间检索最新原文片段，点击引用芯片直达章节，或一键复制完整 Prompt。
+                本站不外传任何数据。输入问题后从{scopeLabel}检索最新原文片段，点击引用直达章节，或复制完整提示词粘贴给你的 AI。
+              </div>
+
+              <div role="group" aria-label="检索范围" className="flex gap-1.5">
+                {[false, true].map((all) => (
+                  <button
+                    key={String(all)}
+                    type="button"
+                    aria-pressed={allSpaces === all}
+                    className={`lg-btn lg-btn-sm min-w-0 !text-[11.5px] ${allSpaces === all ? 'lg-btn-primary' : ''}`}
+                    onClick={() => {
+                      setAllSpaces(all);
+                      setCopied(false);
+                    }}
+                  >
+                    <span className="truncate">{all ? '所有空间' : `当前空间：${space.name}`}</span>
+                  </button>
+                ))}
               </div>
 
               {!question && (
@@ -187,12 +224,14 @@ export function AskAI({ open, onClose }: { open: boolean; onClose: () => void })
                             <span className="line-clamp-3 leading-relaxed text-[var(--lg-text)]">
                               {highlighted(hit, 60)}
                             </span>
-                            <span className="inline-flex items-center justify-between gap-2">
-                              <span className="lg-chip lg-mono !py-0.5 !text-[10.5px]">
-                                <FileText className="h-2.5 w-2.5" />
-                                {hit.url}
+                            <span className="flex min-w-0 items-center justify-between gap-2">
+                              <span className="lg-chip min-w-0 !py-0.5 !text-[10.5px]">
+                                <FileText className="h-2.5 w-2.5 shrink-0" />
+                                <span className="truncate">
+                                  {hitTrail(hit, pages.get(hit.pageId), space.nameOf(spaceSlugOfUrl(hit.url)))}
+                                </span>
                               </span>
-                              <ArrowUpRight className="h-3.5 w-3.5 text-[var(--lg-text-3)] transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-[var(--lg-text)]" />
+                              <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[var(--lg-text-3)] transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-[var(--lg-text)]" />
                             </span>
                           </Link>
                         ))}

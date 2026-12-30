@@ -52,8 +52,12 @@ import {
   MOVE_TO_ROOT,
   pageAfterDelete,
   pageLink,
+  pageMenuAccess,
+  pathAfterLinkChange,
   resolveMoveChoice,
   splitPageLink,
+  visibleRecentPages,
+  type PageMenuAction,
   type PageTreeNode,
 } from '@/lib/client/page-tree';
 import type { AccessSubject, EffectiveAccess } from '@/lib/docs/effective-access';
@@ -83,12 +87,6 @@ export type NavNode = PageTreeNode;
 export type PageActionKind = 'permissions' | 'rename' | 'link' | 'move' | 'delete';
 export type PageActionNode = Extract<NavNode, { type: 'page' }>;
 type PageLinkNode = Pick<PageActionNode, 'name' | 'url' | 'path'>;
-
-function editorPathForDocument(space: string, path: string) {
-  const withoutExtension = path.replace(/\.(?:md|mdx)$/i, '');
-  const segments = withoutExtension.split('/').filter(Boolean).map(encodeURIComponent);
-  return `/edit/${encodeURIComponent(space)}${segments.length > 0 ? `/${segments.join('/')}` : ''}`;
-}
 
 function docsPathForDocument(space: string, path: string) {
   const withoutExtension = path.replace(/\.(?:md|mdx)$/i, '');
@@ -158,7 +156,7 @@ const PAGE_DRAG_TYPE = 'application/x-nextstian-page';
 const ROOT_DROP_KEY = ':root';
 
 function canDragPage(node: PageActionNode) {
-  return Boolean(node.id) && node.canEdit !== false && !/^index\.(?:md|mdx)$/i.test(node.path);
+  return Boolean(node.id) && node.canManage !== false && !/^index\.(?:md|mdx)$/i.test(node.path);
 }
 
 /** `parent` is null for the root drop zone. */
@@ -272,14 +270,16 @@ function PageActionsMenu({
     setOpen(false);
   }, [pathname]);
 
-  const items: Array<{ label: string; danger?: boolean; run: () => void }> = [
-    { label: '分享与权限', run: () => onPageAction('permissions', node) },
-    { label: '新建子页面', run: () => onCreateChild(node) },
-    { label: '重命名', run: () => onPageAction('rename', node) },
-    ...(splitPageLink(node.path) ? [{ label: '修改链接', run: () => onPageAction('link', node) }] : []),
-    { label: '移动', run: () => onPageAction('move', node) },
-    { label: '删除', danger: true, run: () => onPageAction('delete', node) },
-  ];
+  const entries: Record<PageMenuAction, { label: string; danger?: boolean; run: () => void }> = {
+    permissions: { label: '分享与权限', run: () => onPageAction('permissions', node) },
+    child: { label: '新建子页面', run: () => onCreateChild(node) },
+    rename: { label: '重命名', run: () => onPageAction('rename', node) },
+    link: { label: '修改链接', run: () => onPageAction('link', node) },
+    move: { label: '移动', run: () => onPageAction('move', node) },
+    delete: { label: '删除', danger: true, run: () => onPageAction('delete', node) },
+  };
+  const access = pageMenuAccess(node);
+  const items = access.actions.map((action) => entries[action]);
 
   return (
     <>
@@ -323,6 +323,9 @@ function PageActionsMenu({
                   {item.label}
                 </button>
               ))}
+              {access.note && (
+                <p className="max-w-[180px] px-2.5 py-1 text-[11px] leading-snug text-[var(--lg-text-3)]">{access.note}</p>
+              )}
             </div>
           </FloatingFocusManager>
         </FloatingPortal>
@@ -548,6 +551,7 @@ function SidebarBody({
   isMobile?: boolean;
 }) {
   const drag = useContext(PageDragContext);
+  const spaceName = spaces.find((item) => item.slug === activeSpace)?.name || activeSpace;
   return (
     <div className="flex h-full flex-col overflow-y-auto px-3.5 pb-3.5 pt-4">
       {/* Brand Row: Frosted Glass Orb + NextStian + Green Dot + Collapse */}
@@ -665,7 +669,7 @@ function SidebarBody({
           {...drag?.targetProps(null)}
         >
           <Folder className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
-          <span className="lg-mono truncate text-[var(--lg-text-2)]">{activeSpace}</span>
+          <span className="truncate text-[var(--lg-text-2)]" title={activeSpace}>{spaceName}</span>
           {drag?.dragging && <span className="truncate text-[11px]">拖到这里移到根目录</span>}
           {canWrite && (
             <button
@@ -1099,10 +1103,12 @@ function EffectiveAccessSummary({ effective }: { effective: EffectiveAccess }) {
 
 function PagePermissionDialog({
   space,
+  spaceName,
   node,
   onClose,
 }: {
   space: string;
+  spaceName: string;
   node: PageActionNode;
   onClose: () => void;
 }) {
@@ -1114,6 +1120,8 @@ function PagePermissionDialog({
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const manager = !effective || effective.viewer.level === 'manager';
+  const restricted = accessMode === 'restricted';
 
   useEffect(() => {
     if (!node.id) {
@@ -1158,7 +1166,7 @@ function PagePermissionDialog({
 
   async function save() {
     if (!node.id) return;
-    if (grants.some((grant) => !grant.subjectId)) {
+    if (restricted && grants.some((grant) => !grant.subjectId)) {
       setError('请为每条授权选择对象，或移除空白行');
       return;
     }
@@ -1192,7 +1200,7 @@ function PagePermissionDialog({
       onSubmit={() => void save()}
     >
       <div className="mb-5">
-        <div className="lg-mono text-[11px] text-[var(--lg-text-3)]">分享与权限 · {space}</div>
+        <div className="text-[11px] text-[var(--lg-text-3)]">分享与权限 · {spaceName}</div>
         <h2 id="page-permission-title" className="mt-1 text-[17px] font-semibold text-[var(--lg-text)]">
           {node.name}
         </h2>
@@ -1204,11 +1212,13 @@ function PagePermissionDialog({
       ) : (
         <>
           {effective && <EffectiveAccessSummary effective={effective} />}
+          {!manager && <p className="mb-3 text-[12px] text-[var(--lg-text-2)]">只有本页的管理者能修改权限。</p>}
           <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
             访问模式
             <select
               aria-label="页面访问模式"
               className="lg-input"
+              disabled={!manager}
               value={accessMode}
               onChange={(event) => setAccessMode(event.target.value as PageAccessMode)}
               data-autofocus
@@ -1225,6 +1235,7 @@ function PagePermissionDialog({
             </div>
             <button
               type="button"
+              disabled={!manager || !restricted}
               className="lg-btn lg-btn-sm shrink-0"
               onClick={() => setGrants((current) => [...current, { subjectType: 'user', subjectId: '', role: 'viewer' }])}
             >
@@ -1232,8 +1243,13 @@ function PagePermissionDialog({
             </button>
           </div>
 
-          <div className="mt-3 space-y-2">
-            {grants.length === 0 ? (
+          <fieldset disabled={!manager} className="mt-3 min-w-0 space-y-2">
+            {!restricted ? (
+              <p className="rounded-[10px] border border-dashed border-[var(--lg-border)] px-3 py-3 text-[12px] leading-relaxed text-[var(--lg-text-3)]">
+                继承模式下单独授权不起作用。要指定谁能访问，请先把访问模式改为“仅限下方授权对象”。
+                {grants.length > 0 && `保存后会清除本页原有的 ${grants.length} 条单独授权。`}
+              </p>
+            ) : grants.length === 0 ? (
               <p className="rounded-[10px] border border-dashed border-[var(--lg-border)] px-3 py-3 text-[12px] text-[var(--lg-text-3)]">暂无单独授权对象</p>
             ) : (
               grants.map((grant, index) => {
@@ -1308,14 +1324,14 @@ function PagePermissionDialog({
                 );
               })
             )}
-          </div>
+          </fieldset>
         </>
       )}
 
       {error && <p className="mt-3 text-[12px] text-[var(--lg-red)]">{error}</p>}
       <div className="mt-5 flex justify-end gap-2.5">
         <button type="button" className="lg-btn" onClick={onClose} disabled={busy}>取消</button>
-        <PrimaryActionButton type="submit" loading={busy} disabled={!loaded}>
+        <PrimaryActionButton type="submit" loading={busy} disabled={!loaded || !manager}>
           保存权限
         </PrimaryActionButton>
       </div>
@@ -1413,9 +1429,10 @@ export function AppShell({
   const activeSignature =
     signaturesBySpace[activeSpace] ?? (activeSpace === DEFAULT_SPACE_SLUG ? rendered : '');
   const activePages = useMemo(() => collectPageNodes(activeTree), [activeTree]);
+  const activeSpaceName = spaces.find((item) => item.slug === activeSpace)?.name || activeSpace;
   const recentPages = useMemo(
-    () => pagePreferences.recent.filter((item) => item.space === activeSpace),
-    [activeSpace, pagePreferences.recent],
+    () => visibleRecentPages(pagePreferences.recent, activeSpace, activePages),
+    [activePages, activeSpace, pagePreferences.recent],
   );
   const favoritePages = useMemo(
     () => activePages.filter((page) => pagePreferences.favorites.includes(pagePreferenceKey(activeSpace, page.path))),
@@ -1661,6 +1678,7 @@ export function AppShell({
             sidebarCollapsed={collapsed}
             initialUser={initialUser}
             activeSpace={activeSpace}
+            activeSpaceName={activeSpaceName}
             knownSpaces={knownSlugs}
           />
           <main
@@ -1677,6 +1695,7 @@ export function AppShell({
         pageAction.action === 'permissions' ? (
           <PagePermissionDialog
             space={activeSpace}
+            spaceName={activeSpaceName}
             node={pageAction.node}
             onClose={() => setPageAction(null)}
           />
@@ -1690,7 +1709,6 @@ export function AppShell({
             onClose={() => setPageAction(null)}
             onCompleted={({ nextPath, title, deleted }) => {
               const currentPage = pageAction.node;
-              const action = pageAction.action;
               updatePagePreferences((previous) => {
                 const fromKey = pagePreferenceKey(activeSpace, currentPage.path);
                 if (title) {
@@ -1722,13 +1740,11 @@ export function AppShell({
               });
               const editedPath = `/edit${currentPage.url.replace(/^\/docs/, '')}`;
               setPageAction(null);
-              if (nextPath && action === 'link') {
+              if (nextPath) {
                 // Other pages stay put: a moved descendant is redirected by the server on refresh.
-                if (pathname === currentPage.url) router.push(pageLink(activeSpace, nextPath));
-                else if (pathname === editedPath) router.push(pageLink(activeSpace, nextPath, '/edit'));
+                const target = pathAfterLinkChange(pathname, currentPage, activeSpace, nextPath);
+                if (target) router.push(target);
                 else router.refresh();
-              } else if (nextPath) {
-                router.push(editorPathForDocument(activeSpace, nextPath));
               } else if (deleted && pathname === editedPath) {
                 router.push(`/edit/${encodeURIComponent(activeSpace)}`);
               } else if (deleted && pathname === currentPage.url) {
