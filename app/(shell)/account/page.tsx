@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import { AdminGate } from '@/components/admin-gate';
+import { OidcSyncPanel } from '@/components/oidc-sync-panel';
 import { SessionManager } from '@/components/session-manager';
 import { UserCenterTools } from '@/components/user-center-tools';
 import { ViewPage } from '@/components/view-page';
@@ -16,6 +17,7 @@ export default function AccountPage() {
       <AdminGate>
         <UserCenterTools />
         <SessionManager />
+        <OidcSyncPanel />
       </AdminGate>
     </ViewPage>
   );

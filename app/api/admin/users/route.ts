@@ -1,12 +1,15 @@
 import { randomBytes } from 'node:crypto';
 import { hashPassword } from 'better-auth/crypto';
 import { and, asc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { principalAuditActor, recordAuditEventSafe } from '@/lib/audit/service';
 import { asAdmin, readBody, str } from '@/lib/auth/guard';
+import { revokeUserOAuthGrants } from '@/lib/auth/oauth';
 import { revokePendingInvitationsByCreatorTx } from '@/lib/auth/invitations';
 import { validatePassword } from '@/lib/auth/setup';
 import { isOwnerRole, type SpaceRole, type UserPrincipal, type UserRole } from '@/lib/auth/types';
 import { DEFAULT_SPACE_ID, ensureDbReady, schema, type AppTx } from '@/lib/db';
 import { DocsError } from '@/lib/errors';
+import { isExpired } from '@/lib/governance/expiry';
 
 export interface PublicUserSummary {
   id: string;
@@ -70,8 +73,8 @@ async function syncMainSpaceRoleForSiteRoleTx(
   previousSiteRole: UserRole,
   nextSiteRole: UserRole,
   now: Date,
-): Promise<void> {
-  if (previousSiteRole === nextSiteRole) return;
+): Promise<{ from: SpaceRole | null; to: SpaceRole } | null> {
+  if (previousSiteRole === nextSiteRole) return null;
 
   // Follow global lock order: lock `spaces` row before mutating `space_members` / `space_stats`.
   const [mainSpace] = await tx
@@ -81,18 +84,20 @@ async function syncMainSpaceRoleForSiteRoleTx(
     .limit(1)
     .for('no key update');
 
-  if (!mainSpace) return;
+  if (!mainSpace) return null;
 
-  const [existing] = await tx
-    .select({ role: schema.spaceMembers.role })
-    .from(schema.spaceMembers)
+  const [stored] = await tx
+    .select({ role: schema.spaceMemberGrants.role, expiresAt: schema.spaceMemberGrants.expiresAt })
+    .from(schema.spaceMemberGrants)
     .where(
       and(
-        eq(schema.spaceMembers.spaceId, DEFAULT_SPACE_ID),
-        eq(schema.spaceMembers.userId, targetUserId),
+        eq(schema.spaceMemberGrants.spaceId, DEFAULT_SPACE_ID),
+        eq(schema.spaceMemberGrants.userId, targetUserId),
       ),
     )
     .limit(1);
+  // An expired grant confers nothing, so a demotion must not bring it back.
+  const existing = stored && !isExpired(stored.expiresAt) ? stored : undefined;
 
   let targetMainRole: SpaceRole;
   if (nextSiteRole === 'owner') {
@@ -104,27 +109,27 @@ async function syncMainSpaceRoleForSiteRoleTx(
     // admin/owner role to `editor`. Never promote an existing `viewer` or untouched `member`.
     const wasSiteAdmin = previousSiteRole === 'admin' || previousSiteRole === 'owner';
     if (!wasSiteAdmin || (existing?.role !== 'admin' && existing?.role !== 'owner')) {
-      return;
+      return null;
     }
     targetMainRole = 'editor';
   }
 
-  if (!existing) {
-    await tx.insert(schema.spaceMembers).values({
+  if (!stored) {
+    await tx.insert(schema.spaceMemberGrants).values({
       spaceId: DEFAULT_SPACE_ID,
       userId: targetUserId,
       role: targetMainRole,
       createdAt: now,
       updatedAt: now,
     });
-  } else if (existing.role !== targetMainRole) {
+  } else if (!existing || existing.role !== targetMainRole) {
     await tx
-      .update(schema.spaceMembers)
-      .set({ role: targetMainRole, updatedAt: now })
+      .update(schema.spaceMemberGrants)
+      .set({ role: targetMainRole, source: 'manual', expiresAt: null, updatedAt: now })
       .where(
         and(
-          eq(schema.spaceMembers.spaceId, DEFAULT_SPACE_ID),
-          eq(schema.spaceMembers.userId, targetUserId),
+          eq(schema.spaceMemberGrants.spaceId, DEFAULT_SPACE_ID),
+          eq(schema.spaceMemberGrants.userId, targetUserId),
         ),
       );
   }
@@ -144,6 +149,24 @@ async function syncMainSpaceRoleForSiteRoleTx(
       updatedAt: now,
     })
     .where(eq(schema.spaceStats.spaceId, DEFAULT_SPACE_ID));
+  return { from: existing?.role ?? null, to: targetMainRole };
+}
+
+/** Account changes are not tied to one space, so they go to the site-level audit log. */
+async function recordUserEvent(
+  actor: UserPrincipal,
+  userId: string,
+  eventType: string,
+  metadata: Record<string, unknown> = {},
+): Promise<void> {
+  await recordAuditEventSafe(await ensureDbReady(), {
+    spaceId: null,
+    ...principalAuditActor(actor),
+    eventType,
+    targetType: 'user',
+    targetId: userId,
+    metadata,
+  });
 }
 
 /**
@@ -223,17 +246,19 @@ function assertCanManageNonOwnerAction(
  * Locks a user's `api_keys` rows in deterministic `id` order (`FOR UPDATE`) before revoking
  * so lock acquisition order matches `deleteSpace` and eliminates PostgreSQL `40P01` deadlocks.
  */
-async function revokeUserApiKeysTx(tx: AppTx, targetUserId: string, now: Date): Promise<void> {
+async function revokeUserApiKeysTx(tx: AppTx, targetUserId: string, now: Date): Promise<number> {
   await tx
     .select({ id: schema.apiKeys.id })
     .from(schema.apiKeys)
     .where(eq(schema.apiKeys.userId, targetUserId))
     .orderBy(asc(schema.apiKeys.id))
     .for('update');
-  await tx
+  const revoked = await tx
     .update(schema.apiKeys)
     .set({ revokedAt: now })
-    .where(and(eq(schema.apiKeys.userId, targetUserId), isNull(schema.apiKeys.revokedAt)));
+    .where(and(eq(schema.apiKeys.userId, targetUserId), isNull(schema.apiKeys.revokedAt)))
+    .returning({ id: schema.apiKeys.id });
+  return revoked.length;
 }
 
 async function removeUserById(actor: UserPrincipal, id: string) {
@@ -283,6 +308,7 @@ async function removeUserById(actor: UserPrincipal, id: string) {
     mapUserTxError(error);
   }
 
+  await recordUserEvent(actor, id, 'user.removed');
   return { ok: true, removedUserId: id };
 }
 
@@ -363,6 +389,7 @@ export async function PATCH(request: Request) {
       }
 
       let updated;
+      let change: { from: UserRole; main: { from: SpaceRole | null; to: SpaceRole } | null } | undefined;
       try {
         updated = await db.transaction(async (tx) => {
           const [target] = await tx
@@ -403,7 +430,7 @@ export async function PATCH(request: Request) {
             });
 
           // Synchronize space_main membership and bump main versions in the same transaction.
-          await syncMainSpaceRoleForSiteRoleTx(tx, id, target.role, role, now);
+          change = { from: target.role, main: await syncMainSpaceRoleForSiteRoleTx(tx, id, target.role, role, now) };
 
           // Atomically revoke all unused invitations issued by a demoted user.
           if (target.role !== 'member' && role === 'member') {
@@ -416,7 +443,43 @@ export async function PATCH(request: Request) {
         mapUserTxError(error);
       }
 
+      if (change && change.from !== role) {
+        await recordUserEvent(actor, id, 'user.site_role_changed', { from: change.from, to: role });
+      }
+      if (change?.main && change.main.from !== change.main.to) {
+        await recordAuditEventSafe(db, {
+          spaceId: DEFAULT_SPACE_ID,
+          ...principalAuditActor(actor),
+          eventType: 'member.role_changed',
+          targetType: 'user',
+          targetId: id,
+          metadata: { ...change.main, reason: 'site_role_changed' },
+        });
+      }
       return { user: serializeUserRow(updated) };
+    }
+
+    if (action === 'revoke-access') {
+      const revokeKeys = body.revokeKeys === true;
+      const counts = await db.transaction(async (tx) => {
+        const [target] = await tx
+          .select({ id: schema.user.id, role: schema.user.role })
+          .from(schema.user)
+          .where(eq(schema.user.id, id))
+          .limit(1);
+        if (!target) throw new DocsError('not_found', 'User not found');
+        if (id !== actor.userId) assertCanManageNonOwnerAction(actor, target, 'revoke access for');
+
+        const sessions = await tx
+          .delete(schema.session)
+          .where(eq(schema.session.userId, id))
+          .returning({ id: schema.session.id });
+        const tokens = await revokeUserOAuthGrants(tx, id, now);
+        const keys = revokeKeys ? await revokeUserApiKeysTx(tx, id, now) : 0;
+        return { sessions: sessions.length, tokens, keys };
+      });
+      await recordUserEvent(actor, id, 'user.access_revoked', counts);
+      return { ok: true, ...counts };
     }
 
     if (action === 'disable') {
@@ -468,6 +531,7 @@ export async function PATCH(request: Request) {
 
           // In the same transaction: terminate all sessions, revoke all API keys, revoke unused invites.
           await tx.delete(schema.session).where(eq(schema.session.userId, id));
+          await revokeUserOAuthGrants(tx, id, now);
           await revokeUserApiKeysTx(tx, id, now);
           await revokePendingInvitationsByCreatorTx(tx, id, now);
 
@@ -477,6 +541,7 @@ export async function PATCH(request: Request) {
         mapUserTxError(error);
       }
 
+      await recordUserEvent(actor, id, 'user.disabled');
       return { user: serializeUserRow(updated) };
     }
 
@@ -512,6 +577,7 @@ export async function PATCH(request: Request) {
         return row;
       });
 
+      await recordUserEvent(actor, id, 'user.enabled');
       return { user: serializeUserRow(updated) };
     }
 
@@ -559,6 +625,7 @@ export async function PATCH(request: Request) {
           // Force re-login and revoke all credentials in the same transaction:
           // terminate sessions, revoke active API keys, and revoke unused invitations.
           await tx.delete(schema.session).where(eq(schema.session.userId, id));
+          await revokeUserOAuthGrants(tx, id, now);
           await revokeUserApiKeysTx(tx, id, now);
           await revokePendingInvitationsByCreatorTx(tx, id, now);
         });
@@ -566,12 +633,13 @@ export async function PATCH(request: Request) {
         mapUserTxError(error);
       }
 
+      await recordUserEvent(actor, id, 'user.password_reset');
       return { ok: true, userId: id };
     }
 
     throw new DocsError(
       'bad_request',
-      'Unsupported action; use "role", "disable", "enable", "reset-password", or "remove"',
+      'Unsupported action; use "role", "disable", "enable", "reset-password", "revoke-access", or "remove"',
     );
   });
 }

@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
+import { principalAuditActor, recordAuditEventSafe } from '../audit/service';
 import { DEFAULT_SPACE_ID, ensureDbReady, schema, type AppDbOrTx } from '@/lib/db';
 import type { ApiKeyRow } from '@/lib/db/schema';
 import { normalizePathPrefix } from '../docs/paths';
@@ -8,6 +9,7 @@ import {
   canManageSpace,
   canReadSpaceWithRole,
   createApiKeyPrincipal,
+  createUserPrincipal,
   hasScope,
   isAdminRole,
   isOwnerRole,
@@ -41,6 +43,41 @@ export interface PublicKey {
   createdAt: string;
   lastUsedAt?: string;
   revokedAt?: string;
+  rotatedAt?: string;
+  /** Ownership changed and the new owner has not generated a secret yet. */
+  pendingRotation: boolean;
+}
+
+/** Marks a key without a usable secret. A stored digest is hex, so no token can match it. */
+const PENDING_HASH_PREFIX = 'pending_';
+
+function newSecret() {
+  const token = `sk_doc_${randomBytes(32).toString('base64url')}`;
+  return { token, keyPrefix: token.slice(0, 11), keyHash: digestHex(token) };
+}
+
+/** Key events are recorded in every space the key is bound to, so each space's managers see them. */
+async function recordKeyEvent(
+  actor: UserPrincipal,
+  keyId: string,
+  spaceIds: readonly string[],
+  eventType: string,
+  metadata: Record<string, unknown> = {},
+): Promise<void> {
+  const db = await ensureDbReady();
+  const existing = spaceIds.length
+    ? await db.select({ id: schema.spaces.id }).from(schema.spaces).where(inArray(schema.spaces.id, [...spaceIds]))
+    : [];
+  for (const spaceId of existing.length ? existing.map((space) => space.id) : [null]) {
+    await recordAuditEventSafe(db, {
+      spaceId,
+      ...principalAuditActor(actor),
+      eventType,
+      targetType: 'api_key',
+      targetId: keyId,
+      metadata,
+    });
+  }
 }
 
 export interface IssueInput {
@@ -281,6 +318,8 @@ function toPublicKey(
     createdAt: row.createdAt.toISOString(),
     lastUsedAt: row.lastUsedAt ? row.lastUsedAt.toISOString() : undefined,
     revokedAt: row.revokedAt ? row.revokedAt.toISOString() : undefined,
+    rotatedAt: row.rotatedAt ? row.rotatedAt.toISOString() : undefined,
+    pendingRotation: row.keyHash.startsWith(PENDING_HASH_PREFIX),
   };
 }
 
@@ -451,7 +490,7 @@ export async function issueKey(
 ): Promise<{ token: string; key: PublicKey }> {
   const grant = await prepareKeyGrant(creator, input);
   const db = await ensureDbReady();
-  const token = `sk_doc_${randomBytes(32).toString('base64url')}`;
+  const { token, keyPrefix, keyHash } = newSecret();
   const id = `key_${randomBytes(6).toString('hex')}`;
   const now = new Date();
   const [inserted] = await db
@@ -460,8 +499,8 @@ export async function issueKey(
       id,
       userId: creator.userId,
       name: grant.name,
-      keyPrefix: token.slice(0, 11),
-      keyHash: digestHex(token),
+      keyPrefix,
+      keyHash,
       scopes: grant.scopes,
       pathPrefixes: grant.boundPathPrefixes,
       spaceIds: grant.spaceIds,
@@ -469,6 +508,7 @@ export async function issueKey(
       createdAt: now,
     })
     .returning();
+  await recordKeyEvent(creator, id, grant.spaceIds, 'key.issued', { scopes: grant.scopes, writeMode: grant.writeMode });
   return { token, key: toPublicKey(inserted, creator.name, grant.spaceSlugById) };
 }
 
@@ -510,6 +550,11 @@ export async function updateKey(actor: UserPrincipal, input: UpdateKeyInput): Pr
     .where(and(eq(schema.apiKeys.id, input.id), isNull(schema.apiKeys.revokedAt)))
     .returning();
   if (!updated) throw new DocsError('not_found', 'Unknown key');
+  await recordKeyEvent(actor, updated.id, [...new Set([...extractSpaceIds(found.key), ...grant.spaceIds])], 'key.updated', {
+    scopes: { from: found.key.scopes, to: grant.scopes },
+    writeMode: { from: found.key.writeMode, to: grant.writeMode },
+    spaceIds: { from: extractSpaceIds(found.key), to: grant.spaceIds },
+  });
   return toPublicKey(updated, found.userName ?? undefined, grant.spaceSlugById);
 }
 
@@ -561,11 +606,106 @@ export async function revokeKey(actor: UserPrincipal, id: string): Promise<Publi
     .where(eq(schema.apiKeys.id, id))
     .returning();
 
+  if (!found.key.revokedAt) await recordKeyEvent(actor, id, extractSpaceIds(found.key), 'key.revoked');
   const spaceSlugById = new Map<string, string>();
   for (const [spaceId, meta] of spaceById) {
     spaceSlugById.set(spaceId, meta.slug);
   }
   return toPublicKey(updated, found.userName ?? undefined, spaceSlugById);
+}
+
+/** A live key plus what `actor` may do with it, hiding keys the actor cannot see. */
+async function loadActiveKey(actor: UserPrincipal, id: string) {
+  const db = await ensureDbReady();
+  const [found] = await db
+    .select({ key: schema.apiKeys, userName: schema.user.name, userRole: schema.user.role })
+    .from(schema.apiKeys)
+    .innerJoin(schema.user, eq(schema.apiKeys.userId, schema.user.id))
+    .where(and(eq(schema.apiKeys.id, id), isNull(schema.apiKeys.revokedAt)))
+    .limit(1);
+  if (!found) throw new DocsError('not_found', 'Unknown key');
+  const spaceById = await resolveSpaceMetaMap(db, [
+    ...extractSpaceIds(found.key),
+    ...extractBoundPrefixSpaceIds(found.key.pathPrefixes),
+  ]);
+  const memberRoles = isAdminRole(actor.role)
+    ? await loadMemberRolesForUser(db, actor.userId)
+    : new Map<string, SpaceRole>();
+  const access = evaluateAdminKeyAccess(actor, found.key, spaceById, memberRoles);
+  const spaceSlugById = new Map([...spaceById].map(([spaceId, meta]) => [spaceId, meta.slug]));
+  return { db, ...found, access, spaceById, spaceSlugById };
+}
+
+/**
+ * Replaces the secret and keeps the key id, so grants and page permissions stay. The old secret
+ * stops working as soon as this commits. Only the accountable owner ever sees the new one.
+ */
+export async function rotateKey(actor: UserPrincipal, id: string): Promise<{ token: string; key: PublicKey }> {
+  const { db, key, userName, access, spaceSlugById } = await loadActiveKey(actor, id);
+  if (key.userId !== actor.userId) {
+    if (!access.canList) throw new DocsError('not_found', 'Unknown key');
+    throw new DocsError('forbidden', 'Only the key owner can rotate it. Revoke it instead in an emergency');
+  }
+  const { token, keyPrefix, keyHash } = newSecret();
+  const [updated] = await db
+    .update(schema.apiKeys)
+    .set({ keyPrefix, keyHash, rotatedAt: new Date(), lastUsedAt: null })
+    .where(and(eq(schema.apiKeys.id, id), eq(schema.apiKeys.userId, actor.userId), isNull(schema.apiKeys.revokedAt)))
+    .returning();
+  if (!updated) throw new DocsError('not_found', 'Unknown key');
+  await recordKeyEvent(actor, id, extractSpaceIds(key), 'key.rotated');
+  return { token, key: toPublicKey(updated, userName, spaceSlugById) };
+}
+
+/**
+ * Hands a service account to another accountable owner. The old secret dies here, because the
+ * previous owner knows it; the new owner generates one with `rotateKey`.
+ */
+export async function transferKey(actor: UserPrincipal, id: string, userId: string): Promise<PublicKey> {
+  if (!isAdminRole(actor.role)) throw new DocsError('forbidden', 'Only administrators can change a key owner');
+  const { db, key, userRole, access, spaceById, spaceSlugById } = await loadActiveKey(actor, id);
+  if (!access.canRevoke) {
+    if (access.denyReason === 'not_found') throw new DocsError('not_found', 'Unknown key');
+    throw new DocsError('forbidden', 'You do not have permission to change the owner of this key');
+  }
+  if (isOwnerRole(userRole) && !isOwnerRole(actor.role)) {
+    throw new DocsError('forbidden', 'Only a site owner can move a site owner key');
+  }
+  const [target] = await db
+    .select({
+      id: schema.user.id,
+      name: schema.user.name,
+      email: schema.user.email,
+      role: schema.user.role,
+      disabledAt: schema.user.disabledAt,
+    })
+    .from(schema.user)
+    .where(eq(schema.user.id, userId))
+    .limit(1);
+  if (!target || target.disabledAt !== null) throw new DocsError('bad_request', 'The new owner must be an active user');
+  if (target.id === key.userId) throw new DocsError('bad_request', 'That user already owns this key');
+  const role = isValidUserRole(target.role) ? target.role : 'member';
+  const targetRoles = await loadMemberRolesForUser(db, target.id);
+  const owner = createUserPrincipal({ ...target, role });
+  const readsAll = extractSpaceIds(key).every((spaceId) => {
+    const space = spaceById.get(spaceId);
+    return space && canReadSpaceWithRole(owner, space, targetRoles.get(spaceId) ?? null);
+  });
+  if (!readsAll) throw new DocsError('bad_request', 'The new owner cannot read every space this key is bound to');
+
+  const [updated] = await db
+    .update(schema.apiKeys)
+    .set({
+      userId: target.id,
+      keyPrefix: 'pending',
+      keyHash: `${PENDING_HASH_PREFIX}${randomBytes(32).toString('hex')}`,
+      lastUsedAt: null,
+    })
+    .where(and(eq(schema.apiKeys.id, id), eq(schema.apiKeys.userId, key.userId), isNull(schema.apiKeys.revokedAt)))
+    .returning();
+  if (!updated) throw new DocsError('not_found', 'Unknown key');
+  await recordKeyEvent(actor, id, extractSpaceIds(key), 'key.transferred', { from: key.userId, to: target.id });
+  return toPublicKey(updated, target.name, spaceSlugById);
 }
 
 /**

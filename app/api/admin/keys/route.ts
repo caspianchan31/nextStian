@@ -1,5 +1,5 @@
 import { asUser, readBody, str } from '@/lib/auth/guard';
-import { issueKey, listKeys, revokeKey, updateKey } from '@/lib/auth/keys';
+import { issueKey, listKeys, revokeKey, rotateKey, transferKey, updateKey } from '@/lib/auth/keys';
 import { isValidApiKeyWriteMode, type ApiKeyWriteMode } from '@/lib/auth/types';
 import { DocsError } from '@/lib/errors';
 
@@ -43,6 +43,16 @@ export async function DELETE(request: Request) {
   return asUser(request, async (user) => ({
     key: await revokeKey(user, str(await readBody(request), 'id')),
   }));
+}
+
+export async function PATCH(request: Request) {
+  return asUser(request, async (user) => {
+    const body = await readBody(request);
+    const action = str(body, 'action');
+    if (action === 'rotate') return rotateKey(user, str(body, 'id'));
+    if (action === 'transfer') return { key: await transferKey(user, str(body, 'id'), str(body, 'userId')) };
+    throw new DocsError('bad_request', 'Unsupported action; use "rotate" or "transfer"');
+  });
 }
 
 export async function PUT(request: Request) {

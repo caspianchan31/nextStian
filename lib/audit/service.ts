@@ -12,7 +12,8 @@ import {
 import { DocsError } from '@/lib/errors';
 
 export interface AuditEventInput {
-  spaceId: string;
+  /** Null records an account or instance level event, visible only in the site owner's export. */
+  spaceId: string | null;
   actorType: ActorType;
   actorId?: string | null;
   actorName?: string;
@@ -24,7 +25,7 @@ export interface AuditEventInput {
 
 export interface AuditEventItem {
   id: string;
-  spaceId: string;
+  spaceId: string | null;
   actorType: ActorType;
   actorId: string | null;
   actorName: string;
@@ -58,7 +59,7 @@ function normalizeText(value: string | null | undefined, max: number): string | 
   return normalized.slice(0, max);
 }
 
-function serialize(row: typeof schema.auditEvents.$inferSelect): AuditEventItem {
+export function serializeAuditEvent(row: typeof schema.auditEvents.$inferSelect): AuditEventItem {
   return {
     id: row.id,
     spaceId: row.spaceId,
@@ -96,7 +97,7 @@ export async function recordAuditEvent(
       metadata: input.metadata ?? {},
     })
     .returning();
-  return serialize(row);
+  return serializeAuditEvent(row);
 }
 
 /** Audit logging must never make a committed user action fail. */
@@ -176,7 +177,7 @@ export async function listAuditEvents(
   const hasMore = rows.length > limit;
   const page = rows.slice(0, limit);
   return {
-    events: page.map(serialize),
+    events: page.map(serializeAuditEvent),
     nextBefore: hasMore
       ? page.at(-1)
         ? `${page.at(-1)!.createdAt.toISOString()}|${page.at(-1)!.id}`

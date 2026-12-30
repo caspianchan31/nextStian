@@ -99,6 +99,13 @@
       "when": 1798614900000,
       "tag": "0013_search_index",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1798650000000,
+      "tag": "0016_governance",
+      "breakpoints": true
     }
   ]
 }

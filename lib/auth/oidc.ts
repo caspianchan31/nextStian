@@ -14,7 +14,7 @@ function readBoolean(value: string | undefined): boolean {
   return value?.trim().toLowerCase() === 'true' || value?.trim() === '1';
 }
 
-function parseGroupSpaceRoles(value: string | undefined): OidcConfig['groupSpaceRoles'] {
+export function parseGroupSpaceRoles(value: string | undefined): OidcConfig['groupSpaceRoles'] {
   const raw = value?.trim() ?? '';
   if (!raw) return [];
   const result: OidcConfig['groupSpaceRoles'] = [];

@@ -17,6 +17,8 @@ import {
   type SpaceVisibility,
 } from '@/lib/auth/types';
 import { assertNoNul } from '@/lib/auth/guard';
+import { principalAuditActor, recordAuditEventSafe } from '@/lib/audit/service';
+import { isExpired, parseExpiresAt } from '@/lib/governance/expiry';
 
 export interface PagePermissionDocument {
   id: string;
@@ -30,6 +32,8 @@ export interface PagePermissionGrant {
   subjectType: PagePermissionSubjectType;
   subjectId: string;
   role: PageRole;
+  /** ISO date. On write, omitting it keeps the stored expiry and `null` makes the grant permanent. */
+  expiresAt?: string | null;
 }
 
 export type PagePermissionAction = 'read' | 'edit' | 'manage';
@@ -168,6 +172,7 @@ export async function listPagePermissions(
       subjectType: schema.documentPermissions.subjectType,
       subjectId: schema.documentPermissions.subjectId,
       role: schema.documentPermissions.role,
+      expiresAt: schema.documentPermissions.expiresAt,
     })
     .from(schema.documentPermissions)
     .where(
@@ -176,7 +181,7 @@ export async function listPagePermissions(
         eq(schema.documentPermissions.documentId, documentId),
       ),
     );
-  return rows;
+  return rows.map((row) => ({ ...row, expiresAt: row.expiresAt?.toISOString() ?? null }));
 }
 
 export async function listPagePermissionsForSpace(
@@ -256,44 +261,85 @@ export async function updatePageAccess(
     if (!['viewer', 'editor', 'manager'].includes(grant.role)) {
       throw new DocsError('bad_request', 'Invalid page permission role');
     }
-    return { ...grant, subjectId: grant.subjectId.trim() };
+    return { ...grant, subjectId: grant.subjectId.trim(), expiresAt: parseExpiresAt(grant.expiresAt) };
   });
   await assertPageAccess(db, principal, space, memberRole, document, 'manage', document.path);
 
   const now = new Date();
-  await db.transaction(async (tx) => {
+  const key = (grant: { subjectType: string; subjectId: string }) => `${grant.subjectType}:${grant.subjectId}`;
+  const outcome = await db.transaction(async (tx) => {
     // Same lock as document writes, so a move or create cannot validate against a stale ACL.
     await tx
       .select({ id: schema.spaces.id })
       .from(schema.spaces)
       .where(eq(schema.spaces.id, document.spaceId))
       .for('no key update');
+    const pageGrants = and(
+      eq(schema.documentPermissionGrants.spaceId, document.spaceId),
+      eq(schema.documentPermissionGrants.documentId, document.id),
+    );
+    const [page] = await tx
+      .select({ accessMode: schema.documents.accessMode })
+      .from(schema.documents)
+      .where(and(eq(schema.documents.id, document.id), eq(schema.documents.spaceId, document.spaceId)));
+    const previous = await tx.select().from(schema.documentPermissionGrants).where(pageGrants);
+    const live = new Map(previous.filter((row) => !isExpired(row.expiresAt)).map((row) => [key(row), row]));
+    const next = grants.map((grant) => ({
+      ...grant,
+      expiresAt: grant.expiresAt === undefined ? (live.get(key(grant))?.expiresAt ?? null) : grant.expiresAt,
+    }));
     await tx
       .update(schema.documents)
       .set({ accessMode: input.accessMode, updatedAt: now })
       .where(and(eq(schema.documents.id, document.id), eq(schema.documents.spaceId, document.spaceId)));
-    await tx
-      .delete(schema.documentPermissions)
-      .where(
-        and(
-          eq(schema.documentPermissions.spaceId, document.spaceId),
-          eq(schema.documentPermissions.documentId, document.id),
-        ),
-      );
-    if (grants.length > 0) {
-      await tx.insert(schema.documentPermissions).values(
-        grants.map((grant) => ({
+    await tx.delete(schema.documentPermissionGrants).where(pageGrants);
+    if (next.length > 0) {
+      await tx.insert(schema.documentPermissionGrants).values(
+        next.map((grant) => ({
           spaceId: document.spaceId,
           documentId: document.id,
           subjectType: grant.subjectType,
           subjectId: grant.subjectId,
           role: grant.role,
+          expiresAt: grant.expiresAt,
           createdBy: principal.kind === 'user' ? principal.userId : null,
           createdAt: now,
           updatedAt: now,
         })),
       );
     }
+    const view = (grant: { subjectType: string; subjectId: string; role: string; expiresAt: Date | null }) => ({
+      subjectType: grant.subjectType,
+      subjectId: grant.subjectId,
+      role: grant.role,
+      expiresAt: grant.expiresAt?.toISOString() ?? null,
+    });
+    const nextByKey = new Map(next.map((grant) => [key(grant), view(grant)]));
+    return {
+      grants: [...nextByKey.values()],
+      audit: {
+        accessMode: { from: page?.accessMode ?? null, to: input.accessMode },
+        added: [...nextByKey].filter(([id]) => !live.has(id)).map(([, grant]) => grant),
+        removed: [...live].filter(([id]) => !nextByKey.has(id)).map(([, grant]) => view(grant)),
+        changed: [...nextByKey].flatMap(([id, grant]) => {
+          const before = live.get(id);
+          if (!before) return [];
+          const from = view(before);
+          return from.role === grant.role && from.expiresAt === grant.expiresAt ? [] : [{ from, to: grant }];
+        }),
+      },
+    };
   });
-  return { accessMode: input.accessMode, grants };
+  const { audit } = outcome;
+  if (audit.accessMode.from !== audit.accessMode.to || audit.added.length || audit.removed.length || audit.changed.length) {
+    await recordAuditEventSafe(db, {
+      spaceId: document.spaceId,
+      ...principalAuditActor(principal),
+      eventType: 'page.access_changed',
+      targetType: 'document',
+      targetId: document.id,
+      metadata: audit,
+    });
+  }
+  return { accessMode: input.accessMode, grants: outcome.grants as PagePermissionGrant[] };
 }

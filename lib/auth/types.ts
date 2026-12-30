@@ -25,6 +25,11 @@ export const ACTOR_TYPES = ['user', 'api_key', 'system'] as const;
 export type ActorType = (typeof ACTOR_TYPES)[number];
 
 export const API_KEY_WRITE_MODES = ['direct', 'propose'] as const;
+
+/** Who owns a space membership: a person (`manual`) or the OIDC group synchronizer. */
+export type GrantSource = 'manual' | 'oidc';
+export type AccessReviewStatus = 'open' | 'completed' | 'cancelled';
+export type AccessReviewItemKind = 'member' | 'page_grant' | 'api_key';
 export type ApiKeyWriteMode = (typeof API_KEY_WRITE_MODES)[number];
 
 export const PROPOSAL_ACTIONS = [

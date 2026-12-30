@@ -16,7 +16,7 @@ import { drizzle as drizzlePglite } from 'drizzle-orm/pglite';
 import { Pool, type PoolConfig } from 'pg';
 import { instrumentPglite, instrumentPgPool } from '../metrics/db';
 import { runMigrations } from './migrate';
-import { schema, type SpaceRow } from './schema';
+import { schema, VIEW_TABLE_NAMES, type SpaceRow } from './schema';
 import { ensureDefaultSpace, getPostSeedHookEntries } from './seed';
 import type { AppDb, DbDriver, DbTarget } from './types';
 
@@ -451,7 +451,7 @@ async function truncatePgTestSchema(target: DbTarget): Promise<void> {
     throw new Error('Expected active PostgreSQL test target with an isolated pgSchema');
   }
   const pgSchema = target.pgSchema;
-  const tableNames = Object.values(schema).map((table) => getTableName(table));
+  const tableNames = Object.values(schema).map((table) => getTableName(table)).filter((name) => !VIEW_TABLE_NAMES.includes(name));
   const qualifiedTables = tableNames.map((name) => `"${pgSchema}"."${name}"`).join(', ');
 
   const client = await target.pool.connect();
@@ -479,7 +479,7 @@ async function truncatePgliteMemory(target: DbTarget): Promise<void> {
   if (!target.pglite || target.pglite.closed) {
     throw new Error('Expected open PGlite test target');
   }
-  const tableNames = Object.values(schema).map((table) => getTableName(table));
+  const tableNames = Object.values(schema).map((table) => getTableName(table)).filter((name) => !VIEW_TABLE_NAMES.includes(name));
   const qualifiedTables = tableNames.map((name) => `"public"."${name}"`).join(', ');
   const triggers = await target.pglite.query<{ tgname: string; relname: string }>(
     `SELECT t.tgname, c.relname

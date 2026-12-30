@@ -49,6 +49,9 @@ import {
   type SpaceSummary,
 } from '@/lib/client/spaces';
 import { IOSSwitch, PrimaryActionButton } from './ui/liquid-primitives';
+import { endOfDayIso, todayInputValue } from '@/lib/client/governance';
+import { AccessReviewPanel } from './access-review-panel';
+import { MemberGrantControls } from './member-grant-controls';
 import { WebhooksPanel } from './webhooks-panel';
 import { AuditPanel } from './audit-panel';
 import { SearchIndexPanel } from './search-index-panel';
@@ -126,6 +129,7 @@ function AddMemberModal({
   const [selectedUserId, setSelectedUserId] = useState('');
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<SpaceRole>(defaultRole);
+  const [expiresOn, setExpiresOn] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -137,6 +141,7 @@ function AddMemberModal({
     setSelectedUserId(availableUsers[0]?.id ?? '');
     setEmail('');
     setRole(defaultRole);
+    setExpiresOn('');
     setError(null);
     setBusy(false);
   }, [availableUsers, defaultRole, open]);
@@ -154,12 +159,19 @@ function AddMemberModal({
     event.preventDefault();
     setError(null);
 
-    const payload =
-      mode === 'pick' && selectedUserId
-        ? { userId: selectedUserId, role }
-        : { email: email.trim(), role };
+    if (role !== 'owner' && expiresOn && expiresOn < todayInputValue()) {
+      setError('到期日期不能早于今天');
+      return;
+    }
 
-    if (!payload.userId && !payload.email) {
+    const payload = {
+      ...(mode === 'pick' && selectedUserId
+        ? { userId: selectedUserId, role }
+        : { email: email.trim(), role }),
+      ...(role !== 'owner' && expiresOn ? { expiresAt: endOfDayIso(expiresOn) } : {}),
+    };
+
+    if (!('userId' in payload && payload.userId) && !('email' in payload && payload.email)) {
       setError('请选择一位成员或输入邮箱地址');
       return;
     }
@@ -323,6 +335,22 @@ function AddMemberModal({
                   </span>
                 </label>
 
+                {role !== 'owner' && (
+                  <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
+                    <span>到期日期（可选）</span>
+                    <input
+                      type="date"
+                      min={todayInputValue()}
+                      value={expiresOn}
+                      onChange={(event) => setExpiresOn(event.target.value)}
+                      className="lg-input"
+                    />
+                    <span className="text-[11.5px] font-normal text-[var(--lg-text-3)]">
+                      留空表示长期有效。
+                    </span>
+                  </label>
+                )}
+
                 {error && (
                   <p className="text-[12px] font-medium text-[var(--lg-red)]" role="alert">
                     {error}
@@ -419,6 +447,7 @@ function ConfirmRemoveModal({
                 将把 <strong className="font-semibold text-[var(--lg-text)]">{member.name}</strong>（
                 <span className="lg-mono text-[12px]">{member.email}</span>）从空间{' '}
                 <code className="lg-mono text-[var(--lg-text)]">{spaceSlug}</code> 移除。若本空间为私有，移除后对方将立即失去访问权。
+                {member.source === 'oidc' && '该成员由组同步管理，下次登录时若仍在组内会重新添加。'}
               </p>
 
               <div className="mt-5 flex items-center justify-end gap-2">
@@ -884,7 +913,7 @@ export function SpaceSettingsView({
       try {
         await updateSpaceMemberRole(space.slug, member.userId, nextRole);
         await reloadMembers();
-        toast.success('成员角色已更新', {
+        toast.success(member.source === 'oidc' ? '成员角色已更新，并转为手动授予' : '成员角色已更新', {
           description: `${member.name} → ${SPACE_ROLE_LABELS[nextRole]}`,
         });
       } catch (error) {
@@ -925,17 +954,29 @@ export function SpaceSettingsView({
               <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full border border-[var(--lg-border)] bg-[var(--lg-tile)] text-[11.5px] font-semibold text-[var(--lg-text)]">
                 {initialForName(member.name, member.email)}
               </span>
-              <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
-                <span className="font-medium text-[var(--lg-text)]">{member.name}</span>
-                <span className="text-[var(--lg-text-3)]">·</span>
-                <span className="lg-mono truncate text-[12px] text-[var(--lg-text-2)]">
-                  {member.email}
-                </span>
-                {member.isSiteOwner && (
-                  <span className="lg-chip !rounded-full !px-2 !py-0 !text-[10px]">
-                    站点 Owner
+              <div className="min-w-0">
+                <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                  <span className="font-medium text-[var(--lg-text)]">{member.name}</span>
+                  <span className="text-[var(--lg-text-3)]">·</span>
+                  <span className="lg-mono max-w-full truncate text-[12px] text-[var(--lg-text-2)]">
+                    {member.email}
                   </span>
-                )}
+                  {member.isSiteOwner && (
+                    <span className="lg-chip !rounded-full !px-2 !py-0 !text-[10px]">
+                      站点 Owner
+                    </span>
+                  )}
+                </div>
+                <MemberGrantControls
+                  spaceSlug={space.slug}
+                  member={member}
+                  canEdit={
+                    space.canManage &&
+                    !member.isSiteOwner &&
+                    canAssignSpaceRole(actorSiteRole, space.myRole, member.role)
+                  }
+                  onChanged={reloadMembers}
+                />
               </div>
             </div>
           );
@@ -1069,8 +1110,10 @@ export function SpaceSettingsView({
       busyMemberId,
       handleRoleChange,
       ownerCount,
+      reloadMembers,
       space.canManage,
       space.myRole,
+      space.slug,
     ],
   );
 
@@ -1296,8 +1339,8 @@ export function SpaceSettingsView({
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[680px] border-separate border-spacing-0">
-                <thead>
+              <table className="w-full min-w-[680px] border-separate border-spacing-0 max-sm:block max-sm:min-w-0">
+                <thead className="max-sm:hidden">
                   {table.getHeaderGroups().map((headerGroup) => (
                     <tr key={headerGroup.id} className="bg-[var(--lg-surface-subtle)]/70">
                       {headerGroup.headers.map((header) => {
@@ -1329,19 +1372,21 @@ export function SpaceSettingsView({
                     </tr>
                   ))}
                 </thead>
-                <tbody>
+                <tbody className="max-sm:block">
                   {table.getRowModel().rows.map((row, rowIndex, allRows) => {
                     const isLast = rowIndex === allRows.length - 1;
                     return (
                       <tr
                         key={row.id}
-                        className="transition-colors hover:bg-[var(--lg-surface-subtle)]/60"
+                        className="transition-colors hover:bg-[var(--lg-surface-subtle)]/60 max-sm:flex max-sm:flex-wrap max-sm:items-center max-sm:justify-between max-sm:border-b max-sm:border-[var(--lg-hairline)] max-sm:py-2"
                       >
                         {row.getVisibleCells().map((cell) => (
                           <td
                             key={cell.id}
-                            className={`px-4 py-3.5 align-middle text-[13px] sm:px-5 ${
+                            className={`px-4 py-3.5 align-middle text-[13px] sm:px-5 max-sm:!border-b-0 max-sm:!py-1.5 ${
                               cell.column.id === 'actions' ? 'shrink-0 whitespace-nowrap' : ''
+                            } ${cell.column.id === 'member' ? 'max-sm:w-full' : ''} ${
+                              ['read', 'edit', 'admin'].includes(cell.column.id) ? 'max-sm:hidden' : ''
                             } ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}
                           >
                             {flexRender(cell.column.columnDef.cell, cell.getContext())}
@@ -1358,6 +1403,7 @@ export function SpaceSettingsView({
 
           {/* Section 3: Outbound Webhooks Panel (v0.5) */}
           <WebhooksPanel spaceSlug={space.slug} canManage={space.canManage} />
+          <AccessReviewPanel spaceSlug={space.slug} onApproved={reloadMembers} />
           <AuditPanel spaceSlug={space.slug} />
         </>
       ) : (
