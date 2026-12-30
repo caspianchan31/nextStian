@@ -1,4 +1,4 @@
-# NextStian v1.3.0 Production Docker Compose
+# NextStian v1.4.0 Production Docker Compose
 #
 # Quick start:
 #   1. cp .env.example .env
@@ -95,6 +95,7 @@ services:
       NEXTSTIAN_OIDC_AUTO_PROVISION: ${NEXTSTIAN_OIDC_AUTO_PROVISION:-}
       NEXTSTIAN_OIDC_GROUPS_CLAIM: ${NEXTSTIAN_OIDC_GROUPS_CLAIM:-groups}
       NEXTSTIAN_OIDC_GROUP_SPACE_ROLES: ${NEXTSTIAN_OIDC_GROUP_SPACE_ROLES:-}
+      NEXTSTIAN_AUDIT_RETENTION_DAYS: ${NEXTSTIAN_AUDIT_RETENTION_DAYS:-}
     healthcheck:
       test:
         [

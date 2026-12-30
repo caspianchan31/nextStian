@@ -1,5 +1,5 @@
 export const PLATFORM_API_VERSION = '1';
-export const PLATFORM_RELEASE = '1.3.0';
+export const PLATFORM_RELEASE = '1.4.0';
 
 /**
  * Stable capability names exposed to clients that want to adapt to a self-hosted
@@ -21,6 +21,7 @@ export const PLATFORM_CAPABILITIES = [
   'oidc_pkce',
   'oauth_api_authorization',
   'stable_api',
+  'collaboration_review',
   'access_governance',
 ] as const;
 
@@ -41,6 +42,7 @@ export const PLATFORM_MIGRATIONS = [
   '0011_oauth_api_authorization',
   '0012_document_redirects',
   '0013_search_index',
+  '0014_collaboration',
   '0016_governance',
 ] as const;
 

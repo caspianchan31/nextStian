@@ -35,6 +35,7 @@ import { pageLink } from '@/lib/client/page-tree';
 import { DEFAULT_SPACE_SLUG, extractSpaceFromPathname } from '@/lib/client/spaces';
 import { refreshStats, useStats } from '@/lib/client/stats';
 import { useUnsavedGuard } from '@/lib/client/unsaved-guard';
+import { ConflictDialog } from './collab/conflict-dialog';
 import {
   APPLE_SPRING,
   GlassTooltip,
@@ -664,6 +665,13 @@ export function Editor({
   const [preview, setPreview] = useState<{ version: number; content: string } | null>(null);
   const [mode, setMode] = useState<ViewMode>('split');
   const [confirmVersion, setConfirmVersion] = useState<number | null>(null);
+  const [conflict, setConflict] = useState<{
+    operation: 'save' | 'restore';
+    documentId: string;
+    baseVersion: number;
+    /** The write was answered `not_found` rather than `version_conflict`. */
+    refusedAsMissing?: boolean;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [createOpen, setCreateOpen] = useState(startCreate);
   const [createBusy, setCreateBusy] = useState(false);
@@ -981,17 +989,13 @@ export function Editor({
       await afterWrite(relPath);
       toast.success('保存成功', { description: `${spaceSlug}/${relPath} 已写入 v${result.version}` });
     } catch (error) {
-      if (error instanceof ApiError && error.body.error === 'version_conflict') {
-        toast.error(`版本冲突：当前已是 v${error.body.currentVersion}`, {
-          description: '你的草稿仍在编辑框中。复制需要保留的内容后再载入最新版本。',
-          duration: 10000,
-          action: {
-            label: '丢弃草稿并载入',
-            onClick: () => {
-              discardDraft();
-              void open(doc.path).catch(fail);
-            },
-          },
+      // A moved or deleted page answers `not_found` to a save by path.
+      if (doc.docId && error instanceof ApiError && ['version_conflict', 'not_found'].includes(error.body.error ?? '')) {
+        setConflict({
+          operation: 'save',
+          documentId: doc.docId,
+          baseVersion: doc.version,
+          refusedAsMissing: error.body.error === 'not_found',
         });
       } else fail(error);
     } finally {
@@ -1033,7 +1037,15 @@ export function Editor({
         description: `${spaceSlug}/${relPath} 恢复自 v${version}，记录为 v${result.version}`,
       });
     } catch (error) {
-      fail(error);
+      if (error instanceof ApiError && error.body.error === 'version_conflict') {
+        if (doc?.docId && normalizeEditorDocPath(doc.path) === normalizeEditorDocPath(path)) {
+          setConflict({ operation: 'restore', documentId: doc.docId, baseVersion: expectedVersion });
+        } else {
+          // A page restored from the deleted list has no open version to compare with.
+          fail(error);
+          await loadList().catch(fail);
+        }
+      } else fail(error);
     } finally {
       setBusy(false);
       setConfirmVersion(null);
@@ -1564,6 +1576,24 @@ export function Editor({
           </ol>
         </aside>
       </div>
+
+      {conflict && (
+        <ConflictDialog
+          {...conflict}
+          draft={dirty ? contentForSave : undefined}
+          onLoadLatest={(path) => {
+            setConflict(null);
+            discardDraft();
+            if (path === doc.path) void Promise.all([loadList(), open(path)]).catch(fail);
+            else router.replace(buildEditorDocumentPath(spaceSlug, path));
+          }}
+          onClose={() => {
+            setConflict(null);
+            // Refreshes the page list, including deleted pages, without touching the draft.
+            void loadList().catch(fail);
+          }}
+        />
+      )}
     </div>
   );
 }

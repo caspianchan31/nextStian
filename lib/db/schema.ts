@@ -641,6 +641,177 @@ export const auditEvents = pgTable(
   ],
 );
 
+// ---------------------------------------------------------------------------
+// Collaboration and review (v1.4). Anchored to stable page IDs; visibility always follows the page.
+// ---------------------------------------------------------------------------
+
+export const commentThreads = pgTable(
+  'comment_threads',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    documentId: text('document_id')
+      .notNull()
+      .references(() => documents.id, { onDelete: 'cascade' }),
+    status: text('status').$type<'open' | 'resolved'>().notNull().default('open'),
+    statusSeq: integer('status_seq').notNull().default(0),
+    pageVersion: integer('page_version').notNull(),
+    createdBy: text('created_by'),
+    resolvedByName: text('resolved_by_name'),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('comment_threads_page_idx').on(table.spaceId, table.documentId, table.createdAt)],
+);
+
+export const comments = pgTable(
+  'comments',
+  {
+    id: text('id').primaryKey(),
+    threadId: text('thread_id')
+      .notNull()
+      .references(() => commentThreads.id, { onDelete: 'cascade' }),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    authorId: text('author_id').notNull(),
+    authorName: text('author_name').notNull(),
+    body: text('body').notNull(),
+    mentions: jsonb('mentions').$type<string[]>().notNull().default([]),
+    requestId: text('request_id').notNull(),
+    deletedAt: timestamp('deleted_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('comments_author_request_uidx').on(table.authorId, table.requestId),
+    index('comments_thread_idx').on(table.threadId, table.createdAt),
+  ],
+);
+
+export const reviewBundles = pgTable(
+  'review_bundles',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    title: text('title').notNull(),
+    note: text('note').notNull().default(''),
+    status: text('status').$type<'open' | 'closed'>().notNull().default('open'),
+    statusSeq: integer('status_seq').notNull().default(0),
+    createdBy: text('created_by').notNull(),
+    createdByName: text('created_by_name').notNull(),
+    requestId: text('request_id').notNull(),
+    closedAt: timestamp('closed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('review_bundles_creator_request_uidx').on(table.createdBy, table.requestId),
+    index('review_bundles_space_idx').on(table.spaceId, table.createdAt),
+  ],
+);
+
+export const reviewItems = pgTable(
+  'review_items',
+  {
+    id: text('id').primaryKey(),
+    bundleId: text('bundle_id')
+      .notNull()
+      .references(() => reviewBundles.id, { onDelete: 'cascade' }),
+    position: integer('position').notNull(),
+    documentId: text('document_id').references(() => documents.id, { onDelete: 'cascade' }),
+    proposalId: text('proposal_id').references(() => proposals.id, { onDelete: 'cascade' }),
+    fromVersion: integer('from_version'),
+    toVersion: integer('to_version'),
+  },
+  (table) => [
+    index('review_items_bundle_idx').on(table.bundleId, table.position),
+    index('review_items_document_idx').on(table.documentId),
+    index('review_items_proposal_idx').on(table.proposalId),
+  ],
+);
+
+export const reviewReviewers = pgTable(
+  'review_reviewers',
+  {
+    bundleId: text('bundle_id')
+      .notNull()
+      .references(() => reviewBundles.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    status: text('status').$type<'pending' | 'approved' | 'changes_requested'>().notNull().default('pending'),
+    requestSeq: integer('request_seq').notNull().default(1),
+    note: text('note').notNull().default(''),
+    decidedAt: timestamp('decided_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.bundleId, table.userId] })],
+);
+
+export const reviewEvents = pgTable(
+  'review_events',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    documentId: text('document_id'),
+    bundleId: text('bundle_id'),
+    threadId: text('thread_id'),
+    eventType: text('event_type').notNull(),
+    actorId: text('actor_id'),
+    actorName: text('actor_name').notNull(),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('review_events_space_idx').on(table.spaceId, table.createdAt)],
+);
+
+/** References only. Title, link and visibility are computed from the live source on every read. */
+export const notifications = pgTable(
+  'notifications',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    type: text('type')
+      .$type<'mention' | 'review_request' | 'review_decision' | 'proposal' | 'webhook_failure'>()
+      .notNull(),
+    sourceId: text('source_id').notNull(),
+    actorName: text('actor_name').notNull().default(''),
+    metadata: jsonb('metadata').$type<Record<string, string>>().notNull().default({}),
+    dedupeKey: text('dedupe_key').notNull(),
+    readAt: timestamp('read_at', { withTimezone: true }),
+    /** Set by the system when the source is withdrawn; a repeat of the source may revive it. */
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    /** Set by the recipient; never revived. */
+    dismissedAt: timestamp('dismissed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('notifications_user_dedupe_uidx').on(table.userId, table.dedupeKey),
+    index('notifications_user_created_idx').on(table.userId, table.createdAt),
+  ],
+);
+
+export const collaborationSettings = pgTable('collaboration_settings', {
+  spaceId: text('space_id')
+    .primaryKey()
+    .references(() => spaces.id, { onDelete: 'cascade' }),
+  retentionDays: integer('retention_days'),
+  updatedByName: text('updated_by_name').notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 /** A certification pass over one space's grants. Items are a snapshot taken when it starts. */
 export const accessReviews = pgTable(
   'access_reviews',
@@ -718,6 +889,14 @@ export const schema = {
   webhookDeliveries,
   webhookOutbox,
   auditEvents,
+  commentThreads,
+  comments,
+  reviewBundles,
+  reviewItems,
+  reviewReviewers,
+  reviewEvents,
+  notifications,
+  collaborationSettings,
   accessReviews,
   accessReviewItems,
 };

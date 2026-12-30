@@ -3,6 +3,7 @@ import Link from 'next/link';
 import { notFound, redirect, unstable_rethrow } from 'next/navigation';
 import { ChevronRight, FilePlus2 } from 'lucide-react';
 import { flattenTree } from 'fumadocs-core/page-tree';
+import { PageCollaboration } from '@/components/collab/page-collaboration';
 import { DocActions } from '@/components/doc-actions';
 import { EmbeddedToc } from '@/components/embedded-toc';
 import { HighlightTerms } from '@/components/highlight-terms';
@@ -88,6 +89,7 @@ async function EmptySpace({ principal, spaceSlug }: { principal: Principal; spac
 
 export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   const { slug } = await props.params;
+  const { thread } = await props.searchParams;
   const route = await loadPageForRoute(slug);
   const { principal, parsed, source } = route;
 
@@ -197,6 +199,17 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
         <HighlightTerms key={`${page.url}@${summary.version}`} className="lg-prose prose">
           {content}
         </HighlightTerms>
+
+        {principal.kind === 'user' && (
+          <PageCollaboration
+            key={summary.docId}
+            documentId={summary.docId}
+            spaceSlug={parsed.spaceSlug}
+            pageTitle={page.data.title ?? summary.path}
+            pageVersion={summary.version}
+            focusThreadId={typeof thread === 'string' ? thread : undefined}
+          />
+        )}
       </article>
 
       {/* Embedded right TOC & file metadata inside the same workspace sheet */}
