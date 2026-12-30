@@ -5,23 +5,41 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to (re)build, for example v1.3.0
+        required: true
+        type: string
 
 permissions:
   contents: read
   packages: write
 
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/nextstian
+  TAG: ${{ inputs.tag || github.ref_name }}
+
 jobs:
-  build-and-push:
-    name: Build & Publish GHCR Image
-    runs-on: ubuntu-latest
+  build:
+    name: Build ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+
+    # One native runner per architecture: compiling arm64 under QEMU on amd64 hit the job timeout.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        with:
+          ref: refs/tags/${{ env.TAG }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -33,24 +51,107 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract image metadata
+      - name: Resolve the tagged commit
+        id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Extract image labels
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository_owner }}/nextstian
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-            type=sha,prefix=sha-
+          images: ${{ env.IMAGE }}
+          tags: type=semver,pattern={{version}},value=${{ env.TAG }}
+          labels: org.opencontainers.image.revision=${{ steps.commit.outputs.sha }}
 
-      - name: Build and push multi-arch image
+      # Releases only read the cache: entries written from a tag ref are never reused by another run.
+      - name: Build and push by digest
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: linux/${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+
+      - name: Save the digest
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+
+      - name: Upload the digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GHCR Image
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # `latest` and `major.minor` must only move forward, whatever order the builds finish in.
+      - name: Decide which tags move
+        id: release
+        run: |
+          set -euo pipefail
+          refs=$(git ls-remote --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY")
+          tags=$(sed -n 's#^.*refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' <<< "$refs" | sort -V)
+          newest=$(tail -n1 <<< "$tags")
+          newest_patch=$( (grep "^${TAG%.*}\." <<< "$tags" || true) | tail -n1)
+          sha=$(awk -v ref="refs/tags/$TAG" '$2 == ref || $2 == ref "^{}" { sha = $1 } END { print sha }' <<< "$refs")
+          test -n "$sha"
+          {
+            echo "latest=$([ "$TAG" = "$newest" ] && echo true || echo false)"
+            echo "minor=$([ "$TAG" = "$newest_patch" ] && echo true || echo false)"
+            echo "sha=${sha:0:7}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Compute image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}},value=${{ env.TAG }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }},enable=${{ steps.release.outputs.minor }}
+            type=raw,value=latest,enable=${{ steps.release.outputs.latest }}
+            type=raw,value=sha-${{ steps.release.outputs.sha }}
+
+      - name: Create the multi-arch manifest
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "$IMAGE@sha256:%s " *)
+
+      - name: Check both architectures are published
+        run: |
+          set -euo pipefail
+          platforms=$(docker buildx imagetools inspect --raw "$IMAGE:${TAG#v}" \
+            | jq -r '[.manifests[].platform | select(.os == "linux") | .architecture] | sort | join(",")')
+          test "$platforms" = "amd64,arm64"
