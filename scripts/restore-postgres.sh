@@ -29,6 +29,15 @@ if ! grep -q ' TABLE public comment_threads ' <<<"$listing"; then
 fi
 docker compose exec -T postgres sh -c \
   'psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" -c "DROP TABLE IF EXISTS $1"' sh "$tables"
+# 0016 把 space_members、document_permissions 从表换成了视图。两边结构不一致时，--clean 删不掉同名对象。
+if grep -q ' TABLE public space_member_grants ' <<<"$listing"; then
+  grants='DO $$ BEGIN IF to_regclass('\''public.space_member_grants'\'') IS NULL THEN DROP TABLE IF EXISTS space_members, document_permissions; END IF; END $$'
+else
+  echo "这份备份早于访问治理功能，现有的授权到期设置和访问复查记录会被删除。"
+  grants='DO $$ BEGIN IF to_regclass('\''public.space_member_grants'\'') IS NOT NULL THEN DROP VIEW space_members, document_permissions; DROP TABLE space_member_grants, document_permission_grants, access_review_items, access_reviews; END IF; END $$'
+fi
+docker compose exec -T postgres sh -c \
+  'psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" -c "$1"' sh "$grants"
 docker compose exec -T postgres sh -c \
   'pg_restore -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" --clean --if-exists --no-owner --no-privileges' < "$input"
 echo "恢复完成。请重新执行 docker compose up -d，并检查 /api/health/ready。"

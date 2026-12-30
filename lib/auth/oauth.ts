@@ -418,6 +418,28 @@ export async function refreshOAuthToken(input: { refreshToken: string; clientId:
   return result.tokens;
 }
 
+/**
+ * Ends every OAuth delegation a user has given: access and refresh tokens and unredeemed codes.
+ * Returns the number of tokens revoked.
+ */
+export async function revokeUserOAuthGrants(db: AppDbOrTx, userId: string, now = new Date()): Promise<number> {
+  const access = await db
+    .update(schema.oauthAccessTokens)
+    .set({ revokedAt: now })
+    .where(and(eq(schema.oauthAccessTokens.userId, userId), isNull(schema.oauthAccessTokens.revokedAt)))
+    .returning({ id: schema.oauthAccessTokens.id });
+  const refresh = await db
+    .update(schema.oauthRefreshTokens)
+    .set({ revokedAt: now })
+    .where(and(eq(schema.oauthRefreshTokens.userId, userId), isNull(schema.oauthRefreshTokens.revokedAt)))
+    .returning({ id: schema.oauthRefreshTokens.id });
+  await db
+    .update(schema.oauthAuthorizationCodes)
+    .set({ consumedAt: now })
+    .where(and(eq(schema.oauthAuthorizationCodes.userId, userId), isNull(schema.oauthAuthorizationCodes.consumedAt)));
+  return access.length + refresh.length;
+}
+
 export async function verifyOAuthAccessToken(token: string): Promise<ApiKeyPrincipal | null> {
   if (!token.startsWith('nt_oat_') || token.length > 200 || token.includes('\0')) return null;
   const db = await ensureDbReady();

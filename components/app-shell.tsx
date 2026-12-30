@@ -74,6 +74,8 @@ import {
 } from '@/lib/client/page-preferences';
 import { AssetDrawer } from './asset-drawer';
 import { ConflictDialog } from './collab/conflict-dialog';
+import { GrantExpiryField } from './grant-expiry-field';
+import { endOfDayIso, todayInputValue } from '@/lib/client/governance';
 import { LiveSync } from './live-sync';
 import { useShell } from './providers';
 import { SidebarMetrics } from './sidebar-metrics';
@@ -1049,6 +1051,8 @@ type PagePermissionGrantState = {
   subjectType: PagePermissionSubjectType;
   subjectId: string;
   role: PagePermissionRole;
+  expiresAt?: string | null;
+  expiresOn?: string;
 };
 
 const ACCESS_LEVELS = { none: '无法访问', viewer: '可查看', editor: '可编辑', manager: '可管理' } as const;
@@ -1170,12 +1174,21 @@ function PagePermissionDialog({
       setError('请为每条授权选择对象，或移除空白行');
       return;
     }
+    if (grants.some((grant) => grant.expiresOn && grant.expiresOn < todayInputValue())) {
+      setError('到期日不能早于今天');
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
       await api(`/api/admin/doc/permissions?space=${encodeURIComponent(space)}&documentId=${encodeURIComponent(node.id)}`, 'PUT', {
         accessMode,
-        grants,
+        grants: grants.map(({ subjectType, subjectId, role, expiresOn }) => ({
+          subjectType,
+          subjectId,
+          role,
+          ...(expiresOn === undefined ? {} : { expiresAt: expiresOn ? endOfDayIso(expiresOn) : null }),
+        })),
       });
       toast.success('页面权限已保存');
       onClose();
@@ -1237,7 +1250,9 @@ function PagePermissionDialog({
               type="button"
               disabled={!manager || !restricted}
               className="lg-btn lg-btn-sm shrink-0"
-              onClick={() => setGrants((current) => [...current, { subjectType: 'user', subjectId: '', role: 'viewer' }])}
+              onClick={() =>
+                setGrants((current) => [...current, { subjectType: 'user', subjectId: '', role: 'viewer', expiresOn: '' }])
+              }
             >
               添加授权
             </button>
@@ -1262,7 +1277,12 @@ function PagePermissionDialog({
                     className="lg-input !py-1.5 text-[12px]"
                     value={grant.subjectType}
                     onChange={(event) =>
-                      updateGrant(index, { subjectType: event.target.value as PagePermissionSubjectType, subjectId: '' })
+                      updateGrant(index, {
+                        subjectType: event.target.value as PagePermissionSubjectType,
+                        subjectId: '',
+                        expiresAt: null,
+                        expiresOn: '',
+                      })
                     }
                   >
                     <option value="user">成员</option>
@@ -1272,7 +1292,9 @@ function PagePermissionDialog({
                     aria-label={`授权对象 ${index + 1}`}
                     className="lg-input !py-1.5 text-[12px]"
                     value={grant.subjectId}
-                    onChange={(event) => updateGrant(index, { subjectId: event.target.value })}
+                    onChange={(event) =>
+                      updateGrant(index, { subjectId: event.target.value, expiresAt: null, expiresOn: grant.expiresOn ?? '' })
+                    }
                   >
                     <option value="" disabled>
                       {options.length === 0
@@ -1320,6 +1342,12 @@ function PagePermissionDialog({
                   >
                     移除
                   </button>
+                  <GrantExpiryField
+                    label={`授权到期日 ${index + 1}`}
+                    expiresAt={grant.expiresAt}
+                    value={grant.expiresOn}
+                    onChange={(expiresOn) => updateGrant(index, { expiresOn })}
+                  />
                 </div>
                 );
               })

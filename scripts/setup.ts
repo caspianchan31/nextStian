@@ -85,7 +85,7 @@ export function shouldWriteEnvFile(
 export { ensureEnvSecrets, loadEnvFileIntoProcess };
 
 function printHelp() {
-  console.log(`NextStian v1.5.2 Setup CLI
+  console.log(`NextStian v1.6.0 Setup CLI
 
 Usage:
   npm run setup -- --generate-env [--force] [--env-path .env.local]
@@ -107,7 +107,7 @@ Options:
 /**
  * Prompts for a password on a TTY without echoing characters to stdout.
  */
-async function promptHiddenPassword(promptText: string): Promise<string> {
+export async function promptHiddenPassword(promptText: string): Promise<string> {
   output.write(promptText);
   const wasRaw = Boolean(input.isRaw);
   input.setRawMode(true);

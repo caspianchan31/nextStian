@@ -222,11 +222,13 @@ Exit criteria require generated clients to pass contract tests against the runni
 
 Fixes the highest-priority product review findings in search scope, sign-out, permissions, OAuth consent and destructive dialogs. See `docs/releases/2026-12-30-v1.5.1-release.md`.
 
-### v1.5.2 — MCP Plugins *(Current Release)*
+### v1.5.2 — MCP Plugins *(Released)*
 
 Adds installable Claude Code and Codex plugins, editor install links and a copyable setup prompt. See `docs/releases/2026-12-30-v1.5.2-release.md`.
 
-### v1.6 — Identity and Governance
+### v1.6 — Identity and Governance *(Current Release)*
+
+Released as v1.6.0. See `docs/releases/2026-12-30-v1.6.0-release.md` and `docs/guides/governance.md`. SCIM was evaluated and not adopted, so the SCIM duplicate-event criterion does not apply.
 
 This release completes the organization lifecycle after the local and OIDC paths have proven stable.
 

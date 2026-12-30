@@ -3,6 +3,7 @@
 import { useSyncExternalStore } from 'react';
 import type { SpaceRole, SpaceVisibility, UserRole } from '@/lib/auth/types';
 import { api } from './api';
+import type { GrantSource } from './governance';
 
 export const DEFAULT_SPACE_SLUG = 'main';
 
@@ -51,6 +52,9 @@ export interface SpaceMemberItem {
   siteRole: UserRole;
   role: SpaceRole;
   isSiteOwner: boolean;
+  source?: GrantSource;
+  expiresAt?: string | null;
+  expired?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -287,7 +291,7 @@ export async function fetchSpaceMembers(slug: string): Promise<{
 
 export async function addSpaceMember(
   slug: string,
-  payload: { userId?: string; email?: string; role: SpaceRole },
+  payload: { userId?: string; email?: string; role: SpaceRole; expiresAt?: string | null },
 ): Promise<SpaceMemberItem> {
   const res = await api<{ member: SpaceMemberItem }>(
     `/api/admin/spaces/${encodeURIComponent(slug)}/members`,
@@ -306,6 +310,18 @@ export async function updateSpaceMemberRole(
     `/api/admin/spaces/${encodeURIComponent(slug)}/members`,
     'PATCH',
     { userId, role },
+  );
+  return res.member;
+}
+
+export async function updateSpaceMemberGrant(
+  slug: string,
+  payload: { userId: string; role: SpaceRole; expiresAt?: string | null; source?: 'oidc' },
+): Promise<SpaceMemberItem> {
+  const res = await api<{ member: SpaceMemberItem }>(
+    `/api/admin/spaces/${encodeURIComponent(slug)}/members`,
+    'PATCH',
+    payload,
   );
   return res.member;
 }

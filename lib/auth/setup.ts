@@ -142,7 +142,7 @@ export async function createInitialOwner(input: CreateInitialOwnerInput): Promis
     });
 
     await tx
-      .insert(schema.spaceMembers)
+      .insert(schema.spaceMemberGrants)
       .values({
         spaceId: DEFAULT_SPACE_ID,
         userId,
@@ -150,7 +150,7 @@ export async function createInitialOwner(input: CreateInitialOwnerInput): Promis
         createdAt: now,
         updatedAt: now,
       })
-      .onConflictDoNothing({ target: [schema.spaceMembers.spaceId, schema.spaceMembers.userId] });
+      .onConflictDoNothing({ target: [schema.spaceMemberGrants.spaceId, schema.spaceMemberGrants.userId] });
   });
 
   return createUserPrincipal({
