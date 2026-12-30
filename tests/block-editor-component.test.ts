@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import type { Editor } from '@tiptap/core';
+import type { Node as ProseNode } from '@tiptap/pm/model';
 import { NodeSelection, Plugin, TextSelection } from '@tiptap/pm/state';
+import { CellSelection } from '@tiptap/pm/tables';
 import { createElement, useLayoutEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { toast } from 'sonner';
@@ -9,7 +11,7 @@ import { BlockEditor, type BlockEditorHandle } from '@/components/block-editor';
 import type { BlockFormat } from '@/lib/editor/document';
 import { cleanPastedHtml } from '@/lib/editor/paste';
 
-const broken = vi.hoisted(() => ({ on: false }));
+const broken = vi.hoisted(() => ({ on: false, refuse: null as null | ((doc: ProseNode) => boolean) }));
 vi.mock('@/lib/editor/document', async (original) => {
   const real = await original<typeof import('@/lib/editor/document')>();
   return {
@@ -18,6 +20,8 @@ vi.mock('@/lib/editor/document', async (original) => {
       if (broken.on) throw new Error('写不出');
       return real.serializeBlockDocument(...args);
     },
+    verifyBlockDocument: (...args: Parameters<typeof real.verifyBlockDocument>) =>
+      broken.refuse?.(args[1]) ? { ok: false as const, reason: '存不了' } : real.verifyBlockDocument(...args),
   };
 });
 
@@ -25,6 +29,7 @@ vi.mock('@/lib/editor/document', async (original) => {
 const roots: Array<{ root: Root; container: HTMLElement }> = [];
 afterEach(() => {
   broken.on = false;
+  broken.refuse = null;
   for (const { root, container } of roots.splice(0)) {
     root.unmount();
     container.remove();
@@ -274,6 +279,7 @@ describe('a change that cannot be written as Markdown', () => {
     expect(changes).toEqual([]);
     expect(error).toHaveBeenCalledWith('这一步改动无法写成 Markdown，已取消', expect.anything());
     broken.on = false;
+  broken.refuse = null;
     editor.commands.insertContent('改');
     expect(save()).toBe('正文改');
     error.mockRestore();
@@ -655,5 +661,122 @@ describe('pasting blocks that are not plain Markdown into an empty list item', (
     const { dom, text } = editor.view.serializeForClipboard(editor.state.doc.slice(at - 2, at, true));
     const source = await pasteIntoNewItem('a bullet list', { 'text/plain': text, 'text/html': dom.innerHTML });
     expect(source).toBe('- 首项\n- 标题');
+  });
+});
+
+/** What this editor puts on the clipboard for whatever `select` selects in `body`. */
+async function copyFrom(body: string, select: (editor: Editor) => void): Promise<Record<string, string>> {
+  const { editor } = await mount(body);
+  select(editor);
+  const { dom, text } = editor.view.serializeForClipboard(editor.state.selection.content());
+  return { 'text/plain': text, 'text/html': dom.innerHTML };
+}
+
+/** Selects from the start of `first` to the end of `last`. */
+function span(editor: Editor, first: string, last: string): void {
+  after(editor, first);
+  const from = editor.state.selection.from - first.length;
+  after(editor, last);
+  editor.commands.setTextSelection({ from, to: editor.state.selection.from });
+}
+
+async function pasteIntoItem(body: string, type: 'listItem' | 'taskItem', values: Record<string, string>) {
+  const mounted = await mount(body);
+  after(mounted.editor, '首项');
+  mounted.editor.commands.splitListItem(type);
+  pasteEvent(mounted.editor, values);
+  return mounted.save();
+}
+
+describe('a few words copied from inside a block, pasted into an empty item', () => {
+  it.each([
+    ['a table cell', '| 甲 |\n| - |\n| 一些词语 |'],
+    ['a quote', '> 一些词语'],
+    ['a callout', '<Callout>\n  一些词语\n</Callout>'],
+    ['a bullet item', '- 一些词语'],
+    ['a heading', '## 一些词语'],
+  ])('stay words when copied from %s', async (_name, body) => {
+    const values = await copyFrom(body, (editor) => span(editor, '些词', '些词'));
+    expect(await pasteIntoItem('- 首项', 'listItem', values)).toBe('- 首项\n- 些词');
+    expect(await pasteIntoItem('- [ ] 首项', 'taskItem', values)).toBe('- [ ] 首项\n- [ ] 些词');
+  });
+});
+
+describe('other copies of this editor pasted into an empty item', () => {
+  it.each([
+    ['the whole table', 0, 3, ['| 甲 | 乙 |', '| 丙 | 丁 |']],
+    ['one row', 2, 3, ['| 丙 | 丁 |']],
+    ['one column', 0, 2, ['| 甲 |', '| 丙 |']],
+  ])('keeps the copied cells of %s saveable, as a table', async (_name, first, last, rows) => {
+    const values = await copyFrom('| 甲 | 乙 |\n| - | - |\n| 丙 | 丁 |', (editor) => {
+      const cells: number[] = [];
+      editor.state.doc.descendants((node, position) => {
+        if (/^table(?:Cell|Header)$/.test(node.type.name)) cells.push(position);
+      });
+      editor.view.dispatch(editor.state.tr.setSelection(CellSelection.create(editor.state.doc, cells[first], cells[last])));
+    });
+    for (const [body, type] of [['- 首项', 'listItem'], ['- [ ] 首项', 'taskItem']] as const) {
+      const source = await pasteIntoItem(body, type, values);
+      for (const row of rows) expect(source).toContain(row);
+      expect(source).not.toContain('&#x20;');
+    }
+  });
+
+  it.each([
+    ['a quote', '> - 首项\n> - 末项'],
+    ['a callout', '<Callout>\n  - 首项\n  - 末项\n</Callout>'],
+  ])('keeps the words of a whole callout inside %s', async (_name, body) => {
+    const values = await copyFrom('<Callout>\n  框内的话\n</Callout>', (editor) =>
+      editor.commands.setNodeSelection(0),
+    );
+    const source = await pasteIntoItem(body, 'listItem', values);
+    expect(source).toContain('框内的话');
+    expect(source.replace(/&#x20;/g, '')).toMatch(body.startsWith('>') ? /^(>.*\n?)+$/ : /^<Callout>[\s\S]*<\/Callout>$/);
+  });
+
+  it.each([
+    ['a quote', '> - 首项\n> - 末项', /^(>.*\n?)+$/],
+    ['a callout', '<Callout>\n  - 首项\n  - 末项\n</Callout>', /^<Callout>[\s\S]*末项[\s\S]*<\/Callout>$/],
+  ])('leaves the items after it in %s when a read only block does not fit there', async (_name, body, inside) => {
+    const values = await copyFrom('<Cards>\n  <Card title="甲" />\n</Cards>', (editor) =>
+      editor.commands.setNodeSelection(0),
+    );
+    const source = await pasteIntoItem(body, 'listItem', values);
+    expect(source).toMatch(inside);
+    expect(source).toContain('末项');
+  });
+
+  it('keeps items apart when copying from a sub item into the next one', async () => {
+    const values = await copyFrom('- 甲\n  - 子项\n- 乙项', (editor) => span(editor, '子项', '乙项'));
+    const source = await pasteIntoItem('- 首项', 'listItem', values);
+    expect(source).toMatch(/[-*] 子项/);
+    expect(source).toMatch(/[-*] 乙项/);
+    expect(source).not.toMatch(/子项\n\n\s+乙项/);
+  });
+});
+
+describe('a paste that would leave a page which cannot be saved', () => {
+  const noTables = (doc: ProseNode) => doc.content.content.some((node) => node.type.name === 'table');
+
+  it('pastes its words instead', async () => {
+    const { editor, save } = await mount('起点');
+    newParagraph(editor);
+    broken.refuse = noTables;
+    editor.view.pasteHTML('<table><tr><th>甲</th></tr><tr><td>乙</td></tr></table>');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(noTables(editor.state.doc)).toBe(false);
+    expect(save().replace(/\n+/g, ' ')).toBe('起点 甲 乙');
+  });
+
+  it('is cancelled with a message when its words cannot be saved either', async () => {
+    const { editor } = await mount('起点');
+    newParagraph(editor);
+    const error = vi.spyOn(toast, 'error');
+    broken.refuse = (doc) => doc.textContent.includes('甲');
+    editor.view.pasteHTML('<p>甲</p>');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(editor.state.doc.textContent).toBe('起点');
+    expect(error).toHaveBeenCalledWith('这里放不下粘贴的内容，已取消', expect.anything());
+    error.mockRestore();
   });
 });

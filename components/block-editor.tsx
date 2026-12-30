@@ -486,6 +486,7 @@ function BlockSurface({
         () => live.current,
         () => baseRef.current,
         (count) => toast.warning(`有 ${count} 张图片无法粘贴，请从附件库上传后插入。`),
+        () => toast.error('这里放不下粘贴的内容，已取消', { id: 'block-editor-unpastable' }),
       ),
       ...pageScroll,
     },
