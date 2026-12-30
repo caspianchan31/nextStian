@@ -522,17 +522,31 @@ export async function searchReadableSpaces(
     return [];
   }
 
-  const merged: SearchResultItem[] = [];
+  const bySpace: SearchResultItem[][] = [];
   for (const space of readableSpaces) {
     const source = await buildSource(principal, space.slug);
-    const hits = await searchWithCjkRecall(searchServer(source), query, searchOpts);
-    merged.push(...hits);
+    bySpace.push(await searchWithCjkRecall(searchServer(source), query, searchOpts));
   }
+  const merged = interleaveByPage(bySpace);
 
   if (options.limit !== undefined && options.limit > 0) {
     return merged.slice(0, options.limit);
   }
   return merged;
+}
+
+/** Takes one page (with its heading and text hits) from each space in turn, so no space is cut off by the limit. */
+export function interleaveByPage<T extends { type: string }>(lists: readonly T[][]): T[] {
+  const queues = lists.map((hits) => {
+    const pages: T[][] = [];
+    for (const hit of hits) {
+      if (hit.type === 'page' || pages.length === 0) pages.push([hit]);
+      else pages[pages.length - 1].push(hit);
+    }
+    return pages;
+  });
+  const rounds = Math.max(0, ...queues.map((pages) => pages.length));
+  return Array.from({ length: rounds }, (_, index) => queues.flatMap((pages) => pages[index] ?? [])).flat();
 }
 
 /** Paged Notion-style search over the same ACL-filtered index as the legacy array API. */

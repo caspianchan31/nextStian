@@ -5,6 +5,7 @@ import { Lock, LogOut, ShieldAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { isAdminRole } from '@/lib/auth/types';
 import { api } from '@/lib/client/api';
+import { clearEditorDrafts } from '@/lib/client/editor-drafts';
 import { refreshSession, useSessionState } from '@/lib/client/session';
 import { SetupOwnerForm, SignInForm } from './auth-forms';
 
@@ -26,6 +27,7 @@ export function AdminGate({
 
   async function handleSignOut() {
     await api('/api/admin/session', 'DELETE').catch(() => undefined);
+    clearEditorDrafts();
     await refreshSession();
     toast.info('已退出登录会话');
   }
