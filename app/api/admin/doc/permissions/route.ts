@@ -4,11 +4,11 @@ import { cacheControlFor, requireAuthenticated } from '@/lib/auth/principal';
 import { errorResponse, readBody, str } from '@/lib/auth/guard';
 import { ensureDbReady, schema } from '@/lib/db';
 import { describeEffectiveAccess } from '@/lib/docs/effective-access';
+import { checkGrantSubjects, listGrantCandidates } from '@/lib/docs/grant-subjects';
 import {
   assertPageAccess,
   listPagePermissions,
   updatePageAccess,
-  type PagePermissionGrant,
   type SetPageAccessInput,
 } from '@/lib/docs/page-permissions';
 import { resolveAuthorizedSpaceWithRole } from '@/lib/docs/service';
@@ -47,8 +47,12 @@ export async function GET(request: Request) {
     const { principal, db, space, memberRole, document } = await loadPage(request);
     const grants = await listPagePermissions(db, document.spaceId, document.id);
     const effective = await describeEffectiveAccess(db, { principal, space, memberRole, documentId: document.id });
+    const candidates =
+      effective.viewer.level === 'manager'
+        ? await listGrantCandidates(db, { principal, spaceId: space.id, memberRole, grants })
+        : null;
     return Response.json(
-      { documentId: document.id, accessMode: document.accessMode, grants, effective },
+      { documentId: document.id, accessMode: document.accessMode, grants, effective, candidates },
       { headers: { 'Cache-Control': cacheControlFor(principal), Vary: 'Authorization, Cookie' } },
     );
   } catch (error) {
@@ -61,7 +65,14 @@ export async function PUT(request: Request) {
     assertTrustedRequest(request.headers);
     const { principal, db, space, memberRole, document } = await loadPage(request);
     const body = await readBody(request);
-    const grants = Array.isArray(body.grants) ? (body.grants as PagePermissionGrant[]) : [];
+    // Checked first, so subject validation cannot be used to probe who is in a space.
+    await assertPageAccess(db, principal, space, memberRole, document, 'manage', document.path);
+    const grants = await checkGrantSubjects(
+      db,
+      document.spaceId,
+      Array.isArray(body.grants) ? body.grants : [],
+      await listPagePermissions(db, document.spaceId, document.id),
+    );
     const input: SetPageAccessInput = {
       accessMode: str(body, 'accessMode') as SetPageAccessInput['accessMode'],
       grants,

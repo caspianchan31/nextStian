@@ -346,3 +346,113 @@ describe('page ACL permissions HTTP contract', () => {
     expect(blocked.status).toBe(404);
   });
 });
+
+describe('page ACL grant subjects', () => {
+  const url = 'http://127.0.0.1:3000/api/admin/doc/permissions?space=main&documentId=doc_acl';
+  const owner = createUserPrincipal({ id: 'acl-owner', email: 'acl-owner@example.com', name: 'ACL Owner', role: 'owner' });
+  const editor = createUserPrincipal({ id: 'acl-editor', email: 'acl-editor@example.com', name: 'ACL Editor', role: 'member' });
+  const viewer = createUserPrincipal({ id: 'acl-viewer', email: 'acl-viewer@example.com', name: 'ACL Viewer', role: 'member' });
+  const save = (principal: Principal, grants: unknown[]) =>
+    withPrincipal(principal, () =>
+      permissionsPut(trustedRequest(url, { method: 'PUT', body: { accessMode: 'restricted', grants } })),
+    );
+  const load = async (principal: Principal) =>
+    (await withPrincipal(principal, () => permissionsGet(trustedRequest(url)))).json();
+  const grant = (subjectType: string, subjectId: string, role = 'viewer') => ({ subjectType, subjectId, role });
+
+  async function seed(): Promise<AppDb> {
+    const db = await resetDbForTests({ dataDir: 'memory://', forcePglite: true });
+    await seedAclUsers(db);
+    await insertAclDoc(db);
+    const key = (id: string, userId: string, extra: { spaceIds?: string[]; revokedAt?: Date } = {}) => ({
+      id,
+      userId,
+      name: id,
+      keyPrefix: id,
+      keyHash: id,
+      scopes: ['read' as const],
+      pathPrefixes: [''],
+      spaceIds: [DEFAULT_SPACE_ID],
+      ...extra,
+    });
+    await db.insert(schema.apiKeys).values([
+      key('key_owner', 'acl-owner'),
+      key('key_editor', 'acl-editor'),
+      key('key_revoked', 'acl-owner', { revokedAt: new Date() }),
+      key('key_elsewhere', 'acl-owner', { spaceIds: ['space_other'] }),
+    ]);
+    return db;
+  }
+
+  beforeEach(async () => {
+    await resetDbForTests({ dataDir: 'memory://', forcePglite: true });
+  });
+
+  afterAll(async () => {
+    await closeDb();
+  });
+
+  it('saves only members and active API keys of the space', async () => {
+    const db = await seed();
+    const rejected = [
+      grant('user', 'acl-editor@example.com'),
+      grant('user', 'acl-outsider'),
+      grant('user', 'key_owner'),
+      grant('api_key', 'key_missing'),
+      grant('api_key', 'key_revoked'),
+      grant('api_key', 'key_elsewhere'),
+    ];
+    for (const entry of rejected) {
+      expect((await save(owner, [entry])).status, entry.subjectId).toBe(400);
+    }
+    expect((await save(owner, [grant('user', 'acl-editor'), grant('user', 'acl-editor', 'editor')])).status).toBe(400);
+    expect(await db.select().from(schema.documentPermissions)).toHaveLength(0);
+    const [untouched] = await db.select().from(schema.documents).where(eq(schema.documents.id, 'doc_acl'));
+    expect(untouched.accessMode).toBe('inherit');
+
+    expect((await save(owner, [grant('user', 'acl-editor'), grant('api_key', 'key_editor')])).status).toBe(200);
+    expect(await db.select().from(schema.documentPermissions)).toHaveLength(2);
+  });
+
+  it('keeps a stored grant as it is but does not let it be changed', async () => {
+    const db = await seed();
+    await db.insert(schema.documentPermissions).values({
+      spaceId: DEFAULT_SPACE_ID,
+      documentId: 'doc_acl',
+      subjectType: 'user',
+      subjectId: 'someone@example.com',
+      role: 'viewer',
+    });
+    const stored = grant('user', 'someone@example.com');
+    expect((await save(owner, [stored, grant('user', 'acl-viewer')])).status).toBe(200);
+    expect((await save(owner, [{ ...stored, role: 'editor' }])).status).toBe(400);
+    expect((await save(owner, [])).status).toBe(200);
+    expect((await save(owner, [stored])).status).toBe(400);
+  });
+
+  it('does not reveal membership to someone who cannot manage the page', async () => {
+    await seed();
+    expect((await save(owner, [grant('user', 'acl-viewer')])).status).toBe(200);
+    expect((await save(viewer, [grant('user', 'nobody')])).status).toBe(404);
+    expect((await load(viewer)).candidates).toBeNull();
+  });
+
+  it('lists emails and other people keys to space admins only', async () => {
+    await seed();
+    const forOwner = (await load(owner)).candidates;
+    expect(forOwner.map((item: { subjectId: string }) => item.subjectId).sort()).toEqual(
+      ['acl-editor', 'acl-owner', 'acl-viewer', 'key_editor', 'key_owner'],
+    );
+    expect(forOwner).toContainEqual({
+      subjectType: 'user',
+      subjectId: 'acl-editor',
+      label: 'ACL Editor · acl-editor@example.com',
+    });
+
+    const forEditor = (await load(editor)).candidates;
+    expect(JSON.stringify(forEditor)).not.toContain('@example.com');
+    expect(forEditor.map((item: { subjectId: string }) => item.subjectId).sort()).toEqual(
+      ['acl-editor', 'acl-owner', 'acl-viewer', 'key_editor'],
+    );
+  });
+});

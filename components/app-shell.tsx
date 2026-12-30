@@ -3,6 +3,7 @@
 import {
   useCallback,
   createContext,
+  Fragment,
   useContext,
   useEffect,
   useMemo,
@@ -13,6 +14,19 @@ import {
 } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
+import {
+  autoUpdate,
+  flip,
+  FloatingFocusManager,
+  FloatingPortal,
+  offset,
+  shift,
+  useClick,
+  useDismiss,
+  useFloating,
+  useInteractions,
+  useRole,
+} from '@floating-ui/react';
 import { AnimatePresence, motion } from 'motion/react';
 import { ChevronDown, ChevronRight, FileText, Folder, History, MoreHorizontal, PanelLeft, Plus, Search, Star, X } from 'lucide-react';
 import { toast } from 'sonner';
@@ -36,12 +50,14 @@ import {
   collectPageNodes,
   findPageBreadcrumbs,
   MOVE_TO_ROOT,
+  pageAfterDelete,
   pageLink,
   resolveMoveChoice,
   splitPageLink,
   type PageTreeNode,
 } from '@/lib/client/page-tree';
 import type { AccessSubject, EffectiveAccess } from '@/lib/docs/effective-access';
+import type { GrantCandidate } from '@/lib/docs/grant-subjects';
 import {
   emptyPagePreferences,
   pagePreferenceKey,
@@ -59,6 +75,7 @@ import { SidebarMetrics } from './sidebar-metrics';
 import { SpaceSwitcher } from './space-switcher';
 import { TopIsland } from './top-island';
 import { APPLE_SPRING, GlassTooltip, PrimaryActionButton } from './ui/liquid-primitives';
+import { ModalDialog } from './ui/modal-dialog';
 
 export type NavNode = PageTreeNode;
 
@@ -223,6 +240,96 @@ function usePageDragState(
   };
 }
 
+function PageActionsMenu({
+  node,
+  onPageAction,
+  onCreateChild,
+}: {
+  node: PageActionNode;
+  onPageAction: (action: PageActionKind, node: PageActionNode) => void;
+  onCreateChild: (node: PageActionNode) => void;
+}) {
+  const pathname = usePathname();
+  const [open, setOpen] = useState(false);
+  const { refs, floatingStyles, context } = useFloating<HTMLButtonElement>({
+    open,
+    onOpenChange: (next, _event, reason) => {
+      setOpen(next);
+      if (reason === 'escape-key') refs.domReference.current?.focus();
+    },
+    placement: 'bottom-end',
+    whileElementsMounted: autoUpdate,
+    middleware: [offset(4), flip({ padding: 8 }), shift({ padding: 8 })],
+  });
+  const { getReferenceProps, getFloatingProps } = useInteractions([
+    useClick(context),
+    useDismiss(context),
+    useRole(context, { role: 'menu' }),
+  ]);
+
+  useEffect(() => {
+    setOpen(false);
+  }, [pathname]);
+
+  const items: Array<{ label: string; danger?: boolean; run: () => void }> = [
+    { label: '分享与权限', run: () => onPageAction('permissions', node) },
+    { label: '新建子页面', run: () => onCreateChild(node) },
+    { label: '重命名', run: () => onPageAction('rename', node) },
+    ...(splitPageLink(node.path) ? [{ label: '修改链接', run: () => onPageAction('link', node) }] : []),
+    { label: '移动', run: () => onPageAction('move', node) },
+    { label: '删除', danger: true, run: () => onPageAction('delete', node) },
+  ];
+
+  return (
+    <>
+      <button
+        ref={refs.setReference}
+        type="button"
+        aria-label={`页面操作：${node.name}`}
+        className={`lg-mobile-touch-visible absolute end-1 top-1/2 flex h-7 w-7 -translate-y-1/2 cursor-pointer touch-manipulation items-center justify-center rounded-md text-[var(--lg-text-3)] transition hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)] focus-visible:opacity-100 group-hover:opacity-100 ${
+          open ? 'opacity-100' : 'opacity-0'
+        }`}
+        {...getReferenceProps()}
+      >
+        <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={2} />
+      </button>
+      {open && (
+        <FloatingPortal>
+          <FloatingFocusManager context={context} modal={false} returnFocus={false}>
+            <div
+              ref={refs.setFloating}
+              style={floatingStyles}
+              className="z-[65] flex min-w-[132px] flex-col gap-0.5 rounded-[10px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] p-1 shadow-[var(--lg-shadow-float)] outline-none"
+              {...getFloatingProps()}
+            >
+              {items.map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  role="menuitem"
+                  className={`rounded-md px-2.5 py-1.5 text-start text-[12px] ${
+                    item.danger
+                      ? 'text-[var(--lg-red)] hover:bg-[var(--lg-red-soft)]'
+                      : 'text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)]'
+                  }`}
+                  onClick={() => {
+                    // Focus the trigger first so a dialog opened from here can give focus back.
+                    refs.domReference.current?.focus();
+                    setOpen(false);
+                    item.run();
+                  }}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </FloatingFocusManager>
+        </FloatingPortal>
+      )}
+    </>
+  );
+}
+
 function SidebarTree({
   nodes,
   pathname,
@@ -320,60 +427,7 @@ function SidebarTree({
                   />
                 </button>
                 {canWrite && (
-                  <details className="absolute end-1 top-1/2 z-20 -translate-y-1/2">
-                    <summary
-                      aria-label={`页面操作：${node.name}`}
-                      className="lg-mobile-touch-visible flex h-7 w-7 cursor-pointer touch-manipulation list-none items-center justify-center rounded-md text-[var(--lg-text-3)] opacity-0 transition hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)] group-hover:opacity-100 [&::-webkit-details-marker]:hidden"
-                    >
-                      <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={2} />
-                    </summary>
-                    <div className="absolute end-0 top-8 flex min-w-[132px] flex-col gap-0.5 rounded-[10px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] p-1 shadow-[var(--lg-shadow-float)]">
-                      <button
-                        type="button"
-                        className="rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)]"
-                        onClick={() => onPageAction('permissions', node)}
-                      >
-                        分享与权限
-                      </button>
-                      <button
-                        type="button"
-                        className="rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)]"
-                        onClick={() => onCreateChild(node)}
-                      >
-                        新建子页面
-                      </button>
-                      <button
-                        type="button"
-                        className="rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)]"
-                        onClick={() => onPageAction('rename', node)}
-                      >
-                        重命名
-                      </button>
-                      {splitPageLink(node.path) && (
-                        <button
-                          type="button"
-                          className="rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)]"
-                          onClick={() => onPageAction('link', node)}
-                        >
-                          修改链接
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)]"
-                        onClick={() => onPageAction('move', node)}
-                      >
-                        移动
-                      </button>
-                      <button
-                        type="button"
-                        className="rounded-md px-2.5 py-1.5 text-start text-[12px] text-[var(--lg-red)] hover:bg-[var(--lg-red-soft)]"
-                        onClick={() => onPageAction('delete', node)}
-                      >
-                        删除
-                      </button>
-                    </div>
-                  </details>
+                  <PageActionsMenu node={node} onPageAction={onPageAction} onCreateChild={onCreateChild} />
                 )}
               </div>
               {hasChildren && isOpen && (
@@ -494,7 +548,7 @@ function SidebarBody({
 }) {
   const drag = useContext(PageDragContext);
   return (
-    <div className="flex h-full flex-col px-3.5 pb-3.5 pt-4">
+    <div className="flex h-full flex-col overflow-y-auto px-3.5 pb-3.5 pt-4">
       {/* Brand Row: Frosted Glass Orb + NextStian + Green Dot + Collapse */}
       <div className="mb-3 flex items-center justify-between gap-2 px-1">
         <Link
@@ -548,7 +602,7 @@ function SidebarBody({
       </button>
 
       {(favoritePages.length > 0 || recentPages.length > 0) && (
-        <div className="mb-4 space-y-3">
+        <div data-page-shortcuts className="mb-4 max-h-[30%] min-h-0 space-y-3 overflow-y-auto">
           {favoritePages.length > 0 && (
             <section aria-label="收藏页面">
               <div className="mb-1.5 flex items-center gap-1.5 px-2.5 text-[11px] font-medium text-[var(--lg-text-3)]">
@@ -601,7 +655,7 @@ function SidebarBody({
       )}
 
       {/* Quiet Directory Tree */}
-      <div className="min-h-0 flex-1 overflow-y-auto pe-0.5">
+      <div className="min-h-[160px] flex-1 overflow-y-auto pe-0.5">
         <div
           data-page-drop-root
           className={`mb-2 flex items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-medium text-[var(--lg-text-3)] ${
@@ -798,37 +852,41 @@ function PageActionDialog({
     }
   }
 
-  if (widerAccess) {
-    return (
-      <div key="wider-access" className="fixed inset-0 z-[90] flex items-center justify-center bg-black/25 p-4 backdrop-blur-[6px] dark:bg-black/60">
-        <div role="alertdialog" aria-modal="true" aria-labelledby="wider-access-title" aria-describedby="wider-access-body" className="lg-float max-h-[calc(100dvh-2rem)] w-full max-w-[440px] overflow-y-auto p-5 sm:p-6">
-          <h2 id="wider-access-title" className="text-[17px] font-semibold text-[var(--lg-text)]">
-            确认扩大可见范围
-          </h2>
-          <p className="mt-1 break-all text-[12.5px] text-[var(--lg-text-2)]">
-            {node.path} → {action === 'link' ? preview?.to : moveTargetPath}
-          </p>
-          <div id="wider-access-body" className="mt-4 flex flex-col gap-1.5 rounded-[10px] bg-[var(--lg-red-soft)] px-3 py-2.5 text-[12.5px] text-[var(--lg-red)]">
-            {widerAccess.map((reason) => (
-              <p key={reason}>{WIDER_ACCESS_REASONS[reason] ?? '操作后会有更多人能看到这个页面。'}</p>
-            ))}
-          </div>
-          <div className="mt-5 flex justify-end gap-2.5">
-            <button type="button" className="lg-btn" onClick={() => setWiderAccess(null)} disabled={busy} autoFocus>
-              返回
-            </button>
-            <PrimaryActionButton loading={busy} onClick={() => void submit(true)}>
-              {action === 'link' ? '仍要修改链接' : '仍要移动'}
-            </PrimaryActionButton>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/25 p-4 backdrop-blur-[6px] dark:bg-black/60">
-      <div role="dialog" aria-modal="true" aria-labelledby="page-action-title" className="lg-float max-h-[calc(100dvh-2rem)] w-full max-w-[440px] overflow-y-auto p-5 sm:p-6">
+    <ModalDialog
+      role={widerAccess ? 'alertdialog' : 'dialog'}
+      labelledBy={widerAccess ? 'wider-access-title' : 'page-action-title'}
+      describedBy={widerAccess ? 'wider-access-body' : undefined}
+      className="max-w-[440px]"
+      view={widerAccess ? 'wider-access' : preview ? 'preview' : 'form'}
+      busy={busy}
+      onClose={widerAccess ? () => setWiderAccess(null) : onClose}
+      onSubmit={() => void submit(Boolean(widerAccess))}
+    >
+      {widerAccess ? (
+        <Fragment key="wider-access">
+        <h2 id="wider-access-title" className="text-[17px] font-semibold text-[var(--lg-text)]">
+          确认扩大可见范围
+        </h2>
+        <p className="mt-1 break-all text-[12.5px] text-[var(--lg-text-2)]">
+          {node.path} → {action === 'link' ? preview?.to : moveTargetPath}
+        </p>
+        <div id="wider-access-body" className="mt-4 flex flex-col gap-1.5 rounded-[10px] bg-[var(--lg-red-soft)] px-3 py-2.5 text-[12.5px] text-[var(--lg-red)]">
+          {widerAccess.map((reason) => (
+            <p key={reason}>{WIDER_ACCESS_REASONS[reason] ?? '操作后会有更多人能看到这个页面。'}</p>
+          ))}
+        </div>
+        <div className="mt-5 flex justify-end gap-2.5">
+          <button type="button" className="lg-btn" onClick={() => setWiderAccess(null)} disabled={busy} data-autofocus>
+            返回
+          </button>
+          <PrimaryActionButton type="submit" loading={busy}>
+            {action === 'link' ? '仍要修改链接' : '仍要移动'}
+          </PrimaryActionButton>
+        </div>
+        </Fragment>
+      ) : (
+        <Fragment key="form">
         <div className="mb-5">
           <div className="lg-mono text-[11px] text-[var(--lg-text-3)]">页面操作 · {space}</div>
           <h2 id="page-action-title" className="mt-1 text-[17px] font-semibold text-[var(--lg-text)]">
@@ -840,7 +898,7 @@ function PageActionDialog({
         {action === 'rename' && (
           <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
             页面标题
-            <input className="lg-input" value={pageTitle} onChange={(event) => setPageTitle(event.target.value)} autoFocus />
+            <input className="lg-input" value={pageTitle} onChange={(event) => setPageTitle(event.target.value)} data-autofocus />
             <span className="break-all text-[11.5px] font-normal text-[var(--lg-text-3)]">
               只改标题。链接保持 {readableUrl(pageLink(space, node.path))}，要改链接请用“修改链接”。
             </span>
@@ -850,7 +908,7 @@ function PageActionDialog({
         {action === 'link' && !preview && (
           <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
             链接最后一段
-            <input className="lg-input lg-mono" value={slug} onChange={(event) => setSlug(event.target.value)} autoFocus />
+            <input className="lg-input lg-mono" value={slug} onChange={(event) => setSlug(event.target.value)} data-autofocus />
             <span className="break-all text-[11.5px] font-normal text-[var(--lg-text-3)]">
               当前链接：{readableUrl(pageLink(space, node.path))}
             </span>
@@ -888,7 +946,7 @@ function PageActionDialog({
         {action === 'move' && (
           <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
             目标父页面
-            <select className="lg-input" value={moveChoice} onChange={(event) => setMoveChoice(event.target.value)} autoFocus>
+            <select className="lg-input" value={moveChoice} onChange={(event) => setMoveChoice(event.target.value)} data-autofocus>
               <option value="" disabled>
                 请选择目标位置…
               </option>
@@ -933,9 +991,9 @@ function PageActionDialog({
             取消
           </button>
           <PrimaryActionButton
+            type="submit"
             loading={busy}
             disabled={blocked}
-            onClick={() => void submit()}
             className={action === 'delete' ? '!bg-[var(--lg-red)] !text-white' : ''}
           >
             {action === 'delete'
@@ -949,8 +1007,9 @@ function PageActionDialog({
                   : '移动页面'}
           </PrimaryActionButton>
         </div>
-      </div>
-    </div>
+        </Fragment>
+      )}
+    </ModalDialog>
   );
 }
 type PageAccessMode = 'inherit' | 'restricted';
@@ -1024,7 +1083,9 @@ function PagePermissionDialog({
   const [accessMode, setAccessMode] = useState<PageAccessMode>('inherit');
   const [grants, setGrants] = useState<PagePermissionGrantState[]>([]);
   const [effective, setEffective] = useState<EffectiveAccess | null>(null);
+  const [candidates, setCandidates] = useState<GrantCandidate[] | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -1036,7 +1097,13 @@ function PagePermissionDialog({
     }
     let cancelled = false;
     setLoading(true);
-    void api<{ accessMode: PageAccessMode; grants: PagePermissionGrantState[]; effective?: EffectiveAccess }>(
+    setLoaded(false);
+    void api<{
+      accessMode: PageAccessMode;
+      grants: PagePermissionGrantState[];
+      effective?: EffectiveAccess;
+      candidates?: GrantCandidate[] | null;
+    }>(
       `/api/admin/doc/permissions?space=${encodeURIComponent(space)}&documentId=${encodeURIComponent(node.id)}`,
     )
       .then((result) => {
@@ -1044,6 +1111,8 @@ function PagePermissionDialog({
         setAccessMode(result.accessMode);
         setGrants(result.grants ?? []);
         setEffective(result.effective ?? null);
+        setCandidates(result.candidates ?? null);
+        setLoaded(true);
         setError(null);
       })
       .catch((err) => {
@@ -1063,124 +1132,168 @@ function PagePermissionDialog({
 
   async function save() {
     if (!node.id) return;
-    const normalized = grants
-      .map((grant) => ({ ...grant, subjectId: grant.subjectId.trim() }))
-      .filter((grant) => grant.subjectId.length > 0);
+    if (grants.some((grant) => !grant.subjectId)) {
+      setError('请为每条授权选择对象，或移除空白行');
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
       await api(`/api/admin/doc/permissions?space=${encodeURIComponent(space)}&documentId=${encodeURIComponent(node.id)}`, 'PUT', {
         accessMode,
-        grants: normalized,
+        grants,
       });
       toast.success('页面权限已保存');
       onClose();
     } catch (err) {
-      setError((err as Error).message || '保存页面权限失败');
+      setError(
+        err instanceof ApiError && err.body.error === 'bad_request'
+          ? '有授权对象不是本空间成员或可用的 API Key，请移除该行后再保存。'
+          : (err as Error).message || '保存页面权限失败',
+      );
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/25 p-4 backdrop-blur-[6px] dark:bg-black/60">
-      <div role="dialog" aria-modal="true" aria-labelledby="page-permission-title" className="lg-float max-h-[calc(100dvh-2rem)] w-full max-w-[520px] overflow-y-auto p-5 sm:p-6">
-        <div className="mb-5">
-          <div className="lg-mono text-[11px] text-[var(--lg-text-3)]">分享与权限 · {space}</div>
-          <h2 id="page-permission-title" className="mt-1 text-[17px] font-semibold text-[var(--lg-text)]">
-            {node.name}
-          </h2>
-          <p className="mt-1 break-all text-[12.5px] text-[var(--lg-text-2)]">{node.path}</p>
-        </div>
-
-        {loading ? (
-          <p className="rounded-[10px] bg-[var(--lg-accent-soft)] px-3 py-3 text-[12.5px] text-[var(--lg-text-2)]">正在读取当前权限…</p>
-        ) : (
-          <>
-            {effective && <EffectiveAccessSummary effective={effective} />}
-            <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
-              访问模式
-              <select
-                aria-label="页面访问模式"
-                className="lg-input"
-                value={accessMode}
-                onChange={(event) => setAccessMode(event.target.value as PageAccessMode)}
-              >
-                <option value="inherit">继承（跟随父页面和空间权限）</option>
-                <option value="restricted">仅限下方授权对象</option>
-              </select>
-            </label>
-
-            <div className="mt-4 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-[12px] font-medium text-[var(--lg-text)]">页面授权</div>
-                <p className="mt-0.5 text-[11.5px] text-[var(--lg-text-3)]">用户或 API Key 的权限不能超过其空间和路径范围。</p>
-              </div>
-              <button
-                type="button"
-                className="lg-btn lg-btn-sm shrink-0"
-                onClick={() => setGrants((current) => [...current, { subjectType: 'user', subjectId: '', role: 'viewer' }])}
-              >
-                添加授权
-              </button>
-            </div>
-
-            <div className="mt-3 space-y-2">
-              {grants.length === 0 ? (
-                <p className="rounded-[10px] border border-dashed border-[var(--lg-border)] px-3 py-3 text-[12px] text-[var(--lg-text-3)]">暂无单独授权对象</p>
-              ) : (
-                grants.map((grant, index) => (
-                  <div key={`${grant.subjectType}-${index}`} className="grid gap-2 rounded-[10px] border border-[var(--lg-border)] p-2.5 sm:grid-cols-[120px_minmax(0,1fr)_112px_auto] sm:items-center">
-                    <select
-                      aria-label={`授权对象类型 ${index + 1}`}
-                      className="lg-input !py-1.5 text-[12px]"
-                      value={grant.subjectType}
-                      onChange={(event) => updateGrant(index, { subjectType: event.target.value as PagePermissionSubjectType })}
-                    >
-                      <option value="user">用户 ID</option>
-                      <option value="api_key">API Key ID</option>
-                    </select>
-                    <input
-                      aria-label={`授权对象 ${index + 1}`}
-                      className="lg-input !py-1.5 text-[12px]"
-                      value={grant.subjectId}
-                      onChange={(event) => updateGrant(index, { subjectId: event.target.value })}
-                      placeholder={grant.subjectType === 'user' ? 'user_xxx' : 'key_xxx'}
-                    />
-                    <select
-                      aria-label={`授权角色 ${index + 1}`}
-                      className="lg-input !py-1.5 text-[12px]"
-                      value={grant.role}
-                      onChange={(event) => updateGrant(index, { role: event.target.value as PagePermissionRole })}
-                    >
-                      <option value="viewer">viewer · 阅读</option>
-                      <option value="editor">editor · 编辑</option>
-                      <option value="manager">manager · 管理</option>
-                    </select>
-                    <button
-                      type="button"
-                      aria-label={`移除授权 ${index + 1}`}
-                      className="lg-btn lg-btn-sm !text-[var(--lg-red)]"
-                      onClick={() => setGrants((current) => current.filter((_, position) => position !== index))}
-                    >
-                      移除
-                    </button>
-                  </div>
-                ))
-              )}
-            </div>
-          </>
-        )}
-
-        {error && <p className="mt-3 text-[12px] text-[var(--lg-red)]">{error}</p>}
-        <div className="mt-5 flex justify-end gap-2.5">
-          <button type="button" className="lg-btn" onClick={onClose} disabled={busy}>取消</button>
-          <PrimaryActionButton loading={busy} disabled={loading || Boolean(error && !node.id)} onClick={() => void save()}>
-            保存权限
-          </PrimaryActionButton>
-        </div>
+    <ModalDialog
+      labelledBy="page-permission-title"
+      className="max-w-[520px]"
+      view={loading ? 'loading' : 'ready'}
+      busy={busy}
+      onClose={onClose}
+      onSubmit={() => void save()}
+    >
+      <div className="mb-5">
+        <div className="lg-mono text-[11px] text-[var(--lg-text-3)]">分享与权限 · {space}</div>
+        <h2 id="page-permission-title" className="mt-1 text-[17px] font-semibold text-[var(--lg-text)]">
+          {node.name}
+        </h2>
+        <p className="mt-1 break-all text-[12.5px] text-[var(--lg-text-2)]">{node.path}</p>
       </div>
-    </div>
+
+      {loading ? (
+        <p className="rounded-[10px] bg-[var(--lg-accent-soft)] px-3 py-3 text-[12.5px] text-[var(--lg-text-2)]">正在读取当前权限…</p>
+      ) : (
+        <>
+          {effective && <EffectiveAccessSummary effective={effective} />}
+          <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
+            访问模式
+            <select
+              aria-label="页面访问模式"
+              className="lg-input"
+              value={accessMode}
+              onChange={(event) => setAccessMode(event.target.value as PageAccessMode)}
+              data-autofocus
+            >
+              <option value="inherit">继承（跟随父页面和空间权限）</option>
+              <option value="restricted">仅限下方授权对象</option>
+            </select>
+          </label>
+
+          <div className="mt-4 flex items-center justify-between gap-3">
+            <div>
+              <div className="text-[12px] font-medium text-[var(--lg-text)]">页面授权</div>
+              <p className="mt-0.5 text-[11.5px] text-[var(--lg-text-3)]">用户或 API Key 的权限不能超过其空间和路径范围。</p>
+            </div>
+            <button
+              type="button"
+              className="lg-btn lg-btn-sm shrink-0"
+              onClick={() => setGrants((current) => [...current, { subjectType: 'user', subjectId: '', role: 'viewer' }])}
+            >
+              添加授权
+            </button>
+          </div>
+
+          <div className="mt-3 space-y-2">
+            {grants.length === 0 ? (
+              <p className="rounded-[10px] border border-dashed border-[var(--lg-border)] px-3 py-3 text-[12px] text-[var(--lg-text-3)]">暂无单独授权对象</p>
+            ) : (
+              grants.map((grant, index) => {
+                const options = (candidates ?? []).filter((item) => item.subjectType === grant.subjectType);
+                const unlisted = grant.subjectId !== '' && !options.some((item) => item.subjectId === grant.subjectId);
+                return (
+                <div key={index} className="grid gap-2 rounded-[10px] border border-[var(--lg-border)] p-2.5 sm:grid-cols-[120px_minmax(0,1fr)_112px_auto] sm:items-center">
+                  <select
+                    aria-label={`授权对象类型 ${index + 1}`}
+                    className="lg-input !py-1.5 text-[12px]"
+                    value={grant.subjectType}
+                    onChange={(event) =>
+                      updateGrant(index, { subjectType: event.target.value as PagePermissionSubjectType, subjectId: '' })
+                    }
+                  >
+                    <option value="user">成员</option>
+                    <option value="api_key">API Key</option>
+                  </select>
+                  <select
+                    aria-label={`授权对象 ${index + 1}`}
+                    className="lg-input !py-1.5 text-[12px]"
+                    value={grant.subjectId}
+                    onChange={(event) => updateGrant(index, { subjectId: event.target.value })}
+                  >
+                    <option value="" disabled>
+                      {options.length === 0
+                        ? '没有可选对象'
+                        : grant.subjectType === 'user'
+                          ? '选择成员…'
+                          : '选择 API Key…'}
+                    </option>
+                    {unlisted && (
+                      <option value={grant.subjectId}>
+                        {grant.subjectId}
+                        {candidates ? '（不在本空间或已停用）' : ''}
+                      </option>
+                    )}
+                    {options.map((item) => (
+                      <option
+                        key={item.subjectId}
+                        value={item.subjectId}
+                        disabled={grants.some(
+                          (other, position) =>
+                            position !== index &&
+                            other.subjectType === item.subjectType &&
+                            other.subjectId === item.subjectId,
+                        )}
+                      >
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label={`授权角色 ${index + 1}`}
+                    className="lg-input !py-1.5 text-[12px]"
+                    value={grant.role}
+                    onChange={(event) => updateGrant(index, { role: event.target.value as PagePermissionRole })}
+                  >
+                    <option value="viewer">viewer · 阅读</option>
+                    <option value="editor">editor · 编辑</option>
+                    <option value="manager">manager · 管理</option>
+                  </select>
+                  <button
+                    type="button"
+                    aria-label={`移除授权 ${index + 1}`}
+                    className="lg-btn lg-btn-sm !text-[var(--lg-red)]"
+                    onClick={() => setGrants((current) => current.filter((_, position) => position !== index))}
+                  >
+                    移除
+                  </button>
+                </div>
+                );
+              })
+            )}
+          </div>
+        </>
+      )}
+
+      {error && <p className="mt-3 text-[12px] text-[var(--lg-red)]">{error}</p>}
+      <div className="mt-5 flex justify-end gap-2.5">
+        <button type="button" className="lg-btn" onClick={onClose} disabled={busy}>取消</button>
+        <PrimaryActionButton type="submit" loading={busy} disabled={!loaded}>
+          保存权限
+        </PrimaryActionButton>
+      </div>
+    </ModalDialog>
   );
 }
 
@@ -1592,6 +1705,9 @@ export function AppShell({
                 router.push(editorPathForDocument(activeSpace, nextPath));
               } else if (deleted && pathname === editedPath) {
                 router.push(`/edit/${encodeURIComponent(activeSpace)}`);
+              } else if (deleted && pathname === currentPage.url) {
+                router.replace(pageAfterDelete(activeTree, activeSpace, currentPage));
+                router.refresh();
               } else {
                 router.refresh();
               }
