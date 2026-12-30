@@ -339,9 +339,9 @@ describe('saving after being offline', () => {
     expect(await stored(page)).toEqual(before);
   });
 
-  it('words a request that never left the browser as a network failure', async () => {
+  it('does not promise that nothing was written when no answer came back', async () => {
     const failed = await fetch('http://127.0.0.1:1/').catch((error: unknown) => error);
-    expect(describeSaveFailure(failed)).toEqual({ kind: 'blocked', message: '网络不可用' });
+    expect(describeSaveFailure(failed)).toEqual({ kind: 'blocked', message: '网络中断', uncertain: true });
   });
 
   it('says the draft is still in the tab when the server fails', () => {

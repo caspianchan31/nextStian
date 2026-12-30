@@ -1,5 +1,6 @@
 import { Extension } from '@tiptap/core';
-import { NodeSelection, Plugin, Selection } from '@tiptap/pm/state';
+import { NodeSelection, Plugin, Selection, TextSelection } from '@tiptap/pm/state';
+import type { EditorView } from '@tiptap/pm/view';
 
 const MODIFIERS = new Set(['Shift', 'Control', 'Alt', 'Meta']);
 
@@ -37,6 +38,21 @@ export const HoldTab = Extension.create({
 });
 
 /**
+ * With a read only block selected, as deleting the paragraph above it leaves it, what is typed or
+ * pasted would replace it. It goes into a new paragraph below instead; only deleting removes it.
+ */
+function typeBelow(view: EditorView): void {
+  const { selection, schema, tr } = view.state;
+  if (!(selection instanceof NodeSelection) || selection.node.type.name !== 'opaqueBlock' || !view.editable) return;
+  tr.insert(selection.to, schema.nodes.paragraph.create());
+  view.dispatch(tr.setSelection(TextSelection.create(tr.doc, selection.to + 1)).scrollIntoView());
+}
+
+/** A key that puts a character in, or starts an input method composition. */
+const writes = (event: KeyboardEvent) =>
+  event.keyCode === 229 || (event.key.length === 1 && !event.ctrlKey && !event.metaKey);
+
+/**
  * Deleting acts on the selection, so a read only block must be the selection whenever it was the
  * thing clicked, and must not be before anything was: typing would replace it.
  */
@@ -58,6 +74,15 @@ export const ReadOnlyBlocks = Extension.create({
           if (!view.hasFocus()) view.focus();
           view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, nodePos)));
           return true;
+        },
+        /* These run before the editor's own handling, which then finds the cursor in the new line. */
+        handleDOMEvents: {
+          keydown: (view, event) => {
+            if (writes(event)) typeBelow(view);
+            return false;
+          },
+          compositionstart: (view) => (typeBelow(view), false),
+          paste: (view) => (typeBelow(view), false),
         },
       },
     }),

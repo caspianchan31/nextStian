@@ -34,11 +34,17 @@ function depthOf(state: EditorState, name: string): number {
   return 0;
 }
 
+/** The types this page's format can hold. */
+export function offeredTypes(state: EditorState): BlockType[] {
+  return BLOCK_TYPES.filter((item) => item.id !== 'callout' || state.schema.nodes.callout);
+}
+
 /** Inside a callout or a list only what Markdown can nest there is offered, and a cell holds text. */
 export function insertableTypes(state: EditorState): BlockType[] {
   if (depthOf(state, 'table')) return [];
-  if (state.selection.$from.depth <= 1) return BLOCK_TYPES;
-  return BLOCK_TYPES.filter((item) => item.id !== 'callout' && item.id !== 'table');
+  const types = offeredTypes(state);
+  if (state.selection.$from.depth <= 1) return types;
+  return types.filter((item) => item.id !== 'callout' && item.id !== 'table');
 }
 
 /** Puts a new block after the selection, or in place of an empty paragraph. Nothing is replaced. */
@@ -149,6 +155,7 @@ function codeFromLines(editor: Editor): boolean {
 export function applyBlockType(editor: Editor, id: string): string | null {
   const { state } = editor;
   if (depthOf(state, 'table')) return '表格单元格里只能放文字。';
+  if (id === 'callout' && !state.schema.nodes.callout) return '.md 页面不支持提示框。';
   const chain = () => editor.chain().focus();
   const insert = (node: ProseNode) => {
     editor.view.dispatch(insertion(editor.state, node).scrollIntoView());
