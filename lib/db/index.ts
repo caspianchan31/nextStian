@@ -14,6 +14,7 @@ import { getTableName } from 'drizzle-orm';
 import { drizzle as drizzlePg } from 'drizzle-orm/node-postgres';
 import { drizzle as drizzlePglite } from 'drizzle-orm/pglite';
 import { Pool, type PoolConfig } from 'pg';
+import { instrumentPglite, instrumentPgPool } from '../metrics/db';
 import { runMigrations } from './migrate';
 import { schema, type SpaceRow } from './schema';
 import { ensureDefaultSpace, getPostSeedHookEntries } from './seed';
@@ -113,7 +114,7 @@ export function createPgPool(
   connectionString: string,
   extraConfig?: Omit<PoolConfig, 'connectionString'>,
 ): Pool {
-  return attachPoolErrorHandler(new Pool({ ...extraConfig, connectionString }));
+  return instrumentPgPool(attachPoolErrorHandler(new Pool({ ...extraConfig, connectionString })));
 }
 
 export function isPidAlive(pid: number): boolean {
@@ -270,14 +271,14 @@ function createTarget(options: CreateDbOptions = {}): DbTarget {
 
   const dataDir = resolvePgliteDataDir(options.pgliteDataDir);
   if (isMemoryDir(dataDir)) {
-    const pglite = new PGlite();
+    const pglite = instrumentPglite(new PGlite());
     const db = drizzlePglite(pglite, { schema }) as unknown as AppDb;
     return { driver: 'pglite', db, pglite, dataDir: 'memory://' };
   }
 
   const lockPath = acquirePgliteDirectoryLock(dataDir);
   try {
-    const pglite = new PGlite(dataDir);
+    const pglite = instrumentPglite(new PGlite(dataDir));
     const db = drizzlePglite(pglite, { schema }) as unknown as AppDb;
     return { driver: 'pglite', db, pglite, dataDir, lockPath };
   } catch (error) {

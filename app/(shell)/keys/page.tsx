@@ -4,6 +4,7 @@ import { asc, eq } from 'drizzle-orm';
 import { AdminGate } from '@/components/admin-gate';
 import { ImportExportPanel } from '@/components/import-export-panel';
 import { KeysManager } from '@/components/keys-manager';
+import { OAuthClientsPanel } from '@/components/oauth-clients-panel';
 import { ViewPage } from '@/components/view-page';
 import { resolvePrincipal } from '@/lib/auth/principal';
 import {
@@ -93,6 +94,7 @@ export default async function Page() {
     >
       <AdminGate>
         <KeysManager initialSpaces={spaces} />
+        <OAuthClientsPanel />
         <div className="px-5 pb-8 sm:px-7">
           <ImportExportPanel spaces={importExportSpaces} />
         </div>
