@@ -21,6 +21,7 @@ export const PLATFORM_CAPABILITIES = [
   'oidc_pkce',
   'oauth_api_authorization',
   'stable_api',
+  'collaboration_review',
 ] as const;
 
 export type PlatformCapability = (typeof PLATFORM_CAPABILITIES)[number];
@@ -40,6 +41,7 @@ export const PLATFORM_MIGRATIONS = [
   '0011_oauth_api_authorization',
   '0012_document_redirects',
   '0013_search_index',
+  '0014_collaboration',
 ] as const;
 
 export function platformContractPayload(origin: string) {
