@@ -180,7 +180,7 @@ beforeEach(async () => {
   resetAuthCache();
   resetRateLimitsForTests();
   await resetDbForTests({ dataDir: 'memory://' });
-}, 20_000);
+});
 
 afterEach(() => {
   for (const key of ENV_KEYS) {
@@ -189,11 +189,11 @@ afterEach(() => {
   }
   resetAuthCache();
   resetRateLimitsForTests();
-}, 20_000);
+});
 
 afterAll(async () => {
   await closeDb();
-}, 20_000);
+});
 
 describe('v0.3 Wave 2A: setup & invite main space auto-membership', () => {
   it('adds initial owner to space_main as owner, and adds invited admin/member to space_main only (never private spaces)', async () => {
@@ -266,7 +266,7 @@ describe('v0.3 Wave 2A: setup & invite main space auto-membership', () => {
       .from(schema.spaceMembers)
       .where(eq(schema.spaceMembers.spaceId, privSpace.id));
     expect(privMembers.map((m) => m.userId)).toEqual([owner.user.id]);
-  }, 20_000);
+  });
 });
 
 describe('v0.3 Wave 2A: space CRUD, slug validation, sorting & version bumping', () => {
@@ -481,7 +481,7 @@ describe('v0.3 Wave 2A: space CRUD, slug validation, sorting & version bumping',
       .from(schema.spaceStats)
       .where(eq(schema.spaceStats.spaceId, created.id));
     expect(statsRow2.version).toBe(3);
-  }, 20_000);
+  });
 });
 
 describe('v0.3 Wave 2A: unified 404 isolation for private spaces across all endpoints', () => {
@@ -598,7 +598,7 @@ describe('v0.3 Wave 2A: unified 404 isolation for private spaces across all endp
       slugContext('main'),
     );
     expect(anonPatchMain.status).toBe(401);
-  }, 20_000);
+  });
 });
 
 describe('v0.3 Wave 2A: member RBAC, anti-escalation & last active owner protection', () => {
@@ -908,7 +908,7 @@ describe('v0.3 Wave 2A: member RBAC, anti-escalation & last active owner protect
       .from(schema.spaces)
       .where(eq(schema.spaces.id, engSpace.id));
     expect(spaceRow.version).toBeGreaterThan(1);
-  }, 20_000);
+  });
 });
 
 describe('v0.3 Wave 2A: delete space protection & API key space scoping / cleanup', () => {
@@ -1204,7 +1204,7 @@ describe('v0.3 Wave 2A: delete space protection & API key space scoping / cleanu
     expect(multiKeyRow?.spaceIds).toEqual([DEFAULT_SPACE_ID]);
     expect(multiKeyRow?.spaceSlugs).toEqual(['main']);
     expect(multiKeyRow?.revokedAt).toBeUndefined();
-  }, 20_000);
+  });
 });
 
 describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key scoping & prefix binding', () => {
@@ -1345,7 +1345,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       .where(eq(schema.spaceStats.spaceId, DEFAULT_SPACE_ID));
     expect(mainAfterPromote.version).toBe(mainAfterDemote.version + 1);
     expect(statsAfterPromote.version).toBe(statsAfterDemote.version + 1);
-  }, 20_000);
+  });
 
   it('blocks disabling or removing any user who is the sole remaining active owner of any space (400), and succeeds after transferring ownership', async () => {
     const siteOwner = await setupOwner();
@@ -1444,7 +1444,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       }),
     );
     expect(deleteAfterTransfer.status).toBe(200);
-  }, 20_000);
+  });
 
   it('preserves both partial fields and strictly increments version under concurrent PATCH /api/admin/spaces/[slug]', async () => {
     const owner = await setupOwner();
@@ -1532,7 +1532,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       .from(schema.spaceStats)
       .where(eq(schema.spaceStats.spaceId, space.id));
     expect(stats.version).toBe(4);
-  }, 20_000);
+  });
 
   it('rejects a removed space owner from adding a new owner after removal commits', async () => {
     const siteOwner = await setupOwner();
@@ -1685,7 +1685,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       .from(schema.spaceMembers)
       .where(eq(schema.spaceMembers.spaceId, raceSpace.id));
     expect(remainingMembers.map((m) => m.userId)).toEqual([siteOwner.user.id]);
-  }, 20_000);
+  });
 
   it('rejects creating a space whose slug collides case-insensitively with an active main doc or folder_meta (409), while allowing soft-deleted paths', async () => {
     const owner = await setupOwner();
@@ -1773,7 +1773,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       }),
     );
     expect(allowedRes.status).toBe(201);
-  }, 20_000);
+  });
 
   it('omits createdBy and memberCount for anonymous GET /api/admin/spaces and GET /api/admin/spaces/[slug]', async () => {
     const owner = await setupOwner();
@@ -1812,7 +1812,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
     const authItem = (await authGetRes.json()).space as Record<string, unknown>;
     expect(authItem.createdBy).toBe(owner.user.id);
     expect(authItem.memberCount).toBe(1);
-  }, 20_000);
+  });
 
   it('filters GET /api/admin/keys and guards DELETE /api/admin/keys for non-owner site admins without leaking private space keys', async () => {
     const siteOwner = await setupOwner();
@@ -2008,7 +2008,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       }),
     );
     expect(ownerRevokeVaultRes.status).toBe(200);
-  }, 20_000);
+  });
 
   it('binds key pathPrefixes immutably to space:<spaceId>:<rel>, rejects ambiguous multi-space prefixes (400), and revokes keys whose prefixes empty on space deletion', async () => {
     const owner = await setupOwner();
@@ -2137,7 +2137,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       .where(eq(schema.apiKeys.id, designOnlyPrefixed.key.id));
     expect(revokedRow?.pathPrefixes).toEqual([]);
     expect(revokedRow?.revokedAt).not.toBeNull();
-  }, 20_000);
+  });
 
   it('blocks starter content/docs slugs on unseeded DB when seeding is enabled, and allows them when NEXTSTIAN_SKIP_STARTER_SEED=1 with empty main', async () => {
     const prevSkip = process.env.NEXTSTIAN_SKIP_STARTER_SEED;
@@ -2216,7 +2216,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
         process.env.NEXTSTIAN_SKIP_STARTER_SEED = prevSkip;
       }
     }
-  }, 20_000);
+  });
 
   it('does not touch space_main membership or version when previousSiteRole === nextSiteRole, while still demoting site admin -> member', async () => {
     const owner = await setupOwner();
@@ -2375,7 +2375,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
         ),
       );
     expect(adminViewerRoleAfter?.role).toBe('viewer');
-  }, 20_000);
+  });
 
   it('concurrently deleting two spaces locks api_keys in deterministic order and revokes shared keys with zero orphans', async () => {
     const owner = await setupOwner();
@@ -2458,7 +2458,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
     expect(keyAfter?.spaceIds).toEqual([]);
     expect(keyAfter?.pathPrefixes).toEqual([]);
     expect(keyAfter?.revokedAt).not.toBeNull();
-  }, 20_000);
+  });
 
   it('disambiguates single-space main subdirectory named "main" (space:space_main:main -> "main/main") from whole-space "main"', async () => {
     const owner = await setupOwner();
@@ -2511,5 +2511,5 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
       'main/main/nested',
       'mcp',
     ]);
-  }, 20_000);
+  });
 });

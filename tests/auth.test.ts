@@ -122,7 +122,7 @@ beforeEach(async () => {
   resetAuthCache();
   resetRateLimitsForTests();
   await resetDbForTests({ dataDir: 'memory://' });
-}, 20_000);
+});
 
 afterEach(() => {
   for (const key of ENV_KEYS) {
@@ -131,11 +131,11 @@ afterEach(() => {
   }
   resetAuthCache();
   resetRateLimitsForTests();
-}, 20_000);
+});
 
 afterAll(async () => {
   await closeDb();
-}, 20_000);
+});
 
 describe('anti-hijack initial setup & disabled public sign-up', () => {
   it('blocks web setup without NEXTSTIAN_SETUP_TOKEN or with wrong token, creates owner once, then locks setup forever', async () => {
@@ -237,7 +237,7 @@ describe('anti-hijack initial setup & disabled public sign-up', () => {
       expect(principal.role).toBe('owner');
       expect(principal.email).toBe('owner@example.com');
     }
-  }, 20_000);
+  });
 
   it('rejects direct public POST /api/auth/sign-up/email at both route and Better Auth core levels', async () => {
     const routeRes = await betterAuthPost(
@@ -268,7 +268,7 @@ describe('anti-hijack initial setup & disabled public sign-up', () => {
 
     const db = await resetDbForTests({ dataDir: 'memory://' });
     expect(await db.select().from(schema.user)).toHaveLength(0);
-  }, 20_000);
+  });
 
   it('enables OAuth providers strictly when both client id and secret env vars are configured', () => {
     expect(getEnabledOAuthProviders()).toEqual([]);
@@ -486,7 +486,7 @@ describe('one-time invitations end-to-end', () => {
       }),
     );
     expect(acceptExpired.status).toBe(403);
-  }, 20_000);
+  });
 });
 
 describe('DB-backed API keys, ownership, Key ∩ Creator intersection & resolvePrincipal', () => {
@@ -667,7 +667,7 @@ describe('DB-backed API keys, ownership, Key ∩ Creator intersection & resolveP
     expect(directIssued.token).toMatch(/^sk_doc_/);
     const usersList = await (await listUsersRoute(makeRequest('/api/admin/users', { cookie: ownerCookie }))).json();
     expect(usersList.users).toHaveLength(3);
-  }, 20_000);
+  });
 });
 
 describe('origin/host allowlist, reverse-proxy HTTPS cookies & setup CLI helper', () => {
@@ -874,7 +874,7 @@ describe('Wave R2A: rate limiting, X-Forwarded-For spoofing defense & setup toke
     expect(blocked.headers.get('cache-control')).toBe('private, no-store');
     const blockedBody = await blocked.json();
     expect(blockedBody.retryAfterSeconds).toBeGreaterThanOrEqual(1);
-  }, 20_000);
+  });
 
   it('extracts rightmost trusted X-Forwarded-For hop when NEXTSTIAN_TRUST_PROXY=1, blocks spoofed attacker IP, and keeps owner on another IP unaffected', async () => {
     await createOwner();
@@ -954,7 +954,7 @@ describe('Wave R2A: rate limiting, X-Forwarded-For spoofing defense & setup toke
       }),
     );
     expect(ownerUnblocked.status).toBe(200);
-  }, 20_000);
+  });
 
   it('enforces consistent failure-only rate limiting and rightmost XFF on native Better Auth /api/auth/sign-in/email', async () => {
     await createOwner();
@@ -1027,7 +1027,7 @@ describe('Wave R2A: rate limiting, X-Forwarded-For spoofing defense & setup toke
       }),
     );
     expect(legitOwnerNative.status).toBe(200);
-  }, 20_000);
+  });
 
   it('rate limits failed /api/auth/setup and failed /api/auth/invite (verify & accept), while valid invite verify never accumulates failures', async () => {
     process.env.NEXTSTIAN_SETUP_TOKEN = 'valid-setup-token-at-least-24-chars';
@@ -1131,7 +1131,7 @@ describe('Wave R2A: rate limiting, X-Forwarded-For spoofing defense & setup toke
       }),
     );
     expect(acceptLimited.status).toBe(429);
-  }, 20_000);
+  });
 
   it('rejects setup tokens shorter than 24 characters and respects container env + .env.local loading rules', async () => {
     process.env.NEXTSTIAN_SETUP_TOKEN = 'short-23-char-token-123';
@@ -1520,7 +1520,7 @@ describe('Wave R2A: member lifecycle (disable, enable, remove, reset password) &
       }),
     );
     expect(loginAfterEnable.status).toBe(200);
-  }, 20_000);
+  });
 
   it('protects the last active owner from demotion, disable, and removal, and enforces admin-vs-owner scope', async () => {
     const { ownerCookie, ownerUser, adminCookie, adminUser, memberUser } = await setupTeam();
@@ -1677,7 +1677,7 @@ describe('Wave R2A: member lifecycle (disable, enable, remove, reset password) &
       }),
     );
     expect(newPwdLogin.status).toBe(200);
-  }, 20_000);
+  });
 });
 
 describe('Wave R2A: NUL byte rejection, Cache-Control on errors & zero-leak error logging', () => {
@@ -1774,7 +1774,7 @@ describe('Wave R2A: NUL byte rejection, Cache-Control on errors & zero-leak erro
       await getSessionRoute(makeRequest('/api/admin/session', { cookie: ownerCookie }))
     ).json();
     expect(updatedSession.user.name).toBe('Updated Owner');
-  }, 20_000);
+  });
 
   it('adds Cache-Control: private, no-store to all errorResponse outputs and strips Drizzle params/secrets from logs', async () => {
     const docsErrRes = errorResponse(new DocsError('unauthorized', 'Auth required'));
@@ -2026,7 +2026,7 @@ describe('Wave R2A: NUL byte rejection, Cache-Control on errors & zero-leak erro
       errorSpy.mockRestore();
       warnSpy.mockRestore();
     }
-  }, 20_000);
+  });
 
   it('rejects invalid NEXTSTIAN_TRUST_PROXY_HEADER with a deduplicated warning and warns once when expected proxy headers are absent', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -2140,5 +2140,5 @@ describe('Wave R1A: cacheControlFor non-empty Authorization header hygiene', () 
     expect(plainAnonPrincipal).toEqual(ANONYMOUS_PRINCIPAL);
     expect(cacheControlFor(plainAnonPrincipal)).toBe('no-store');
     expect(cacheControlFor(ANONYMOUS_PRINCIPAL)).toBe('no-store');
-  }, 20_000);
+  });
 });

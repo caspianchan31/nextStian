@@ -9,6 +9,7 @@ import { renderMarkdown } from '@/lib/docs/render';
 import { listVisibleSpaceSlugs, resolvePageRedirect } from '@/lib/docs/service';
 import { getSource, type Loader } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
+import { timeRender } from '@/lib/metrics/registry';
 
 const actionLabels: Record<string, string> = {
   baseline: '纳入版本管理',
@@ -78,7 +79,7 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   const slugPath = page.url.replace(/^\/docs/, '');
   const segments = summary.path.split('/');
 
-  const { body: content, toc } = await renderMarkdown(body, format).catch((error: Error) => ({
+  const { body: content, toc } = await timeRender(format, () => renderMarkdown(body, format)).catch((error: Error) => ({
     body: (
       <div className="rounded-xl border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-4 py-3 text-[13px] text-[var(--lg-text-2)]">
         <span>

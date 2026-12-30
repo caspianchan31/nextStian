@@ -1,0 +1,84 @@
+name: Render memory
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - lib/docs/openapi.ts
+      - lib/docs/render.tsx
+      - components/openapi-block.tsx
+      - scripts/render-memory-check.mjs
+      - .github/workflows/render-memory.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-memory-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  concurrent-reads:
+    name: 256 MB heap, ${{ matrix.target }} ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [head, base]
+        shard: ["1/4", "2/4", "3/4", "4/4"]
+
+    services:
+      postgres:
+        image: postgres:19-alpine
+        env:
+          POSTGRES_DB: nextstian_ci
+          POSTGRES_USER: nextstian
+          POSTGRES_PASSWORD: nextstian_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U nextstian -d nextstian_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    steps:
+      - name: Checkout app (PR head, or its base for comparison)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.target == 'base' && github.event.pull_request.base.sha || github.sha }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install and build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Checkout the check script
+        uses: actions/checkout@v4
+        with:
+          path: check
+
+      - name: Load extra cases
+        env:
+          EXTRA_CASES: ${{ secrets.RENDER_MEMORY_FIXTURES }}
+        run: |
+          if [ -n "$EXTRA_CASES" ]; then
+            printf '%s' "$EXTRA_CASES" | base64 -d > "$RUNNER_TEMP/extra-cases.mjs"
+            echo "RENDER_MEMORY_FIXTURES=$RUNNER_TEMP/extra-cases.mjs" >> "$GITHUB_ENV"
+          fi
+
+      - name: Concurrent anonymous and signed-in reads
+        env:
+          DATABASE_URL: postgresql://nextstian:nextstian_ci_password@127.0.0.1:5432/nextstian_ci
+          SHARD: ${{ matrix.shard }}
+          REPORT_ONLY: ${{ matrix.target == 'base' && '1' || '0' }}
+          LEVELS: ${{ matrix.target == 'base' && '8' || '1,8' }}
+        run: node check/scripts/render-memory-check.mjs

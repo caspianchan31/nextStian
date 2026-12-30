@@ -196,7 +196,7 @@ beforeEach(async () => {
   resetAuthCache();
   resetRateLimitsForTests();
   await resetDbForTests();
-}, 20_000);
+});
 
 afterEach(() => {
   setWebhookDnsLookupForTests(null);

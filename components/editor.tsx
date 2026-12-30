@@ -1501,7 +1501,7 @@ export function Editor({
               <li className="mt-2 border-t border-[var(--lg-hairline)] pt-3">
                 <div className="mb-2 flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--lg-text-2)]">
                   <Trash2 className="h-3.5 w-3.5 text-[var(--lg-red)]" />
-                  已软删除文档
+                  已删除页面
                 </div>
                 <div className="flex flex-col gap-2">
                   {deleted.map((item) => (

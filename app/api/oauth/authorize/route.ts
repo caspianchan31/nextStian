@@ -60,7 +60,7 @@ async function handleGet(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const input = parseRequest(url);
     const client = await getOAuthClient(input.clientId);
-    if (!client) throw new DocsError('unauthorized', 'Unknown OAuth client');
+    if (!client) throw new DocsError('bad_request', 'Unknown or revoked OAuth client');
     if (!client.redirectUris.includes(input.redirectUri)) throw new DocsError('bad_request', 'redirect_uri does not match the registered client');
     await requireUser(request);
     const consentToken = randomBytes(32).toString('base64url');

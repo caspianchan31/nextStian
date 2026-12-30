@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useMemo, useState, type ReactElement } from 'react';
+import { startTransition, useCallback, useEffect, useMemo, useState, type ReactElement } from 'react';
 import { toast } from 'sonner';
 import {
   AlertTriangle,
@@ -27,6 +27,11 @@ export interface OpenAPIBlockProps {
   className?: string;
   /** Set when the server-side document budget rejects this block. */
   parseError?: string;
+  /**
+   * Set when the block is too large to server-render in full: the number of operations to put in the
+   * server HTML (0 skips parsing there). The browser renders the rest after mounting.
+   */
+  serverOperations?: number;
 }
 
 const METHOD_BADGE_CLASSES: Record<HttpMethod, string> = {
@@ -48,7 +53,7 @@ function getStatusDotClass(status: string): string {
 }
 
 function renderPathSegments(path: string): ReactElement {
-  const segments = path.split(/(\{[^}]+\})/g);
+  const segments = path.split(/(\{[^{}]+\})/g);
   return (
     <span className="font-mono text-[13.5px] font-semibold tracking-[-0.015em] text-[var(--lg-text)] break-all">
       {segments.map((part, idx) =>
@@ -391,10 +396,17 @@ export function OpenAPIBlock({
   title,
   defaultExpanded,
   className,
+  serverOperations,
 }: OpenAPIBlockProps): ReactElement {
+  const [complete, setComplete] = useState(serverOperations === undefined);
+  useEffect(() => {
+    if (!complete) startTransition(() => setComplete(true));
+  }, [complete]);
+  const skipped = !complete && serverOperations === 0;
   const parsed = useMemo(
-    () => (parseError ? { ok: false as const, error: parseError } : safeParseOpenApiSpec(spec)),
-    [spec, parseError],
+    () =>
+      skipped ? null : parseError ? { ok: false as const, error: parseError } : safeParseOpenApiSpec(spec),
+    [spec, parseError, skipped],
   );
   const [selectedServerIdx, setSelectedServerIdx] = useState(0);
   const [copiedSource, setCopiedSource] = useState(false);
@@ -409,6 +421,28 @@ export function OpenAPIBlock({
       toast.error('复制失败，请检查剪贴板权限');
     }
   }, [spec]);
+
+  if (!parsed) {
+    return (
+      <div
+        className={`nextstian-openapi-block${className ? ` ${className}` : ''}`}
+        data-openapi-block="true"
+        data-openapi-deferred="true"
+      >
+        <div className="nextstian-openapi-meta">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate text-[13px] font-semibold text-[var(--lg-text)]">
+              {title ?? 'OpenAPI Specification'}
+            </span>
+            <span className="nextstian-mermaid-badge">OpenAPI</span>
+          </div>
+        </div>
+        <div className="px-5 py-6 text-center text-[13px] text-[var(--lg-text-3)]" role="status">
+          内容较大，正在浏览器中渲染…
+        </div>
+      </div>
+    );
+  }
 
   if (!parsed.ok) {
     return (
@@ -459,6 +493,8 @@ export function OpenAPIBlock({
       normalized.operations.length > 1,
   );
   const singleEndpoint = normalized.operations.length === 1;
+  const shownOperations = complete ? normalized.operations : normalized.operations.slice(0, serverOperations);
+  const pendingCount = normalized.operations.length - shownOperations.length;
 
   return (
     <div
@@ -526,7 +562,7 @@ export function OpenAPIBlock({
         </div>
       ) : (
         <div className="divide-y divide-[var(--lg-hairline)]">
-          {normalized.operations.map((op, index) => (
+          {shownOperations.map((op, index) => (
             <OperationCard
               key={`${op.method}-${op.path}-${index}`}
               operation={op}
@@ -541,6 +577,15 @@ export function OpenAPIBlock({
               singleEndpoint={singleEndpoint}
             />
           ))}
+          {pendingCount > 0 && (
+            <div
+              className="px-5 py-4 text-center text-[13px] text-[var(--lg-text-3)]"
+              role="status"
+              data-openapi-deferred="true"
+            >
+              内容较大，其余 {pendingCount} 个端点正在浏览器中渲染…
+            </div>
+          )}
         </div>
       )}
     </div>

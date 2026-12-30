@@ -17,6 +17,13 @@ export const MAX_OPENAPI_PARAMETERS_PER_OPERATION = 100;
 export const MAX_OPENAPI_DOCUMENT_LINES = 20_000;
 export const MAX_OPENAPI_PATH_LENGTH = 8_192;
 export const MAX_OPENAPI_DOCUMENT_ROWS = MAX_OPENAPI_SCHEMA_NODES;
+/** Approximate server-rendered HTML per document; the browser renders whatever does not fit. */
+export const MAX_OPENAPI_SERVER_HTML_BYTES = 4 * 1024 * 1024;
+
+/* Markup overhead per rendered item, rounded from the class lists in `openapi-block.tsx`. */
+const CARD_HTML_BYTES = 2500;
+const ROW_HTML_BYTES = 600;
+const ITEM_HTML_BYTES = 200;
 
 const MAX_REF_RESOLUTIONS = 2000;
 const MAX_SCHEMA_FIELDS = 80;
@@ -1712,6 +1719,79 @@ export function parseOpenApiSpec(raw: string, outputBudget: OpenApiOutputBudget 
     externalDocs,
     operations,
   };
+}
+
+function textHtmlBytes(...values: (string | null | undefined)[]): number {
+  let bytes = 0;
+  for (const value of values) {
+    if (value) bytes += htmlEscapedBytes(value);
+  }
+  return bytes;
+}
+
+function rowHtmlBytes(row: NormalizedOpenApiParameter | NormalizedSchemaField): number {
+  return ROW_HTML_BYTES + textHtmlBytes(row.name, row.type, row.description, row.defaultValue, ...(row.enumValues ?? []));
+}
+
+function operationHtmlBytes(operation: NormalizedOpenApiOperation, expanded: boolean): number {
+  const { path, summary, curl, description, parameters, requestBody, responses } = operation;
+  const pathTokens = path.match(/\{[^{}]+\}/g)?.length ?? 0;
+  let bytes = CARD_HTML_BYTES + pathTokens * ITEM_HTML_BYTES + 2 * textHtmlBytes(path, summary) + textHtmlBytes(curl);
+  if (!expanded) return bytes;
+
+  bytes += textHtmlBytes(description);
+  const rows = [...parameters, ...(requestBody?.fields ?? [])];
+  for (const row of rows) bytes += rowHtmlBytes(row);
+  if (rows.length === 0) bytes += textHtmlBytes(requestBody?.exampleJson);
+
+  bytes += responses.length * ITEM_HTML_BYTES;
+  const shown = responses[0];
+  if (shown) {
+    bytes += 2 * textHtmlBytes(shown.description) + textHtmlBytes(shown.contentType, shown.exampleJson);
+    if (!shown.exampleJson) {
+      for (const field of shown.fields) bytes += rowHtmlBytes(field);
+    }
+  }
+  return bytes;
+}
+
+export interface OpenApiServerRenderBudget {
+  remaining: number;
+}
+
+export function createOpenApiServerRenderBudget(): OpenApiServerRenderBudget {
+  return { remaining: MAX_OPENAPI_SERVER_HTML_BYTES };
+}
+
+/**
+ * Decides how much of a block goes into server HTML. Returns `undefined` when the whole block fits,
+ * otherwise the number of leading operations that do (0 means not even the header). Nothing is rejected:
+ * the browser renders the rest.
+ */
+export function planOpenApiServerRender(
+  spec: NormalizedOpenApiSpec,
+  defaultExpanded: boolean | undefined,
+  budget: OpenApiServerRenderBudget,
+): number | undefined {
+  let bytes =
+    CARD_HTML_BYTES +
+    textHtmlBytes(spec.info.title, spec.info.version, spec.info.description) +
+    textHtmlBytes(spec.externalDocs?.url, spec.externalDocs?.description);
+  for (const server of spec.servers) bytes += ITEM_HTML_BYTES + textHtmlBytes(server.url);
+
+  let fitting = 0;
+  for (const [index, operation] of spec.operations.entries()) {
+    if (bytes > budget.remaining) break;
+    bytes += operationHtmlBytes(operation, defaultExpanded ?? index === 0);
+    if (bytes <= budget.remaining) fitting += 1;
+  }
+
+  if (fitting === spec.operations.length && bytes <= budget.remaining) {
+    budget.remaining -= bytes;
+    return undefined;
+  }
+  budget.remaining = 0;
+  return fitting;
 }
 
 /**

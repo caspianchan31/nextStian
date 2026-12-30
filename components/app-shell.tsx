@@ -976,7 +976,7 @@ function PageActionDialog({
 
         {action === 'delete' && (
           <p className="rounded-[10px] bg-[var(--lg-red-soft)] px-3 py-2.5 text-[12.5px] text-[var(--lg-red)]">
-            页面会被软删除，并从目录中移除。恢复需要空间 admin 或 owner，在编辑器的回收站中操作。
+            页面会从目录中移除。删错了可以在编辑器右侧的“已删除页面”里点“恢复”。
           </p>
         )}
 
