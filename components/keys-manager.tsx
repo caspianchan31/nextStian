@@ -575,7 +575,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
       )}
 
       {/* Invitations & Members Grid */}
-      <div className="grid gap-5 xl:grid-cols-2">
+      <div className="grid gap-5 max-xl:sky:grid-cols-1 xl:grid-cols-2">
         {/* Invitations Table */}
         <div className="flex min-w-0 flex-col gap-2.5">
           <div className="text-[13px] font-semibold text-[var(--lg-text)]">

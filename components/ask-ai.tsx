@@ -14,7 +14,7 @@ import { APPLE_SPRING } from './ui/liquid-primitives';
 const SUGGESTIONS = ['乐观锁', 'Scoped API Key', 'llms.txt', '回滚'];
 
 /** Retrieval drawer. No model is wired in: it finds passages and hands them to your own AI. */
-export function AskAI({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function AskAI({ open, onClose, seed }: { open: boolean; onClose: () => void; seed?: { query: string } }) {
   const [input, setInput] = useState('');
   const [question, setQuestion] = useState('');
   const [copied, setCopied] = useState(false);
@@ -26,6 +26,10 @@ export function AskAI({ open, onClose }: { open: boolean; onClose: () => void })
   );
   const pages = pageHitsById(hits);
   const scopeLabel = allSpaces ? '所有可读空间' : `「${space.name}」空间`;
+
+  useEffect(() => {
+    if (seed) submitQuery(seed.query);
+  }, [seed]);
 
   useEffect(() => {
     if (!open) setAllSpaces(false);

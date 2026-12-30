@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import { useTheme } from 'fumadocs-ui/provider/base';
 import {
   AlertTriangle,
   Bot,
@@ -38,6 +39,7 @@ import {
   type SpaceNavItem,
 } from '@/lib/client/spaces';
 import { refreshStats } from '@/lib/client/stats';
+import { SKY_THEME } from '@/lib/client/theme';
 import { ConflictDialog } from './collab/conflict-dialog';
 import { DiffViewer, type DiffViewMode } from './diff-viewer';
 import { PrimaryActionButton, SegmentedControl } from './ui/liquid-primitives';
@@ -163,6 +165,11 @@ export function ProposalsView({
   const [listLoading, setListLoading] = useState(true);
   const [detailLoading, setDetailLoading] = useState(false);
   const [diffMode, setDiffMode] = useState<DiffViewMode>('split');
+  const { resolvedTheme } = useTheme();
+  const sky = resolvedTheme === SKY_THEME;
+  useEffect(() => {
+    setDiffMode(sky ? 'unified' : 'split');
+  }, [sky]);
   const [reviewNote, setReviewNote] = useState('');
   const [actionBusy, setActionBusy] = useState<'approve' | 'reject' | null>(null);
   const [conflict, setConflict] = useState<{ documentId: string; baseVersion: number } | null>(null);
@@ -428,14 +435,14 @@ export function ProposalsView({
     : 1;
 
   return (
-    <div className="grid min-h-[600px] min-w-0 flex-1 divide-y divide-[var(--lg-hairline)] lg:h-[calc(100dvh-84px)] lg:max-h-[calc(100dvh-84px)] lg:min-h-0 lg:flex-none lg:grid-cols-[280px_minmax(0,1fr)] lg:divide-x lg:divide-y-0 lg:overflow-hidden">
+    <div data-sky="proposals" className="grid min-h-[600px] min-w-0 flex-1 divide-y divide-[var(--lg-hairline)] lg:h-[calc(100dvh-84px)] lg:max-h-[calc(100dvh-84px)] lg:min-h-0 lg:flex-none lg:grid-cols-[280px_minmax(0,1fr)] lg:divide-x lg:divide-y-0 lg:overflow-hidden">
       {/* Left 280px Queue Column (Screen C) */}
       <aside
         aria-label="Proposal 审批队列"
         className="flex min-h-0 min-w-0 flex-col bg-[var(--lg-sheet)] lg:overflow-hidden"
       >
         {/* Queue Header */}
-        <div className="flex shrink-0 flex-col gap-3 border-b border-[var(--lg-hairline)] px-4 py-3.5">
+        <div data-sky="queue-head" className="flex shrink-0 flex-col gap-3 border-b border-[var(--lg-hairline)] px-4 py-3.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <h1 className="truncate text-[14.5px] font-bold tracking-[-0.02em] text-[var(--lg-text)]">
@@ -512,7 +519,7 @@ export function ProposalsView({
         </div>
 
         {/* Queue List */}
-        <div className="min-h-0 flex-1 overflow-y-auto max-lg:max-h-[280px]">
+        <div data-sky="queue-list" className="min-h-0 flex-1 overflow-y-auto max-lg:max-h-[280px]">
           {listError ? (
             <div className="flex flex-col items-center gap-2 px-4 py-8 text-center">
               <AlertTriangle className="h-5 w-5 text-[var(--lg-amber)]" strokeWidth={1.8} />
@@ -552,6 +559,8 @@ export function ProposalsView({
                     <button
                       type="button"
                       onClick={() => setSelectedId(item.id)}
+                      data-sky="queue-item"
+                      data-selected={isSelected || undefined}
                       className={`relative flex w-full cursor-pointer flex-col gap-1.5 px-4 py-3.5 text-start transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--lg-focus-ring)] ${
                         isSelected
                           ? 'bg-[#F5F5F4] dark:bg-white/[0.05]'
@@ -586,6 +595,12 @@ export function ProposalsView({
                         {item.title || item.path}
                       </div>
 
+                      {item.summary && (
+                        <div className="hidden line-clamp-2 text-[13px] leading-snug text-[var(--lg-text-2)] sky:[display:-webkit-box]">
+                          {item.summary}
+                        </div>
+                      )}
+
                       <div className="lg-mono flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--lg-text-3)] tabular-nums">
                         <span className="max-w-[140px] truncate">{item.path}</span>
                         <span>·</span>
@@ -605,7 +620,7 @@ export function ProposalsView({
       </aside>
 
       {/* Right Diff Review Workspace (Screen C) */}
-      <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--lg-sheet)] lg:overflow-hidden">
+      <section data-sky="review" className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--lg-sheet)] lg:overflow-hidden">
         {!selectedId ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-10 text-center">
             <FileDiff className="h-7 w-7 text-[var(--lg-text-3)]" strokeWidth={1.6} />
@@ -625,7 +640,7 @@ export function ProposalsView({
         ) : (
           <>
             {/* Top Metadata Bar */}
-            <div className="flex shrink-0 flex-col gap-3 border-b border-[var(--lg-hairline)] px-4 py-4 sm:px-6">
+            <div data-sky="review-head" className="flex shrink-0 flex-col gap-3 border-b border-[var(--lg-hairline)] px-4 py-4 sm:px-6">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -638,6 +653,10 @@ export function ProposalsView({
                       {STATUS_BADGE_META[detail.status].label}
                     </span>
                   </div>
+
+                  <p className="mt-1.5 hidden text-[13px] text-[var(--lg-text-3)] sky:block">
+                    {detail.authorName} 提议{detail.action === 'create' ? '新建' : '修改'} · {formatRelativeTime(detail.createdAt)}
+                  </p>
 
                   {/* Metadata Chips: space + path + action + targetHeading + version baseline */}
                   <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[12px]">
@@ -716,7 +735,8 @@ export function ProposalsView({
                   </div>
 
                   {detail.summary && (
-                    <p className="mt-2 text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
+                    <p data-sky="summary" className="mt-2 text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
+                      <span className="hidden sky:inline">修改说明：</span>
                       {detail.summary}
                     </p>
                   )}
@@ -803,7 +823,7 @@ export function ProposalsView({
             )}
 
             {/* Side-by-Side / Unified Diff Viewer */}
-            <div className="flex min-h-[280px] min-w-0 flex-1 flex-col lg:min-h-0 lg:overflow-hidden">
+            <div data-sky="diff" className="flex min-h-[280px] min-w-0 flex-1 flex-col lg:min-h-0 lg:overflow-hidden">
               <DiffViewer
                 original={diffOriginal}
                 proposed={detail.proposedContent}
@@ -814,8 +834,11 @@ export function ProposalsView({
             </div>
 
             {/* Bottom Approval Action Bar (Screen C) */}
-            <div className="flex shrink-0 flex-col gap-3 border-t border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)]/65 px-4 py-3.5 sm:px-6">
+            <div data-sky="actions" className="flex shrink-0 flex-col gap-3 border-t border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)]/65 px-4 py-3.5 sm:px-6">
               <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+                <span className="hidden shrink-0 text-[13px] text-[var(--lg-text-3)] sky:sm:inline">
+                  第 {proposals.findIndex((item) => item.id === detail.id) + 1} 条，共 {proposals.length} 条
+                </span>
                 <input
                   type="text"
                   aria-label="审批意见"
@@ -860,7 +883,7 @@ export function ProposalsView({
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--lg-text-3)]">
+              <div data-sky="actions-note" className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--lg-text-3)]">
                 <span>
                   {!canReviewActiveSpace
                     ? '当前空间角色为只读，需要 Editor / Admin / Owner 权限方可审批。'

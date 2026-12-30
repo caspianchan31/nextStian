@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { unstable_rethrow } from 'next/navigation';
+import { cookies } from 'next/headers';
 import { asc, eq } from 'drizzle-orm';
 import type * as PageTree from 'fumadocs-core/page-tree';
 import { AppShell, type NavNode } from '@/components/app-shell';
@@ -12,6 +13,7 @@ import {
   type SpaceRole,
 } from '@/lib/auth/types';
 import type { SpaceNavItem } from '@/lib/client/spaces';
+import { SKY_THEME, SKY_THEME_COOKIE } from '@/lib/client/theme';
 import { DEFAULT_SPACE_SLUG, ensureDbReady, schema } from '@/lib/db';
 import { contentSignature } from '@/lib/docs/signature';
 import { getSource } from '@/lib/docs/source';
@@ -170,6 +172,7 @@ export default async function Layout({ children }: { children: ReactNode }) {
 
   return (
     <AppShell
+      initialSky={(await cookies()).get(SKY_THEME_COOKIE)?.value === SKY_THEME}
       tree={tree}
       rendered={signature}
       initialUser={initialUser}

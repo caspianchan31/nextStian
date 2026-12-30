@@ -1,0 +1,632 @@
+/* The "晴空" theme (`html.sky`). Unlayered on purpose: it has to win over utility classes on shared components. */
+
+:root.sky {
+  color-scheme: light;
+  --lg-canvas: #fafafa;
+  --lg-surface-subtle: #fafafa;
+  --lg-tile: #f4f4f5;
+  --lg-track: #f4f4f5;
+  --lg-hairline: rgba(10, 10, 12, 0.06);
+  --lg-border: rgba(10, 10, 12, 0.07);
+  --lg-border-strong: rgba(10, 10, 12, 0.1);
+  --lg-rim: inset 0 1px 0 #fff;
+  --lg-shadow-xs: 0 1px 2px rgba(10, 10, 12, 0.03);
+  --lg-shadow-sm: 0 1px 2px rgba(10, 10, 12, 0.06);
+  --lg-shadow-float: 0 0 0 5px rgba(249, 249, 249, 0.92), 0 10px 30px -8px rgba(10, 10, 12, 0.16);
+  --lg-glass: #fff;
+  --lg-glass-strong: #fff;
+  --lg-glass-sheen: none;
+  --lg-text: #0a0a0c;
+  --lg-text-2: #3f3f46;
+  --lg-text-3: #71717a;
+  --lg-ink: #121317;
+  --lg-ink-hover: #2a2c33;
+  --lg-accent: #121317;
+  --lg-accent-soft: rgba(10, 10, 12, 0.055);
+  --lg-focus-ring: rgba(47, 107, 255, 0.4);
+  --sky-blue: #2f6bff;
+  --sky-blue-soft: #eef4ff;
+  --color-fd-background: #fafafa;
+  --color-fd-foreground: #0a0a0c;
+  --color-fd-muted-foreground: #71717a;
+  --color-fd-border: rgba(10, 10, 12, 0.07);
+  --color-fd-primary: #121317;
+  --color-fd-ring: #2f6bff;
+}
+
+.sky body {
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', 'PingFang SC', 'Noto Sans SC',
+    'Microsoft YaHei', sans-serif;
+}
+
+/* ---------- Shared primitives ---------- */
+
+.sky .lg-btn {
+  border-radius: 999px;
+  border-color: var(--lg-border);
+  background: #fff;
+  box-shadow: none;
+  color: var(--lg-text-2);
+  font-weight: 500;
+}
+
+.sky .lg-btn:hover {
+  background: #f4f4f5;
+}
+
+.sky .lg-btn-primary,
+.sky .lg-btn-ink {
+  border-color: var(--lg-ink);
+  background: var(--lg-ink);
+  color: #fff;
+}
+
+.sky .lg-btn-primary:hover,
+.sky .lg-btn-ink:hover {
+  background: var(--lg-ink-hover);
+}
+
+.sky .lg-btn-primary:disabled,
+.sky .lg-btn-ink:disabled {
+  border-color: transparent;
+  background: rgba(10, 10, 12, 0.06);
+  color: rgba(10, 10, 12, 0.34);
+}
+
+.sky .lg-input {
+  border-color: var(--lg-border);
+}
+
+.sky .lg-input:focus {
+  border-color: var(--sky-blue);
+}
+
+.sky .lg-float {
+  border-color: rgba(10, 10, 12, 0.09);
+  backdrop-filter: none;
+}
+
+.sky .lg-sheet {
+  border-radius: 12px;
+  box-shadow: none;
+}
+
+.sky .lg-tabs {
+  border: 0;
+  box-shadow: none;
+}
+
+.sky .lg-tab-lens {
+  border: 0;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(10, 10, 12, 0.1);
+}
+
+.sky .sky-mark {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border-radius: 6px;
+  background: linear-gradient(140deg, #9ed3ff, #2f6bff);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.6);
+}
+
+.sky-icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  cursor: pointer;
+  border-radius: 999px;
+  color: var(--lg-text-3);
+}
+
+.sky-icon-btn:hover {
+  background: var(--lg-accent-soft);
+  color: var(--lg-text);
+}
+
+.sky-nav,
+.sky-new {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 10px;
+  cursor: pointer;
+  border-radius: 8px;
+  color: var(--lg-text-2);
+  font-size: 14px;
+  text-align: start;
+  white-space: nowrap;
+}
+
+.sky-new {
+  min-height: 34px;
+  margin-bottom: 4px;
+  border: 1px solid var(--lg-border);
+  background: #fff;
+  box-shadow: var(--lg-shadow-xs);
+  color: var(--lg-text);
+}
+
+.sky-nav:hover,
+.sky-nav[aria-current='page'] {
+  background: var(--lg-accent-soft);
+  color: var(--lg-text);
+}
+
+.sky-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  margin-inline-start: auto;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--sky-blue);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.sky-seg {
+  display: flex;
+  padding: 3px;
+  border-radius: 999px;
+  background: #f4f4f5;
+}
+
+.sky-seg a {
+  padding: 4px 18px;
+  border-radius: 999px;
+  color: var(--lg-text-3);
+  font-size: 13px;
+}
+
+.sky-seg a[aria-current='page'] {
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(10, 10, 12, 0.1);
+  color: var(--lg-text);
+  font-weight: 500;
+}
+
+/* ---------- Shell ---------- */
+
+.sky [data-sky='stage'] {
+  padding: 8px;
+}
+
+@media (min-width: 1024px) {
+  .sky [data-sky='stage'] {
+    padding-inline-start: 0;
+  }
+}
+
+.sky [data-sky='stage'] > .lg-sheet {
+  min-height: calc(100dvh - 16px);
+}
+
+.sky [data-sky='topbar'] {
+  border-bottom: 1px solid var(--lg-border);
+  border-radius: 12px 12px 0 0;
+  background: #fff;
+}
+
+@media (max-width: 767px) {
+  .sky [data-sky='stage'] {
+    padding: 0;
+  }
+
+  .sky [data-sky='stage'] > .lg-sheet {
+    min-height: 100dvh;
+    border: 0;
+    border-radius: 0;
+  }
+}
+
+/* ---------- Sidebar ---------- */
+
+.sky [data-sky='sidebar'] {
+  padding: 12px 8px;
+}
+
+.sky [data-sky='space'] > button {
+  justify-content: flex-start;
+  margin: 8px 0 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+}
+
+.sky [data-sky='space'] > button:hover {
+  background: var(--lg-accent-soft);
+}
+
+.sky [data-sky='space'] > button .lg-mono {
+  display: none;
+}
+
+.sky [data-sky='space'] > button .lg-vis-badge {
+  margin-inline-start: auto;
+}
+
+/* Always laid out: inserting it on drag start would shift the dragged row and cancel the drag. */
+.sky [data-page-drop-root] {
+  min-height: 28px;
+  margin-top: 8px;
+  padding-inline: 10px;
+}
+
+.sky [data-page-drop-root] > span {
+  color: var(--lg-text-3);
+}
+
+.sky [data-sky='sidebar-crumbs'] {
+  display: none;
+}
+
+.sky [data-sky='tree'] li > button,
+.sky [data-page-shortcuts] section > div:first-child {
+  padding-inline: 10px;
+  color: var(--lg-text-3);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.sky [data-sky='sidebar'] .lg-nav-item {
+  min-height: 29px;
+  padding-block: 4px;
+  padding-inline-start: 18px;
+  border: 0;
+  border-radius: 8px;
+  font-size: 13.5px;
+}
+
+.sky [data-sky='sidebar'] .lg-nav-item > svg {
+  display: none;
+}
+
+.sky [data-sky='sidebar'] .lg-nav-item[data-active='true'] {
+  background: var(--lg-accent-soft);
+  box-shadow: none;
+  font-weight: 500;
+}
+
+.sky-account {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 36px;
+  padding: 0 8px;
+  cursor: pointer;
+  border-radius: 8px;
+  color: var(--lg-text);
+  font-size: 14px;
+}
+
+.sky-account:hover {
+  background: var(--lg-accent-soft);
+}
+
+.sky-avatar {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  border-radius: 50%;
+  background: linear-gradient(140deg, #ffd9b0, #e58a5b);
+  color: #5a2a10;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.sky [data-sky='tree'] ul {
+  margin-inline-start: 0;
+  padding-inline-start: 0;
+  border-inline-start: 0;
+}
+
+.sky [data-sky='tree'] ul ul ul {
+  padding-inline-start: 12px;
+}
+
+.sky [data-page-shortcuts] {
+  margin-top: 8px;
+}
+
+.sky [data-sky='topbar'] .lg-btn-icon {
+  border-color: transparent;
+}
+
+.sky [data-sky='ask-bar'] {
+  background: linear-gradient(rgba(255, 255, 255, 0), #fff 70%);
+}
+
+/* ---------- Reading ---------- */
+
+.sky [data-sky='reading'] {
+  gap: 56px;
+  padding-top: 42px;
+  padding-bottom: 0;
+}
+
+.sky [data-sky='reading'] article {
+  max-width: 690px;
+  margin-inline: auto;
+}
+
+.sky [data-sky='article-crumbs'],
+.sky [data-sky='doc-actions'] .lg-btn {
+  display: none;
+}
+
+.sky [data-sky='doc-title'] {
+  font-size: 32px;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+}
+
+.sky [data-sky='doc-lead'] {
+  color: var(--lg-text-3);
+  font-size: 16px;
+}
+
+.sky [data-sky='byline'] {
+  margin: 16px 0 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--lg-text-3);
+  font-size: 13px;
+}
+
+.sky [data-sky='byline'] strong,
+.sky [data-sky='byline'] > span {
+  color: inherit;
+  font-weight: 400;
+}
+
+.sky [data-sky='byline'] .lg-status-dot {
+  display: none;
+}
+
+.sky [data-sky='toc'] a {
+  padding-block: 7px;
+}
+
+.sky [data-sky='toc'] a[data-current] {
+  border-color: var(--sky-blue);
+}
+
+.sky .lg-prose.prose {
+  font-size: 15.5px;
+  line-height: 1.85;
+  color: #1f2430;
+}
+
+.sky .lg-prose.prose :is(p, li, td) {
+  color: #1f2430;
+}
+
+.sky .lg-prose.prose h2 {
+  margin-top: 32px;
+  margin-bottom: 12px;
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.sky .lg-prose.prose :not(pre) > code {
+  padding: 1px 5px;
+  border: 0;
+  border-radius: 5px;
+  background: #f4f4f5;
+}
+
+.sky .lg-prose thead th {
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.sky .lg-prose div[style*='--callout-color'] {
+  border: 0 !important;
+  background: var(--sky-blue-soft) !important;
+}
+
+.sky .lg-prose div[style*='--callout-color'] > svg {
+  color: var(--sky-blue) !important;
+}
+
+/* ---------- Editor: colours only, the source editor stays ---------- */
+
+.sky #doc-source {
+  caret-color: var(--sky-blue);
+}
+
+.sky #doc-source::selection {
+  background: #cfe0ff;
+}
+
+/* ---------- AI review ---------- */
+
+.sky [data-sky='queue-head'] {
+  border-bottom: 0;
+  padding-bottom: 4px;
+}
+
+.sky [data-sky='queue-head'] h1,
+.sky [data-sky='queue-head'] h1 + span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.sky [data-sky='queue-head'] > div:first-child {
+  justify-content: flex-end;
+  margin-bottom: -6px;
+}
+
+.sky [data-sky='queue-list'] {
+  padding: 10px;
+}
+
+.sky [data-sky='queue-list'] > ul > li {
+  margin-bottom: 4px;
+  border: 0;
+}
+
+.sky [data-sky='queue-item'] {
+  padding: 14px;
+  border-radius: 12px;
+}
+
+.sky [data-sky='queue-item'][data-selected] {
+  background: var(--sky-blue-soft);
+}
+
+.sky [data-sky='queue-item'] > span[aria-hidden] {
+  display: none;
+}
+
+.sky [data-sky='review-head'] {
+  padding-top: 28px;
+  border-bottom: 0;
+}
+
+.sky [data-sky='review-head'] h2 {
+  font-size: 24px;
+  font-weight: 650;
+  white-space: normal;
+}
+
+.sky [data-sky='summary'] {
+  margin-top: 14px;
+  font-size: 14px;
+}
+
+.sky [data-sky='diff'] {
+  padding: 0 16px 16px;
+}
+
+.sky [data-sky='diff'] > div {
+  border: 1px solid var(--lg-border);
+  border-radius: 12px;
+}
+
+.sky [data-sky='actions'] {
+  align-self: center;
+  width: min(760px, calc(100% - 32px));
+  margin-bottom: 20px;
+  padding: 12px 14px 10px;
+  border: 1px solid rgba(10, 10, 12, 0.09);
+  border-radius: 20px;
+  background: #fff;
+  box-shadow: var(--lg-rim), var(--lg-shadow-float);
+}
+
+.sky [data-sky='review-head'] > div > div:first-child {
+  flex-basis: 360px;
+}
+
+@media (min-width: 640px) {
+  .sky [data-sky='actions'] > div:first-child {
+    flex-wrap: wrap;
+  }
+
+  .sky [data-sky='actions'] .lg-input {
+    flex: 1 1 200px;
+  }
+}
+
+@media (min-width: 1280px) {
+  .sky [data-sky='review-head'],
+  .sky [data-sky='diff'] {
+    padding-inline: 48px;
+  }
+}
+
+@media (min-width: 1024px) {
+  .sky [data-sky='proposals'] {
+    grid-template-columns: clamp(280px, 24vw, 340px) minmax(0, 1fr);
+    height: calc(100dvh - 72px);
+    max-height: calc(100dvh - 72px);
+  }
+}
+
+@media (max-width: 1023px) {
+  .sky [data-sky='actions'] {
+    position: sticky;
+    bottom: 16px;
+    z-index: 10;
+  }
+}
+
+/* ---------- Phones ---------- */
+
+@media (max-width: 639px) {
+  .sky [data-sky='reading'] {
+    padding: 24px 22px 0;
+  }
+
+  .sky [data-sky='doc-title'],
+  .sky [data-sky='review-head'] h2 {
+    font-size: 24px;
+  }
+
+  .sky [data-sky='doc-lead'] {
+    font-size: 14.5px;
+  }
+
+  .sky .lg-prose.prose h2 {
+    font-size: 19px;
+  }
+
+  .sky [data-sky='actions'] {
+    gap: 0;
+    padding: 10px;
+  }
+
+  .sky [data-sky='actions'] .lg-btn {
+    flex: 1;
+    height: 42px !important;
+  }
+
+  .sky [data-sky='actions'] .lg-btn-primary {
+    flex: 2;
+  }
+
+  .sky [data-sky='actions-note'] {
+    display: none;
+  }
+
+  .sky [data-sky='queue-list'] > ul {
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+    scroll-snap-type: x proximity;
+  }
+
+  .sky [data-sky='queue-list'] > ul > li {
+    flex: 0 0 78%;
+    margin-bottom: 0;
+    scroll-snap-align: start;
+  }
+
+  .sky [data-sky='queue-item'] {
+    height: 100%;
+    padding: 10px 14px;
+  }
+
+  .sky [data-sky='queue-item'] > .lg-mono {
+    display: none;
+  }
+}

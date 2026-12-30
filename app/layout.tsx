@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
 import { Providers } from '@/components/providers';
 import './global.css';
+import './theme-sky.css';
 
 export const metadata: Metadata = {
   title: { default: 'NextStian Docs', template: '%s · NextStian Docs' },

@@ -20,6 +20,7 @@ import { useTheme } from 'fumadocs-ui/provider/base';
 import {
   Bell,
   ClipboardCheck,
+  CloudSun,
   Image as ImageIcon,
   KeyRound,
   LogIn,
@@ -35,6 +36,7 @@ import { toast } from 'sonner';
 import type { UserRole } from '@/lib/auth/types';
 import { signOut, useSessionState, type SessionUser } from '@/lib/client/session';
 import { DEFAULT_SPACE_SLUG, extractDocSubpath } from '@/lib/client/spaces';
+import { SKY_THEME } from '@/lib/client/theme';
 import { APPLE_SPRING } from './ui/liquid-primitives';
 import { NotificationBell } from './collab/notification-bell';
 
@@ -44,15 +46,27 @@ function roleBadgeTone(role: UserRole): 'green' | 'amber' | undefined {
   return undefined;
 }
 
-function UserAccountMenu({
+export async function quickSignOut() {
+  try {
+    await signOut();
+  } catch {
+    toast.error('退出失败，你仍处于登录状态', { description: '请检查网络后重试。' });
+  }
+}
+
+export function UserAccountMenu({
   user,
   onSignOut,
+  inSidebar = false,
 }: {
   user: SessionUser;
   onSignOut: () => Promise<void>;
+  inSidebar?: boolean;
 }) {
   const prefersReducedMotion = useReducedMotion();
+  const { resolvedTheme, setTheme } = useTheme();
   const [open, setOpen] = useState(false);
+  const sky = resolvedTheme === SKY_THEME;
 
   const { refs, floatingStyles, context } = useFloating({
     open,
@@ -77,13 +91,19 @@ function UserAccountMenu({
         aria-label={`账号菜单：${user.name}`}
         aria-expanded={open}
         aria-haspopup="dialog"
-        className="lg-btn lg-btn-pill !h-8 max-w-[140px] !gap-1.5 !px-2.5 max-md:!w-8 max-md:!px-0 max-sm:!h-7 max-sm:!w-7"
+        className={inSidebar ? 'sky-account' : 'lg-btn lg-btn-pill !h-8 max-w-[140px] !gap-1.5 !px-2.5 max-md:!w-8 max-md:!px-0 max-sm:!h-7 max-sm:!w-7'}
         {...getReferenceProps()}
       >
-        <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-[var(--lg-ink)] text-[10.5px] font-semibold text-[var(--lg-ink-fg)] max-sm:h-4 max-sm:w-4 max-sm:text-[9.5px]">
+        <span
+          className={
+            inSidebar
+              ? 'sky-avatar'
+              : 'grid h-5 w-5 shrink-0 place-items-center rounded-full bg-[var(--lg-ink)] text-[10.5px] font-semibold text-[var(--lg-ink-fg)] max-sm:h-4 max-sm:w-4 max-sm:text-[9.5px]'
+          }
+        >
           {user.name.slice(0, 1).toUpperCase()}
         </span>
-        <span className="truncate text-[12px] max-md:hidden">{user.name}</span>
+        <span className={inSidebar ? 'truncate' : 'truncate text-[12px] max-md:hidden'}>{user.name}</span>
       </button>
 
       <FloatingPortal>
@@ -170,6 +190,18 @@ function UserAccountMenu({
                     type="button"
                     onClick={() => {
                       setOpen(false);
+                      setTheme(sky ? 'light' : SKY_THEME);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
+                  >
+                    <CloudSun className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                    <span>{sky ? '切回默认外观' : '切换到晴空主题'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpen(false);
                       void onSignOut();
                     }}
                     className="flex w-full cursor-pointer items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-red)] transition-colors hover:bg-[var(--lg-red-soft)]"
@@ -197,9 +229,10 @@ export function ThemeSwitch() {
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
   const dark = mounted && resolvedTheme === 'dark';
+  const light = !dark && !(mounted && resolvedTheme === SKY_THEME);
 
   const toggle = (next: 'light' | 'dark') => {
-    if ((next === 'dark') === dark) return;
+    if (resolvedTheme === next) return;
     setTheme(next);
     toast.success('外观已切换', {
       description: next === 'dark' ? '黑曜石深色 Liquid Glass' : '暖雪花浅色 Liquid Glass',
@@ -215,12 +248,12 @@ export function ThemeSwitch() {
       <button
         type="button"
         aria-label="浅色模式"
-        aria-pressed={!dark}
+        aria-pressed={light}
         className="lg-theme-opt max-sm:!h-[22px] max-sm:!w-[22px]"
-        data-active={!dark}
+        data-active={light}
         onClick={() => toggle('light')}
       >
-        {!dark && <motion.span layoutId="lg-theme-lens" className="lg-tab-lens" transition={APPLE_SPRING} />}
+        {light && <motion.span layoutId="lg-theme-lens" className="lg-tab-lens" transition={APPLE_SPRING} />}
         <Sun className="relative z-10 h-3.5 w-3.5 max-sm:h-3 max-sm:w-3" strokeWidth={1.9} />
       </button>
       <button
@@ -285,14 +318,6 @@ export function TopIsland({
     { id: 'account', label: '用户中心', shortLabel: '我的', href: '/account' },
   ];
   const active = pathname.split('/')[1] || 'docs';
-
-  async function handleQuickSignOut() {
-    try {
-      await signOut();
-    } catch {
-      toast.error('退出失败，你仍处于登录状态', { description: '请检查网络后重试。' });
-    }
-  }
 
   return (
     <header className="sticky top-0 z-20 rounded-t-[20px] border-b border-[var(--lg-hairline)] bg-[var(--lg-glass)] px-3 py-2 backdrop-blur-xl sm:px-5 sm:py-2.5">
@@ -405,7 +430,7 @@ export function TopIsland({
           {activeUser && <NotificationBell />}
 
           {activeUser ? (
-            <UserAccountMenu user={activeUser} onSignOut={handleQuickSignOut} />
+            <UserAccountMenu user={activeUser} onSignOut={quickSignOut} />
           ) : session?.needsSetup ? (
             <Link
               href="/setup"

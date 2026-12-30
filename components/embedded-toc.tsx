@@ -28,7 +28,8 @@ function TocLinks({ items }: { items: TOCItemType[] }) {
   return (
     <div className="flex flex-col">
       <div className="mb-3 text-[12px] font-semibold tracking-tight text-[var(--lg-text)]">
-        On this page
+        <span className="sky:hidden">On this page</span>
+        <span className="hidden sky:inline">本页内容</span>
       </div>
       <div className="relative flex flex-col border-l border-[var(--lg-hairline)]">
         {items.map((item) => {
@@ -38,6 +39,7 @@ function TocLinks({ items }: { items: TOCItemType[] }) {
             <TOCItem
               key={item.url}
               href={item.url}
+              data-current={isCurrent || undefined}
               className={`-ms-px border-l-2 py-1.5 text-[12.5px] leading-snug transition-colors ${
                 item.depth > 2 ? 'ps-6' : 'ps-3.5'
               } ${
@@ -68,6 +70,7 @@ export function EmbeddedToc({
   return (
     <AnchorProvider toc={toc}>
       <aside
+        data-sky="toc"
         aria-label="页面大纲"
         className={assetsOpen ? 'hidden' : 'hidden shrink-0 xl:block xl:w-[216px]'}
       >

@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { Command } from 'cmdk';
 import { useTheme } from 'fumadocs-ui/provider/base';
 import {
+  CloudSun,
   FilePenLine,
   FileText,
   Hash,
@@ -21,6 +22,7 @@ import { copyText } from '@/lib/client/api';
 import { hitTrail, llmsIndexPath, pageHitsById, spaceSlugOfUrl } from '@/lib/client/search-display';
 import { buildSpaceSwitchUrl, DEFAULT_SPACE_SLUG } from '@/lib/client/spaces';
 import { useStats } from '@/lib/client/stats';
+import { SKY_THEME } from '@/lib/client/theme';
 import { useCurrentSpace } from './use-current-space';
 import {
   highlighted,
@@ -144,6 +146,12 @@ export function CommandPalette({
       hint: 'theme',
       Icon: dark ? Sun : Moon,
       run: () => setTheme(dark ? 'light' : 'dark'),
+    },
+    {
+      label: resolvedTheme === SKY_THEME ? '切回默认外观' : '切换到晴空主题',
+      hint: 'sky',
+      Icon: CloudSun,
+      run: () => setTheme(resolvedTheme === SKY_THEME ? 'light' : SKY_THEME),
     },
     {
       label: '复制 /llms.txt 索引地址',
