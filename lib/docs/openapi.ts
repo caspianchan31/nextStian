@@ -149,6 +149,24 @@ const HTTP_STATUS_TEXT: Record<string, string> = {
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 const textEncoder = new TextEncoder();
 
+/**
+ * Same result as `new TextEncoder().encode(value).byteLength`, without allocating. Output accounting
+ * calls this for every string and character of a specification, and this module also runs in browsers.
+ */
+export function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit < 0x80) bytes += 1;
+    else if (unit < 0x800) bytes += 2;
+    else if (unit >= 0xd800 && unit <= 0xdbff && (value.charCodeAt(index + 1) & 0xfc00) === 0xdc00) {
+      bytes += 4;
+      index += 1;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -366,7 +384,7 @@ function ensureOutputBytes(ctx: RefContext, bytes: number): void {
 }
 
 function outputStringBytes(value: string): number {
-  return textEncoder.encode(value).byteLength;
+  return utf8ByteLength(value);
 }
 
 function reserveOutputString(ctx: RefContext, value: string, charge = true): string {
