@@ -40,6 +40,7 @@ import {
 import { refreshStats } from '@/lib/client/stats';
 import { ConflictDialog } from './collab/conflict-dialog';
 import { DiffViewer, type DiffViewMode } from './diff-viewer';
+import { BulkApprove } from './proposals-bulk-approve';
 import { PrimaryActionButton, SegmentedControl } from './ui/liquid-primitives';
 
 const EMPTY_COUNTS: ProposalCounts = {
@@ -162,6 +163,7 @@ export function ProposalsView({
   const [detail, setDetail] = useState<ProposalDetail | null>(null);
   const [listLoading, setListLoading] = useState(true);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailRevision, setDetailRevision] = useState(0);
   const [diffMode, setDiffMode] = useState<DiffViewMode>('split');
   const [reviewNote, setReviewNote] = useState('');
   const [actionBusy, setActionBusy] = useState<'approve' | 'reject' | null>(null);
@@ -297,7 +299,7 @@ export function ProposalsView({
     return () => {
       active = false;
     };
-  }, [selectedId]);
+  }, [selectedId, detailRevision]);
 
   async function handleApprove() {
     if (!detail || actionBusy) return;
@@ -463,7 +465,7 @@ export function ProposalsView({
           <div className="flex items-center gap-2">
             <select
               aria-label="筛选知识空间"
-              className="lg-input lg-mono !h-8 !rounded-[9px] !py-1 !text-[12px]"
+              className="lg-input lg-mono !h-8 min-w-0 !rounded-[9px] !py-1 !text-[12px]"
               value={spaceSlug}
               onChange={(event) => {
                 const next = event.target.value;
@@ -477,6 +479,15 @@ export function ProposalsView({
                 </option>
               ))}
             </select>
+            <BulkApprove
+              spaceSlug={spaceSlug}
+              pendingCount={canReviewActiveSpace ? counts.pending : 0}
+              disabled={listLoading || actionBusy !== null}
+              onFinished={() => {
+                setDetailRevision((revision) => revision + 1);
+                void Promise.all([loadList(true), refreshStats(spaceSlug)]).then(() => router.refresh());
+              }}
+            />
           </div>
 
           {/* Status Filter Capsules with live counts */}
