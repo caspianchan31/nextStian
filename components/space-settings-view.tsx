@@ -1087,7 +1087,7 @@ export function SpaceSettingsView({
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
           <div className="lg-mono text-[12px] font-medium text-[var(--lg-text-3)]">
-            v0.5 · 多空间治理 · {space.slug}
+            多空间治理 · {space.slug}
           </div>
           <h1 className="mt-1.5 text-[1.6rem] font-bold leading-[1.2] tracking-[-0.03em] text-[var(--lg-text)] sm:text-[1.75rem]">
             空间可见性与成员权限矩阵

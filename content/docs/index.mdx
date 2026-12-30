@@ -1,5 +1,5 @@
 ---
-title: NextStian v0.5 官方手册
+title: NextStian 官方手册
 description: 面向 AI Agent 与工程团队的开源文档知识库平台：PostgreSQL 19 事务内核、20 个分权 MCP 工具、AI Proposal 审批与 Outbound Webhooks。
 ---
 
@@ -25,7 +25,7 @@ flowchart LR
   Human["人类团队（浏览器 / Liquid Glass UI）"] -->|Better Auth Session| Core["NextStian App Router + 强制 Principal"]
   Agent["AI Agent（Claude Code / Cursor / Windsurf）"] -->|Bearer sk_doc_...| Core
   Core --> MCP["/api/mcp（20 Tools · Resources · Prompts）"]
-  Core --> AI["/llms.txt · *.md · 本地 zbsearch"]
+  Core --> AI["/llms.txt · *.md · 本地全文索引"]
   Core --> Hooks["Outbound Webhooks（HMAC-SHA256 + SSRF 防护）"]
   Core --> DB[("PostgreSQL 19 / 内置 PGlite")]
   Core --> Assets["附件媒体库（本地卷 / S3 · R2）"]

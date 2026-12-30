@@ -30,7 +30,7 @@ NEXTSTIAN_OAUTH_ALLOWED_REDIRECT_URIS=https://www.cursor.com/agents/mcp/oauth/ca
 
 加入后授权结果会经过 cursor.com 再交回桌面端。不想这样时改用 API Key。`cursor://` 这类自定义协议回调不受支持，写进白名单也没有用。
 
-Docker Compose 部署默认不把这个变量传进容器，需要在 `docker-compose.override.yml` 的 app 服务 `environment` 里添加。
+Docker Compose 部署在 `.env` 里设置即可，`docker-compose.yml` 会把它传进容器。
 
 已知限制：回环地址的端口也参与匹配。VS Code 的固定端口 33418 被占用时会改用随机端口，授权会失败。远程窗口里的 VS Code 只用 `https://vscode.dev/redirect`，需要把它加入上面的环境变量。
 

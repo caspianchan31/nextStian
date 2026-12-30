@@ -39,7 +39,7 @@ NextStian is an open-source (**AGPL-3.0**) AI-native documentation platform buil
 - **Attachments & MCP Media Tools**: Unified storage abstraction defaulting to local persistent volume (`NEXTSTIAN_ASSETS_DIR`) with optional S3 / Cloudflare R2 backend via Node native AWS SigV4 + `fetch` (zero bundled MinIO or AWS SDK). Auth-gated delivery routes with `nosniff` + `CSP: default-src 'none'; sandbox`, strict magic-byte validation (`PNG / JPEG / WebP / GIF / AVIF ≤ 10MB`, no SVG), Screen D Asset Drawer integrated into the Editor, and single-use short-lived upload URLs via MCP `create_asset_upload` + `list_assets` (19 MCP tools total).
 - **Technical Rendering**: Safe whitelist support for **Mermaid** diagrams (`securityLevel: 'strict'`, `htmlLabels: false`, light/dark theme sync + zoom lightbox) and **KaTeX** server-side math (`remark-math` integrated into both `validate.ts` and `render.tsx` with `trust: false` and sandbox tests).
 
-### v0.5 — Ecosystem, Interactive OpenAPI, Webhooks & Official Manual *(Current Release)*
+### v0.5 — Ecosystem, Interactive OpenAPI, Webhooks & Official Manual *(Released)*
 - **Inline OpenAPI 3.0/3.1 Reference Rendering & Math Hardening**: Native React interactive endpoint cards from fenced ```` ```openapi ```` YAML/JSON blocks (parameter tables, JSON response examples, one-click `curl` copy) with zero remote `$ref` fetching (zero SSRF), YAML alias-bomb protection, size/operation caps, and Pandoc KaTeX edge-case hardening.
 - **Outbound Webhooks with SSRF Defense & HMAC-SHA256 Signing**: Per-space subscriptions across 7 document & proposal lifecycle events (`doc.created`, `doc.updated`, `doc.deleted`, `doc.restored`, `proposal.created`, `proposal.approved`, `proposal.rejected`), `X-NextStian-Signature-256` signing, full IPv4/IPv6/CGNAT/cloud-metadata CIDR blocklist, DNS rebinding mitigation, `redirect: 'manual'` enforcement, delivery audit logs, Test Ping, and Screen E management UI inside `/spaces/[slug]`.
 - **20th MCP Tool (`batch_write`), MCP Resources, Prompts & Path Guard**: Atomic multi-document transactions (up to 20 ops / 2 MiB, `propose`-mode compatible), `nextstian://<space>/<path>` MCP Resources with strict space/prefix isolation, 3 built-in collaboration Prompts (`review_document`, `draft_section_patch`, `summarize_space_overview`), and hardened Path Guard validation.
@@ -49,15 +49,11 @@ NextStian is an open-source (**AGPL-3.0**) AI-native documentation platform buil
 
 The next release sequence follows the product decision to improve the human knowledge-base workflow while keeping AI and MCP as first-class collaboration paths. Dates are intentionally omitted until each release has a testable scope and a deployment target.
 
-### v0.6 — Human Workspace *(Implementation in progress)*
+### v0.6 — Human Workspace *(Released in v1.0.0)*
 
 This release completes the first Notion-oriented workflow on top of the existing MDX storage model.
 
-The current local implementation has the page tree projection, page-level ACL write audit, page-bound
-attachments with legacy space-level asset compatibility, and API Key tree-scope regression coverage.
-Commits `68231b3`, `00a3b73`, `eee5ccf`, `331c761`, and `8665799` are merged into local `main`.
-The 25-check HTTP/MCP verification passes locally. Deployment and authenticated browser smoke coverage
-remain before this milestone is marked released.
+Shipped as part of v1.0.0 (2026-12-28). Some exit-criteria checks still lack automated tests.
 
 - Make page hierarchy and page-level access control the foundation of the release. A space remains the top boundary, while every document becomes a page node that can contain child pages.
 - Finish the current quick-create flow for empty and populated spaces.
@@ -72,7 +68,7 @@ The release keeps `path` and `folder_meta` as compatibility projections for URLs
 
 Exit criteria require the empty-space and populated-space creation paths to work after refresh and space switching. Root, nested, and deep child pages must render with stable breadcrumbs. Viewer and read-only principals must not see write controls. Hidden pages and their descendants must return uniform 404 responses across page reads, trees, search, `llms.txt`, exports, attachments, proposals, and MCP. Rename, subtree move, delete, restore, page ACL, and version-conflict cases must be covered by the permission matrix. The existing MCP, REST, import/export, and revision tests must remain green.
 
-### v0.7 — Production Operations
+### v0.7 — Production Operations *(Released in v1.0.0; exit criteria partially met)*
 
 This release makes self-hosted deployments easier to operate and recover.
 
@@ -87,7 +83,7 @@ The release does not promise managed hosting, Kubernetes operators, or a new obs
 
 Exit criteria require a successful backup and restore drill on both supported database engines. A process restart must not lose a queued webhook. Readiness must fail when the database cannot serve requests. The Docker smoke job, dual-engine tests, security matrix, and `npm run verify` must cover the new operational surfaces.
 
-### v0.8 — Identity and Team Interop
+### v0.8 — Identity and Team Interop *(Released in v1.0.0; exit criteria partially met)*
 
 This release adds organization identity without weakening the existing invite and password paths.
 
@@ -101,7 +97,7 @@ SCIM provisioning stays in evaluation until a real team workflow requires it. Th
 
 Exit criteria require tests for login, callback failures, group-to-role mapping, revoked users, and cross-space isolation. Existing local authentication, API keys, MCP permissions, and proposal approval must behave the same for users who do not enable OIDC.
 
-### v0.9 — Search and Retrieval
+### v0.9 — Search and Retrieval *(Completed across v1.0.0, v1.2.0 and v1.3.0)*
 
 This release improves search quality while keeping local, privacy-preserving operation as the default.
 
@@ -115,7 +111,7 @@ The release does not make a hosted LLM or a vector database a prerequisite for c
 
 Exit criteria require a recorded search-quality and latency baseline, no cross-space or cross-prefix leakage, a resumable index rebuild, and a tested fallback path. The default install must continue to work without `pgvector` or an external model API.
 
-### v1.0 — Stable Platform and Extension Surface
+### v1.0 — Stable Platform and Extension Surface *(Released)*
 
 **状态：已完成（2026-12-28，发布号 `1.0.0`）**。稳定平台契约、页面 ID API、升级与灾备说明、安全复核、PGlite/PostgreSQL 19 双引擎验证、Docker smoke、真实浏览器回归和 155 正式部署均已收口。发布证据见 [`docs/releases/2026-12-28-v1.0.0-release.md`](docs/releases/2026-12-28-v1.0.0-release.md) 与 [`docs/security/2026-12-28-v1.0-review.md`](docs/security/2026-12-28-v1.0-review.md)。
 
@@ -137,6 +133,10 @@ Fixes orphaned child pages after deletion, unsafe page moves, and OpenAPI memory
 ### v1.0.2 — Drag to Reparent *(Released)*
 
 Adds drag and drop in the sidebar page tree to change a page's parent. See `docs/releases/2026-12-29-v1.0.2-release.md`.
+
+### v1.0.3 — Editing Safety Fixes *(Released)*
+
+Tightens API key page-permission checks and keeps unsaved editor drafts. See `docs/releases/2026-12-29-v1.0.3-release.md`.
 
 ### v1.1 — Human Workspace Experience *(Released)*
 
@@ -207,7 +207,7 @@ Exit criteria require comment, mention, review, notification, export, and deleti
 This release makes stable integration easier without turning the server into a plugin marketplace.
 
 - Publish generated TypeScript types and a small typed client for the versioned REST and MCP contracts.
-- MCP plugins and one-step setup: Claude Code and Codex marketplaces in this repository, install links for Cursor and VS Code, and a copyable setup prompt on the connect panel. *(Added after the 1.5.0 release; not yet released.)*
+- MCP plugins and one-step setup: Claude Code and Codex marketplaces in this repository, install links for Cursor and VS Code, and a copyable setup prompt on the connect panel. *(Released in v1.5.2.)*
 - Version webhook event envelopes and publish a replay-safe signature and delivery contract.
 - Add extension points for search providers, webhook sinks, and page actions through narrow server interfaces.
 - Add OpenTelemetry-compatible traces and metrics at request, database, search, MCP, and webhook boundaries.
@@ -217,6 +217,14 @@ This release makes stable integration easier without turning the server into a p
 The release does not permit arbitrary server-side plugins or bypass principal, space, page, or path-prefix checks. Extensions receive a constrained context and cannot replace the authorization service.
 
 Exit criteria require generated clients to pass contract tests against the running server, webhook replay to be idempotent, trace fields to exclude secrets and document bodies, and an upgrade guide to cover every versioned surface.
+
+### v1.5.1 — Review Fixes *(Released)*
+
+Fixes the highest-priority product review findings in search scope, sign-out, permissions, OAuth consent and destructive dialogs. See `docs/releases/2026-12-30-v1.5.1-release.md`.
+
+### v1.5.2 — MCP Plugins *(Current Release)*
+
+Adds installable Claude Code and Codex plugins, editor install links and a copyable setup prompt. See `docs/releases/2026-12-30-v1.5.2-release.md`.
 
 ### v1.6 — Identity and Governance
 
