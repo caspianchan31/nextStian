@@ -179,13 +179,13 @@ describe('metrics collection', () => {
       } finally {
         client.release();
       }
+      expect(renderMetrics()).toContain('nextstian_db_pool_connections{state="total"} 1');
       await expect(pool.query('SELECT * FROM metrics_missing_table')).rejects.toThrow();
 
       const output = renderMetrics();
       const count = 'nextstian_db_query_duration_seconds_count';
       expect(sampleValue(output, `${count}{driver="postgres",outcome="ok"}`)).toBe(2);
       expect(sampleValue(output, `${count}{driver="postgres",outcome="error"}`)).toBe(1);
-      expect(output).toContain('nextstian_db_pool_connections{state="total"} 1');
     } finally {
       await pool.end();
     }
