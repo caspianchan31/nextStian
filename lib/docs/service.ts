@@ -30,6 +30,7 @@ import {
 import type { DocumentRow, FolderMetaRow, SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
 import { createProposal } from '../proposals/service';
+import { prepareBlockSaveTx } from '../editor/conversion';
 import {
   emitSpaceWebhookEvent,
   emitSpaceWebhookEvents,
@@ -1653,6 +1654,7 @@ export async function replaceDoc(
     expectedVersion: number;
     summary?: string;
     viaMcp?: boolean;
+    editor?: 'blocks';
   },
   options?: WriteOptions,
 ): Promise<WriteResult>;
@@ -1665,6 +1667,7 @@ export async function replaceDoc(
     expectedVersion: number;
     summary?: string;
     viaMcp?: boolean;
+    editor?: 'blocks';
   },
   options?: WriteOptions,
 ): Promise<DocWriteResult>;
@@ -1677,6 +1680,7 @@ export async function replaceDoc(
     expectedVersion: number;
     summary?: string;
     viaMcp?: boolean;
+    editor?: 'blocks';
   },
   options?: WriteOptions,
 ): Promise<DocWriteResult> {
@@ -1759,6 +1763,14 @@ export async function replaceDoc(
     assertWithinSpacePrefixes(space, row.path, principal);
     await assertPageAccess(tx, principal, space, pageMemberRole, row, 'edit', row.path);
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
+    if (input.editor === 'blocks') {
+      await prepareBlockSaveTx(tx, {
+        principal,
+        row,
+        content: input.content,
+        format: formatOf(row.path),
+      });
+    }
 
     const now = new Date();
     const nextVersion = row.version + 1;

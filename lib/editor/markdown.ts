@@ -1,0 +1,358 @@
+import type { JSONContent } from '@tiptap/core';
+import { unified } from 'unified';
+import remarkGfm from 'remark-gfm';
+import remarkMdx from 'remark-mdx';
+import remarkStringify from 'remark-stringify';
+import { remarkStrictMath } from '../docs/math-plugin';
+import type { MdNode } from '../docs/validate';
+import { isLiteralLink, markKey, unixLines, type Block, type Inline, type Mark } from './canonical';
+
+export type BlockFormat = 'md' | 'mdx';
+
+export interface SourceNode extends Omit<MdNode, 'children'> {
+  children?: SourceNode[];
+  ordered?: boolean | null;
+  start?: number | null;
+  spread?: boolean | null;
+  checked?: boolean | null;
+  align?: (string | null)[] | null;
+  title?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Markdown syntax tree -> editor JSON
+// ---------------------------------------------------------------------------
+
+/** Thrown for syntax the editor schema has no place for; the block stays read only. */
+class Unsupported extends Error {}
+
+const unsupported = (): never => {
+  throw new Unsupported();
+};
+
+const OPAQUE_INLINE: Record<string, string> = {
+  image: '图片',
+  imageReference: '引用式图片',
+  linkReference: '引用式链接',
+  footnoteReference: '脚注',
+  inlineMath: '行内公式',
+  mdxJsxTextElement: '行内组件',
+  mdxTextExpression: '表达式',
+  html: 'HTML 注释',
+};
+
+const OPAQUE_BLOCK: Record<string, string> = {
+  math: '公式块',
+  html: 'HTML 注释',
+  definition: '引用链接定义',
+  footnoteDefinition: '脚注定义',
+  mdxjsEsm: 'import / export 语句',
+  mdxFlowExpression: '表达式或注释',
+};
+
+export function opaqueLabel(node: SourceNode): string {
+  if (node.type === 'mdxJsxFlowElement') return `<${node.name ?? ''}> 组件`;
+  return OPAQUE_BLOCK[node.type] ?? '暂不支持的写法';
+}
+
+type JsonMark = { type: string; attrs?: Record<string, unknown> };
+
+function inlineToJson(nodes: SourceNode[], source: string, marks: JsonMark[] = []): JSONContent[] {
+  const withMarks = (node: JSONContent): JSONContent => (marks.length ? { ...node, marks } : node);
+  return nodes.flatMap((node): JSONContent[] => {
+    switch (node.type) {
+      case 'text':
+        return node.value ? [withMarks({ type: 'text', text: unixLines(node.value) })] : [];
+      case 'inlineCode':
+        return [{ type: 'text', text: unixLines(node.value ?? ''), marks: [...marks, { type: 'code' }] }];
+      case 'break':
+        return [withMarks({ type: 'hardBreak' })];
+      case 'strong':
+      case 'emphasis':
+      case 'delete': {
+        const type = node.type === 'strong' ? 'bold' : node.type === 'emphasis' ? 'italic' : 'strike';
+        if (marks.some((mark) => mark.type === type)) unsupported();
+        return inlineToJson(node.children ?? [], source, [...marks, { type }]);
+      }
+      case 'link': {
+        if (!node.children?.length || marks.some((mark) => mark.type === 'link')) unsupported();
+        const link = { type: 'link', attrs: { href: node.url ?? '', title: node.title ?? null } };
+        return inlineToJson(node.children!, source, [...marks, link]);
+      }
+      default: {
+        const label = OPAQUE_INLINE[node.type] ?? unsupported();
+        const start = node.position?.start.offset;
+        const end = node.position?.end.offset;
+        if (start === undefined || end === undefined) unsupported();
+        const raw = source.slice(start, end);
+        /* A multi line slice would carry the quote and list prefixes of its container. */
+        if (/[\r\n]/.test(raw)) unsupported();
+        return [withMarks({ type: 'opaqueInline', attrs: { raw, label } })];
+      }
+    }
+  });
+}
+
+const paragraph = (content: JSONContent[] = []): JSONContent =>
+  content.length ? { type: 'paragraph', content } : { type: 'paragraph' };
+
+function calloutAttributes(node: SourceNode): { title: string | null; type: string | null } {
+  const attrs: { title: string | null; type: string | null } = { title: null, type: null };
+  for (const attribute of node.attributes ?? []) {
+    const { name, value } = attribute;
+    if (attribute.type !== 'mdxJsxAttribute' || (name !== 'title' && name !== 'type')) unsupported();
+    if (typeof value !== 'string' || attrs[name as 'title' | 'type'] !== null) unsupported();
+    attrs[name as 'title' | 'type'] = value as string;
+  }
+  return attrs;
+}
+
+function toJson(node: SourceNode, source: string, top: boolean): JSONContent {
+  const blocks = (): JSONContent[] => {
+    const content = (node.children ?? []).map((child) => toJson(child, source, false));
+    return content.length ? content : [paragraph()];
+  };
+
+  switch (node.type) {
+    case 'paragraph':
+      return paragraph(inlineToJson(node.children ?? [], source));
+    case 'heading': {
+      const content = inlineToJson(node.children ?? [], source);
+      return { type: 'heading', attrs: { level: node.depth }, ...(content.length ? { content } : {}) };
+    }
+    case 'thematicBreak':
+      return { type: 'horizontalRule' };
+    case 'code': {
+      const text = unixLines(node.value ?? '');
+      return {
+        type: 'codeBlock',
+        attrs: { language: node.lang ?? null, meta: node.meta ?? null },
+        ...(text ? { content: [{ type: 'text', text }] } : {}),
+      };
+    }
+    case 'blockquote':
+      return { type: 'blockquote', content: blocks() };
+    case 'list': {
+      const items = node.children ?? [];
+      const tasks = items.filter((item) => typeof item.checked === 'boolean').length;
+      if (tasks > 0 && (tasks !== items.length || node.ordered)) unsupported();
+      const content = items.map((item) => {
+        const inner = (item.children ?? []).map((child) => toJson(child, source, false));
+        if (inner.length === 0) inner.push(paragraph());
+        if (inner[0].type !== 'paragraph') unsupported();
+        return {
+          type: tasks ? 'taskItem' : 'listItem',
+          attrs: { spread: item.spread === true, ...(tasks ? { checked: item.checked === true } : {}) },
+          content: inner,
+        };
+      });
+      const spread = node.spread === true;
+      if (node.ordered) return { type: 'orderedList', attrs: { start: node.start ?? 1, spread }, content };
+      return { type: tasks ? 'taskList' : 'bulletList', attrs: { spread }, content };
+    }
+    case 'table': {
+      const rows = node.children ?? [];
+      const width = rows[0]?.children?.length ?? 0;
+      if (!width || rows.some((row) => row.children?.length !== width)) unsupported();
+      return {
+        type: 'table',
+        content: rows.map((row, rowIndex) => ({
+          type: 'tableRow',
+          content: row.children!.map((cell, column) => ({
+            type: rowIndex === 0 ? 'tableHeader' : 'tableCell',
+            attrs: { align: node.align?.[column] ?? null },
+            content: [paragraph(inlineToJson(cell.children ?? [], source))],
+          })),
+        })),
+      };
+    }
+    case 'mdxJsxFlowElement': {
+      if (!top || node.name !== 'Callout') unsupported();
+      return { type: 'callout', attrs: calloutAttributes(node), content: blocks() };
+    }
+    default:
+      return unsupported();
+  }
+}
+
+/** `null` when the editor cannot hold this block. */
+export function blockToJson(node: SourceNode, source: string): JSONContent | null {
+  try {
+    return toJson(node, source, true);
+  } catch (error) {
+    if (error instanceof Unsupported) return null;
+    throw error;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical blocks -> Markdown
+// ---------------------------------------------------------------------------
+
+function inlineToMdast(items: Inline[], applied: ReadonlySet<string> = new Set()): SourceNode[] {
+  const out: SourceNode[] = [];
+  const pending = (item: Inline) => item.marks.filter((m) => m.type !== 'code' && !applied.has(markKey(m)));
+  for (let index = 0; index < items.length; ) {
+    const item = items[index];
+    const marks = pending(item);
+    if (marks.length === 0) {
+      if (item.kind === 'break') out.push({ type: 'break' });
+      else if (item.kind === 'opaque') out.push({ type: 'html', value: item.raw });
+      else if (item.marks.some((m) => m.type === 'code')) out.push({ type: 'inlineCode', value: item.text });
+      else out.push({ type: 'text', value: item.text });
+      index += 1;
+      continue;
+    }
+    let best: { mark: Mark; end: number } | undefined;
+    for (const mark of marks) {
+      let end = index;
+      while (end < items.length && pending(items[end]).some((m) => markKey(m) === markKey(mark))) end += 1;
+      if (!best || end > best.end) best = { mark, end };
+    }
+    const { mark, end } = best!;
+    const children = inlineToMdast(items.slice(index, end), new Set([...applied, markKey(mark)]));
+    if (mark.type === 'link') {
+      const only = children.length === 1 && children[0].type === 'text' ? children[0].value! : undefined;
+      out.push(
+        only !== undefined && isLiteralLink(only, mark)
+          ? { type: 'text', value: only }
+          : { type: 'link', url: mark.href, title: mark.title ?? null, children },
+      );
+    } else {
+      const type = mark.type === 'bold' ? 'strong' : mark.type === 'italic' ? 'emphasis' : 'delete';
+      out.push({ type, children });
+    }
+    index = end;
+  }
+  return out;
+}
+
+function toMdast(block: Block, bulletSpread = false): SourceNode {
+  const attrs = block.attrs ?? {};
+  const blocks = () => (block.blocks ?? []).map((child) => toMdast(child));
+  switch (block.type) {
+    case 'paragraph':
+      return { type: 'paragraph', children: inlineToMdast(block.inline ?? []) };
+    case 'heading':
+      return { type: 'heading', depth: attrs.level as number, children: inlineToMdast(block.inline ?? []) };
+    case 'codeBlock':
+      return {
+        type: 'code',
+        lang: attrs.language as string | null,
+        meta: attrs.meta as string | null,
+        value: block.text ?? '',
+      };
+    case 'horizontalRule':
+      return { type: 'thematicBreak' };
+    case 'blockquote':
+      return { type: 'blockquote', children: blocks() };
+    case 'bulletList':
+    case 'orderedList':
+    case 'taskList': {
+      const items = (block.blocks ?? []).map((item) => {
+        const children = (item.blocks ?? []).map((child) => toMdast(child));
+        const spread = bulletSpread || children.filter((child) => child.type !== 'list').length > 1;
+        const checked = item.type === 'taskItem' ? item.attrs?.checked === true : null;
+        return { type: 'listItem', spread, checked, children };
+      });
+      return {
+        type: 'list',
+        ordered: block.type === 'orderedList',
+        start: block.type === 'orderedList' ? ((attrs.start as number) ?? 1) : null,
+        spread: bulletSpread || items.some((item) => item.spread),
+        children: items,
+      };
+    }
+    case 'table':
+      return {
+        type: 'table',
+        align: (block.blocks?.[0]?.blocks ?? []).map((cell) => (cell.attrs?.align as string | null) ?? null),
+        children: (block.blocks ?? []).map((row) => ({
+          type: 'tableRow',
+          children: (row.blocks ?? []).map((cell) => ({
+            type: 'tableCell',
+            children: inlineToMdast(cell.inline ?? []),
+          })),
+        })),
+      };
+    case 'callout':
+      return {
+        type: 'mdxJsxFlowElement',
+        name: 'Callout',
+        attributes: (['title', 'type'] as const)
+          .filter((name) => typeof attrs[name] === 'string')
+          .map((name) => ({ type: 'mdxJsxAttribute', name, value: attrs[name] as string })),
+        children: blocks(),
+      };
+    default:
+      return { type: 'html', value: block.text ?? '' };
+  }
+}
+
+/** Bare URLs and `[#id]` heading anchors read the same unescaped, and stay readable that way. */
+const VERBATIM = /((?:https?:\/\/|www\.)[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]+|\[#[\p{L}\p{N}_-]+\](?=\s*$))/u;
+
+interface TextState {
+  safe: (value: string, info: Record<string, unknown>) => string;
+}
+
+function textHandler(node: SourceNode, _parent: unknown, state: TextState, info: Record<string, unknown>): string {
+  const parts = (node.value ?? '').split(VERBATIM);
+  return parts
+    .map((part, index) => {
+      if (!part) return '';
+      if (index % 2) return part;
+      const before = parts.slice(0, index).join('').slice(-1) || (info.before as string);
+      const after = parts.slice(index + 1).join('').slice(0, 1) || (info.after as string);
+      const escaped = state
+        .safe(part, { ...info, before, after })
+        .replace(/(\p{L}|\p{N})\\_(?=\p{L}|\p{N})/gu, '$1_')
+        .replace(/([+\-.\w])\\@(?=[\-.\w])/g, '$1@');
+      /* A bare URL swallows what follows it, so a backslash there would become part of the address. */
+      const followsUrl = index > 0 && !parts[index - 1].startsWith('[#') && !/^\s/.test(part);
+      return followsUrl ? escaped.replace(/^\\/, '') : escaped;
+    })
+    .join('');
+}
+
+function createStringifier(format: BlockFormat) {
+  let processor: any = unified()
+    .use(remarkStringify, {
+      bullet: '-',
+      bulletOther: '*',
+      emphasis: '*',
+      strong: '*',
+      fence: '`',
+      fences: true,
+      rule: '-',
+      listItemIndent: 'one',
+      resourceLink: true,
+      unsafe: [{ character: '$', inConstruct: 'phrasing' }],
+      handlers: { text: textHandler as never },
+    })
+    .use(remarkGfm, { tablePipeAlign: false })
+    .use(remarkStrictMath);
+  if (format === 'mdx') processor = processor.use(remarkMdx);
+  return processor.freeze();
+}
+
+const stringifiers: Partial<Record<BlockFormat, ReturnType<typeof createStringifier>>> = {};
+
+export function blockToMarkdown(
+  block: Block,
+  format: BlockFormat,
+  options: { bullet?: '-' | '*'; delimiter?: '.' | ')'; spread?: boolean } = {},
+): string {
+  if (block.type === 'opaqueBlock') return block.text ?? '';
+  if (block.type === 'paragraph' && !block.inline?.length) return '';
+  const processor = (stringifiers[format] ??= createStringifier(format));
+  let output = String(processor.stringify({ type: 'root', children: [toMdast(block, options.spread)] } as never))
+    .replace(/\n+$/, '');
+  if (options.bullet === '*' && /List$/.test(block.type)) output = output.replace(/^- /gm, '* ');
+  if (options.delimiter === ')' && block.type === 'orderedList') output = output.replace(/^(\d+)\. /gm, '$1) ');
+  /* At the start of an MDX line these words would begin an ESM statement. */
+  if (format === 'mdx' && block.type === 'paragraph') {
+    output = output.replace(/^(import|export)(?=\s)/gm, (word) => `&#x${word.charCodeAt(0).toString(16)};${word.slice(1)}`);
+  }
+  return output;
+}

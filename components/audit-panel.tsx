@@ -10,6 +10,7 @@ const LABELS: Record<string, string> = {
   'space.updated': '更新空间',
   'member.role_changed': '修改成员角色',
   'member.removed': '移除成员',
+  'editor.block_saved': '块编辑保存',
 };
 
 export function AuditPanel({ spaceSlug }: { spaceSlug: string }) {

@@ -40,6 +40,7 @@ export const PLATFORM_MIGRATIONS = [
   '0011_oauth_api_authorization',
   '0012_document_redirects',
   '0013_search_index',
+  '0017_block_editor',
 ] as const;
 
 export function platformContractPayload(origin: string) {

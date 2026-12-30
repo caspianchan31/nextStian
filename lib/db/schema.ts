@@ -107,6 +107,7 @@ export const spaces = pgTable('spaces', {
   description: text('description').notNull().default(''),
   visibility: text('visibility').$type<SpaceVisibility>().notNull().default('private'),
   allowMcpWrite: boolean('allow_mcp_write').notNull().default(true),
+  blockEditor: boolean('block_editor').notNull().default(false),
   createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }),
   version: integer('version').notNull().default(1),
   seededAt: timestamp('seeded_at', { withTimezone: true }),

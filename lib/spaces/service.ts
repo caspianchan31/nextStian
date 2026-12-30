@@ -42,6 +42,7 @@ export interface SpaceSummary {
   description: string;
   visibility: SpaceVisibility;
   allowMcpWrite: boolean;
+  blockEditor: boolean;
   createdBy?: string | null;
   version: number;
   docCount: number;
@@ -83,6 +84,7 @@ export interface UpdateSpaceInput {
   description?: string;
   visibility?: SpaceVisibility;
   allowMcpWrite?: boolean;
+  blockEditor?: boolean;
 }
 
 export interface AddSpaceMemberInput {
@@ -184,6 +186,13 @@ function validateAllowMcpWrite(input: unknown): boolean {
   return input;
 }
 
+function validateBlockEditor(input: unknown): boolean {
+  if (typeof input !== 'boolean') {
+    throw new DocsError('bad_request', '"blockEditor" must be a boolean');
+  }
+  return input;
+}
+
 function validateUserId(input: unknown): string {
   if (typeof input !== 'string' || input.includes('\0')) {
     throw new DocsError('bad_request', '"userId" must be a non-empty string');
@@ -208,6 +217,7 @@ function buildSpaceSummary(
     description: space.description,
     visibility: space.visibility,
     allowMcpWrite: space.allowMcpWrite,
+    blockEditor: space.blockEditor,
     version: space.version,
     docCount: counts.docCount,
     myRole: principal.kind === 'user' ? effectiveSpaceRole(principal.role, memberRole) : null,
@@ -645,6 +655,8 @@ export async function updateSpace(
     input.visibility !== undefined ? validateVisibility(input.visibility) : undefined;
   const nextAllowMcpWrite =
     input.allowMcpWrite !== undefined ? validateAllowMcpWrite(input.allowMcpWrite) : undefined;
+  const nextBlockEditor =
+    input.blockEditor !== undefined ? validateBlockEditor(input.blockEditor) : undefined;
 
   const now = new Date();
 
@@ -669,6 +681,7 @@ export async function updateSpace(
         description: string;
         visibility: SpaceVisibility;
         allowMcpWrite: boolean;
+        blockEditor: boolean;
         version: ReturnType<typeof sql<number>>;
         updatedAt: Date;
       }> = {};
@@ -677,6 +690,7 @@ export async function updateSpace(
       if (nextDescription !== undefined) patchSet.description = nextDescription;
       if (nextVisibility !== undefined) patchSet.visibility = nextVisibility;
       if (nextAllowMcpWrite !== undefined) patchSet.allowMcpWrite = nextAllowMcpWrite;
+      if (nextBlockEditor !== undefined) patchSet.blockEditor = nextBlockEditor;
 
       let row = current;
       if (Object.keys(patchSet).length > 0) {
@@ -717,6 +731,7 @@ export async function updateSpace(
         description: nextDescription !== undefined,
         visibility: nextVisibility ?? null,
         allowMcpWrite: nextAllowMcpWrite ?? null,
+        blockEditor: nextBlockEditor ?? null,
       },
     });
     return buildSpaceSummary(updated, liveActor, memberRole, counts);

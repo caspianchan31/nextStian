@@ -98,6 +98,9 @@ export async function PUT(request: Request) {
     const principal = await requireAuthenticated(request);
     assertRestWriteAllowed(principal);
     const body = await readBody(request);
+    if (body.editor !== undefined && body.editor !== 'blocks') {
+      throw new DocsError('bad_request', '"editor" must be "blocks" when provided');
+    }
     const summary =
       typeof body.summary === 'string' && body.summary.trim()
         ? body.summary
@@ -110,6 +113,7 @@ export async function PUT(request: Request) {
       content: str(body, 'content'),
       expectedVersion: int(body, 'expectedVersion'),
       summary,
+      editor: body.editor === 'blocks' ? 'blocks' : undefined,
     });
     return Response.json(result, {
       headers: {
