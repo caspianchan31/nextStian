@@ -8,5 +8,7 @@ export async function register() {
     startRetentionSweeper();
     const { startAuditRetentionSweeper } = await import('./lib/audit/retention');
     startAuditRetentionSweeper();
+    const { startWebhookOutboxWorker } = await import('./lib/webhooks/dispatcher');
+    startWebhookOutboxWorker();
   }
 }

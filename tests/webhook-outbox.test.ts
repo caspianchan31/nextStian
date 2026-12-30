@@ -1,12 +1,60 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { Webhook } from 'standardwebhooks';
+import { createUserPrincipal } from '@/lib/auth/types';
 import { closeDb, resetDbForTests, schema } from '@/lib/db';
+import { createDoc } from '@/lib/docs/service';
 import {
   deliverWebhook,
+  enqueueWebhookEventsTx,
   processWebhookOutbox,
   setWebhookTestTransportForTests,
+  startWebhookOutboxWorker,
+  type SpaceWebhookEventPayload,
+  type WebhookTransportRequest,
 } from '@/lib/webhooks/dispatcher';
+
+const owner = createUserPrincipal({ id: 'u_owner', email: 'owner@example.com', name: 'Owner', role: 'owner' });
+const queuedPayload: SpaceWebhookEventPayload = {
+  spaceId: 'space_main',
+  spaceSlug: 'main',
+  event: 'doc.created',
+  actor: owner.actor,
+  data: { path: 'queued.mdx' },
+};
+
+async function insertOwnerAndHook(db: Awaited<ReturnType<typeof resetDbForTests>>) {
+  await db.insert(schema.user).values({
+    id: owner.userId,
+    name: 'Owner',
+    email: 'owner@example.com',
+    emailVerified: true,
+    role: 'owner',
+  });
+  await db.insert(schema.webhooks).values({
+    id: 'wh_queue',
+    spaceId: 'space_main',
+    name: 'Queue',
+    url: 'https://example.com/hooks',
+    secret: 'outbox-secret-123456',
+    events: ['doc.created'],
+  });
+}
+
+const createPage = () =>
+  createDoc(owner, { space: 'main', path: 'queued.mdx', title: 'Queued', content: 'Body.' });
+
+function recordDeliveries(): WebhookTransportRequest[] {
+  const sent: WebhookTransportRequest[] = [];
+  setWebhookTestTransportForTests(async (request) => {
+    sent.push(request);
+    return { statusCode: 204, ok: true, error: null };
+  });
+  return sent;
+}
 
 describe('durable webhook outbox', () => {
   beforeEach(async () => {
@@ -19,6 +67,73 @@ describe('durable webhook outbox', () => {
     setWebhookTestTransportForTests(null);
   });
   afterAll(async () => closeDb());
+
+  it('keeps an event queued by a write across a restart during its first attempt', async () => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), 'nextstian-outbox-'));
+    try {
+      let db = await resetDbForTests({ dataDir });
+      await insertOwnerAndHook(db);
+      const attempted: string[] = [];
+      setWebhookTestTransportForTests((request) => {
+        attempted.push(request.body);
+        return new Promise(() => {});
+      });
+      await createPage();
+      await vi.waitFor(() => expect(attempted).toHaveLength(1), { timeout: 5_000 });
+
+      await closeDb();
+      db = await resetDbForTests({ dataDir });
+      const [queued] = await db.select().from(schema.webhookOutbox);
+      expect(queued).toMatchObject({ event: 'doc.created', attempts: 0, completedAt: null });
+
+      const sent = recordDeliveries();
+      const result = await processWebhookOutbox({ now: new Date(Date.now() + 60_000) });
+      expect(result).toMatchObject({ claimed: 1, delivered: 1 });
+      const before = JSON.parse(attempted[0]);
+      const after = JSON.parse(sent[0].body);
+      expect(after).toMatchObject({ id: before.id, occurredAt: before.occurredAt, data: before.data });
+      expect(await db.select().from(schema.webhookOutbox)).toEqual([]);
+    } finally {
+      await closeDb();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('queues events in the same transaction as the write', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    await insertOwnerAndHook(db);
+    await expect(
+      db.transaction(async (tx) => {
+        await enqueueWebhookEventsTx(tx, [queuedPayload]);
+        throw new Error('rollback');
+      }),
+    ).rejects.toThrow('rollback');
+    expect(await db.select().from(schema.webhookOutbox)).toEqual([]);
+
+    await db.execute(sql`ALTER TABLE webhook_outbox ADD CONSTRAINT reject_all CHECK (false)`);
+    try {
+      await expect(createPage()).rejects.toThrow();
+      expect(await db.select().from(schema.documents).where(eq(schema.documents.path, 'queued.mdx'))).toEqual([]);
+    } finally {
+      await db.execute(sql`ALTER TABLE webhook_outbox DROP CONSTRAINT reject_all`);
+    }
+  });
+
+  it('delivers queued events with the built-in worker', async () => {
+    const db = await resetDbForTests({ dataDir: 'memory://' });
+    await insertOwnerAndHook(db);
+    await db.transaction((tx) => enqueueWebhookEventsTx(tx, [queuedPayload]));
+    const sent = recordDeliveries();
+    const stop = startWebhookOutboxWorker(20);
+    try {
+      await vi.waitFor(async () => expect(await db.select().from(schema.webhookOutbox)).toEqual([]), {
+        timeout: 5_000,
+      });
+      expect(sent).toHaveLength(1);
+    } finally {
+      stop();
+    }
+  });
 
   it('records a signing failure on the first due row and still processes the next one', async () => {
     const db = await resetDbForTests({ dataDir: 'memory://' });

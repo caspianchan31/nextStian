@@ -259,6 +259,12 @@ function acquirePgliteDirectoryLock(dataDir: string): string {
   throw buildLockConflictError(dataDir, lockPath, null);
 }
 
+/** Holds the directory lock for offline tools. Throws while a server or CLI has the directory open. */
+export function lockPgliteDataDir(dataDir: string): () => void {
+  const lockPath = acquirePgliteDirectoryLock(dataDir);
+  return () => releaseLockFileSync(lockPath);
+}
+
 function createTarget(options: CreateDbOptions = {}): DbTarget {
   const databaseUrl =
     options.databaseUrl !== undefined ? options.databaseUrl.trim() : process.env.DATABASE_URL?.trim();

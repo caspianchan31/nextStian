@@ -37,7 +37,11 @@ import {
 } from '../docs/service';
 import { assertNoNul, validateDocument } from '../docs/validate';
 import { DocsError } from '../errors';
-import { emitSpaceWebhookEvent, emitSpaceWebhookEvents } from '../webhooks/dispatcher';
+import {
+  dispatchQueuedWebhookEvents,
+  enqueueWebhookEventsTx,
+  type QueuedWebhookEvents,
+} from '../webhooks/dispatcher';
 
 const NOT_FOUND_MESSAGE = 'Document or space not found';
 const PROPOSAL_MEMBER_FORBIDDEN_MESSAGE =
@@ -423,6 +427,7 @@ export async function createProposal(
   const now = new Date();
   const isCreate = input.action === 'create';
 
+  let queued: QueuedWebhookEvents | undefined;
   let created: { row: ProposalRow; spaceSlug: string };
   try {
     created = await db.transaction(async (tx) => {
@@ -463,6 +468,20 @@ export async function createProposal(
         })
         .returning();
 
+      queued = await enqueueWebhookEventsTx(tx, [{
+        spaceId: inserted.spaceId,
+        spaceSlug: lockedSpace.slug,
+        event: 'proposal.created',
+        actor: principal.actor,
+        data: {
+          proposalId: inserted.id,
+          path: inserted.path,
+          action: inserted.action,
+          baseVersion: inserted.baseVersion,
+          status: 'pending',
+        },
+      }]);
+
       return { row: inserted, spaceSlug: lockedSpace.slug };
     });
   } catch (error) {
@@ -473,19 +492,7 @@ export async function createProposal(
     throw error;
   }
 
-  void emitSpaceWebhookEvent({
-    spaceId: created.row.spaceId,
-    spaceSlug: created.spaceSlug,
-    event: 'proposal.created',
-    actor: principal.actor,
-    data: {
-      proposalId: created.row.id,
-      path: created.row.path,
-      action: created.row.action,
-      baseVersion: created.row.baseVersion,
-      status: 'pending',
-    },
-  });
+  void dispatchQueuedWebhookEvents(queued);
   await notifyProposalChange(created.row.id);
 
   return toProposalSummary(created.row, created.spaceSlug);
@@ -743,10 +750,10 @@ export async function approveProposal(
         conflict: false;
         proposalRow: ProposalRow;
         spaceSlug: string;
-        mergedTitle: string;
         document: { id: string; spaceSlug: string; path: string; version: number };
       };
 
+  let queued: QueuedWebhookEvents | undefined;
   let txOutcome: TxOutcome;
 
   try {
@@ -922,11 +929,32 @@ export async function approveProposal(
           .where(eq(schema.proposals.id, lockedProposal.id))
           .returning();
 
+        queued = await enqueueWebhookEventsTx(tx, [
+          {
+            spaceId: approvedRow.spaceId,
+            spaceSlug: lockedSpace.slug,
+            event: 'proposal.approved',
+            actor: actor.actor,
+            data: {
+              proposalId: approvedRow.id,
+              path: approvedRow.path,
+              action: approvedRow.action,
+              mergedVersion: startVersion,
+            },
+          },
+          {
+            spaceId: approvedRow.spaceId,
+            spaceSlug: lockedSpace.slug,
+            event: 'doc.created',
+            actor: actor.actor,
+            data: { path: lockedProposal.path, title: fm.title, version: startVersion },
+          },
+        ]);
+
         return {
           conflict: false,
           proposalRow: approvedRow,
           spaceSlug: lockedSpace.slug,
-          mergedTitle: fm.title,
           document: {
             id: docId,
             spaceSlug: lockedSpace.slug,
@@ -1055,11 +1083,32 @@ export async function approveProposal(
         .where(eq(schema.proposals.id, lockedProposal.id))
         .returning();
 
+      queued = await enqueueWebhookEventsTx(tx, [
+        {
+          spaceId: approvedRow.spaceId,
+          spaceSlug: lockedSpace.slug,
+          event: 'proposal.approved',
+          actor: actor.actor,
+          data: {
+            proposalId: approvedRow.id,
+            path: approvedRow.path,
+            action: approvedRow.action,
+            mergedVersion: nextVersion,
+          },
+        },
+        {
+          spaceId: approvedRow.spaceId,
+          spaceSlug: lockedSpace.slug,
+          event: 'doc.updated',
+          actor: actor.actor,
+          data: { path: liveDoc.path, title: fm.title, version: nextVersion },
+        },
+      ]);
+
       return {
         conflict: false,
         proposalRow: approvedRow,
         spaceSlug: lockedSpace.slug,
-        mergedTitle: fm.title,
         document: {
           id: liveDoc.id,
           spaceSlug: lockedSpace.slug,
@@ -1104,33 +1153,7 @@ export async function approveProposal(
     return { conflict: true, proposal };
   }
 
-  const approvedRow = txOutcome.proposalRow;
-  const docEvent = approvedRow.action === 'create' ? 'doc.created' : 'doc.updated';
-  void emitSpaceWebhookEvents([
-    {
-      spaceId: approvedRow.spaceId,
-      spaceSlug: txOutcome.spaceSlug,
-      event: 'proposal.approved',
-      actor: actor.actor,
-      data: {
-        proposalId: approvedRow.id,
-        path: approvedRow.path,
-        action: approvedRow.action,
-        mergedVersion: txOutcome.document.version,
-      },
-    },
-    {
-      spaceId: approvedRow.spaceId,
-      spaceSlug: txOutcome.spaceSlug,
-      event: docEvent,
-      actor: actor.actor,
-      data: {
-        path: txOutcome.document.path,
-        title: txOutcome.mergedTitle,
-        version: txOutcome.document.version,
-      },
-    },
-  ]);
+  void dispatchQueuedWebhookEvents(queued);
 
   return {
     conflict: false,
@@ -1182,6 +1205,7 @@ export async function rejectProposal(
   let updatedRow: ProposalRow;
   let spaceSlug = initial.space.slug;
 
+  let queued: QueuedWebhookEvents | undefined;
   try {
     const result = await db.transaction(async (tx) => {
       const [lockedSpace] = await tx
@@ -1237,6 +1261,19 @@ export async function rejectProposal(
         .where(eq(schema.proposals.id, lockedProposal.id))
         .returning();
 
+      queued = await enqueueWebhookEventsTx(tx, [{
+        spaceId: rejected.spaceId,
+        spaceSlug: lockedSpace.slug,
+        event: 'proposal.rejected',
+        actor: actor.actor,
+        data: {
+          proposalId: rejected.id,
+          path: rejected.path,
+          action: rejected.action,
+          status: 'rejected',
+        },
+      }]);
+
       return { rejected, slug: lockedSpace.slug };
     });
     updatedRow = result.rejected;
@@ -1249,18 +1286,7 @@ export async function rejectProposal(
     throw error;
   }
 
-  void emitSpaceWebhookEvent({
-    spaceId: updatedRow.spaceId,
-    spaceSlug,
-    event: 'proposal.rejected',
-    actor: actor.actor,
-    data: {
-      proposalId: updatedRow.id,
-      path: updatedRow.path,
-      action: updatedRow.action,
-      status: 'rejected',
-    },
-  });
+  void dispatchQueuedWebhookEvents(queued);
   await notifyProposalChange(updatedRow.id, { id: actor.userId, name: actor.name });
 
   return buildProposalDetail(db, updatedRow, spaceSlug);

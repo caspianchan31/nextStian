@@ -305,6 +305,13 @@ docker compose exec -T postgres pg_dump -U "${POSTGRES_USER:-nextstian}" -d "${P
 docker compose exec -T postgres psql -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" < nextstian-backup.sql
 ```
 
+**Embedded PGlite (no `DATABASE_URL`).** Stop the server first. The backup covers the database only; copy the attachment directory (`NEXTSTIAN_ASSETS_DIR`, default `.nextstian/assets`) separately.
+
+```bash
+npm run pglite:backup -- ./nextstian-pglite.tar.gz
+npm run pglite:restore -- ./nextstian-pglite.tar.gz --confirm   # keeps the old data directory under a new name
+```
+
 ---
 
 ## Connect Claude Code & Cursor

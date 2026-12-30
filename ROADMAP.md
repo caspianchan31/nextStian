@@ -76,6 +76,7 @@ This release makes self-hosted deployments easier to operate and recover.
 - Add structured application and security events with a searchable audit view for space administrators.
 - Move webhook delivery to a durable outbox and worker model with exponential backoff, idempotency, retry limits, and a dead-letter state.
 - Add backup and restore commands with a documented restore drill for PGlite and PostgreSQL 19.
+  - PGlite: `npm run pglite:backup` / `pglite:restore`, offline and database only, drilled by `tests/pglite-backup.test.ts`. PostgreSQL: `scripts/backup-postgres.sh`, `restore-postgres.sh` and `restore-drill.sh`. Attachments are backed up separately on both.
 - Add migration preflight, failure handling, and rollback guidance without silently deleting user data.
 - Expose basic request, webhook, and database timing metrics while preserving the existing privacy model.
 
@@ -284,7 +285,7 @@ Candidate projects are references for evaluation, not commitments to add depende
 | --- | --- | --- | --- |
 | [Better Auth](https://github.com/better-auth/better-auth) | Keep as the local auth foundation | MIT metadata; review the exact version before upgrades | Provider callbacks must still use the existing principal and session revocation service |
 | [panva/openid-client](https://github.com/panva/openid-client) | Fallback for OIDC protocol gaps | MIT metadata; add only when Better Auth cannot expose a safe flow | Never create a second account or role model outside the existing OIDC membership sync |
-| [graphile/worker](https://github.com/graphile/worker) | Evaluate before scaling the custom outbox worker | MIT metadata; verify PostgreSQL 19 compatibility and queue security | Jobs receive a constrained webhook context and must preserve idempotency, lease, retry and dead-letter semantics |
+| [graphile/worker](https://github.com/graphile/worker) | Not adopted (evaluated 0.18.1): it needs a `pg` pool and a `LISTEN` connection, which the embedded PGlite default cannot provide. The `webhook_outbox` table has a built-in worker instead. [pg-boss](https://github.com/timgit/pg-boss) ships a PGlite adapter and is the next candidate if queue needs grow | MIT metadata | Jobs receive a constrained webhook context and must preserve idempotency, lease, retry and dead-letter semantics |
 | [OpenTelemetry JS](https://github.com/open-telemetry/opentelemetry-js) | Evaluate for request, DB, search, MCP and webhook traces | Apache-2.0 metadata; keep instrumentation optional | Span attributes must exclude secrets, tokens and document bodies |
 | [Tiptap](https://github.com/ueberdosis/tiptap) + ProseMirror | Evaluate for v2.0 structured editing | Tiptap repository metadata is MIT. Review any paid or separate extensions independently | Editor output must round-trip through a loss-aware IR and keep stable page IDs, revisions and ACL |
 | [Yjs](https://github.com/yjs/yjs) + [Hocuspocus](https://github.com/ueberdosis/hocuspocus) | Evaluate only after page review workflows | GitHub metadata does not provide a single SPDX result for Yjs in this review. Confirm repository and transitive licenses before adoption | Synchronization cannot replace PostgreSQL revisions or bypass ancestor ACL |
