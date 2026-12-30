@@ -2,9 +2,13 @@
 
 import {
   useCallback,
+  createContext,
+  useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
+  type DragEvent as ReactDragEvent,
   type ReactNode,
 } from 'react';
 import Link from 'next/link';
@@ -127,6 +131,93 @@ function pageParentOptions(nodes: NavNode[], node: PageActionNode) {
   return { pages, descendants, breadcrumbs };
 }
 
+const PAGE_DRAG_TYPE = 'application/x-nextstian-page';
+const ROOT_DROP_KEY = ':root';
+
+function canDragPage(node: PageActionNode) {
+  return Boolean(node.id) && node.canEdit !== false && !/^index\.(?:md|mdx)$/i.test(node.path);
+}
+
+/** `parent` is null for the root drop zone. */
+function canDropPage(tree: NavNode[], source: PageActionNode, parent: PageActionNode | null) {
+  if (!parent) return Boolean(source.parentId) || pagePathForParent(source, null) !== source.path;
+  if (!parent.id || parent.id === source.id || parent.id === source.parentId || parent.canEdit === false) return false;
+  return !pageParentOptions(tree, source).descendants.has(parent.id);
+}
+
+type PageDragState = {
+  overKey: string | null;
+  dragging: boolean;
+  sourceProps: (node: PageActionNode) => {
+    draggable: boolean;
+    onDragStart?: (event: ReactDragEvent) => void;
+    onDragEnd?: () => void;
+  };
+  targetProps: (parent: PageActionNode | null) => {
+    onDragOver: (event: ReactDragEvent) => void;
+    onDragLeave: (event: ReactDragEvent) => void;
+    onDrop: (event: ReactDragEvent) => void;
+  };
+};
+
+const PageDragContext = createContext<PageDragState | null>(null);
+
+function usePageDragState(
+  tree: NavNode[],
+  canWrite: boolean,
+  onDropPage: (source: PageActionNode, parentId: string | null) => void,
+): PageDragState {
+  const source = useRef<PageActionNode | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [overKey, setOverKey] = useState<string | null>(null);
+  const end = () => {
+    source.current = null;
+    setDragging(false);
+    setOverKey(null);
+  };
+  return {
+    overKey,
+    dragging,
+    sourceProps: (node) => {
+      if (!canWrite || !canDragPage(node)) return { draggable: false };
+      return {
+        draggable: true,
+        onDragStart: (event) => {
+          source.current = node;
+          event.dataTransfer.effectAllowed = 'move';
+          event.dataTransfer.setData(PAGE_DRAG_TYPE, node.id!);
+          setDragging(true);
+        },
+        onDragEnd: end,
+      };
+    },
+    targetProps: (parent) => {
+      const key = parent ? (parent.id ?? parent.url) : ROOT_DROP_KEY;
+      return {
+        onDragOver: (event) => {
+          if (!event.dataTransfer.types.includes(PAGE_DRAG_TYPE)) return;
+          if (!source.current || !canDropPage(tree, source.current, parent)) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'move';
+          setOverKey(key);
+        },
+        onDragLeave: (event) => {
+          if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+          setOverKey((current) => (current === key ? null : current));
+        },
+        onDrop: (event) => {
+          if (!event.dataTransfer.types.includes(PAGE_DRAG_TYPE)) return;
+          const dragged = source.current;
+          if (!dragged || !canDropPage(tree, dragged, parent)) return;
+          event.preventDefault();
+          end();
+          onDropPage(dragged, parent?.id ?? null);
+        },
+      };
+    },
+  };
+}
+
 function SidebarTree({
   nodes,
   pathname,
@@ -158,6 +249,7 @@ function SidebarTree({
   onCreateChild: (node: PageActionNode) => void;
   depth?: number;
 }) {
+  const drag = useContext(PageDragContext);
   return (
     <ul className={`flex flex-col gap-0.5 ${depth > 0 ? 'ms-3 border-l border-[var(--lg-hairline)] ps-2.5' : ''}`}>
       {nodes.map((node) => {
@@ -168,9 +260,15 @@ function SidebarTree({
           const isOpen = expandedFolders[pageKey] ?? true;
           return (
             <li key={node.url}>
-              <div className="group relative">
+              <div
+                className={`group relative rounded-lg ${
+                  drag?.overKey === (node.id ?? node.url) ? 'bg-[var(--lg-accent-soft)] ring-2 ring-inset ring-[var(--lg-ink)]' : ''
+                }`}
+                {...drag?.targetProps(node)}
+              >
                 <Link
                   href={node.url}
+                  {...drag?.sourceProps(node)}
                   data-active={active ? 'true' : 'false'}
                   onClick={() => {
                     onPageOpen(node);
@@ -380,6 +478,7 @@ function SidebarBody({
   onCreateChild: (node: PageActionNode) => void;
   isMobile?: boolean;
 }) {
+  const drag = useContext(PageDragContext);
   return (
     <div className="flex h-full flex-col px-3.5 pb-3.5 pt-4">
       {/* Brand Row: Frosted Glass Orb + NextStian + Green Dot + Collapse */}
@@ -489,9 +588,16 @@ function SidebarBody({
 
       {/* Quiet Directory Tree */}
       <div className="min-h-0 flex-1 overflow-y-auto pe-0.5">
-        <div className="mb-2 flex items-center gap-1.5 px-2.5 text-[12px] font-medium text-[var(--lg-text-3)]">
+        <div
+          data-page-drop-root
+          className={`mb-2 flex items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-medium text-[var(--lg-text-3)] ${
+            drag?.overKey === ROOT_DROP_KEY ? 'bg-[var(--lg-accent-soft)] ring-2 ring-inset ring-[var(--lg-ink)]' : ''
+          }`}
+          {...drag?.targetProps(null)}
+        >
           <Folder className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
           <span className="lg-mono truncate text-[var(--lg-text-2)]">{activeSpace}</span>
+          {drag?.dragging && <span className="truncate text-[11px]">拖到这里移到根目录</span>}
           {canWrite && (
             <button
               type="button"
@@ -549,18 +655,21 @@ function PageActionDialog({
   tree,
   action,
   node,
+  initialParentId,
   onClose,
   onCompleted,
 }: {
   space: string;
   tree: NavNode[];
+  initialParentId?: string | null;
   action: PageActionKind;
   node: PageActionNode;
   onClose: () => void;
   onCompleted: (nextPath?: string) => void;
 }) {
   const [targetPath, setTargetPath] = useState(node.path);
-  const [targetParentId, setTargetParentId] = useState<string | null>(node.parentId ?? null);
+  const startParentId = initialParentId === undefined ? (node.parentId ?? null) : initialParentId;
+  const [targetParentId, setTargetParentId] = useState<string | null>(startParentId);
   const [syncTitle, setSyncTitle] = useState(action === 'rename');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -568,10 +677,10 @@ function PageActionDialog({
   const structural = action === 'rename' || action === 'move';
   const title = action === 'rename' ? '重命名页面' : action === 'move' ? '移动页面' : '删除页面';
   useEffect(() => {
-    setTargetParentId(node.parentId ?? null);
+    setTargetParentId(startParentId);
     setTargetPath(node.path);
     setWiderAccess(null);
-  }, [node.id, node.parentId, node.path, tree]);
+  }, [node.id, node.path, startParentId, tree]);
   const parentOptions = useMemo(
     () => (action === 'move' ? pageParentOptions(tree, node) : null),
     [action, node, tree],
@@ -1105,12 +1214,18 @@ export function AppShell({
   const [pageAction, setPageAction] = useState<{
     action: PageActionKind;
     node: PageActionNode;
+    initialParentId?: string | null;
   } | null>(null);
 
   const handlePageAction = useCallback((action: PageActionKind, node: PageActionNode) => {
     setMobileOpen(false);
     setPageAction({ action, node });
   }, []);
+
+  const pageDrag = usePageDragState(activeTree, canWriteActiveSpace, (node, parentId) => {
+    setMobileOpen(false);
+    setPageAction({ action: 'move', node, initialParentId: parentId });
+  });
 
   useEffect(() => {
     setMobileOpen(false);
@@ -1159,6 +1274,7 @@ export function AppShell({
   }
 
   return (
+    <PageDragContext.Provider value={pageDrag}>
     <div className="flex min-h-dvh w-full bg-[var(--lg-canvas)]">
       <LiveSync rendered={activeSignature} spaceSlug={activeSpace} />
 
@@ -1284,6 +1400,7 @@ export function AppShell({
             tree={activeTree}
             action={pageAction.action}
             node={pageAction.node}
+            initialParentId={pageAction.initialParentId}
             onClose={() => setPageAction(null)}
             onCompleted={(nextPath) => {
               const currentPage = pageAction.node;
@@ -1329,5 +1446,6 @@ export function AppShell({
         onInsertMarkdown={insertHandler}
       />
     </div>
+    </PageDragContext.Provider>
   );
 }
