@@ -14,8 +14,16 @@ import {
 
 /**
  * Modal form dialog: Esc closes, Enter submits and focus stays inside. Focus starts on the
- * `[data-autofocus]` element, or the submit button, and moves again whenever `view` changes.
+ * `[data-autofocus]` element, or the submit button, moves again whenever `view` changes, and
+ * comes back there when a busy (disabled) control dropped it.
  */
+function focusDefault(form: HTMLFormElement) {
+  const target =
+    form.querySelector<HTMLElement>('[data-autofocus]:not(:disabled)') ??
+    form.querySelector<HTMLElement>('[type="submit"]:not(:disabled)');
+  (target ?? form).focus();
+}
+
 export function ModalDialog({
   role = 'dialog',
   labelledBy,
@@ -57,11 +65,12 @@ export function ModalDialog({
   const ref = useMergeRefs<HTMLFormElement>([refs.setFloating, setForm]);
 
   useLayoutEffect(() => {
-    const target =
-      form?.querySelector<HTMLElement>('[data-autofocus]:not(:disabled)') ??
-      form?.querySelector<HTMLElement>('[type="submit"]:not(:disabled)');
-    (target ?? form)?.focus();
+    if (form) focusDefault(form);
   }, [form, view]);
+
+  useLayoutEffect(() => {
+    if (form && !busy && !form.contains(document.activeElement)) focusDefault(form);
+  }, [form, busy]);
 
   function handleKeyDown(event: KeyboardEvent<HTMLFormElement>) {
     if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
@@ -79,6 +88,10 @@ export function ModalDialog({
       <FloatingOverlay
         lockScroll
         className="z-[90] flex items-center justify-center bg-black/25 p-4 backdrop-blur-[6px] dark:bg-black/60"
+        onMouseDown={(event) => {
+          // A press on the backdrop must not pull focus out of the dialog.
+          if (event.target === event.currentTarget) event.preventDefault();
+        }}
       >
         <FloatingFocusManager context={context} initialFocus={-1} returnFocus={opener} restoreFocus>
           <form

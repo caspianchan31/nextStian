@@ -371,7 +371,7 @@ function SidebarTree({
           const hasChildren = Boolean(node.children && node.children.length > 0);
           const isOpen = expandedFolders[pageKey] ?? true;
           return (
-            <li key={node.url}>
+            <li key={node.id ?? node.url}>
               <div
                 className={`group relative rounded-lg ${
                   drag?.overKey === (node.id ?? node.url) ? 'bg-[var(--lg-accent-soft)] ring-2 ring-inset ring-[var(--lg-ink)]' : ''
@@ -987,14 +987,20 @@ function PageActionDialog({
               上一步
             </button>
           )}
-          <button type="button" className="lg-btn" onClick={onClose} disabled={busy}>
+          <button
+            type="button"
+            className="lg-btn"
+            onClick={onClose}
+            disabled={busy}
+            data-autofocus={action === 'delete' ? true : undefined}
+          >
             取消
           </button>
           <PrimaryActionButton
             type="submit"
             loading={busy}
             disabled={blocked}
-            className={action === 'delete' ? '!bg-[var(--lg-red)] !text-white' : ''}
+            className={action === 'delete' ? '!bg-[var(--lg-red)] !bg-none !text-white' : ''}
           >
             {action === 'delete'
               ? '删除页面'
@@ -1159,7 +1165,7 @@ function PagePermissionDialog({
   return (
     <ModalDialog
       labelledBy="page-permission-title"
-      className="max-w-[520px]"
+      className="max-w-[600px]"
       view={loading ? 'loading' : 'ready'}
       busy={busy}
       onClose={onClose}
@@ -1214,7 +1220,7 @@ function PagePermissionDialog({
                 const options = (candidates ?? []).filter((item) => item.subjectType === grant.subjectType);
                 const unlisted = grant.subjectId !== '' && !options.some((item) => item.subjectId === grant.subjectId);
                 return (
-                <div key={index} className="grid gap-2 rounded-[10px] border border-[var(--lg-border)] p-2.5 sm:grid-cols-[120px_minmax(0,1fr)_112px_auto] sm:items-center">
+                <div key={index} className="grid gap-2 rounded-[10px] border border-[var(--lg-border)] p-2.5 sm:grid-cols-[104px_minmax(0,1fr)_144px_auto] sm:items-center">
                   <select
                     aria-label={`授权对象类型 ${index + 1}`}
                     className="lg-input !py-1.5 text-[12px]"

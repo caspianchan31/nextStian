@@ -106,6 +106,11 @@ describe('page to show after deleting the open page', () => {
     expect(after(guides)).toBe('/docs/main');
   });
 
+  it('uses a directory home page that the tree only lists as a folder', () => {
+    const folder: PageTreeNode = { type: 'folder', name: 'Guides', indexUrl: '/docs/main/guides', children: [intro] };
+    expect(after(intro, [home, folder])).toBe('/docs/main/guides');
+  });
+
   it('falls back to another page, or the editor for an empty space', () => {
     expect(after(home, [home, intro])).toBe('/docs/main/guides/intro');
     expect(after(home, [home])).toBe('/edit/main');

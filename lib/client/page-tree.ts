@@ -112,6 +112,13 @@ export function collectPageNodes(nodes: PageTreeNode[]): Extract<PageTreeNode, {
   return pages;
 }
 
+function collectFolderIndexUrls(nodes: PageTreeNode[]): string[] {
+  return nodes.flatMap((node) => [
+    ...(node.type === 'folder' && node.indexUrl ? [node.indexUrl] : []),
+    ...collectFolderIndexUrls(node.children ?? []),
+  ]);
+}
+
 /**
  * Where to send a reader whose open page was just deleted: its parent page, else the page of an
  * enclosing directory, else the space home, else any other page. An empty space opens the editor.
@@ -124,11 +131,12 @@ export function pageAfterDelete(
   const pages = collectPageNodes(nodes).filter((page) => page.url !== deleted.url);
   const parent = deleted.parentId ? pages.find((page) => page.id === deleted.parentId) : undefined;
   if (parent) return parent.url;
+  const urls = new Set([...pages.map((page) => page.url), ...collectFolderIndexUrls(nodes)]);
   const segments = linkSegments(deleted.path);
   while (segments.length > 0) {
     segments.pop();
     const url = pageLink(space, segments.join('/'));
-    if (pages.some((page) => page.url === url)) return url;
+    if (urls.has(url)) return url;
   }
   return pages[0]?.url ?? `/edit/${encodeURIComponent(space)}`;
 }
