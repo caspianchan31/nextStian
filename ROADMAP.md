@@ -138,7 +138,7 @@ Fixes orphaned child pages after deletion, unsafe page moves, and OpenAPI memory
 
 Adds drag and drop in the sidebar page tree to change a page's parent. See `docs/releases/2026-12-29-v1.0.2-release.md`.
 
-### v1.1 — Human Workspace Experience
+### v1.1 — Human Workspace Experience *(Released)*
 
 This release makes the human knowledge-base workflow predictable while preserving the existing MDX storage model, stable `document_id` references, and page-level permission intersection.
 
