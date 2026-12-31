@@ -46,7 +46,7 @@ USER nextstian
 EXPOSE 3000
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
-  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/stats').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 # Run idempotent Drizzle SQL migrations before starting Next.js (exec preserves PID 1 signal handling).
 CMD ["sh", "-c", "./node_modules/.bin/tsx scripts/db-migrate.ts && exec ./node_modules/.bin/next start -H 0.0.0.0 -p \"${PORT:-3000}\""]

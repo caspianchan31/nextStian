@@ -14,6 +14,7 @@ const fakeDocker = `#!/usr/bin/env bash
 case "$*" in
   *"pg_restore --list") content="$(cat)"; [[ "$content" == CUSTOM* ]] || exit 1; echo "\${content#CUSTOM}" ;;
   *"pg_restore -f /dev/null") content="$(cat)"; [[ "$content" != *TRUNCATED* ]] ;;
+  *'DO $$'*) echo "\${@: -1}" >>"$FAKE_STATE/grants" ;;
   *"DROP TABLE"*) echo "\${@: -1}" >>"$FAKE_STATE/dropped" ;;
   *pg_restore*) cat >/dev/null; echo restored >>"$FAKE_STATE/restored" ;;
   *) exit 99 ;;
@@ -22,7 +23,8 @@ esac
 
 const entry = (table: string) => `215; 1259 16385 TABLE public ${table} nextstian\n`;
 const olderBackup = `CUSTOM\n${entry('documents')}`;
-const currentBackup = `${olderBackup}${entry('comment_threads')}`;
+const beforeGovernance = `${olderBackup}${entry('comment_threads')}`;
+const currentBackup = `${beforeGovernance}${entry('space_member_grants')}`;
 
 describe.skipIf(windows && !existsSync(bash))('restore-postgres.sh', { timeout: 60_000 }, () => {
   let dir = '';
@@ -53,7 +55,7 @@ describe.skipIf(windows && !existsSync(bash))('restore-postgres.sh', { timeout: 
       );
     });
     const read = (name: string) => readFile(path.join(dir, name), 'utf8').catch(() => '');
-    return { code, dropped: await read('dropped'), restored: await read('restored') };
+    return { code, dropped: await read('dropped'), grants: await read('grants'), restored: await read('restored') };
   }
 
   it.each([
@@ -65,6 +67,7 @@ describe.skipIf(windows && !existsSync(bash))('restore-postgres.sh', { timeout: 
     const result = await restore(dump);
     expect(result.code).not.toBe(0);
     expect(result.dropped).toBe('');
+    expect(result.grants).toBe('');
     expect(result.restored).toBe('');
   });
 
@@ -78,5 +81,13 @@ describe.skipIf(windows && !existsSync(bash))('restore-postgres.sh', { timeout: 
     const result = await restore(olderBackup);
     expect(result.code).toBe(0);
     expect(result.dropped).toContain('comments, comment_threads');
+  });
+
+  it('removes the grant views only for a backup that predates them', async () => {
+    const older = await restore(beforeGovernance);
+    expect(older.code).toBe(0);
+    expect(older.grants).toContain('IS NOT NULL THEN DROP VIEW space_members, document_permissions');
+    await rm(path.join(dir, 'grants'));
+    expect((await restore(currentBackup)).grants).not.toContain('DROP VIEW');
   });
 });

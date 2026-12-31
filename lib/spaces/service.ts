@@ -20,6 +20,7 @@ import {
   type SpaceVisibility,
   type UserPrincipal,
   type UserRole,
+  type GrantSource,
 } from '@/lib/auth/types';
 import {
   DEFAULT_SPACE_ID,
@@ -32,6 +33,7 @@ import {
 import type { SpaceRow } from '@/lib/db/schema';
 import { docsDir, SPACE_SLUG_REGEX, validateSpaceSlug } from '@/lib/docs/paths';
 import { DocsError } from '@/lib/errors';
+import { isExpired, parseExpiresAt } from '@/lib/governance/expiry';
 
 export const SPACE_NOT_FOUND_MESSAGE = 'Document or space not found';
 
@@ -42,6 +44,7 @@ export interface SpaceSummary {
   description: string;
   visibility: SpaceVisibility;
   allowMcpWrite: boolean;
+  blockEditor: boolean;
   createdBy?: string | null;
   version: number;
   docCount: number;
@@ -59,6 +62,9 @@ export interface SpaceMemberItem {
   siteRole: UserRole;
   role: SpaceRole;
   isSiteOwner: boolean;
+  source: GrantSource;
+  expiresAt: string | null;
+  expired: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -83,12 +89,21 @@ export interface UpdateSpaceInput {
   description?: string;
   visibility?: SpaceVisibility;
   allowMcpWrite?: boolean;
+  blockEditor?: boolean;
 }
 
 export interface AddSpaceMemberInput {
   userId?: string;
   email?: string;
   role: SpaceRole;
+  expiresAt?: string | null;
+}
+
+export interface UpdateSpaceMemberOptions {
+  /** ISO date; `null` removes the expiry; omitted keeps it. */
+  expiresAt?: string | null;
+  /** `'oidc'` hands a membership that a mapped group still covers back to the synchronizer. */
+  source?: 'oidc';
 }
 
 /** Internal synchronization hook used by the PostgreSQL lock regression test. */
@@ -184,6 +199,13 @@ function validateAllowMcpWrite(input: unknown): boolean {
   return input;
 }
 
+function validateBlockEditor(input: unknown): boolean {
+  if (typeof input !== 'boolean') {
+    throw new DocsError('bad_request', '"blockEditor" must be a boolean');
+  }
+  return input;
+}
+
 function validateUserId(input: unknown): string {
   if (typeof input !== 'string' || input.includes('\0')) {
     throw new DocsError('bad_request', '"userId" must be a non-empty string');
@@ -208,6 +230,7 @@ function buildSpaceSummary(
     description: space.description,
     visibility: space.visibility,
     allowMcpWrite: space.allowMcpWrite,
+    blockEditor: space.blockEditor,
     version: space.version,
     docCount: counts.docCount,
     myRole: principal.kind === 'user' ? effectiveSpaceRole(principal.role, memberRole) : null,
@@ -597,7 +620,7 @@ export async function createSpace(
         updatedAt: now,
       });
 
-      await tx.insert(schema.spaceMembers).values({
+      await tx.insert(schema.spaceMemberGrants).values({
         spaceId: created.id,
         userId: actor.userId,
         role: 'owner',
@@ -645,6 +668,8 @@ export async function updateSpace(
     input.visibility !== undefined ? validateVisibility(input.visibility) : undefined;
   const nextAllowMcpWrite =
     input.allowMcpWrite !== undefined ? validateAllowMcpWrite(input.allowMcpWrite) : undefined;
+  const nextBlockEditor =
+    input.blockEditor !== undefined ? validateBlockEditor(input.blockEditor) : undefined;
 
   const now = new Date();
 
@@ -669,6 +694,7 @@ export async function updateSpace(
         description: string;
         visibility: SpaceVisibility;
         allowMcpWrite: boolean;
+        blockEditor: boolean;
         version: ReturnType<typeof sql<number>>;
         updatedAt: Date;
       }> = {};
@@ -677,6 +703,7 @@ export async function updateSpace(
       if (nextDescription !== undefined) patchSet.description = nextDescription;
       if (nextVisibility !== undefined) patchSet.visibility = nextVisibility;
       if (nextAllowMcpWrite !== undefined) patchSet.allowMcpWrite = nextAllowMcpWrite;
+      if (nextBlockEditor !== undefined) patchSet.blockEditor = nextBlockEditor;
 
       let row = current;
       if (Object.keys(patchSet).length > 0) {
@@ -717,6 +744,7 @@ export async function updateSpace(
         description: nextDescription !== undefined,
         visibility: nextVisibility ?? null,
         allowMcpWrite: nextAllowMcpWrite ?? null,
+        blockEditor: nextBlockEditor ?? null,
       },
     });
     return buildSpaceSummary(updated, liveActor, memberRole, counts);
@@ -863,18 +891,20 @@ export async function listSpaceMembers(
 
   const allMemberRows = await db
     .select({
-      userId: schema.spaceMembers.userId,
-      role: schema.spaceMembers.role,
-      createdAt: schema.spaceMembers.createdAt,
-      updatedAt: schema.spaceMembers.updatedAt,
+      userId: schema.spaceMemberGrants.userId,
+      role: schema.spaceMemberGrants.role,
+      source: schema.spaceMemberGrants.source,
+      expiresAt: schema.spaceMemberGrants.expiresAt,
+      createdAt: schema.spaceMemberGrants.createdAt,
+      updatedAt: schema.spaceMemberGrants.updatedAt,
       name: schema.user.name,
       email: schema.user.email,
       siteRole: schema.user.role,
       disabledAt: schema.user.disabledAt,
     })
-    .from(schema.spaceMembers)
-    .innerJoin(schema.user, eq(schema.spaceMembers.userId, schema.user.id))
-    .where(eq(schema.spaceMembers.spaceId, space.id));
+    .from(schema.spaceMemberGrants)
+    .innerJoin(schema.user, eq(schema.spaceMemberGrants.userId, schema.user.id))
+    .where(eq(schema.spaceMemberGrants.spaceId, space.id));
 
   const existingMemberIds = new Set(allMemberRows.map((row) => row.userId));
 
@@ -894,6 +924,9 @@ export async function listSpaceMembers(
         siteRole,
         role: row.role,
         isSiteOwner: siteRole === 'owner',
+        source: row.source,
+        expiresAt: row.expiresAt?.toISOString() ?? null,
+        expired: isExpired(row.expiresAt),
         createdAt: row.createdAt.toISOString(),
         updatedAt: row.updatedAt.toISOString(),
       };
@@ -920,6 +953,16 @@ export async function listSpaceMembers(
     }));
 
   return { members, availableUsers };
+}
+
+const ROLE_RANK: Record<SpaceRole, number> = { viewer: 0, editor: 1, admin: 2, owner: 3 };
+
+async function loadGroupRole(tx: AppTx, spaceId: string, userId: string): Promise<SpaceRole | null> {
+  const rows = await tx
+    .select({ role: schema.oidcGroupMemberships.role })
+    .from(schema.oidcGroupMemberships)
+    .where(and(eq(schema.oidcGroupMemberships.spaceId, spaceId), eq(schema.oidcGroupMemberships.userId, userId)));
+  return rows.map((row) => row.role).sort((a, b) => ROLE_RANK[b] - ROLE_RANK[a])[0] ?? null;
 }
 
 export async function addSpaceMember(
@@ -956,12 +999,17 @@ export async function addSpaceMember(
     );
   }
 
+  const expiresAt = parseExpiresAt(input.expiresAt) ?? null;
+  if (expiresAt && input.role === 'owner') {
+    throw new DocsError('bad_request', 'Space owners cannot have an expiry date');
+  }
+
   testHooks?.onPrecheckComplete?.();
 
   const now = new Date();
 
   try {
-    return await db.transaction(async (tx) => {
+    const outcome = await db.transaction(async (tx) => {
       const { space, liveActor, memberRole } = await loadLockedSpaceAndActorRoleTx(
         tx,
         actor,
@@ -1019,12 +1067,22 @@ export async function addSpaceMember(
         throw new DocsError('already_exists', 'User is already a member of this space');
       }
 
+      // An expired grant may still be on file; the new one replaces it.
+      await tx
+        .delete(schema.spaceMemberGrants)
+        .where(
+          and(
+            eq(schema.spaceMemberGrants.spaceId, space.id),
+            eq(schema.spaceMemberGrants.userId, targetUser.id),
+          ),
+        );
       const [inserted] = await tx
-        .insert(schema.spaceMembers)
+        .insert(schema.spaceMemberGrants)
         .values({
           spaceId: space.id,
           userId: targetUser.id,
           role: input.role,
+          expiresAt,
           createdAt: now,
           updatedAt: now,
         })
@@ -1040,16 +1098,31 @@ export async function addSpaceMember(
 
       const siteRole: UserRole = isValidUserRole(targetUser.role) ? targetUser.role : 'member';
       return {
-        userId: targetUser.id,
-        name: targetUser.name,
-        email: targetUser.email,
-        siteRole,
-        role: inserted.role,
-        isSiteOwner: siteRole === 'owner',
-        createdAt: inserted.createdAt.toISOString(),
-        updatedAt: inserted.updatedAt.toISOString(),
+        item: {
+          userId: targetUser.id,
+          name: targetUser.name,
+          email: targetUser.email,
+          siteRole,
+          role: inserted.role,
+          isSiteOwner: siteRole === 'owner',
+          source: inserted.source,
+          expiresAt: inserted.expiresAt?.toISOString() ?? null,
+          expired: false,
+          createdAt: inserted.createdAt.toISOString(),
+          updatedAt: inserted.updatedAt.toISOString(),
+        },
+        audit: {
+          spaceId: space.id,
+          ...principalAuditActor(liveActor),
+          eventType: 'member.added',
+          targetType: 'user',
+          targetId: targetUser.id,
+          metadata: { role: inserted.role, expiresAt: inserted.expiresAt?.toISOString() ?? null },
+        },
       };
     });
+    await recordAuditEventSafe(db, outcome.audit);
+    return outcome.item;
   } catch (error) {
     mapSpaceDbError(error);
   }
@@ -1060,6 +1133,7 @@ export async function updateSpaceMemberRole(
   slug: string,
   userId: string,
   role: SpaceRole,
+  options: UpdateSpaceMemberOptions = {},
 ): Promise<SpaceMemberItem> {
   const db = await ensureDbReady();
 
@@ -1071,6 +1145,10 @@ export async function updateSpaceMemberRole(
   const targetUserId = validateUserId(userId);
   if (!isValidSpaceRole(role)) {
     throw new DocsError('bad_request', 'Space role must be "owner", "admin", "editor", or "viewer"');
+  }
+  const requestedExpiry = parseExpiresAt(options.expiresAt);
+  if (options.source !== undefined && options.source !== 'oidc') {
+    throw new DocsError('bad_request', '"source" can only be "oidc"');
   }
 
   const now = new Date();
@@ -1089,20 +1167,22 @@ export async function updateSpaceMemberRole(
 
       const [target] = await tx
         .select({
-          userId: schema.spaceMembers.userId,
-          role: schema.spaceMembers.role,
-          createdAt: schema.spaceMembers.createdAt,
+          userId: schema.spaceMemberGrants.userId,
+          role: schema.spaceMemberGrants.role,
+          source: schema.spaceMemberGrants.source,
+          expiresAt: schema.spaceMemberGrants.expiresAt,
+          createdAt: schema.spaceMemberGrants.createdAt,
           name: schema.user.name,
           email: schema.user.email,
           siteRole: schema.user.role,
           disabledAt: schema.user.disabledAt,
         })
-        .from(schema.spaceMembers)
-        .innerJoin(schema.user, eq(schema.spaceMembers.userId, schema.user.id))
+        .from(schema.spaceMemberGrants)
+        .innerJoin(schema.user, eq(schema.spaceMemberGrants.userId, schema.user.id))
         .where(
           and(
-            eq(schema.spaceMembers.spaceId, space.id),
-            eq(schema.spaceMembers.userId, targetUserId),
+            eq(schema.spaceMemberGrants.spaceId, space.id),
+            eq(schema.spaceMemberGrants.userId, targetUserId),
           ),
         )
         .limit(1);
@@ -1114,11 +1194,28 @@ export async function updateSpaceMemberRole(
         throw new DocsError('bad_request', 'Cannot update role of a disabled user');
       }
 
+      // Handing a membership back to group sync takes the role the groups currently grant.
+      const groupRole = options.source === 'oidc' ? await loadGroupRole(tx, space.id, targetUserId) : null;
+      if (options.source === 'oidc' && !groupRole) {
+        throw new DocsError('bad_request', 'No mapped group currently grants this member access');
+      }
+      const nextRole = groupRole ?? role;
+      // Owners never expire, so promoting to owner drops the expiry and group sync cannot own it.
+      const nextExpiry =
+        nextRole === 'owner' || options.source === 'oidc'
+          ? null
+          : requestedExpiry === undefined
+            ? target.expiresAt
+            : requestedExpiry;
+      if (nextRole === 'owner' && requestedExpiry) {
+        throw new DocsError('bad_request', 'Space owners cannot have an expiry date');
+      }
+
       // Check permission on both target's current role and the new role.
       if (!canAssignSpaceRole(liveActor.role, memberRole, target.role)) {
         throw new DocsError('forbidden', 'You do not have permission to modify this member');
       }
-      if (!canAssignSpaceRole(liveActor.role, memberRole, role)) {
+      if (!canAssignSpaceRole(liveActor.role, memberRole, nextRole)) {
         throw new DocsError(
           'forbidden',
           'Only space or site owners can assign "owner" or "admin" space roles',
@@ -1126,7 +1223,7 @@ export async function updateSpaceMemberRole(
       }
 
       // Protect the last active space owner from demotion.
-      if (target.role === 'owner' && role !== 'owner') {
+      if (target.role === 'owner' && nextRole !== 'owner') {
         const activeOwners = await countActiveSpaceOwnersTx(tx, space.id);
         if (activeOwners <= 1) {
           throw new DocsError('bad_request', 'Cannot demote the last active owner of this space');
@@ -1134,12 +1231,12 @@ export async function updateSpaceMemberRole(
       }
 
       const [updated] = await tx
-        .update(schema.spaceMembers)
-        .set({ role, updatedAt: now })
+        .update(schema.spaceMemberGrants)
+        .set({ role: nextRole, source: options.source ?? 'manual', expiresAt: nextExpiry, updatedAt: now })
         .where(
           and(
-            eq(schema.spaceMembers.spaceId, space.id),
-            eq(schema.spaceMembers.userId, targetUserId),
+            eq(schema.spaceMemberGrants.spaceId, space.id),
+            eq(schema.spaceMemberGrants.userId, targetUserId),
           ),
         )
         .returning();
@@ -1161,6 +1258,9 @@ export async function updateSpaceMemberRole(
           siteRole,
           role: updated.role,
           isSiteOwner: siteRole === 'owner',
+          source: updated.source,
+          expiresAt: updated.expiresAt?.toISOString() ?? null,
+          expired: isExpired(updated.expiresAt),
           createdAt: target.createdAt.toISOString(),
           updatedAt: updated.updatedAt.toISOString(),
         },
@@ -1170,7 +1270,15 @@ export async function updateSpaceMemberRole(
           eventType: 'member.role_changed',
           targetType: 'user',
           targetId: target.userId,
-          metadata: { from: target.role, to: updated.role },
+          metadata: {
+            from: target.role,
+            to: updated.role,
+            source: { from: target.source, to: updated.source },
+            expiresAt: {
+              from: target.expiresAt?.toISOString() ?? null,
+              to: updated.expiresAt?.toISOString() ?? null,
+            },
+          },
         },
       };
     });
@@ -1212,16 +1320,16 @@ export async function removeSpaceMember(
 
       const [target] = await tx
         .select({
-          userId: schema.spaceMembers.userId,
-          role: schema.spaceMembers.role,
+          userId: schema.spaceMemberGrants.userId,
+          role: schema.spaceMemberGrants.role,
           disabledAt: schema.user.disabledAt,
         })
-        .from(schema.spaceMembers)
-        .innerJoin(schema.user, eq(schema.spaceMembers.userId, schema.user.id))
+        .from(schema.spaceMemberGrants)
+        .innerJoin(schema.user, eq(schema.spaceMemberGrants.userId, schema.user.id))
         .where(
           and(
-            eq(schema.spaceMembers.spaceId, space.id),
-            eq(schema.spaceMembers.userId, targetUserId),
+            eq(schema.spaceMemberGrants.spaceId, space.id),
+            eq(schema.spaceMemberGrants.userId, targetUserId),
           ),
         )
         .limit(1);
@@ -1243,11 +1351,11 @@ export async function removeSpaceMember(
       }
 
       await tx
-        .delete(schema.spaceMembers)
+        .delete(schema.spaceMemberGrants)
         .where(
           and(
-            eq(schema.spaceMembers.spaceId, space.id),
-            eq(schema.spaceMembers.userId, targetUserId),
+            eq(schema.spaceMemberGrants.spaceId, space.id),
+            eq(schema.spaceMemberGrants.userId, targetUserId),
           ),
         );
 

@@ -29,6 +29,7 @@ import {
   parseOpenApiSpec,
   planOpenApiServerRender,
   safeParseOpenApiSpec,
+  utf8ByteLength,
 } from '@/lib/docs/openapi';
 import { renderMarkdown } from '@/lib/docs/render';
 import { splitFrontmatter, validateDocument } from '@/lib/docs/validate';
@@ -148,6 +149,15 @@ components:
           type: string
           example: Version mismatch
 `.trim();
+
+describe('OpenAPI output byte counting', () => {
+  it('counts the same bytes as TextEncoder, including unpaired surrogates', () => {
+    const samples = ['', 'plain "ascii" & <tags>', 'é߿', '中文€', '😀𝄞', '\ud800', '\udc00', '\ud800a', '\ud800\ud800\udc00', 'a\udbff'];
+    for (const sample of samples) {
+      expect(utf8ByteLength(sample), JSON.stringify(sample)).toBe(new TextEncoder().encode(sample).byteLength);
+    }
+  });
+});
 
 describe('v0.5 OpenAPI safe parser, local $ref resolver, and curl generator', () => {
   it('parses OpenAPI 3.1 YAML with local #/components $refs and generates accurate curl commands', () => {

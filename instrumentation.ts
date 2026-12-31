@@ -6,5 +6,9 @@ export async function register() {
     startTelemetry();
     const { startRetentionSweeper } = await import('./lib/collab/retention');
     startRetentionSweeper();
+    const { startAuditRetentionSweeper } = await import('./lib/audit/retention');
+    startAuditRetentionSweeper();
+    const { startWebhookOutboxWorker } = await import('./lib/webhooks/dispatcher');
+    startWebhookOutboxWorker();
   }
 }

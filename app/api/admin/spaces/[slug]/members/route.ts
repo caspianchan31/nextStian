@@ -54,7 +54,12 @@ export async function POST(request: Request, context: SpaceMembersRouteContext) 
     const email = body.email !== undefined ? str(body, 'email') : undefined;
     const role = str(body, 'role') as SpaceRole;
 
-    const member = await addSpaceMember(principal, slug, { userId, email, role });
+    const member = await addSpaceMember(principal, slug, {
+      userId,
+      email,
+      role,
+      expiresAt: body.expiresAt as string | null | undefined,
+    });
     return Response.json(
       { member },
       { status: 201, headers: { 'Cache-Control': cacheControlFor(principal) } },
@@ -79,7 +84,10 @@ export async function PATCH(request: Request, context: SpaceMembersRouteContext)
     const userId = str(body, 'userId');
     const role = str(body, 'role') as SpaceRole;
 
-    const member = await updateSpaceMemberRole(principal, slug, userId, role);
+    const member = await updateSpaceMemberRole(principal, slug, userId, role, {
+      expiresAt: body.expiresAt as string | null | undefined,
+      source: body.source as 'oidc' | undefined,
+    });
     return Response.json(
       { member },
       { headers: { 'Cache-Control': cacheControlFor(principal) } },

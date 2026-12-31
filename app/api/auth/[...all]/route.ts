@@ -8,9 +8,27 @@ function isBlockedPublicSignUp(request: Request): boolean {
   return pathname === '/api/auth/sign-up' || pathname.startsWith('/api/auth/sign-up/');
 }
 
+/**
+ * The identity provider returns the browser with a top-level navigation, which browsers mark as
+ * cross-site. Only that request skips the fetch-metadata check. The Host allowlist still applies,
+ * and the one-time state plus its cookie tie the callback to the browser that started the login.
+ */
+function headersToTrust(request: Request): Headers {
+  const headers = new Headers(request.headers);
+  if (
+    request.method === 'GET' &&
+    /^\/api\/auth\/callback\/[^/]+$/.test(new URL(request.url).pathname) &&
+    headers.get('sec-fetch-mode') === 'navigate' &&
+    headers.get('sec-fetch-dest') === 'document'
+  ) {
+    headers.delete('sec-fetch-site');
+  }
+  return headers;
+}
+
 async function handle(request: Request): Promise<Response> {
   try {
-    assertTrustedRequest(request.headers);
+    assertTrustedRequest(headersToTrust(request));
 
     if (isBlockedPublicSignUp(request)) {
       throw new DocsError(

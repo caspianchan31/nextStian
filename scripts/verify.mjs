@@ -17,13 +17,14 @@
  */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { request as httpRequest } from 'node:http';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 
@@ -95,8 +96,23 @@ const setupToken = `verify-setup-${randomBytes(18).toString('hex')}`; // >24 cha
 const ownerPassword = `OwnerPass!${randomBytes(8).toString('hex')}`;
 const memberPassword = `MemberPass!${randomBytes(8).toString('hex')}`;
 const memberResetPassword = `MemberReset!${randomBytes(8).toString('hex')}`;
+const metricsToken = `verify-metrics-${randomBytes(24).toString('hex')}`;
+
+// Receives the outbox check's webhooks. While `holdWebhooks` is true it never answers.
+const receivedWebhooks = [];
+let holdWebhooks = true;
+const webhookReceiver = createHttpServer((request, response) => {
+  const chunks = [];
+  request.on('data', (chunk) => chunks.push(chunk));
+  request.on('end', () => {
+    receivedWebhooks.push({ headers: request.headers, body: Buffer.concat(chunks).toString('utf8') });
+    if (!holdWebhooks) response.writeHead(204).end();
+  });
+});
+await new Promise((resolve) => webhookReceiver.listen(0, '127.0.0.1', resolve));
 
 const nextBin = createRequire(import.meta.url).resolve('next/dist/bin/next');
+const webhookPreload = pathToFileURL(path.join(project, 'scripts', 'verify-webhook-preload.mjs')).href;
 const serverEnv = {
   ...process.env,
   NODE_ENV: 'production',
@@ -105,6 +121,9 @@ const serverEnv = {
   BETTER_AUTH_SECRET: authSecret,
   BETTER_AUTH_URL: base,
   NEXTSTIAN_SETUP_TOKEN: setupToken,
+  NEXTSTIAN_METRICS_TOKEN: metricsToken,
+  NEXTSTIAN_VERIFY_WEBHOOK_RECEIVER: `http://127.0.0.1:${webhookReceiver.address().port}`,
+  NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${webhookPreload}`.trim(),
 };
 delete serverEnv.NEXTSTIAN_SKIP_STARTER_SEED;
 delete serverEnv.NEXTSTIAN_PGLITE_DATA_DIR;
@@ -112,19 +131,39 @@ delete serverEnv.NEXTSTIAN_ASSETS_DIR;
 delete serverEnv.NEXTSTIAN_S3_BUCKET;
 delete serverEnv.NEXTSTIAN_TRUST_PROXY;
 
-const server = spawn(
-  process.execPath,
-  [nextBin, 'start', '--hostname', '127.0.0.1', '--port', String(port)],
-  { cwd: project, env: serverEnv },
-);
-
 let serverLog = '';
-server.stdout.on('data', (chunk) => {
-  serverLog += chunk.toString();
-});
-server.stderr.on('data', (chunk) => {
-  serverLog += chunk.toString();
-});
+function startServer() {
+  const child = spawn(
+    process.execPath,
+    [nextBin, 'start', '--hostname', '127.0.0.1', '--port', String(port)],
+    { cwd: project, env: serverEnv },
+  );
+  child.stdout.on('data', (chunk) => {
+    serverLog += chunk.toString();
+  });
+  child.stderr.on('data', (chunk) => {
+    serverLog += chunk.toString();
+  });
+  return child;
+}
+let server = startServer();
+
+async function waitForServer() {
+  for (let attempt = 0; ; attempt += 1) {
+    const ready = await fetch(`${base}/api/auth/setup`).then((r) => r.ok, () => false);
+    if (ready) return;
+    assert.ok(attempt < 150 && server.exitCode === null, `server did not start:\n${serverLog}`);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+}
+
+async function waitFor(label, predicate, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await predicate())) {
+    assert.ok(Date.now() < deadline, `timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+}
 
 let passed = 0;
 async function check(name, task) {
@@ -231,12 +270,7 @@ async function issueMcpClient(sessionCookie, name, scopes, pathPrefixes, spaceId
 
 try {
   // Wait for production server readiness
-  for (let attempt = 0; ; attempt += 1) {
-    const ready = await fetch(`${base}/api/auth/setup`).then((r) => r.ok, () => false);
-    if (ready) break;
-    assert.ok(attempt < 150 && server.exitCode === null, `server did not start:\n${serverLog}`);
-    await new Promise((resolve) => setTimeout(resolve, 200));
-  }
+  await waitForServer();
 
   let ownerCookie = '';
   let ownerUser = null;
@@ -2687,7 +2721,121 @@ try {
   });
 
   // -------------------------------------------------------------------------
-  // 18. Zero secret or SQL params leakage in captured server stdout/stderr
+  // 18. Operational surfaces: health, audit authorization, metrics, outbox
+  // -------------------------------------------------------------------------
+  let auditViewerCookie = '';
+  await check('health probes report live and database-ready without credentials', async () => {
+    const live = await jsonReq('/api/health/live');
+    assert.equal(live.status, 200, live.text);
+    const ready = await jsonReq('/api/health/ready');
+    assert.equal(ready.status, 200, ready.text);
+    assert.equal(ready.body.status, 'ok');
+  });
+
+  await check('audit list and export are limited to space managers', async () => {
+    const invite = await jsonReq('/api/admin/invitations', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { email: 'audit-viewer@example.com', role: 'member', expiresInDays: 7 },
+    });
+    assert.equal(invite.status, 200, invite.text);
+    const password = `AuditViewer!${randomBytes(8).toString('hex')}`;
+    secretStringsToScan.push(invite.body.token, password);
+    const accepted = await jsonReq('/api/auth/invite', {
+      method: 'POST',
+      body: {
+        action: 'accept',
+        token: invite.body.token,
+        email: 'audit-viewer@example.com',
+        name: 'Audit Viewer',
+        password,
+      },
+    });
+    assert.equal(accepted.status, 201, accepted.text);
+    auditViewerCookie = extractCookies(accepted.headers);
+    for (const slug of ['ops-member', 'ops-closed']) {
+      const created = await jsonReq('/api/admin/spaces', {
+        method: 'POST',
+        cookie: ownerCookie,
+        body: { slug, name: slug },
+      });
+      assert.ok(created.status < 300, created.text);
+    }
+    const added = await jsonReq('/api/admin/spaces/ops-member/members', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { userId: accepted.body.user.id, role: 'viewer' },
+    });
+    assert.ok(added.status < 300, added.text);
+
+    for (const suffix of ['audit', 'audit/export']) {
+      const route = `/api/admin/spaces/ops-member/${suffix}`;
+      assert.equal((await jsonReq(route, { cookie: ownerCookie })).status, 200, route);
+      assert.equal((await jsonReq(route)).status, 401, route);
+      assert.equal((await jsonReq(route, { cookie: auditViewerCookie })).status, 403, route);
+      const closed = await jsonReq(`/api/admin/spaces/ops-closed/${suffix}`, { cookie: auditViewerCookie });
+      assert.equal(closed.status, 404, closed.text);
+    }
+    const bearer = { Authorization: `Bearer ${boss.token}` };
+    assert.equal((await jsonReq('/api/admin/spaces/ops-member/audit', { headers: bearer })).status, 401);
+    const siteExport = await jsonReq('/api/admin/audit/export', { cookie: auditViewerCookie });
+    assert.equal(siteExport.status, 403, siteExport.text);
+  });
+
+  await check('metrics need an admin session or the scrape token and expose request timings', async () => {
+    assert.equal((await jsonReq('/api/admin/metrics')).status, 401);
+    assert.equal((await jsonReq('/api/admin/metrics', { cookie: auditViewerCookie })).status, 403);
+    const scraped = await jsonReq('/api/admin/metrics', {
+      headers: { Authorization: `Bearer ${metricsToken}` },
+    });
+    assert.equal(scraped.status, 200, scraped.text);
+    assert.match(scraped.text, /nextstian_http_request_duration_seconds_count/);
+    assert.match(scraped.text, /nextstian_db_query_duration_seconds_count/);
+  });
+
+  await check('a queued webhook survives a server restart and the built-in worker delivers it', async () => {
+    const hook = await jsonReq('/api/admin/spaces/main/webhooks', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { name: 'Restart check', url: 'https://203.0.114.10/hook', events: ['doc.created'] },
+    });
+    assert.equal(hook.status, 201, hook.text);
+    secretStringsToScan.push(hook.body.signingSecret);
+
+    const created = await jsonReq('/api/v1/pages', {
+      method: 'POST',
+      cookie: ownerCookie,
+      body: { space: 'main', path: 'verify-outbox.mdx', title: 'Outbox', content: 'Queued.' },
+    });
+    assert.equal(created.status, 201, created.text);
+    await waitFor('the first delivery attempt', () => receivedWebhooks.length === 1, 15_000);
+
+    const exited = new Promise((resolve) => server.once('exit', resolve));
+    server.kill('SIGKILL');
+    await exited;
+    holdWebhooks = false;
+    server = startServer();
+    await waitForServer();
+    await waitFor('redelivery after restart', () => receivedWebhooks.length === 2, 60_000);
+
+    const [first, second] = receivedWebhooks.map((entry) => JSON.parse(entry.body));
+    assert.equal(second.id, first.id);
+    assert.equal(second.event, 'doc.created');
+    assert.equal(second.data.path, 'verify-outbox.mdx');
+    const { headers, body } = receivedWebhooks[1];
+    const digest = createHmac('sha256', hook.body.signingSecret)
+      .update(`${headers['x-nextstian-timestamp']}.${body}`, 'utf8')
+      .digest('hex');
+    assert.equal(headers['x-nextstian-signature-256'], `sha256=${digest}`);
+
+    assert.equal((await jsonReq('/api/admin/webhooks/outbox', { method: 'POST' })).status, 401);
+    const run = await jsonReq('/api/admin/webhooks/outbox', { method: 'POST', cookie: ownerCookie });
+    assert.equal(run.status, 200, run.text);
+    assert.equal(typeof run.body.claimed, 'number', run.text);
+  });
+
+  // -------------------------------------------------------------------------
+  // 19. Zero secret or SQL params leakage in captured server stdout/stderr
   // -------------------------------------------------------------------------
   await check('server stdout/stderr contains zero secrets, passwords, tokens, or raw SQL params dumps', async () => {
     for (const secret of secretStringsToScan) {
@@ -2704,6 +2852,8 @@ try {
   process.exitCode = 1;
 } finally {
   await Promise.allSettled(mcpClients.map((client) => client.close()));
+  webhookReceiver.closeAllConnections();
+  webhookReceiver.close();
   if (server.exitCode === null) {
     server.kill();
     await Promise.race([

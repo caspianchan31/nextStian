@@ -56,6 +56,7 @@ import {
   type SpaceNavItem,
 } from '@/lib/client/spaces';
 import { refreshStats } from '@/lib/client/stats';
+import { KeyGovernanceDialog, RevokeAccessDialog } from './key-governance-actions';
 import { ConnectPanel } from './connect-panel';
 import { SpaceVisibilityIcon } from './space-switcher';
 import { ModalDialog } from './ui/modal-dialog';
@@ -81,6 +82,8 @@ interface Key {
   createdAt: string;
   lastUsedAt?: string;
   revokedAt?: string;
+  rotatedAt?: string;
+  pendingRotation?: boolean;
 }
 
 interface Invitation {
@@ -145,12 +148,14 @@ function MemberActionsMenu({
   member,
   isBusy,
   onResetPassword,
+  onRevokeAccess,
   onToggleStatus,
   onRemove,
 }: {
   member: TeamUser;
   isBusy: boolean;
   onResetPassword: () => void;
+  onRevokeAccess: () => void;
   onToggleStatus: () => void;
   onRemove: () => void;
 }) {
@@ -222,6 +227,20 @@ function MemberActionsMenu({
                   type="button"
                   role="menuitem"
                   disabled={isBusy}
+                  onClick={() => {
+                    setOpen(false);
+                    onRevokeAccess();
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-[9px] px-2.5 py-2 text-start text-[12.5px] font-medium text-[var(--lg-red)] transition-colors hover:bg-[var(--lg-red-soft)] disabled:opacity-45"
+                >
+                  <ShieldBan className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />
+                  <span className="whitespace-nowrap">紧急撤销访问</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={isBusy}
                   title={
                     isDisabled
                       ? '重新启用该成员账号'
@@ -286,6 +305,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
   const [resetPassword, setResetPassword] = useState('');
   const [resetBusy, setResetBusy] = useState(false);
   const [copiedResetPwd, setCopiedResetPwd] = useState(false);
+  const [revokeTarget, setRevokeTarget] = useState<TeamUser | null>(null);
   const [busy, setBusy] = useState(false);
   const [memberBusyId, setMemberBusyId] = useState<string | null>(null);
   const [origin, setOrigin] = useState('http://127.0.0.1:3000');
@@ -653,8 +673,8 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
             团队成员 · {users.length}
           </div>
           <div className="overflow-x-auto rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-sheet)]">
-            <table className="w-full min-w-[460px] border-separate border-spacing-0">
-              <thead>
+            <table className="w-full min-w-[460px] border-separate border-spacing-0 max-sm:block max-sm:min-w-0">
+              <thead className="max-sm:hidden">
                 <tr className="bg-[var(--lg-surface-subtle)]">
                   <th className="whitespace-nowrap border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
                     成员
@@ -667,7 +687,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                   </th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="max-sm:block">
                 {users.map((member, idx) => {
                   const isLast = idx === users.length - 1;
                   const isSelf = member.id === currentUserId;
@@ -675,15 +695,18 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                   const manageable = canManageMember(member);
                   const isBusy = memberBusyId === member.id;
                   return (
-                    <tr key={member.id} className={isDisabled ? 'opacity-65' : ''}>
-                      <td className={`px-3.5 py-3 text-[12.5px] ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
+                    <tr
+                      key={member.id}
+                      className={`max-sm:block max-sm:border-b max-sm:border-[var(--lg-hairline)] max-sm:py-1.5 ${isDisabled ? 'opacity-65' : ''}`}
+                    >
+                      <td className={`break-all px-3.5 py-3 text-[12.5px] max-sm:block max-sm:!border-b-0 max-sm:!py-1 ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
                         <div className="flex items-center gap-1.5">
                           <span className="font-semibold text-[var(--lg-text)]">{member.name}</span>
                           {isSelf && <span className="text-[11px] text-[var(--lg-text-3)]">(当前)</span>}
                         </div>
                         <div className="lg-mono text-[11px] text-[var(--lg-text-3)]">{member.email}</div>
                       </td>
-                      <td className={`px-3.5 py-3 ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
+                      <td className={`px-3.5 py-3 max-sm:block max-sm:!border-b-0 max-sm:!py-1 ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span
                             className="lg-chip !text-[10.5px]"
@@ -702,7 +725,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                           </span>
                         </div>
                       </td>
-                      <td className={`whitespace-nowrap px-3.5 py-3 text-end ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
+                      <td className={`whitespace-nowrap px-3.5 py-3 text-end max-sm:block max-sm:!border-b-0 max-sm:!py-1 ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
                         {manageable ? (
                           <div className="inline-flex items-center justify-end gap-1.5 whitespace-nowrap">
                             {canChangeRoles && (
@@ -723,6 +746,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                                 setResetPassword(generateTemporaryPassword(16));
                                 setCopiedResetPwd(false);
                               }}
+                              onRevokeAccess={() => setRevokeTarget(member)}
                               onToggleStatus={() => void handleToggleUserStatus(member)}
                               onRemove={() => setRemoveTarget(member)}
                             />
@@ -737,6 +761,10 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
               </tbody>
             </table>
           </div>
+
+          {revokeTarget && (
+            <RevokeAccessDialog user={revokeTarget} onClose={() => setRevokeTarget(null)} onRevoked={loadTeam} />
+          )}
 
           {removeTarget && (
             <ModalDialog
@@ -942,6 +970,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
   const [selected, setSelected] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
+  const [governing, setGoverning] = useState<{ action: 'rotate' | 'transfer'; key: Key } | null>(null);
   useEffect(() => {
     if (!confirming) return;
     const timer = setTimeout(() => setConfirming(null), 4000);
@@ -1086,6 +1115,33 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
     [confirming, editingId, issued, load, resetKeyForm],
   );
 
+  const dropLocalCopy = useCallback((id: string) => {
+    setLocalTokens((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
+
+  const applyRotatedKey = useCallback(
+    async (result: { token: string; key: Key }) => {
+      dropLocalCopy(result.key.id);
+      setIssued(result);
+      setSelected(result.key.id);
+      await load().catch((error) => toast.error((error as Error).message));
+    },
+    [dropLocalCopy, load],
+  );
+
+  const applyTransferredKey = useCallback(
+    async (key: Key) => {
+      dropLocalCopy(key.id);
+      setIssued((prev) => (prev?.key.id === key.id ? null : prev));
+      await Promise.all([load(), refreshStats()]).catch((error) => toast.error((error as Error).message));
+    },
+    [dropLocalCopy, load],
+  );
+
   const columns = useMemo(
     () => [
       columnHelper.accessor('name', {
@@ -1115,14 +1171,22 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                 <div className="flex items-center gap-2">
                   <span className="truncate font-semibold text-[var(--lg-text)]">{key.name}</span>
                   {!revoked && <span className="lg-status-dot !h-1.5 !w-1.5" title="活跃中" />}
+                  {!revoked && key.pendingRotation && (
+                    <span className="lg-chip whitespace-nowrap !text-[10px]" data-tone="amber">
+                      待负责人轮换
+                    </span>
+                  )}
                 </div>
                 <div className="lg-mono text-[11px] text-[var(--lg-text-3)]">{key.hint}…</div>
-                {!revoked && key.userId === currentUser?.id && !key.recoverable && !localTokens[key.id] && (
+                {key.rotatedAt && (
+                  <div className="text-[11px] text-[var(--lg-text-3)]">轮换于 {formatTime(key.rotatedAt)}</div>
+                )}
+                {!revoked && key.userId === currentUser?.id && !key.recoverable && !key.pendingRotation && !localTokens[key.id] && (
                   <div
                     className="text-[11px] text-[var(--lg-text-3)]"
                     title="如果当时签发它的浏览器里还留着明文，用那个浏览器打开本页即可补传"
                   >
-                    创建于旧版本，无法找回，请重新签发
+                    创建于旧版本，无法找回，请轮换或重新签发
                   </div>
                 )}
               </div>
@@ -1207,7 +1271,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
         cell: (info) => {
           const key = info.row.original;
           return (
-            <div className="flex flex-col whitespace-nowrap text-end">
+            <div className="flex flex-col whitespace-nowrap text-end max-sm:text-start">
               <span className="lg-mono whitespace-nowrap text-[12px] text-[var(--lg-text-2)]">
                 {formatTime(key.createdAt)}
               </span>
@@ -1235,7 +1299,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
             );
           }
           return (
-            <div className="flex items-center justify-end gap-1.5 whitespace-nowrap">
+            <div className="flex items-center justify-end gap-1.5 whitespace-nowrap max-sm:flex-wrap max-sm:justify-start">
               <button
                 type="button"
                 className={`lg-btn lg-btn-sm shrink-0 whitespace-nowrap ${
@@ -1264,6 +1328,24 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                 <Pencil className="h-3.5 w-3.5" />
                 编辑权限
               </button>
+              {key.userId === currentUser?.id && (
+                <button
+                  type="button"
+                  className="lg-btn lg-btn-sm shrink-0 whitespace-nowrap"
+                  onClick={() => setGoverning({ action: 'rotate', key })}
+                >
+                  轮换
+                </button>
+              )}
+              {isAdmin && (
+                <button
+                  type="button"
+                  className="lg-btn lg-btn-sm shrink-0 whitespace-nowrap"
+                  onClick={() => setGoverning({ action: 'transfer', key })}
+                >
+                  变更负责人
+                </button>
+              )}
               <button
                 type="button"
                 className="lg-btn-destructive shrink-0 whitespace-nowrap"
@@ -1278,7 +1360,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
         },
       }),
     ],
-    [beginEditKey, confirming, copyKey, copiedKeyId, currentUser?.id, localTokens, revokeKey, selected, spaceSlugById],
+    [beginEditKey, confirming, copyKey, copiedKeyId, currentUser?.id, isAdmin, localTokens, revokeKey, selected, spaceSlugById],
   );
 
   const table = useReactTable({
@@ -1562,8 +1644,8 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
           </div>
         ) : (
           <div className="overflow-x-auto rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-sheet)]">
-            <table className="w-full min-w-[860px] border-separate border-spacing-0">
-              <thead>
+            <table className="w-full min-w-[860px] border-separate border-spacing-0 max-sm:block max-sm:min-w-0">
+              <thead className="max-sm:hidden">
                 {table.getHeaderGroups().map((headerGroup) => (
                   <tr key={headerGroup.id} className="bg-[var(--lg-surface-subtle)]">
                     {headerGroup.headers.map((header) => {
@@ -1598,13 +1680,13 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                   </tr>
                 ))}
               </thead>
-              <tbody>
+              <tbody className="max-sm:block">
                 {table.getRowModel().rows.map((row, rowIndex, allRows) => {
                   const isLast = rowIndex === allRows.length - 1;
                   return (
                     <tr
                       key={row.id}
-                      className={`transition-colors hover:bg-[var(--lg-surface-subtle)] ${
+                      className={`transition-colors hover:bg-[var(--lg-surface-subtle)] max-sm:block max-sm:border-b max-sm:border-[var(--lg-hairline)] max-sm:py-2 ${
                         row.original.revokedAt ? 'opacity-50' : ''
                       }`}
                     >
@@ -1616,7 +1698,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                         return (
                           <td
                             key={cell.id}
-                            className={`px-4 py-3.5 align-middle text-[13px] ${
+                            className={`px-4 py-3.5 align-middle text-[13px] max-sm:block max-sm:!border-b-0 max-sm:!py-1.5 ${
                               nowrapCell ? 'whitespace-nowrap' : ''
                             } ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}
                           >
@@ -1639,13 +1721,25 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
         missingTokenNote={
           !current
             ? undefined
-            : current.userId === currentUser?.id && (current.recoverable || localTokens[current.id])
+            : current.pendingRotation
+              ? '这把 Key 移交后还没有轮换，旧密钥已失效。请负责人点“轮换”生成新密钥。'
+              : current.userId === currentUser?.id && (current.recoverable || localTokens[current.id])
               ? '下面是占位符。在上方列表点“复制 Key”取回明文后替换，或配置环境变量 NEXTSTIAN_API_KEY。'
               : current.userId === currentUser?.id
-                ? '这把 Key 的明文无法取回。请用你保存过的密钥替换占位符，没有保存就重新签发。'
+                ? '这把 Key 的明文无法取回。请用你保存过的密钥替换占位符，没有保存就轮换或重新签发。'
                 : '只有创建者能取回这把 Key 的明文。请让创建者复制后替换占位符。'
         }
       />
+
+      {governing && (
+        <KeyGovernanceDialog
+          action={governing.action}
+          apiKey={governing.key}
+          onClose={() => setGoverning(null)}
+          onRotated={applyRotatedKey}
+          onTransferred={applyTransferredKey}
+        />
+      )}
 
       {/* Team & Invitations Management (Owner / Admin only) */}
       {isAdmin && currentUser && (

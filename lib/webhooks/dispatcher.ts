@@ -5,8 +5,8 @@ import net from 'node:net';
 import { and, desc, eq, isNull, lte, lt, notInArray, or } from 'drizzle-orm';
 import { sanitizeErrorForLog } from '@/lib/auth/guard';
 import { isValidWebhookEvent, type ActorType, type WebhookEvent } from '@/lib/auth/types';
-import { ensureDbReady, getActiveDbIfReady, schema } from '@/lib/db';
-import type { WebhookDeliveryRow } from '@/lib/db/schema';
+import { ensureDbReady, getActiveDbIfReady, schema, type AppDb, type AppTx } from '@/lib/db';
+import type { WebhookDeliveryRow, WebhookOutboxRow } from '@/lib/db/schema';
 import { DocsError } from '@/lib/errors';
 import { notifyWebhookFailure } from '@/lib/collab/events';
 import { hasWebhookSinks, runWebhookSinks } from '@/lib/extensions/sinks';
@@ -27,6 +27,8 @@ export const WEBHOOK_MAX_DELIVERIES_PER_SPACE = 100;
 export const WEBHOOK_DISPATCH_CONCURRENCY = 5;
 export const WEBHOOK_OUTBOX_MAX_ATTEMPTS = 5;
 export const WEBHOOK_OUTBOX_BATCH_SIZE = 20;
+export const WEBHOOK_OUTBOX_MAX_AGE_MS = 24 * 3_600_000;
+export const WEBHOOK_WORKER_INTERVAL_MS = 5_000;
 export const WEBHOOK_USER_AGENT = 'NextStian-Webhook/0.5';
 export const WEBHOOK_REDIRECT_ERROR = 'Redirect responses are not allowed for webhooks';
 
@@ -175,7 +177,7 @@ function sanitizeValue(value: unknown, depth: number): unknown {
     return value;
   }
   if (typeof value === 'string') {
-    return value.replace(/\0/g, '').slice(0, 512);
+    return value.replace(/\0/g, '').slice(0, 512).replace(/\p{Surrogate}/gu, '');
   }
   if (depth >= 4) {
     return undefined;
@@ -598,18 +600,129 @@ export interface ProcessWebhookOutboxResult {
   deadLettered: number;
 }
 
+type OutboxOutcome = 'delivered' | 'retried' | 'deadLettered';
+
 /**
- * Processes due durable webhook retries. Call this from a cron job or the admin
- * worker endpoint. Rows are leased briefly so multiple workers can run safely.
+ * Leases one due row, attempts it and records the outcome. Returns `null` when another
+ * worker holds the row or it is not due. A row whose first attempt succeeds is removed;
+ * a row that needed retries or gave up is kept with `completedAt` set.
+ */
+async function deliverOutboxRow(
+  db: AppDb,
+  id: string,
+  clock: () => Date,
+): Promise<OutboxOutcome | null> {
+  const now = clock();
+  const [claimed]: WebhookOutboxRow[] = await db
+    .update(schema.webhookOutbox)
+    .set({ lockedUntil: new Date(now.getTime() + WEBHOOK_TIMEOUT_MS * 2) })
+    .where(
+      and(
+        eq(schema.webhookOutbox.id, id),
+        isNull(schema.webhookOutbox.completedAt),
+        lte(schema.webhookOutbox.nextAttemptAt, now),
+        or(isNull(schema.webhookOutbox.lockedUntil), lt(schema.webhookOutbox.lockedUntil, now)),
+      ),
+    )
+    .returning();
+  if (!claimed) return null;
+  const byId = eq(schema.webhookOutbox.id, claimed.id);
+
+  const [hook] = await db
+    .select()
+    .from(schema.webhooks)
+    .where(eq(schema.webhooks.id, claimed.webhookId))
+    .limit(1);
+  if (!hook || !hook.enabled) {
+    await db
+      .update(schema.webhookOutbox)
+      .set({ completedAt: now, lockedUntil: null, lastError: hook ? 'Webhook is disabled' : 'Webhook was deleted' })
+      .where(byId);
+    return 'deadLettered';
+  }
+
+  const delivery = await deliverWebhook({
+    webhookId: hook.id,
+    spaceId: claimed.spaceId,
+    spaceSlug: claimed.spaceSlug,
+    url: hook.url,
+    secret: hook.secret,
+    event: claimed.event as WebhookEvent,
+    actor: { type: claimed.actorType, id: claimed.actorId, name: claimed.actorName },
+    data: claimed.data,
+    messageId: claimed.id,
+    occurredAt: claimed.createdAt.toISOString(),
+    suppressOutbox: true,
+  });
+  if (delivery.ok) {
+    if (claimed.attempts === 0) {
+      await db.delete(schema.webhookOutbox).where(byId);
+    } else {
+      await db.update(schema.webhookOutbox).set({ completedAt: now, lockedUntil: null, lastError: null }).where(byId);
+    }
+    return 'delivered';
+  }
+
+  const attempts = claimed.attempts + 1;
+  const terminal = attempts >= WEBHOOK_OUTBOX_MAX_ATTEMPTS;
+  await db
+    .update(schema.webhookOutbox)
+    .set({
+      attempts,
+      nextAttemptAt: new Date(now.getTime() + webhookRetryDelayMs(attempts)),
+      lockedUntil: null,
+      lastError: delivery.error,
+      ...(terminal ? { completedAt: now } : {}),
+    })
+    .where(byId);
+  if (terminal) {
+    await notifyWebhookFailure({
+      spaceId: claimed.spaceId,
+      webhookId: claimed.webhookId,
+      deadLetterId: claimed.id,
+    });
+    return 'deadLettered';
+  }
+  if (attempts === 1 && claimed.event !== 'webhook.ping') {
+    await notifyWebhookFailure({ spaceId: claimed.spaceId, webhookId: claimed.webhookId });
+  }
+  return 'retried';
+}
+
+/**
+ * Closes rows that are too old to be worth sending, without delivering or notifying. This covers
+ * rows left behind by releases that had no built-in worker.
+ */
+async function expireWebhookOutbox(db: AppDb, now: Date): Promise<void> {
+  const expired = await db
+    .update(schema.webhookOutbox)
+    .set({ completedAt: now, lockedUntil: null, lastError: 'Expired: not delivered within 24 hours' })
+    .where(
+      and(
+        isNull(schema.webhookOutbox.completedAt),
+        lt(schema.webhookOutbox.createdAt, new Date(now.getTime() - WEBHOOK_OUTBOX_MAX_AGE_MS)),
+        or(isNull(schema.webhookOutbox.lockedUntil), lt(schema.webhookOutbox.lockedUntil, now)),
+      ),
+    )
+    .returning({ id: schema.webhookOutbox.id });
+  if (expired.length > 0) console.warn(`[webhooks] outbox_rows_expired count=${expired.length}`);
+}
+
+/**
+ * Delivers one batch of due outbox rows: first attempts left behind by a stopped process
+ * and retries. Rows are leased briefly so multiple workers can run safely.
  */
 export async function processWebhookOutbox(
   options: { limit?: number; now?: Date } = {},
 ): Promise<ProcessWebhookOutboxResult> {
   const db = await ensureDbReady();
-  const now = options.now ?? new Date();
+  const offset = options.now ? options.now.getTime() - Date.now() : 0;
+  const clock = () => new Date(Date.now() + offset);
+  const now = clock();
   const limit = Math.max(1, Math.min(WEBHOOK_OUTBOX_BATCH_SIZE, Math.floor(options.limit ?? WEBHOOK_OUTBOX_BATCH_SIZE)));
+  await expireWebhookOutbox(db, now);
   const dueRows = await db
-    .select()
+    .select({ id: schema.webhookOutbox.id })
     .from(schema.webhookOutbox)
     .where(
       and(
@@ -622,79 +735,36 @@ export async function processWebhookOutbox(
     .limit(limit);
 
   const result: ProcessWebhookOutboxResult = { claimed: 0, delivered: 0, retried: 0, deadLettered: 0 };
-  for (const row of dueRows) {
-    const leaseUntil = new Date(now.getTime() + WEBHOOK_TIMEOUT_MS * 2);
-    const [claimed] = await db
-      .update(schema.webhookOutbox)
-      .set({ lockedUntil: leaseUntil })
-      .where(
-        and(
-          eq(schema.webhookOutbox.id, row.id),
-          isNull(schema.webhookOutbox.completedAt),
-          or(isNull(schema.webhookOutbox.lockedUntil), lt(schema.webhookOutbox.lockedUntil, now)),
-        ),
-      )
-      .returning();
-    if (!claimed) continue;
-    result.claimed += 1;
-
-    const [hook] = await db
-      .select()
-      .from(schema.webhooks)
-      .where(eq(schema.webhooks.id, claimed.webhookId))
-      .limit(1);
-    if (!hook || !hook.enabled) {
-      await db
-        .update(schema.webhookOutbox)
-        .set({ completedAt: now, lockedUntil: null, lastError: hook ? 'Webhook is disabled' : 'Webhook was deleted' })
-        .where(eq(schema.webhookOutbox.id, claimed.id));
-      result.deadLettered += 1;
-      continue;
+  await runBoundedAllSettled(dueRows, WEBHOOK_DISPATCH_CONCURRENCY, async ({ id }) => {
+    try {
+      const outcome = await deliverOutboxRow(db, id, clock);
+      if (!outcome) return;
+      result.claimed += 1;
+      result[outcome] += 1;
+    } catch (error) {
+      console.error('Failed to process webhook outbox row:', sanitizeErrorForLog(error));
     }
-
-    const delivery = await deliverWebhook({
-      webhookId: hook.id,
-      spaceId: claimed.spaceId,
-      spaceSlug: claimed.spaceSlug,
-      url: hook.url,
-      secret: hook.secret,
-      event: claimed.event as WebhookEvent,
-      actor: { type: claimed.actorType, id: claimed.actorId, name: claimed.actorName },
-      data: claimed.data,
-      messageId: claimed.id,
-      occurredAt: claimed.createdAt.toISOString(),
-      suppressOutbox: true,
-    });
-    if (delivery.ok) {
-      await db.update(schema.webhookOutbox).set({ completedAt: now, lockedUntil: null, lastError: null }).where(eq(schema.webhookOutbox.id, claimed.id));
-      result.delivered += 1;
-      continue;
-    }
-
-    const nextAttempts = claimed.attempts + 1;
-    const terminal = nextAttempts >= WEBHOOK_OUTBOX_MAX_ATTEMPTS;
-    await db
-      .update(schema.webhookOutbox)
-      .set({
-        attempts: nextAttempts,
-        nextAttemptAt: new Date(now.getTime() + webhookRetryDelayMs(nextAttempts)),
-        lockedUntil: null,
-        lastError: delivery.error,
-        ...(terminal ? { completedAt: now } : {}),
-      })
-      .where(eq(schema.webhookOutbox.id, claimed.id));
-    if (terminal) {
-      result.deadLettered += 1;
-      await notifyWebhookFailure({
-        spaceId: claimed.spaceId,
-        webhookId: claimed.webhookId,
-        deadLetterId: claimed.id,
-      });
-    } else {
-      result.retried += 1;
-    }
-  }
+  });
   return result;
+}
+
+/** Built-in worker, started from `instrumentation.ts`. Returns a function that stops it. */
+export function startWebhookOutboxWorker(intervalMs = WEBHOOK_WORKER_INTERVAL_MS): () => void {
+  let running = false;
+  const run = async () => {
+    if (running) return;
+    running = true;
+    try {
+      while ((await processWebhookOutbox()).claimed === WEBHOOK_OUTBOX_BATCH_SIZE);
+    } catch (error) {
+      console.error('[webhooks] outbox_worker_failed', sanitizeErrorForLog(error));
+    } finally {
+      running = false;
+    }
+  };
+  const timer = setInterval(() => void run(), intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 async function runBoundedAllSettled<T>(
@@ -732,29 +802,66 @@ export async function flushPendingWebhooksForTests(): Promise<void> {
   }
 }
 
-/**
- * Emits a space-scoped webhook event to all enabled webhooks subscribed to
- * `payload.event`. Designed to be invoked after the originating DB transaction
- * commits (`void emitSpaceWebhookEvent(...)` or `await emitSpaceWebhookEvent(...)`);
- * never throws and never disrupts document or proposal mutations.
- */
-export function emitSpaceWebhookEvent(payload: SpaceWebhookEventPayload): Promise<void> {
-  return emitSpaceWebhookEvents([payload]);
+export interface QueuedWebhookEvents {
+  payloads: readonly SpaceWebhookEventPayload[];
+  /** Outbox row IDs, one group per payload that has subscribers, in commit order. */
+  groups: string[][];
+  occurredAt: Date;
 }
 
 /**
- * Emits one or more space-scoped webhook events sequentially in order under a single
- * tracked background task (for atomic multi-event commits like `batchWriteDocs` and
- * `approveProposal`). Installed webhook sinks receive every event, subscribed or not.
- * Never throws and never disrupts document or proposal mutations.
+ * Writes one outbox row per subscribed webhook inside the transaction that changes the
+ * data, so a committed change always has its events queued. Pass the result to
+ * `dispatchQueuedWebhookEvents` after the commit.
  */
-export function emitSpaceWebhookEvents(
+export async function enqueueWebhookEventsTx(
+  tx: AppTx,
   payloads: readonly SpaceWebhookEventPayload[],
-): Promise<void> {
-  if (payloads.length === 0) return Promise.resolve();
-  const occurredAt = new Date().toISOString();
+): Promise<QueuedWebhookEvents> {
+  const occurredAt = new Date();
+  const groups: string[][] = [];
+  for (const payload of payloads) {
+    const candidates = await tx
+      .select({ id: schema.webhooks.id, events: schema.webhooks.events })
+      .from(schema.webhooks)
+      .where(and(eq(schema.webhooks.spaceId, payload.spaceId), eq(schema.webhooks.enabled, true)))
+      .for('key share');
+    const matching = candidates.filter(
+      (hook) => Array.isArray(hook.events) && hook.events.includes(payload.event),
+    );
+    if (matching.length === 0) continue;
+
+    const data = sanitizeWebhookData(payload.data);
+    const rows = matching.map((hook) => ({
+      id: newMessageId(),
+      webhookId: hook.id,
+      spaceId: payload.spaceId,
+      event: payload.event,
+      spaceSlug: payload.spaceSlug,
+      actorType: payload.actor.type,
+      actorId: payload.actor.id,
+      actorName: payload.actor.name,
+      data,
+      attempts: 0,
+      nextAttemptAt: occurredAt,
+      createdAt: occurredAt,
+    }));
+    await tx.insert(schema.webhookOutbox).values(rows);
+    groups.push(rows.map((row) => row.id));
+  }
+  return { payloads, groups, occurredAt };
+}
+
+/**
+ * Attempts the queued rows right away, one event after another in commit order, and hands
+ * every event to the installed webhook sinks. Rows not finished here stay in the outbox for
+ * the worker. Never throws.
+ */
+export function dispatchQueuedWebhookEvents(queued: QueuedWebhookEvents | undefined): Promise<void> {
+  if (!queued || queued.payloads.length === 0) return Promise.resolve();
+  const occurredAt = queued.occurredAt.toISOString();
   const sinks = hasWebhookSinks()
-    ? payloads.map((payload) =>
+    ? queued.payloads.map((payload) =>
         runWebhookSinks({
           version: WEBHOOK_ENVELOPE_VERSION,
           id: newMessageId(),
@@ -766,51 +873,43 @@ export function emitSpaceWebhookEvents(
         }),
       )
     : [];
-  const task = (async () => {
-    for (const payload of payloads) {
+  return trackWebhookTask(async () => {
+    for (const group of queued.groups) {
       try {
         const db = getActiveDbIfReady();
         if (!db) break;
-        const candidates = await db
-          .select()
-          .from(schema.webhooks)
-          .where(
-            and(eq(schema.webhooks.spaceId, payload.spaceId), eq(schema.webhooks.enabled, true)),
-          );
-
-        const matching = candidates.filter(
-          (hook) => Array.isArray(hook.events) && hook.events.includes(payload.event),
-        );
-        if (matching.length === 0) continue;
-
-        await runBoundedAllSettled(matching, WEBHOOK_DISPATCH_CONCURRENCY, async (hook) => {
-          await deliverWebhook({
-            webhookId: hook.id,
-            spaceId: payload.spaceId,
-            spaceSlug: payload.spaceSlug,
-            url: hook.url,
-            secret: hook.secret,
-            event: payload.event,
-            actor: {
-              type: payload.actor.type,
-              name: payload.actor.name,
-            },
-            data: payload.data,
-            occurredAt,
-          });
+        await runBoundedAllSettled(group, WEBHOOK_DISPATCH_CONCURRENCY, async (id) => {
+          await deliverOutboxRow(db, id, () => new Date());
         });
       } catch (error) {
         if (getActiveDbIfReady()) {
-          console.error('Failed to emit space webhook event:', sanitizeErrorForLog(error));
+          console.error('Failed to dispatch webhook event:', sanitizeErrorForLog(error));
         }
       }
     }
     await Promise.allSettled(sinks);
-  })();
+  });
+}
 
+function trackWebhookTask(run: () => Promise<void>): Promise<void> {
+  const task = run();
   pendingWebhookEmissions.add(task);
   void task.finally(() => {
     pendingWebhookEmissions.delete(task);
   });
   return task;
+}
+
+/** Queues and dispatches an event that is not tied to a data change. Never throws. */
+export function emitSpaceWebhookEvent(payload: SpaceWebhookEventPayload): Promise<void> {
+  return trackWebhookTask(async () => {
+    let queued: QueuedWebhookEvents = { payloads: [payload], groups: [], occurredAt: new Date() };
+    try {
+      const db = getActiveDbIfReady();
+      if (db) queued = await db.transaction((tx) => enqueueWebhookEventsTx(tx, [payload]));
+    } catch (error) {
+      console.error('Failed to emit space webhook event:', sanitizeErrorForLog(error));
+    }
+    await dispatchQueuedWebhookEvents(queued);
+  });
 }

@@ -70,6 +70,7 @@ function isSpaceVisible(
 }
 import { contentSignature } from './signature';
 import { validateDocument, type Frontmatter } from './validate';
+import { ParseBudgetError } from './parse-budget';
 
 export const MAX_ZIP_COMPRESSED_BYTES = 50 * 1024 * 1024; // 50 MiB
 export const MAX_IMPORT_TOTAL_BYTES = 50 * 1024 * 1024; // 50 MiB uncompressed total
@@ -480,6 +481,8 @@ function validateEntries(rawEntries: RawEntry[]): {
         });
       } catch (error) {
         errors.push({ path: canonicalPath, message: (error as Error).message });
+        /* One import gets one over-budget document; checking the rest could hold the server for hours. */
+        if (error instanceof ParseBudgetError) break;
       }
     }
   }

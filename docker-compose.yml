@@ -1,4 +1,4 @@
-# NextStian v1.5.2 Production Docker Compose
+# NextStian v2.0.0 Production Docker Compose
 #
 # Quick start:
 #   1. cp .env.example .env
@@ -114,13 +114,14 @@ services:
       NEXTSTIAN_OIDC_AUTO_PROVISION: ${NEXTSTIAN_OIDC_AUTO_PROVISION:-}
       NEXTSTIAN_OIDC_GROUPS_CLAIM: ${NEXTSTIAN_OIDC_GROUPS_CLAIM:-groups}
       NEXTSTIAN_OIDC_GROUP_SPACE_ROLES: ${NEXTSTIAN_OIDC_GROUP_SPACE_ROLES:-}
+      NEXTSTIAN_AUDIT_RETENTION_DAYS: ${NEXTSTIAN_AUDIT_RETENTION_DAYS:-}
     healthcheck:
       test:
         [
           "CMD",
           "node",
           "-e",
-          "fetch('http://127.0.0.1:3000/api/stats').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+          "fetch('http://127.0.0.1:3000/api/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
         ]
       interval: 15s
       timeout: 5s

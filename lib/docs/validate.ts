@@ -17,10 +17,20 @@ import {
   validateOpenApiBlockInDocument,
   type OpenApiOutputBudget,
 } from './openapi';
+import { WRITE_PARSE_BUDGET_MS, withParseBudget } from './parse-budget';
 
 export { MAX_MATH_EXPRESSIONS };
 
 export const MAX_DOC_BYTES = 256 * 1024;
+export const MAX_FRONTMATTER_BYTES = 64 * 1024;
+/** Typesetting one expression grows faster than its length. */
+export const MAX_MATH_LENGTH = 16_000;
+/** Every row of a table is rendered at the width of its header. */
+export const MAX_TABLE_CELLS = 50_000;
+/** A reference repeats the address and title of its definition wherever it is used. */
+export const MAX_REFERENCED_CHARS = 1024 * 1024;
+/** Heading ids are read with a pattern whose cost grows with the square of the heading. */
+export const MAX_HEADING_LENGTH = 4_000;
 const MAX_DEPTH = 40;
 
 export function containsNul(value: unknown, depth = 0): boolean {
@@ -101,6 +111,9 @@ export function splitFrontmatter(source: string): SplitDocument {
 
 export function readFrontmatter(yaml: string): Record<string, unknown> {
   if (yaml.trim() === '') return {};
+  if (Buffer.byteLength(yaml, 'utf8') > MAX_FRONTMATTER_BYTES) {
+    throw new DocsError('invalid_content', `Frontmatter exceeds ${MAX_FRONTMATTER_BYTES / 1024} KiB`);
+  }
   let data: unknown;
   try {
     data = parseYaml(yaml, { maxAliasCount: 0 });
@@ -138,7 +151,29 @@ function reject(node: MdNode, reason: string, lineOffset: number): never {
 const mdxParser = unified().use(remarkParse).use(remarkGfm).use(remarkStrictMath).use(remarkMdx).freeze();
 const mdParser = unified().use(remarkParse).use(remarkGfm).use(remarkStrictMath).freeze();
 
-const isOnlyComments = (html: string) => html.replace(/<!--(?!-?>)(?:(?!--!>)[\s\S])*?-->/g, '').trim() === '';
+/* A loop over the comments: a regular expression retries from every unclosed `<!--`. */
+function isOnlyComments(html: string): boolean {
+  const space = /\s*/y;
+  for (let at = 0; ; ) {
+    space.lastIndex = at;
+    space.exec(html);
+    at = space.lastIndex;
+    if (at === html.length) return true;
+    if (!html.startsWith('<!--', at) || html.startsWith('>', at + 4) || html.startsWith('->', at + 4)) return false;
+    const close = html.indexOf('-->', at + 4);
+    if (close < 0 || html.slice(at + 4, close).includes('--!>')) return false;
+    at = close + 3;
+  }
+}
+
+/** The text of the first heading below the page title, read line by line. */
+export function firstSubheading(body: string): string | undefined {
+  const text = /^#{2,6}[ \t]+([^ \t\r\n\u2028\u2029].*)/m.exec(body)?.[1];
+  if (text === undefined) return undefined;
+  let end = text.length;
+  while (text[end - 1] === ' ' || text[end - 1] === '\t') end -= 1;
+  return text.slice(0, end);
+}
 
 export function parseBody(body: string, format: 'md' | 'mdx'): MdNode {
   const parser = format === 'mdx' ? mdxParser : mdParser;
@@ -182,6 +217,45 @@ function checkOpenApiBlock(node: MdNode, raw: string, lineOffset: number, output
   }
 }
 
+interface SizedNode {
+  type: string;
+  identifier?: string;
+  url?: string;
+  title?: string | null;
+  align?: unknown[] | null;
+  children?: unknown[];
+}
+
+/** Bounds what a small source can expand into when shown. */
+export function assertRenderSize(tree: SizedNode): void {
+  let cells = 0;
+  const definitions = new Map<string, number>();
+  const references: string[] = [];
+  const visit = (node: SizedNode) => {
+    if (node.type === 'table') cells += (node.align?.length ?? 0) * (node.children?.length ?? 0);
+    if (node.type === 'heading' && plainText(node as MdNode).length > MAX_HEADING_LENGTH) {
+      throw new DocsError(
+        'invalid_content',
+        `A heading exceeds ${MAX_HEADING_LENGTH} characters. A paragraph directly above "---" becomes a heading`,
+      );
+    }
+    if (node.type === 'definition' && !definitions.has(node.identifier!)) {
+      definitions.set(node.identifier!, (node.url?.length ?? 0) + (node.title?.length ?? 0));
+    }
+    if (node.type === 'linkReference' || node.type === 'imageReference') references.push(node.identifier!);
+    for (const child of node.children ?? []) visit(child as SizedNode);
+  };
+  visit(tree);
+  if (cells > MAX_TABLE_CELLS) {
+    throw new DocsError('invalid_content', `Tables exceed ${MAX_TABLE_CELLS} cells in total`);
+  }
+  if (references.reduce((sum, name) => sum + (definitions.get(name) ?? 0), 0) > MAX_REFERENCED_CHARS) {
+    throw new DocsError('invalid_content', 'Reference links expand to too much text, shorten the shared addresses');
+  }
+}
+
+const plainText = (node: MdNode): string => node.value ?? (node.children ?? []).map(plainText).join('');
+
 /** `parent` is the nearest enclosing component, as some components only render inside another. */
 function checkNode(node: MdNode, depth: number, lineOffset: number, state: CheckState, parent?: MdNode) {
   if (depth > MAX_DEPTH) reject(node, 'content is nested too deeply', lineOffset);
@@ -191,6 +265,9 @@ function checkNode(node: MdNode, depth: number, lineOffset: number, state: Check
   switch (node.type) {
     case 'math':
     case 'inlineMath': {
+      if ((node.value?.length ?? 0) > MAX_MATH_LENGTH) {
+        reject(node, `a math expression exceeds ${MAX_MATH_LENGTH} characters`, lineOffset);
+      }
       /* Rendered server-side via KaTeX with trust: false (no JS/HTML execution). */
       state.mathCount += 1;
       if (state.mathCount > MAX_MATH_EXPRESSIONS) {
@@ -292,7 +369,11 @@ function checkNode(node: MdNode, depth: number, lineOffset: number, state: Check
 }
 
 /** Throws unless the whole file is safe to store and render. */
-export function validateDocument(source: string, format: 'md' | 'mdx'): { data: Frontmatter; body: string } {
+export function validateDocument(
+  source: string,
+  format: 'md' | 'mdx',
+  budget: number = WRITE_PARSE_BUDGET_MS,
+): { data: Frontmatter; body: string } {
   if (Buffer.byteLength(source, 'utf8') > MAX_DOC_BYTES) {
     throw new DocsError('invalid_content', `Document exceeds ${MAX_DOC_BYTES / 1024} KiB`);
   }
@@ -300,11 +381,18 @@ export function validateDocument(source: string, format: 'md' | 'mdx'): { data: 
   const { yaml, body } = splitFrontmatter(source);
   const data = checkFrontmatter(readFrontmatter(yaml));
   const lineOffset = source.slice(0, source.length - body.length).split('\n').length - 1;
-  assertBalancedDoubleDollarDelimiters(body, lineOffset);
-  checkNode(parseBody(body, format), 0, lineOffset, {
+  /* Only the parsing is timed. Checking a large API description takes long for good reason and
+     has limits of its own. */
+  const tree = withParseBudget(budget, () => {
+    assertBalancedDoubleDollarDelimiters(body, lineOffset);
+    return parseBody(body, format);
+  });
+  checkNode(tree, 0, lineOffset, {
     mathCount: 0,
     openapiCount: 0,
     openapiBudget: createOpenApiOutputBudget(),
   });
+  /* After the walk above, which refuses a tree too deep to recurse over. */
+  assertRenderSize(tree);
   return { data, body };
 }

@@ -16,7 +16,7 @@ import { drizzle as drizzlePglite } from 'drizzle-orm/pglite';
 import { Pool, type PoolConfig } from 'pg';
 import { instrumentPglite, instrumentPgPool } from '../metrics/db';
 import { runMigrations } from './migrate';
-import { schema, type SpaceRow } from './schema';
+import { schema, VIEW_TABLE_NAMES, type SpaceRow } from './schema';
 import { ensureDefaultSpace, getPostSeedHookEntries } from './seed';
 import type { AppDb, DbDriver, DbTarget } from './types';
 
@@ -259,6 +259,12 @@ function acquirePgliteDirectoryLock(dataDir: string): string {
   throw buildLockConflictError(dataDir, lockPath, null);
 }
 
+/** Holds the directory lock for offline tools. Throws while a server or CLI has the directory open. */
+export function lockPgliteDataDir(dataDir: string): () => void {
+  const lockPath = acquirePgliteDirectoryLock(dataDir);
+  return () => releaseLockFileSync(lockPath);
+}
+
 function createTarget(options: CreateDbOptions = {}): DbTarget {
   const databaseUrl =
     options.databaseUrl !== undefined ? options.databaseUrl.trim() : process.env.DATABASE_URL?.trim();
@@ -451,7 +457,7 @@ async function truncatePgTestSchema(target: DbTarget): Promise<void> {
     throw new Error('Expected active PostgreSQL test target with an isolated pgSchema');
   }
   const pgSchema = target.pgSchema;
-  const tableNames = Object.values(schema).map((table) => getTableName(table));
+  const tableNames = Object.values(schema).map((table) => getTableName(table)).filter((name) => !VIEW_TABLE_NAMES.includes(name));
   const qualifiedTables = tableNames.map((name) => `"${pgSchema}"."${name}"`).join(', ');
 
   const client = await target.pool.connect();
@@ -461,7 +467,7 @@ async function truncatePgTestSchema(target: DbTarget): Promise<void> {
        FROM pg_trigger t
        JOIN pg_class c ON c.oid = t.tgrelid
        JOIN pg_namespace n ON n.oid = c.relnamespace
-       WHERE n.nspname = $1 AND NOT t.tgisinternal`,
+       WHERE n.nspname = $1 AND NOT t.tgisinternal AND t.tgname NOT LIKE '%drop_lapsed'`,
       [pgSchema],
     );
     for (const trig of triggers.rows) {
@@ -479,14 +485,14 @@ async function truncatePgliteMemory(target: DbTarget): Promise<void> {
   if (!target.pglite || target.pglite.closed) {
     throw new Error('Expected open PGlite test target');
   }
-  const tableNames = Object.values(schema).map((table) => getTableName(table));
+  const tableNames = Object.values(schema).map((table) => getTableName(table)).filter((name) => !VIEW_TABLE_NAMES.includes(name));
   const qualifiedTables = tableNames.map((name) => `"public"."${name}"`).join(', ');
   const triggers = await target.pglite.query<{ tgname: string; relname: string }>(
     `SELECT t.tgname, c.relname
      FROM pg_trigger t
      JOIN pg_class c ON c.oid = t.tgrelid
      JOIN pg_namespace n ON n.oid = c.relnamespace
-     WHERE n.nspname = 'public' AND NOT t.tgisinternal`,
+     WHERE n.nspname = 'public' AND NOT t.tgisinternal AND t.tgname NOT LIKE '%drop_lapsed'`,
   );
   for (const trig of triggers.rows) {
     const safeTrig = trig.tgname.replace(/"/g, '""');

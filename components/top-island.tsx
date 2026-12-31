@@ -295,7 +295,7 @@ export function TopIsland({
   }
 
   return (
-    <header className="sticky top-0 z-20 rounded-t-[20px] border-b border-[var(--lg-hairline)] bg-[var(--lg-glass)] px-3 py-2 backdrop-blur-xl sm:px-5 sm:py-2.5">
+    <header data-top-bar className="sticky top-0 z-20 rounded-t-[20px] border-b border-[var(--lg-hairline)] bg-[var(--lg-glass)] px-3 py-2 backdrop-blur-xl sm:px-5 sm:py-2.5">
       <svg aria-hidden width="0" height="0" className="pointer-events-none absolute">
         <filter id="lg-refraction" x="0%" y="0%" width="100%" height="100%" colorInterpolationFilters="sRGB">
           <feTurbulence type="fractalNoise" baseFrequency="0.008 0.025" numOctaves="1" seed="7" result="noise" />

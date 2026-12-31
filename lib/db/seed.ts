@@ -1,6 +1,6 @@
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { DEFAULT_SPACE_SLUG } from '../docs/paths';
-import { documents, spaceMembers, spaceStats, spaces, user, type SpaceRow } from './schema';
+import { documents, spaceMemberGrants, spaceStats, spaces, user, type SpaceRow } from './schema';
 import type { AppDb } from './types';
 
 export { DEFAULT_SPACE_SLUG };
@@ -84,7 +84,7 @@ export async function ensureDefaultSpace(db?: AppDb): Promise<SpaceRow> {
     .where(eq(user.role, 'owner'));
   if (owners.length > 0) {
     await activeDb
-      .insert(spaceMembers)
+      .insert(spaceMemberGrants)
       .values(
         owners.map((owner) => ({
           spaceId: space.id,
@@ -92,7 +92,7 @@ export async function ensureDefaultSpace(db?: AppDb): Promise<SpaceRow> {
           role: 'owner' as const,
         })),
       )
-      .onConflictDoNothing({ target: [spaceMembers.spaceId, spaceMembers.userId] });
+      .onConflictDoNothing({ target: [spaceMemberGrants.spaceId, spaceMemberGrants.userId] });
   }
 
   return space;

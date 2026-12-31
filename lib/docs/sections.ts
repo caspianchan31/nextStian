@@ -1,6 +1,7 @@
 import GithubSlugger from 'github-slugger';
 import { parseBody, type MdNode } from './validate';
 import { DocsError } from '../errors';
+import { READ_PARSE_BUDGET_MS, withParseBudget } from './parse-budget';
 
 export interface Section {
   /** anchor slug, unique within the document */
@@ -33,11 +34,24 @@ function allHeadings(node: MdNode, out: MdNode[] = []): MdNode[] {
   return out;
 }
 
+/** Splits `Title [#id]`, without a pattern that retries at every blank of a long run. */
+function splitCustomId(heading: string): { title: string; custom?: string } {
+  const trimmed = heading.trimEnd();
+  if (!trimmed.endsWith(']')) return { title: heading };
+  const open = trimmed.indexOf('[#', trimmed.lastIndexOf(']', trimmed.length - 2) + 1);
+  if (open < 0 || open + 3 > trimmed.length - 1) return { title: heading };
+  return { title: trimmed.slice(0, open).trimEnd(), custom: trimmed.slice(open + 2, -1) };
+}
+
 /**
  * Top level headings only: a heading inside a component belongs to the enclosing
  * section. Ids are slugged over every heading so they match the rendered anchors.
  */
 export function listSections(body: string, format: 'md' | 'mdx'): Section[] {
+  return withParseBudget(READ_PARSE_BUDGET_MS, () => readSections(body, format), `sections ${format}\n${body}`);
+}
+
+function readSections(body: string, format: 'md' | 'mdx'): Section[] {
   const slugger = new GithubSlugger();
   const root = parseBody(body, format);
   const topLevel = new Set(root.children ?? []);
@@ -45,9 +59,8 @@ export function listSections(body: string, format: 'md' | 'mdx'): Section[] {
     const start = node.position!.start.offset!;
     const contentStart = node.position!.end.offset!;
     const rawTitle = headingText(node);
-    const custom = /\s*\[#([^\]]+)\]\s*$/.exec(rawTitle);
-    const title = rawTitle.replace(/\s*\[#([^\]]+)\]\s*$/, '');
-    const id = custom?.[1] ? (slugger.slug(custom[1]), custom[1]) : slugger.slug(title);
+    const { title, custom } = splitCustomId(rawTitle);
+    const id = custom ? (slugger.slug(custom), custom) : slugger.slug(title);
     if (!topLevel.has(node)) return [];
     return [{ id, title, depth: node.depth ?? 1, start, contentStart, end: body.length }];
   });
