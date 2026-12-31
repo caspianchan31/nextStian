@@ -42,7 +42,8 @@ test('space settings open from the space switcher, and editing leads back to rea
     await expect(page.getByRole('navigation', { name: '主视图' }).getByRole('link')).toHaveText(['阅读', '提案', '演练台']);
   }
 
-  await page.getByRole('link', { name: '编辑本页' }).click();
+  await page.getByRole('button', { name: '编辑本页' }).click();
+  await page.getByRole('link', { name: '完整编辑器' }).click();
   await expect(page).toHaveURL(/\/edit\/main\//);
   const back =
     theme === 'light'

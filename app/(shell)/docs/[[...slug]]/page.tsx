@@ -10,12 +10,14 @@ import { FolderOverview } from '@/components/folder-overview';
 import { HighlightTerms } from '@/components/highlight-terms';
 import { PageIcon } from '@/components/page-icon';
 import { PageIconPicker } from '@/components/page-icon-picker';
+import { ReadingEditor } from '@/components/reading-editor';
 import { resolvePrincipal } from '@/lib/auth/principal';
 import { canWriteSpaceWithRole, type Principal } from '@/lib/auth/types';
 import { findFolderNode, findPageCrumbs } from '@/lib/client/page-tree';
 import { ensureDbReady } from '@/lib/db';
 import { buildNavTree } from '@/lib/docs/nav-tree';
 import { parseDocsRouteSlug } from '@/lib/docs/paths';
+import { renderDraftPreview } from '@/lib/docs/preview-action';
 import { renderMarkdown } from '@/lib/docs/render';
 import { listVisibleSpaceSlugs, resolveAuthorizedSpaceWithRole, resolvePageRedirect } from '@/lib/docs/service';
 import { getSource, getSourceMeta, type Loader } from '@/lib/docs/source';
@@ -218,51 +220,57 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
           </span>
         </div>
 
-        <PageIconPicker
-          key={`${summary.docId}@${summary.version}`}
-          space={parsed.spaceSlug}
-          path={summary.path}
-          version={summary.version}
-          icon={pageIcon}
+        <ReadingEditor
           editable={principal.kind === 'user' && summary.canEdit === true}
-        />
-        <h1 data-sky="doc-title" className="text-[1.9rem] font-bold leading-[1.2] tracking-[-0.03em] text-[var(--lg-text)]">
-          {page.data.title}
-        </h1>
-        {page.data.description && (
-          <p data-sky="doc-lead" className="mt-2 text-[14.5px] leading-relaxed text-[var(--lg-text-2)]">
-            {page.data.description}
-          </p>
-        )}
-
-        {/* Anonymous readers keep the link: it leads to sign-in. */}
-        <DocActions
-          markdownUrl={`${page.url}.md`}
-          editUrl={principal.kind === 'user' && !summary.canEdit ? null : `/edit${slugPath}`}
-        />
-
-        {/* Single-line crisp hairline live-sync bar (Masters 01 & 02) */}
-        <div
-          key={summary.version}
-          data-sky="byline"
-          className="mt-4 mb-6 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-[10px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3.5 py-2 text-[12px] text-[var(--lg-text-2)]"
+          pageUrl={page.url}
+          renderPreview={renderDraftPreview}
         >
-          <span className="lg-status-dot !h-1.5 !w-1.5" />
-          <span className="font-medium text-[var(--lg-text)]">v{summary.version} 实时同步</span>
-          <span className="opacity-35">·</span>
-          <span>
-            最近由 <strong className="font-medium text-[var(--lg-text)]">{actorDisplayName}</strong>
-            {showAgentSuffix ? '（Agent）' : ''} ·{' '}
-            {actionLabels[summary.lastAction] ?? summary.lastAction}
-          </span>
-          <span className="opacity-35 max-sm:hidden">·</span>
-          <span className="text-[var(--lg-text-3)] max-sm:hidden">与 /llms.txt 同源</span>
-        </div>
+          <PageIconPicker
+            key={`${summary.docId}@${summary.version}`}
+            space={parsed.spaceSlug}
+            path={summary.path}
+            version={summary.version}
+            icon={pageIcon}
+            editable={principal.kind === 'user' && summary.canEdit === true}
+          />
+          <h1 data-sky="doc-title" className="text-[1.9rem] font-bold leading-[1.2] tracking-[-0.03em] text-[var(--lg-text)]">
+            {page.data.title}
+          </h1>
+          {page.data.description && (
+            <p data-sky="doc-lead" className="mt-2 text-[14.5px] leading-relaxed text-[var(--lg-text-2)]">
+              {page.data.description}
+            </p>
+          )}
 
-        {/* Keyed so that marks are redone when the text changes. */}
-        <HighlightTerms key={`${page.url}@${summary.version}`} className="lg-prose prose">
-          {content}
-        </HighlightTerms>
+          {/* Anonymous readers keep the link: it leads to sign-in. */}
+          <DocActions
+            markdownUrl={`${page.url}.md`}
+            editUrl={principal.kind === 'user' && !summary.canEdit ? null : `/edit${slugPath}`}
+          />
+
+          {/* Single-line crisp hairline live-sync bar (Masters 01 & 02) */}
+          <div
+            key={summary.version}
+            data-sky="byline"
+            className="mt-4 mb-6 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-[10px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3.5 py-2 text-[12px] text-[var(--lg-text-2)]"
+          >
+            <span className="lg-status-dot !h-1.5 !w-1.5" />
+            <span className="font-medium text-[var(--lg-text)]">v{summary.version} 实时同步</span>
+            <span className="opacity-35">·</span>
+            <span>
+              最近由 <strong className="font-medium text-[var(--lg-text)]">{actorDisplayName}</strong>
+              {showAgentSuffix ? '（Agent）' : ''} ·{' '}
+              {actionLabels[summary.lastAction] ?? summary.lastAction}
+            </span>
+            <span className="opacity-35 max-sm:hidden">·</span>
+            <span className="text-[var(--lg-text-3)] max-sm:hidden">与 /llms.txt 同源</span>
+          </div>
+
+          {/* Keyed so that marks are redone when the text changes. */}
+          <HighlightTerms key={`${page.url}@${summary.version}`} className="lg-prose prose">
+            {content}
+          </HighlightTerms>
+        </ReadingEditor>
 
         {principal.kind === 'user' && (
           <PageCollaboration

@@ -27,6 +27,7 @@ test('a read-only invitee signs up and sees no write controls', async ({ page, n
   await expect(treeLink(viewer, readable)).toBeVisible();
   await expect(viewer.getByText('你没有编辑本页的权限')).toBeVisible();
   await expect(viewer.getByRole('link', { name: '编辑本页' })).toHaveCount(0);
+  await expect(viewer.getByRole('button', { name: '编辑本页' })).toHaveCount(0);
   await expect(sidebar(viewer).getByRole('button', { name: '新建页面' })).toHaveCount(0);
   await expect(sidebar(viewer).getByRole('button', { name: /^页面操作：/ })).toHaveCount(0);
 });
