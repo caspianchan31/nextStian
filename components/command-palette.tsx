@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { Command } from 'cmdk';
 import { useTheme } from 'fumadocs-ui/provider/base';
 import {
+  Copy,
   CloudSun,
   FileDiff,
   Hash,
@@ -14,7 +15,6 @@ import {
   Search,
   Settings,
   ShieldCheck,
-  Sparkles,
   Sun,
   TerminalSquare,
 } from 'lucide-react';
@@ -22,7 +22,16 @@ import { toast } from 'sonner';
 import { copyText } from '@/lib/client/api';
 import { usePageIcons } from '@/lib/client/page-icons';
 import { pageIconFor } from '@/lib/client/page-tree';
-import { hitTrail, llmsIndexPath, pageHitsById, spaceSlugOfUrl } from '@/lib/client/search-display';
+import {
+  ALL_SPACES,
+  buildAskPrompt,
+  hitTrail,
+  llmsIndexPath,
+  pageHitsById,
+  promptPassages,
+  searchSpaceFilter,
+  spaceSlugOfUrl,
+} from '@/lib/client/search-display';
 import { useSessionState } from '@/lib/client/session';
 import { buildSpaceSwitchUrl, DEFAULT_SPACE_SLUG } from '@/lib/client/spaces';
 import { useStats } from '@/lib/client/stats';
@@ -88,11 +97,12 @@ function FilterSelect({
 export function CommandPalette({
   open,
   onOpenChange,
-  onAskAI,
+  seed,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onAskAI: () => void;
+  /** A query to start with, e.g. from the sky theme's search bar. */
+  seed?: { query: string };
 }) {
   const router = useRouter();
   const space = useCurrentSpace(open);
@@ -102,10 +112,11 @@ export function CommandPalette({
   const { resolvedTheme, setTheme } = useTheme();
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<Partial<Record<FilterName, Choice>>>({});
+  const spaceFilter = searchSpaceFilter(selected.space?.value, space.slug);
   const { hits, facets, loading, failed } = useSearchState(
     open ? query : '',
     {
-      space: selected.space?.value,
+      space: spaceFilter,
       ancestor: selected.ancestor?.value,
       author: selected.author?.value,
       updated: selected.updated?.value as UpdatedRange | undefined,
@@ -132,6 +143,14 @@ export function CommandPalette({
       setSelected({});
     }
   }, [open]);
+
+  useEffect(() => {
+    if (seed) setQuery(seed.query);
+  }, [seed]);
+
+  useEffect(() => {
+    setSelected((previous) => ({ ...previous, space: undefined, ancestor: undefined }));
+  }, [space.slug]);
 
   const run = (action: () => void) => () => {
     onOpenChange(false);
@@ -164,7 +183,6 @@ export function CommandPalette({
           },
         ]
       : []),
-    { label: 'Ask AI 文档检索', hint: 'ai', Icon: Sparkles, run: onAskAI },
     {
       label: dark ? '切换至浅色模式' : '切换至深色模式',
       hint: 'theme',
@@ -193,6 +211,31 @@ export function CommandPalette({
   const pages = (stats?.docs ?? []).filter((doc) => matches(`${doc.title} ${doc.path}`));
   const hitPages = pageHitsById(hits);
   const filtered = Object.values(selected).some(Boolean);
+  const passages = needle && !loading ? promptPassages(hits, spaceFilter, space.nameOf) : [];
+  const scopeLabel = spaceFilter ? `「${space.nameOf(spaceFilter)}」空间` : '所有可读空间';
+  const spaceCounts = new Map((facets?.space ?? []).map((item) => [item.value, item.count]));
+  const readable =
+    space.spaces.length > 0
+      ? space.spaces
+      : (facets?.space ?? []).map(({ value, label }) => ({ slug: value, name: label }));
+  const otherSpaces = readable
+    .filter((item) => item.slug !== space.slug)
+    .map((item) => ({
+      value: item.slug,
+      label: item.name || item.slug,
+      count: selected.space?.value === ALL_SPACES ? (spaceCounts.get(item.slug) ?? 0) : undefined,
+    }));
+
+  async function copyPrompt() {
+    const prompt = buildAskPrompt(query.trim(), window.location.origin, passages);
+    const names = [...new Set(passages.map((passage) => passage.spaceName))].join('、');
+    try {
+      await copyText(prompt);
+      toast.success('已复制给 AI 的提示词', { description: `内容来自：${names}` });
+    } catch {
+      toast.error('复制失败，浏览器拒绝了剪贴板访问');
+    }
+  }
   const choose = (name: FilterName) => (choice?: Choice) =>
     setSelected((previous) => ({
       ...previous,
@@ -229,10 +272,10 @@ export function CommandPalette({
           }}
         >
           <FilterSelect
-            label="空间"
-            all="全部空间"
+            label="搜索范围"
+            all={`当前空间：${space.name}`}
             selected={selected.space}
-            options={facets?.space ?? []}
+            options={[{ value: ALL_SPACES, label: '所有空间' }, ...otherSpaces]}
             onChange={choose('space')}
           />
           <FilterSelect
@@ -336,6 +379,20 @@ export function CommandPalette({
                 </span>
               </Command.Item>
             ))}
+          </Command.Group>
+        )}
+
+        {passages.length > 0 && (
+          <Command.Group heading="给 AI">
+            <Command.Item value="action:copy-prompt" onSelect={run(() => void copyPrompt())}>
+              <span className="flex min-w-0 items-center gap-2.5">
+                <Copy className="h-4 w-4 shrink-0 opacity-65" strokeWidth={1.8} />
+                <span className="truncate">复制给 AI 的提示词</span>
+              </span>
+              <span className="truncate text-[11.5px] opacity-55">
+                {passages.length} 条片段 · {scopeLabel}
+              </span>
+            </Command.Item>
           </Command.Group>
         )}
 

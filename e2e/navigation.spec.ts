@@ -1,4 +1,4 @@
-import { expect, seedPage, sidebar, test } from './fixtures';
+import { expect, expectToast, seedPage, sidebar, test } from './fixtures';
 
 test('a collapsed sidebar stays collapsed, leaves the tab order and keeps search in the top bar', async ({ page, tag }) => {
   const url = await seedPage(page, { path: `e2e-nav-${tag}.mdx`, title: `E2E Nav ${tag}` });
@@ -55,4 +55,31 @@ test('space settings open from the space switcher, and editing leads back to rea
   await sidebar(page).getByRole('button', { name: /^切换知识空间/ }).click();
   await page.getByRole('menuitem', { name: /^空间设置：/ }).click();
   await expect(page).toHaveURL(/\/spaces\/main$/);
+});
+
+test('⌘K searches the current space and copies a prompt for an AI', async ({ page, context, tag, theme }) => {
+  const word = `qx${tag.replace(/[^a-z0-9]/gi, '')}`;
+  const url = await seedPage(page, { path: `e2e-ask-${tag}.mdx`, title: `E2E Ask ${tag}`, content: `Rollback runbook ${word}.` });
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.goto(url);
+
+  if (theme === 'sky') {
+    await page.getByRole('textbox', { name: '检索这套文档' }).fill(word);
+    await page.keyboard.press('Enter');
+  } else {
+    await page.keyboard.press('Control+K');
+    await page.getByPlaceholder('搜索文档内容、页面或快捷指令…').fill(word);
+  }
+  const input = page.getByPlaceholder('搜索文档内容、页面或快捷指令…');
+  await expect(input).toHaveValue(word);
+  await expect(page.getByRole('combobox', { name: '搜索范围' })).toHaveValue('');
+  await expect(page.locator('[data-top-bar]').getByRole('button', { name: /Ask AI/ })).toHaveCount(0);
+
+  const copy = page.getByRole('option', { name: /复制给 AI 的提示词/ });
+  await expect(copy).toContainText('空间');
+  await copy.click();
+  await expectToast(page, '已复制给 AI 的提示词');
+  const prompt = await page.evaluate(() => navigator.clipboard.readText());
+  expect(prompt).toContain(word);
+  expect(prompt).toContain('/cite/');
 });

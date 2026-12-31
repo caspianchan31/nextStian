@@ -37,10 +37,11 @@ curl -H "Accept: text/markdown" \
 
 ## 零大模型本地多语言检索
 
-站内 `⌘K` Spotlight、悬浮 `Ask AI` 抽屉、`/api/search` 接口以及 MCP `search_docs` 工具共用本地 PostgreSQL 全文索引（PGlite 同样可用）。索引构建完成之前由 Fumadocs `zbsearch` 回答：
+站内 `⌘K` 搜索、`/api/search` 接口以及 MCP `search_docs` 工具共用本地 PostgreSQL 全文索引（PGlite 同样可用）。索引构建完成之前由 Fumadocs `zbsearch` 回答：
 
 - **零外部 API Key**：无需配置 OpenAI / Anthropic 密钥，也不外传任何内部文档内容。
 - **增量更新**：改过的页面在下次搜索时更新索引，写入后立即可搜。
 - **权限一致**：只返回和统计你能阅读的页面。
-- **筛选**：空间、页面子树、作者（需登录）、更新时间、内容类型。
-- **引用链接**：每条结果带 `/cite/<pageId>/<version>`，页面改名或移动后仍然有效，页面有新版本时会提示。`Ask AI` 复制的 Prompt 使用这种链接。
+- **筛选**：空间、页面子树、作者（需登录）、更新时间、内容类型。`⌘K` 默认只搜当前空间，要搜所有空间请在“搜索范围”里选。
+- **引用链接**：每条结果带 `/cite/<pageId>/<version>`，页面改名或移动后仍然有效，页面有新版本时会提示。
+- **复制给 AI 的提示词**：`⌘K` 有结果时选这一项，会把前 6 条片段、引用链接和对应空间的 `/llms.txt` 地址复制出来，内容不超出当前的搜索范围。

@@ -16,7 +16,7 @@ import {
   useInteractions,
   useRole,
 } from '@floating-ui/react';
-import { ArrowLeft, Check, ChevronRight, Copy, FileCode2, Image as ImageIcon, Menu, MoreHorizontal, PanelLeft, Search, Sparkles } from 'lucide-react';
+import { ArrowLeft, Check, ChevronRight, Copy, FileCode2, Image as ImageIcon, Menu, MoreHorizontal, PanelLeft, Search } from 'lucide-react';
 import { NotificationBell } from '@/components/collab/notification-bell';
 import { copyPageMarkdown } from '@/components/doc-actions';
 import { PageIcon } from '@/components/page-icon';
@@ -74,7 +74,6 @@ function MoreMenu({ children }: { children: (close: () => void) => ReactNode }) 
 export function SkyTopBar({
   onToggleSidebar,
   onSearch,
-  onAskAI,
   onToggleAssets,
   assetsOpen,
   sidebarCollapsed,
@@ -85,7 +84,6 @@ export function SkyTopBar({
 }: {
   onToggleSidebar: () => void;
   onSearch: () => void;
-  onAskAI: () => void;
   onToggleAssets: () => void;
   assetsOpen: boolean;
   sidebarCollapsed: boolean;
@@ -190,11 +188,6 @@ export function SkyTopBar({
         >
           <ImageIcon className="h-4 w-4" />
         </button>
-        {!isDocs && (
-          <button type="button" onClick={onAskAI} aria-label="打开 Ask AI 检索抽屉" title="Ask AI 检索" className="sky-icon-btn max-md:!hidden">
-            <Sparkles className="h-4 w-4" />
-          </button>
-        )}
         {signedIn && <NotificationBell />}
         <MoreMenu>
           {(close) => (
@@ -238,11 +231,11 @@ export function SkyTopBar({
                 className="sky-nav"
                 onClick={() => {
                   close();
-                  onAskAI();
+                  onSearch();
                 }}
               >
-                <Sparkles className="h-4 w-4" />
-                Ask AI 检索
+                <Search className="h-4 w-4" />
+                搜索或复制给 AI
               </button>
             </>
           )}

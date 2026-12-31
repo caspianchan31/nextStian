@@ -15,6 +15,31 @@ export interface PromptPassage {
   spaceName: string;
 }
 
+/** Scope value for "every space the reader may read". Searches stay in the current space unless the reader picks this. */
+export const ALL_SPACES = '*';
+
+/** The `space` search filter for a scope. An empty scope means the current space. */
+export function searchSpaceFilter(scope: string | undefined, current: string): string | undefined {
+  if (scope === ALL_SPACES) return undefined;
+  return scope || current;
+}
+
+/** Passages to hand to an AI, never from outside `space` when one is set. */
+export function promptPassages(
+  hits: readonly { text: string; url: string; citationUrl: string }[],
+  space: string | undefined,
+  nameOf: (slug: string) => string,
+  limit = 6,
+): PromptPassage[] {
+  return hits
+    .filter((hit) => space === undefined || spaceSlugOfUrl(hit.url) === space)
+    .slice(0, limit)
+    .map((hit) => {
+      const slug = spaceSlugOfUrl(hit.url);
+      return { text: hit.text, citationUrl: hit.citationUrl, space: slug, spaceName: nameOf(slug) };
+    });
+}
+
 /** Search and reader URLs are space-qualified: `/docs/<space>/<path>`. */
 export function spaceSlugOfUrl(url: string): string {
   return url.split(/[?#]/)[0].split('/')[2] || DEFAULT_SPACE_SLUG;

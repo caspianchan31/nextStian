@@ -34,7 +34,7 @@ vi.mock('next/navigation', async (importOriginal) => ({
   useSearchParams: () => new URLSearchParams(),
 }));
 vi.mock('@/components/providers', () => ({
-  useShell: () => ({ openSearch: () => undefined, toggleAI: () => undefined, aiOpen: false }),
+  useShell: () => ({ openSearch: () => undefined }),
 }));
 vi.mock('@/lib/auth/principal', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/auth/principal')>()),
