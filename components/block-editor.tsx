@@ -17,6 +17,7 @@ import { DragHandle } from '@tiptap/extension-drag-handle-react';
 import { PluginKey, type Transaction } from '@tiptap/pm/state';
 import { EditorContent, ReactRenderer, useEditor, useEditorState } from '@tiptap/react';
 import { Suggestion, type SuggestionOptions, type SuggestionProps } from '@tiptap/suggestion';
+import { useTheme } from 'fumadocs-ui/provider/base';
 import {
   ArrowDown,
   ArrowUp,
@@ -390,9 +391,10 @@ function Toolbar({ editor }: { editor: TiptapEditor }) {
 
 /**
  * The top bar wraps onto more lines at some widths, so its height is measured for what has to stick
- * below it.
+ * below it. A theme can bring its own top bar, so a theme change looks it up again.
  */
 function useTopBarHeight(): void {
+  const { resolvedTheme } = useTheme();
   useEffect(() => {
     const bar = document.querySelector<HTMLElement>('[data-top-bar]');
     if (!bar) return;
@@ -403,7 +405,7 @@ function useTopBarHeight(): void {
       observer.disconnect();
       root.style.removeProperty('--ns-top-bar');
     };
-  }, []);
+  }, [resolvedTheme]);
 }
 
 /**

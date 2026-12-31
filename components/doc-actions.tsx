@@ -17,6 +17,19 @@ function inferSpaceFromMarkdownUrl(markdownUrl: string): string {
   }
 }
 
+export async function copyPageMarkdown(markdownUrl: string): Promise<boolean> {
+  try {
+    const response = await fetch(markdownUrl, { cache: 'no-store' });
+    if (!response.ok) throw new Error(String(response.status));
+    await navigator.clipboard.writeText(await response.text());
+    toast.success('已复制 Markdown', { description: markdownUrl });
+    return true;
+  } catch {
+    toast.error('复制失败', { description: '无法读取页面或访问剪贴板' });
+    return false;
+  }
+}
+
 export function DocActions({
   markdownUrl,
   editUrl,
@@ -35,20 +48,13 @@ export function DocActions({
       : '/llms.txt';
 
   async function copyMarkdown() {
-    try {
-      const response = await fetch(markdownUrl, { cache: 'no-store' });
-      if (!response.ok) throw new Error(String(response.status));
-      await navigator.clipboard.writeText(await response.text());
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-      toast.success('已复制 Markdown', { description: markdownUrl });
-    } catch {
-      toast.error('复制失败', { description: '无法读取页面或访问剪贴板' });
-    }
+    if (!(await copyPageMarkdown(markdownUrl))) return;
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
   }
 
   return (
-    <div className="not-prose mt-4 flex flex-wrap items-center gap-2">
+    <div data-sky="doc-actions" className="not-prose mt-4 flex flex-wrap items-center gap-2">
       <button type="button" className="lg-btn" onClick={copyMarkdown}>
         {copied ? (
           <Check className="h-3.5 w-3.5 text-[var(--lg-green-dot)]" strokeWidth={2.2} />

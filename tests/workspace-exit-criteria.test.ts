@@ -23,6 +23,10 @@ import { createDocsMcpServer } from '@/lib/mcp/server';
 const nav = vi.hoisted(() => ({ pathname: '/docs/main' }));
 
 vi.mock('server-only', () => ({}));
+vi.mock('next/headers', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('next/headers')>()),
+  cookies: async () => ({ get: () => undefined }),
+}));
 vi.mock('next/navigation', async (importOriginal) => ({
   ...(await importOriginal<typeof import('next/navigation')>()),
   usePathname: () => nav.pathname,

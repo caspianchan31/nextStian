@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { BookOpen, KeyRound, LayoutGrid, Sparkles } from 'lucide-react';
 import { useTheme } from 'fumadocs-ui/provider/base';
+import { SKY_THEME } from '@/lib/client/theme';
 
 const quickLinks = [
   {
@@ -43,7 +44,7 @@ export function UserCenterTools() {
           </h2>
           <p className="mt-1 text-[12.5px] text-[var(--lg-text-3)]">从这里快速回到常用的工作区域。</p>
         </div>
-        <div className="lg-theme-pill" role="group" aria-label="切换浅色或深色外观">
+        <div className="lg-theme-pill" role="group" aria-label="切换外观主题">
           <button
             type="button"
             className="lg-theme-opt !w-auto !px-2.5 text-[11px]"
@@ -61,6 +62,15 @@ export function UserCenterTools() {
             onClick={() => setTheme('dark')}
           >
             深色
+          </button>
+          <button
+            type="button"
+            className="lg-theme-opt !w-auto !px-2.5 text-[11px]"
+            data-active={resolvedTheme === SKY_THEME}
+            aria-pressed={resolvedTheme === SKY_THEME}
+            onClick={() => setTheme(SKY_THEME)}
+          >
+            晴空
           </button>
         </div>
       </div>

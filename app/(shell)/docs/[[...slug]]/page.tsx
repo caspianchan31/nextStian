@@ -150,11 +150,11 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   const showAgentSuffix = principal.kind !== 'anonymous' && summary.lastActor.type === 'api_key';
 
   return (
-    <div className="mx-auto flex w-full max-w-[1080px] flex-1 gap-10 break-words px-5 py-7 sm:px-10 sm:py-9">
+    <div data-sky="reading" className="mx-auto flex w-full max-w-[1080px] flex-1 gap-10 break-words px-5 py-7 sm:px-10 sm:py-9">
       {/* Main editorial reading column */}
       <article className="min-w-0 flex-1">
         {/* Breadcrumb + inline subtle version pill (Masters 01 & 02) */}
-        <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[12px] text-[var(--lg-text-3)]">
+        <div data-sky="article-crumbs" className="mb-2 flex flex-wrap items-center gap-1.5 text-[12px] text-[var(--lg-text-3)]">
           <span title={parsed.spaceSlug}>{getSourceMeta(source)?.spaceName || parsed.spaceSlug}</span>
           {segments.map((segment) => (
             <span key={segment} className="inline-flex min-w-0 items-center gap-1">
@@ -167,11 +167,11 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
           </span>
         </div>
 
-        <h1 className="text-[1.9rem] font-bold leading-[1.2] tracking-[-0.03em] text-[var(--lg-text)]">
+        <h1 data-sky="doc-title" className="text-[1.9rem] font-bold leading-[1.2] tracking-[-0.03em] text-[var(--lg-text)]">
           {page.data.title}
         </h1>
         {page.data.description && (
-          <p className="mt-2 text-[14.5px] leading-relaxed text-[var(--lg-text-2)]">
+          <p data-sky="doc-lead" className="mt-2 text-[14.5px] leading-relaxed text-[var(--lg-text-2)]">
             {page.data.description}
           </p>
         )}
@@ -185,6 +185,7 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
         {/* Single-line crisp hairline live-sync bar (Masters 01 & 02) */}
         <div
           key={summary.version}
+          data-sky="byline"
           className="mt-4 mb-6 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-[10px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3.5 py-2 text-[12px] text-[var(--lg-text-2)]"
         >
           <span className="lg-status-dot !h-1.5 !w-1.5" />

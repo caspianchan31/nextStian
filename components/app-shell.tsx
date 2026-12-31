@@ -80,6 +80,9 @@ import { endOfDayIso, todayInputValue } from '@/lib/client/governance';
 import { LiveSync } from './live-sync';
 import { useShell } from './providers';
 import { SidebarMetrics } from './sidebar-metrics';
+import { SkyAskBar } from './sky/ask-bar';
+import { isAiSection, SkyAiSidebar, SkyShellContext, SkySidebarFooter, SkySidebarHeader, useIsSky } from './sky/shell';
+import { SkyTopBar } from './sky/top-bar';
 import { SpaceSwitcher } from './space-switcher';
 import { TopIsland } from './top-island';
 import { APPLE_SPRING, GlassTooltip, PrimaryActionButton } from './ui/liquid-primitives';
@@ -511,6 +514,7 @@ function SidebarTree({
                 <div className="group relative min-w-0 flex-1">
                   <Link
                     href={home.url}
+                    data-folder-home
                     data-active={isOpenPage(pathname, home.url) ? 'true' : 'false'}
                     onClick={() => {
                       onPageOpen(home);
@@ -626,9 +630,45 @@ function SidebarBody({
   isMobile?: boolean;
 }) {
   const drag = useContext(PageDragContext);
+  const sky = useContext(SkyShellContext);
   const spaceName = spaces.find((item) => item.slug === activeSpace)?.name || activeSpace;
+  const switcher = (
+    <SpaceSwitcher
+      spaces={spaces}
+      activeSlug={activeSpace}
+      canCreateSpace={canCreateSpace}
+      onSpacesSync={onSpacesSync}
+      onSpaceCreated={onSpaceCreated}
+      onNavigate={isMobile ? onClose : undefined}
+    />
+  );
+  if (sky && isAiSection(pathname)) {
+    return (
+      <SkyAiSidebar
+        space={activeSpace}
+        isMobile={isMobile}
+        onClose={onClose}
+        user={sky.user}
+        needsSetup={sky.needsSetup}
+        switcher={switcher}
+      >
+        <SidebarMetrics spaceSlug={activeSpace} />
+      </SkyAiSidebar>
+    );
+  }
   return (
-    <div className="flex h-full flex-col overflow-y-auto px-3.5 pb-3.5 pt-4">
+    <div data-sky="sidebar" className="flex h-full flex-col overflow-y-auto px-3.5 pb-3.5 pt-4">
+      {sky ? (
+        <SkySidebarHeader
+          space={activeSpace}
+          canWrite={canWrite}
+          isMobile={isMobile}
+          onClose={onClose}
+          onSearch={onSearch}
+          onQuickCreate={onQuickCreate}
+        />
+      ) : (
+      <>
       {/* Brand Row: Frosted Glass Orb + NextStian + Green Dot + Collapse */}
       <div className="mb-3 flex items-center justify-between gap-2 px-1">
         <Link
@@ -654,18 +694,14 @@ function SidebarBody({
           {isMobile ? <X className="h-4 w-4" strokeWidth={1.9} /> : <PanelLeft className="h-4 w-4" strokeWidth={1.8} />}
         </button>
       </div>
+      </>
+      )}
 
       {/* Liquid Glass Space Switcher (Screen B top-left) */}
-      <SpaceSwitcher
-        spaces={spaces}
-        activeSlug={activeSpace}
-        canCreateSpace={canCreateSpace}
-        onSpacesSync={onSpacesSync}
-        onSpaceCreated={onSpaceCreated}
-        onNavigate={isMobile ? onClose : undefined}
-      />
+      <div data-sky="space">{switcher}</div>
 
       {/* Embedded Search Capsule (Masters 01–05) */}
+      {!sky && (
       <button
         type="button"
         onClick={() => {
@@ -680,6 +716,7 @@ function SidebarBody({
         </span>
         <span className="lg-kbd">⌘K</span>
       </button>
+      )}
 
       {(favoritePages.length > 0 || recentPages.length > 0) && (
         <div data-page-shortcuts className="mb-4 max-h-[30%] min-h-0 space-y-3 overflow-y-auto">
@@ -735,18 +772,19 @@ function SidebarBody({
       )}
 
       {/* Quiet Directory Tree */}
-      <div className="min-h-[160px] flex-1 overflow-y-auto pe-0.5">
+      <div data-sky="tree" className="min-h-[160px] flex-1 overflow-y-auto pe-0.5">
         <div
           data-page-drop-root
+          data-dragging={drag?.dragging || undefined}
           className={`mb-2 flex items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-medium text-[var(--lg-text-3)] ${
             drag?.overKey === ROOT_DROP_KEY ? 'bg-[var(--lg-accent-soft)] ring-2 ring-inset ring-[var(--lg-ink)]' : ''
           }`}
           {...drag?.targetProps(null)}
         >
-          <Folder className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
-          <span className="truncate text-[var(--lg-text-2)]" title={activeSpace}>{spaceName}</span>
+          {!sky && <Folder className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />}
+          <span className="truncate text-[var(--lg-text-2)]" title={activeSpace}>{sky ? '页面' : spaceName}</span>
           {drag?.dragging && <span className="truncate text-[11px]">拖到这里移到根目录</span>}
-          {canWrite && (
+          {canWrite && !sky && (
             <button
               type="button"
               aria-label="新建页面"
@@ -759,7 +797,7 @@ function SidebarBody({
           )}
         </div>
         {breadcrumbs.length > 0 && (
-          <div className="mb-2 flex items-center gap-1 overflow-hidden px-2.5 text-[10.5px] text-[var(--lg-text-3)]" aria-label="面包屑">
+          <div data-sky="sidebar-crumbs" className="mb-2 flex items-center gap-1 overflow-hidden px-2.5 text-[10.5px] text-[var(--lg-text-3)]" aria-label="面包屑">
             {breadcrumbs.map((crumb, index) => (
               <span key={`${crumb}-${index}`} className="inline-flex min-w-0 items-center gap-1">
                 {index > 0 && <ChevronRight className="h-3 w-3 shrink-0" strokeWidth={1.8} />}
@@ -791,9 +829,13 @@ function SidebarBody({
       </div>
 
       {/* Bottom 2x2 Bento Telemetry Card */}
-      <div className="mt-3 pt-1">
-        <SidebarMetrics spaceSlug={activeSpace} />
-      </div>
+      {sky ? (
+        <SkySidebarFooter space={activeSpace} user={sky.user} needsSetup={sky.needsSetup} isMobile={isMobile} onClose={onClose} />
+      ) : (
+        <div className="mt-3 pt-1">
+          <SidebarMetrics spaceSlug={activeSpace} />
+        </div>
+      )}
     </div>
   );
 }
@@ -1460,6 +1502,7 @@ export function AppShell({
   spaces: initialSpaces = [],
   treesBySpace = {},
   signaturesBySpace = {},
+  initialSky = false,
   children,
 }: {
   tree: NavNode[];
@@ -1468,11 +1511,13 @@ export function AppShell({
   spaces?: SpaceNavItem[];
   treesBySpace?: Record<string, NavNode[]>;
   signaturesBySpace?: Record<string, string>;
+  initialSky?: boolean;
   children: ReactNode;
 }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { openSearch, toggleAI, aiOpen } = useShell();
+  const { openSearch, askAI, toggleAI, aiOpen } = useShell();
+  const sky = useIsSky(initialSky);
   const session = useSessionState(initialUser);
   const activeUser = session ? session.user : (initialUser ?? null);
   const canCreateSpace = activeUser ? isAdminRole(activeUser.role) : false;
@@ -1690,6 +1735,7 @@ export function AppShell({
   }
 
   return (
+    <SkyShellContext value={sky ? { user: activeUser, needsSetup: Boolean(session?.needsSetup) } : null}>
     <PageDragContext.Provider value={pageDrag}>
     <div className="flex min-h-dvh w-full bg-[var(--lg-canvas)]">
       <LiveSync rendered={activeSignature} spaceSlug={activeSpace} />
@@ -1779,8 +1825,21 @@ export function AppShell({
       </AnimatePresence>
 
       {/* Right Zone: Single Unified Architectural Workspace Sheet */}
-      <div className="flex min-w-0 flex-1 flex-col p-2 sm:p-3 lg:ps-1">
+      <div data-sky="stage" className="flex min-w-0 flex-1 flex-col p-2 sm:p-3 lg:ps-1">
         <div className="lg-sheet flex min-h-[calc(100dvh-16px)] flex-1 flex-col sm:min-h-[calc(100dvh-24px)]">
+          {sky ? (
+            <SkyTopBar
+              onToggleSidebar={handleToggleSidebar}
+              onAskAI={handleToggleAI}
+              onToggleAssets={toggleAssetDrawer}
+              assetsOpen={assetsOpen}
+              sidebarCollapsed={collapsed}
+              signedIn={Boolean(activeUser)}
+              activeSpace={activeSpace}
+              knownSpaces={knownSlugs}
+              breadcrumbs={breadcrumbs}
+            />
+          ) : (
           <TopIsland
             onToggleSidebar={handleToggleSidebar}
             onSearch={openSearch}
@@ -1794,12 +1853,14 @@ export function AppShell({
             activeSpaceName={activeSpaceName}
             knownSpaces={knownSlugs}
           />
+          )}
           <main
             className={`flex min-w-0 flex-1 flex-col transition-[padding] duration-200 ${
               assetsOpen ? 'xl:pe-[380px]' : ''
             }`}
           >
             {children}
+            {sky && pathname.startsWith('/docs/') && <SkyAskBar onSubmit={askAI} />}
           </main>
         </div>
       </div>
@@ -1880,5 +1941,6 @@ export function AppShell({
       />
     </div>
     </PageDragContext.Provider>
+    </SkyShellContext>
   );
 }
