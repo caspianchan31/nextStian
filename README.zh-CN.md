@@ -140,7 +140,7 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
 - **零大模型依赖与纯本地多语言检索**：完整提供 `/llms.txt`、`/llms-full.txt`、`/docs/main/<slug>.md` 以及同 URL `Accept: text/markdown` 内容协商；Ask AI、`/api/search` 与 MCP `search_docs` 走本地 PostgreSQL 索引（PGlite 同样可用），无需外部大模型 API Key，也不强依赖 `pgvector`。结果可按空间、页面子树、作者、更新时间和内容类型筛选，每条都带 `/cite/<pageId>/<version>` 引用链接。详见 [docs/guides/search.md](docs/guides/search.md)。
 - **搜索索引运维**：改过的页面在下次搜索时更新索引。升级或批量导入后索引在后台构建，建完之前用 zbsearch 回答。`npm run search:reindex`（加 `-- --force` 全量重做）分批构建，中断后重跑即可续建；PGlite 模式需先停服务。管理员用 `GET /api/search/status` 查看索引健康状态，`POST` 触发重建。`NEXTSTIAN_SEARCH_ENGINE=memory` 可关闭索引。
 - **Fumadocs 极简骨架 × Apple Liquid Glass 质感**：暖浅灰/黑曜石无框侧栏 + 纯净单页阅读画布 + 顶部液态玻璃悬浮导航岛（`motion` 弹簧滑块）、`@number-flow/react` 实时遥测卡、`cmdk` 命令面板与 `sonner` 通知。
-- **可选块编辑**：按空间开启、默认关闭的类 Notion 块编辑。页面仍以 MDX 保存，没改过的内容按原样保留，表达不了的组件只读显示，`npm run editor:rollback` 可回退。
+- **块编辑**：所有空间默认开启的类 Notion 块编辑，源码模式随时可用，空间管理员可关闭。页面仍以 MDX 保存，没改过的内容按原样保留，表达不了的组件只读显示，打不开的页面自动用源码打开，`npm run editor:rollback` 可回退。
 
 ---
 
