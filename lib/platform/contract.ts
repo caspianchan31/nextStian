@@ -1,5 +1,5 @@
 export const PLATFORM_API_VERSION = '1';
-export const PLATFORM_RELEASE = '2.1.2';
+export const PLATFORM_RELEASE = '2.2.0';
 
 /**
  * Stable capability names exposed to clients that want to adapt to a self-hosted
