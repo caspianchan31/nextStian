@@ -161,6 +161,29 @@ export async function deleteAssetItem(
   );
 }
 
+/** Days a deleted image can still be restored. Mirrors `ASSET_TRASH_DAYS` on the server. */
+export const ASSET_TRASH_DAYS = 30;
+
+export interface DeletedAssetItem extends AssetItem {
+  deletedAt: string;
+  deletedByName: string | null;
+  purgeAfter: string;
+}
+
+export async function fetchDeletedAssets(spaceSlug: string): Promise<DeletedAssetItem[]> {
+  const res = await api<{ assets: DeletedAssetItem[] }>(
+    `/api/spaces/${encodeURIComponent(spaceSlug)}/assets/trash`,
+  );
+  return res.assets;
+}
+
+export async function restoreAssetItem(spaceSlug: string, id: string): Promise<{ asset: AssetItem }> {
+  return api<{ asset: AssetItem }>(
+    `/api/spaces/${encodeURIComponent(spaceSlug)}/assets/${encodeURIComponent(id)}/restore`,
+    'POST',
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Global Asset Drawer state & Editor cursor insertion event bridge
 // ---------------------------------------------------------------------------

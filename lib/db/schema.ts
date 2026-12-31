@@ -489,11 +489,28 @@ export const assets = pgTable(
     uploadedById: text('uploaded_by_id'),
     uploadedByName: text('uploaded_by_name').notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    deletedAt: timestamp('deleted_at', { withTimezone: true }),
+    deletedByName: text('deleted_by_name'),
   },
   (table) => [
     index('assets_space_created_idx').on(table.spaceId, table.createdAt),
     index('assets_space_sha256_idx').on(table.spaceId, table.sha256),
     index('assets_space_document_idx').on(table.spaceId, table.documentId),
+    index('assets_deleted_at_idx').on(table.deletedAt),
+  ],
+);
+
+/** Stored objects waiting to be removed. Not tied to a space, so the rows outlive a deleted space. */
+export const assetPurges = pgTable(
+  'asset_purges',
+  {
+    storageKey: text('storage_key').primaryKey(),
+    purgeAfter: timestamp('purge_after', { withTimezone: true }).notNull(),
+    attempts: integer('attempts').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('asset_purges_purge_after_idx').on(table.purgeAfter),
   ],
 );
 
@@ -892,6 +909,7 @@ export const schema = {
   proposals,
   assets,
   assetUploadTokens,
+  assetPurges,
   webhooks,
   webhookDeliveries,
   webhookOutbox,

@@ -1,4 +1,5 @@
 import { sql } from 'drizzle-orm';
+import { checkAssetStorage } from '@/lib/assets/health';
 import { ensureDbReady, getDbDriver } from '@/lib/db';
 import { assertTrustedRequest } from '@/lib/auth/network';
 
@@ -10,20 +11,26 @@ const healthHeaders = {
   'Content-Type': 'application/json; charset=utf-8',
 };
 
-/** Database readiness probe. Migrations must finish and a trivial query must succeed. */
+/**
+ * Database readiness probe. Migrations must finish and a trivial query must succeed.
+ * Asset storage is reported but does not fail readiness, and its probe is bounded by a short timeout.
+ */
 export async function GET(request: Request) {
   try {
     assertTrustedRequest(request.headers);
     const startedAt = Date.now();
+    const storage = checkAssetStorage();
     const db = await ensureDbReady();
     await db.execute(sql`SELECT 1`);
+    const latencyMs = Date.now() - startedAt;
     return Response.json(
       {
         status: 'ok',
         service: 'nextstian',
         check: 'ready',
         database: getDbDriver(),
-        latencyMs: Date.now() - startedAt,
+        latencyMs,
+        storage: await storage,
       },
       { status: 200, headers: healthHeaders },
     );

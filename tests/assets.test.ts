@@ -41,6 +41,7 @@ import {
   listAssets,
   uploadAsset,
 } from '@/lib/assets/service';
+import { purgeDeletedAssets } from '@/lib/assets/retention';
 import {
   createLocalAssetStorageDriver,
   createS3AssetStorageDriver,
@@ -1324,7 +1325,7 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
     expect(replayPost.arrayBufferSpy).not.toHaveBeenCalled();
   });
 
-  it('physically deletes local disk asset files after deleting a space and isolates per-object cleanup errors', async () => {
+  it('keeps asset files of a deleted space for 30 days, then purges them and retries per-object errors', async () => {
     const owner = await setupOwner();
 
     const createRes = await createSpaceRoute(
@@ -1358,7 +1359,7 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
     expect(existsSync(path2)).toBe(true);
     expect(existsSync(mainPath)).toBe(true);
 
-    // Delete the space -> both disk files for cleanup-space are physically removed; main's file remains intact
+    // Delete the space -> files stay for the trash window and are queued for removal
     const delRes = await deleteSpaceRoute(
       makeJsonRequest('/api/admin/spaces/cleanup-space', {
         method: 'DELETE',
@@ -1368,9 +1369,24 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
     );
     expect(delRes.status).toBe(200);
 
+    expect(existsSync(path1)).toBe(true);
+    expect(existsSync(path2)).toBe(true);
+    const db = await getDb();
+    const queued = await db.select().from(schema.assetPurges);
+    expect(queued.map((row) => row.storageKey).sort()).toEqual(
+      [`${space.id}/${asset1.asset.id}.png`, `${space.id}/${asset2.asset.id}.webp`].sort(),
+    );
+    expect(queued.every((row) => row.purgeAfter.getTime() > Date.now() + 29 * 24 * 60 * 60 * 1000)).toBe(true);
+
+    await expect(purgeDeletedAssets()).resolves.toMatchObject({ removed: 0, failed: 0 });
+    expect(existsSync(path1)).toBe(true);
+
+    const later = new Date(Date.now() + 31 * 24 * 60 * 60 * 1000);
+    await expect(purgeDeletedAssets(later)).resolves.toMatchObject({ removed: 2, failed: 0 });
     expect(existsSync(path1)).toBe(false);
     expect(existsSync(path2)).toBe(false);
     expect(existsSync(mainPath)).toBe(true);
+    expect(await db.select().from(schema.assetPurges)).toHaveLength(0);
 
     // Also verify evil.svg (real PNG bytes) normalizes Content-Disposition to `evil.png` (no `.svg`)
     const evilUp = await uploadAssetRoute(
@@ -1392,7 +1408,7 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
     expect(evilGet.headers.get('content-disposition')).toBe('inline; filename="evil.png"');
     expect(evilGet.headers.get('content-disposition')).not.toContain('.svg');
 
-    // Verify per-object storage delete failure during space deletion does not fail deletion or block remaining files
+    // A per-object storage delete failure during the purge does not block remaining files and is retried later
     const createRes2 = await createSpaceRoute(
       makeJsonRequest('/api/admin/spaces', {
         cookie: owner.cookie,
@@ -1411,16 +1427,6 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
 
     const deletedKeys: string[] = [];
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    setAssetStorageDriverForTests({
-      put: async () => undefined,
-      get: async () => null,
-      delete: async (storageKey) => {
-        deletedKeys.push(storageKey);
-        if (storageKey.includes(errA1.asset.id)) {
-          throw new Error('Transient S3 500 error');
-        }
-      },
-    });
     try {
       const delRes2 = await deleteSpaceRoute(
         makeJsonRequest('/api/admin/spaces/partial-err-space', {
@@ -1430,10 +1436,25 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
         { params: Promise.resolve({ slug: 'partial-err-space' }) },
       );
       expect(delRes2.status).toBe(200);
+      setAssetStorageDriverForTests({
+        put: async () => undefined,
+        get: async () => null,
+        delete: async (storageKey) => {
+          deletedKeys.push(storageKey);
+          if (storageKey.includes(errA1.asset.id)) {
+            throw new Error('Transient S3 500 error');
+          }
+        },
+      });
+      await expect(purgeDeletedAssets(later)).resolves.toMatchObject({ removed: 1, failed: 1 });
       expect(deletedKeys).toHaveLength(2);
       expect(deletedKeys.some((k) => k.includes(errA1.asset.id))).toBe(true);
       expect(deletedKeys.some((k) => k.includes(errA2.asset.id))).toBe(true);
       expect(errorSpy).toHaveBeenCalled();
+      const left = await db.select().from(schema.assetPurges);
+      expect(left).toHaveLength(1);
+      expect(left[0]).toMatchObject({ attempts: 1 });
+      expect(left[0]!.storageKey).toContain(errA1.asset.id);
     } finally {
       errorSpy.mockRestore();
       setAssetStorageDriverForTests(null);
