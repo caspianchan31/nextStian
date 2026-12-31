@@ -381,12 +381,15 @@ export function Editor({
   initialUrl,
   startCreate = false,
   parentId,
+  folder,
   canRollback,
   renderPreview,
 }: {
   initialUrl: string;
   startCreate?: boolean;
   parentId?: string;
+  /** Directory without a home page to create the new page in. A chosen parent page wins. */
+  folder?: string;
   canRollback: boolean;
   /** Server action that renders the draft like the reading page. */
   renderPreview: RenderPreview;
@@ -442,6 +445,7 @@ export function Editor({
   const [createPathTouched, setCreatePathTouched] = useState(false);
   const [createAdvanced, setCreateAdvanced] = useState(false);
   const [createParentId, setCreateParentId] = useState(parentId ?? '');
+  const [createFolder, setCreateFolder] = useState(parentId ? '' : (folder ?? ''));
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   /* `null` until the server says. */
@@ -473,11 +477,37 @@ export function Editor({
     if (blockSpace === false && mode === 'blocks') setMode('edit');
   }, [blockSpace, mode]);
 
+  /* The page whose view is still to be chosen. A restored draft or the writer's own choice settles it. */
+  const pendingOpening = useRef<string | null>(null);
+  /* Once the writer picks another view, later pages keep it rather than opening in blocks. */
+  const choseView = useRef(false);
+
   /** A draft written in the block editor goes back there, so removals are still asked about. */
   const reopenDraft = useCallback((mine: EditorDraft) => {
+    pendingOpening.current = null;
     if (mine.blocks) setMode('blocks');
     handEdited.current = !mine.blocks;
   }, []);
+
+  /* With block editing on, a page opens in it, unless it cannot or would be mostly read only blocks. */
+  useEffect(() => {
+    const key = doc && (doc.docId ?? doc.path);
+    if (!doc || blockSpace !== true || choseView.current || pendingOpening.current !== key) return;
+    let active = true;
+    void import('@/lib/editor/opening').then(({ openingMode }) => {
+      if (!active || pendingOpening.current !== key) return;
+      pendingOpening.current = null;
+      const choice = openingMode(doc.content, doc.path.endsWith('.md') ? 'md' : 'mdx');
+      if (choice.blocks) setMode('blocks');
+      else {
+        setMode((current) => (current === 'blocks' ? 'edit' : current));
+        toast.info('已用源码打开', { id: 'editor-opening', description: choice.reason });
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [blockSpace, doc]);
   const [pageAccess, setPageAccess] = useState<{ documentId: string; level: string } | null>(null);
 
   const createParentOptions = useMemo(() => {
@@ -519,6 +549,12 @@ export function Editor({
 
   /* Untouched paths are chosen by the server; this mirrors its parent-directory rule for the preview. */
   const previewCreatePath = useMemo(() => {
+    if (!createPathTouched && !createParentId && createFolder) {
+      return suggestCreateDocPath(
+        docs.map((item) => item.path),
+        `${createFolder}/${slugifyDocumentName(createTitle)}.mdx`,
+      );
+    }
     if (createPathTouched || !createParentId) return createPath;
     const parentPath = docs.find((item) => item.docId === createParentId)?.path;
     if (!parentPath) return createPath;
@@ -528,7 +564,7 @@ export function Editor({
       docs.map((item) => item.path),
       [...segments, `${slugifyDocumentName(createTitle)}.mdx`].join('/'),
     );
-  }, [createParentId, createPath, createPathTouched, createTitle, docs]);
+  }, [createFolder, createParentId, createPath, createPathTouched, createTitle, docs]);
 
   const insertAtCursor = useCallback((markdown: string) => {
     if (blockHandle.current) {
@@ -648,9 +684,10 @@ export function Editor({
       setCreatePathTouched(false);
       setCreateAdvanced(false);
       setCreateParentId(parentId ?? '');
+      setCreateFolder(parentId ? '' : (folder ?? ''));
       setCreateOpen(true);
     },
-    [parentId],
+    [folder, parentId],
   );
 
   const loadList = useCallback(async () => {
@@ -671,6 +708,7 @@ export function Editor({
       ]);
       setDoc(next);
       setDraft(next.content);
+      pendingOpening.current = next.docId ?? next.path;
       blockOutput.current = null;
       handEdited.current = false;
       const parsed = parseEditorFrontmatter(next.content);
@@ -808,6 +846,7 @@ export function Editor({
     const relPath = normalizeEditorDocPath(createPath);
     const title = createTitle.trim();
     const selectedParentId = createParentId.trim();
+    const folderPath = !createPathTouched && !selectedParentId && createFolder ? previewCreatePath : '';
     if (!title) {
       toast.error('请输入页面名称');
       return;
@@ -821,9 +860,9 @@ export function Editor({
     try {
       const result = await api<{ path: string; version: number }>('/api/admin/doc', 'POST', {
         space: spaceSlug,
-        ...(createPathTouched ? { path: relPath } : {}),
+        ...(createPathTouched ? { path: relPath } : folderPath ? { path: folderPath } : {}),
         ...(selectedParentId ? { parentId: selectedParentId } : {}),
-        ...(!createPathTouched && createContent.startsWith('---') ? {} : { title }),
+        ...(!createPathTouched && !folderPath && createContent.startsWith('---') ? {} : { title }),
         ...(createDescription.trim() ? { description: createDescription.trim() } : {}),
         content: createContent,
       });
@@ -864,6 +903,8 @@ export function Editor({
 
   function changeMode(next: ViewMode) {
     if (next !== 'blocks' && !leaveBlocks()) return;
+    pendingOpening.current = null;
+    choseView.current = next !== 'blocks';
     setMode(next);
   }
 
@@ -1289,9 +1330,12 @@ export function Editor({
               id="new-doc-parent"
               className="lg-input"
               value={createParentId}
-              onChange={(event) => setCreateParentId(event.target.value)}
+              onChange={(event) => {
+                setCreateParentId(event.target.value);
+                setCreateFolder('');
+              }}
             >
-              <option value="">空间根目录</option>
+              <option value="">{createFolder ? `目录 ${createFolder}` : '空间根目录'}</option>
               {createParentOptions.map(({ item, depth }) => (
                 <option key={item.docId ?? item.path} value={item.docId ?? ''}>
                   {'　'.repeat(depth)}{item.title || item.path}
@@ -1301,7 +1345,9 @@ export function Editor({
             <span className="text-[11px] font-normal text-[var(--lg-text-3)]">
               {createParentTrail.length > 0
                 ? `当前位置：${createParentTrail.join(' / ')} / 新页面`
-                : '当前位置：空间根目录 / 新页面'}
+                : createFolder
+                  ? `当前位置：目录 ${createFolder} / 新页面`
+                  : '当前位置：空间根目录 / 新页面'}
             </span>
           </label>
 

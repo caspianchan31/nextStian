@@ -9,8 +9,8 @@ import {
   useMemo,
   useRef,
   useState,
-  type DragEvent as ReactDragEvent,
   type ReactNode,
+  type RefObject,
 } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
@@ -47,8 +47,11 @@ import {
   type SpaceSummary,
 } from '@/lib/client/spaces';
 import {
+  canDragTreePage,
   collectPageNodes,
   findPageCrumbs,
+  folderLink,
+  indexTree,
   locksSelfOut,
   MOVE_TO_ROOT,
   pageAfterDelete,
@@ -57,10 +60,16 @@ import {
   pathAfterLinkChange,
   resolveMoveChoice,
   splitPageLink,
+  treeRowKey,
+  treeStepPlans,
   visibleRecentPages,
+  type PageFolderNode,
   type PageMenuAction,
   type PageTreeNode,
+  type TreeDropPlan,
+  type TreePlacement,
 } from '@/lib/client/page-tree';
+import { createFolderHome } from '@/lib/client/folder-home';
 import type { AccessSubject, EffectiveAccess } from '@/lib/docs/effective-access';
 import type { GrantCandidate } from '@/lib/docs/grant-subjects';
 import {
@@ -82,6 +91,15 @@ import { GrantExpiryField } from './grant-expiry-field';
 import { endOfDayIso, todayInputValue } from '@/lib/client/governance';
 import { LiveSync } from './live-sync';
 import { PageIcon } from './page-icon';
+import {
+  PageTreeDndProvider,
+  PageTreeDragOff,
+  TreeDropIndicator,
+  usePageTreeAutoScroll,
+  usePageTreeDnd,
+  usePageTreeRootDrop,
+  usePageTreeRow,
+} from './page-tree-dnd';
 import { useShell } from './providers';
 import { SkyAskBar } from './sky/ask-bar';
 import { isAiSection, SkyAiSidebar, SkyShellContext, SkySidebarFooter, SkySidebarHeader, useIsSky } from './sky/shell';
@@ -161,102 +179,19 @@ function pageParentOptions(nodes: NavNode[], node: PageActionNode) {
   return { pages, descendants, breadcrumbs };
 }
 
-const PAGE_DRAG_TYPE = 'application/x-nextstian-page';
-const ROOT_DROP_KEY = ':root';
+type FolderAction = 'home' | 'child';
 
-function canDragPage(node: PageActionNode) {
-  return Boolean(node.id) && node.canManage !== false && !/^index\.(?:md|mdx)$/i.test(node.path);
-}
-
-/** `parent` is null for the root drop zone. */
-function canDropPage(tree: NavNode[], source: PageActionNode, parent: PageActionNode | null) {
-  if (!parent) return Boolean(source.parentId) || pagePathForParent(source, null) !== source.path;
-  if (!parent.id || parent.id === source.id || parent.id === source.parentId || parent.canEdit === false) return false;
-  return !pageParentOptions(tree, source).descendants.has(parent.id);
-}
-
-type PageDragState = {
-  overKey: string | null;
-  dragging: boolean;
-  sourceProps: (node: PageActionNode) => {
-    draggable: boolean;
-    onDragStart?: (event: ReactDragEvent) => void;
-    onDragEnd?: () => void;
-  };
-  targetProps: (parent: PageActionNode | null) => {
-    onDragOver: (event: ReactDragEvent) => void;
-    onDragLeave: (event: ReactDragEvent) => void;
-    onDrop: (event: ReactDragEvent) => void;
-  };
+/** Sidebar actions that need the shell: menu steps up and down, and the menu of a directory without a home page. */
+type SidebarTreeActions = {
+  onStep: (node: PageActionNode, placement: TreePlacement) => void;
+  onFolderAction: (action: FolderAction, folder: PageFolderNode & { path: string }) => void;
 };
 
-const PageDragContext = createContext<PageDragState | null>(null);
+const SidebarTreeActionsContext = createContext<SidebarTreeActions | null>(null);
 
-function usePageDragState(
-  tree: NavNode[],
-  canWrite: boolean,
-  onDropPage: (source: PageActionNode, parentId: string | null) => void,
-): PageDragState {
-  const source = useRef<PageActionNode | null>(null);
-  const [dragging, setDragging] = useState(false);
-  const [overKey, setOverKey] = useState<string | null>(null);
-  const end = () => {
-    source.current = null;
-    setDragging(false);
-    setOverKey(null);
-  };
-  return {
-    overKey,
-    dragging,
-    sourceProps: (node) => {
-      if (!canWrite || !canDragPage(node)) return { draggable: false };
-      return {
-        draggable: true,
-        onDragStart: (event) => {
-          source.current = node;
-          event.dataTransfer.effectAllowed = 'move';
-          event.dataTransfer.setData(PAGE_DRAG_TYPE, node.id!);
-          setDragging(true);
-        },
-        onDragEnd: end,
-      };
-    },
-    targetProps: (parent) => {
-      const key = parent ? (parent.id ?? parent.url) : ROOT_DROP_KEY;
-      return {
-        onDragOver: (event) => {
-          if (!event.dataTransfer.types.includes(PAGE_DRAG_TYPE)) return;
-          if (!source.current || !canDropPage(tree, source.current, parent)) return;
-          event.preventDefault();
-          event.dataTransfer.dropEffect = 'move';
-          setOverKey(key);
-        },
-        onDragLeave: (event) => {
-          if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
-          setOverKey((current) => (current === key ? null : current));
-        },
-        onDrop: (event) => {
-          if (!event.dataTransfer.types.includes(PAGE_DRAG_TYPE)) return;
-          const dragged = source.current;
-          if (!dragged || !canDropPage(tree, dragged, parent)) return;
-          event.preventDefault();
-          end();
-          onDropPage(dragged, parent?.id ?? null);
-        },
-      };
-    },
-  };
-}
+type RowMenuItem = { label: string; danger?: boolean; run: () => void };
 
-function PageActionsMenu({
-  node,
-  onPageAction,
-  onCreateChild,
-}: {
-  node: PageActionNode;
-  onPageAction: (action: PageActionKind, node: PageActionNode) => void;
-  onCreateChild: (node: PageActionNode) => void;
-}) {
+function RowMenu({ label, items, note }: { label: string; items: RowMenuItem[]; note?: string | null }) {
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
   const { refs, floatingStyles, context } = useFloating<HTMLButtonElement>({
@@ -279,23 +214,12 @@ function PageActionsMenu({
     setOpen(false);
   }, [pathname]);
 
-  const entries: Record<PageMenuAction, { label: string; danger?: boolean; run: () => void }> = {
-    permissions: { label: '分享与权限', run: () => onPageAction('permissions', node) },
-    child: { label: '新建子页面', run: () => onCreateChild(node) },
-    rename: { label: '重命名', run: () => onPageAction('rename', node) },
-    link: { label: '修改链接', run: () => onPageAction('link', node) },
-    move: { label: '移动', run: () => onPageAction('move', node) },
-    delete: { label: '删除', danger: true, run: () => onPageAction('delete', node) },
-  };
-  const access = pageMenuAccess(node);
-  const items = access.actions.map((action) => entries[action]);
-
   return (
     <>
       <button
         ref={refs.setReference}
         type="button"
-        aria-label={`页面操作：${node.name}`}
+        aria-label={label}
         className={`lg-mobile-touch-visible absolute end-1 top-1/2 flex h-7 w-7 -translate-y-1/2 cursor-pointer touch-manipulation items-center justify-center rounded-md text-[var(--lg-text-3)] transition hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)] focus-visible:opacity-100 group-hover:opacity-100 ${
           open ? 'opacity-100' : 'opacity-0'
         }`}
@@ -332,14 +256,82 @@ function PageActionsMenu({
                   {item.label}
                 </button>
               ))}
-              {access.note && (
-                <p className="max-w-[180px] px-2.5 py-1 text-[11px] leading-snug text-[var(--lg-text-3)]">{access.note}</p>
+              {note && (
+                <p className="max-w-[180px] px-2.5 py-1 text-[11px] leading-snug text-[var(--lg-text-3)]">{note}</p>
               )}
             </div>
           </FloatingFocusManager>
         </FloatingPortal>
       )}
     </>
+  );
+}
+
+function PageActionsMenu({
+  node,
+  onPageAction,
+  onCreateChild,
+}: {
+  node: PageActionNode;
+  onPageAction: (action: PageActionKind, node: PageActionNode) => void;
+  onCreateChild: (node: PageActionNode) => void;
+}) {
+  const dnd = usePageTreeDnd();
+  const actions = useContext(SidebarTreeActionsContext);
+  const entries: Record<PageMenuAction, RowMenuItem> = {
+    permissions: { label: '分享与权限', run: () => onPageAction('permissions', node) },
+    child: { label: '新建子页面', run: () => onCreateChild(node) },
+    rename: { label: '重命名', run: () => onPageAction('rename', node) },
+    link: { label: '修改链接', run: () => onPageAction('link', node) },
+    move: { label: '移动', run: () => onPageAction('move', node) },
+    delete: { label: '删除', danger: true, run: () => onPageAction('delete', node) },
+  };
+  const access = pageMenuAccess(node);
+  const steps = dnd && actions && node.id ? treeStepPlans(dnd.index, node.id) : {};
+  const items = access.actions.flatMap((action) => {
+    if (action !== 'move') return [entries[action]];
+    return [
+      ...(steps.up ? [{ label: '上移', run: () => actions!.onStep(node, steps.up!) }] : []),
+      ...(steps.down ? [{ label: '下移', run: () => actions!.onStep(node, steps.down!) }] : []),
+      entries.move,
+    ];
+  });
+  return <RowMenu label={`页面操作：${node.name}`} items={items} note={access.note} />;
+}
+
+function FolderActionsMenu({ folder }: { folder: PageFolderNode & { path: string } }) {
+  const actions = useContext(SidebarTreeActionsContext);
+  if (!actions) return null;
+  return (
+    <RowMenu
+      label={`目录操作：${folder.name}`}
+      items={[
+        { label: '在此目录新建页面', run: () => actions.onFolderAction('child', folder) },
+        { label: '创建目录首页', run: () => actions.onFolderAction('home', folder) },
+      ]}
+      note="创建首页后，目录就能像页面一样重命名、移动和设置权限。"
+    />
+  );
+}
+
+/** One sidebar row. Writers on a mouse or trackpad can drag its link and drop pages on it. */
+function TreeRowFrame({
+  node,
+  anchor,
+  className = '',
+  children,
+}: {
+  node: NavNode;
+  anchor?: PageActionNode;
+  className?: string;
+  children: (handleRef: RefObject<HTMLAnchorElement | null>) => ReactNode;
+}) {
+  const { rowRef, handleRef, instruction } = usePageTreeRow(treeRowKey(node), anchor);
+  return (
+    <div ref={rowRef} className={`group relative rounded-lg ${className}`}>
+      {children(handleRef)}
+      <TreeDropIndicator instruction={instruction} />
+    </div>
   );
 }
 
@@ -429,7 +421,6 @@ function SidebarTree({
   onCreateChild: (node: PageActionNode) => void;
   depth?: number;
 }) {
-  const drag = useContext(PageDragContext);
   return (
     <ul className={`flex flex-col gap-0.5 ${depth > 0 ? 'ms-3.5 border-l border-[var(--lg-hairline)] ps-1.5' : ''}`}>
       {nodes.map((node) => {
@@ -440,12 +431,9 @@ function SidebarTree({
           const isOpen = expandedFolders[pageKey] ?? true;
           return (
             <li key={node.id ?? node.url}>
-              <div
-                className={`group relative rounded-lg ${
-                  drag?.overKey === (node.id ?? node.url) ? 'bg-[var(--lg-accent-soft)] ring-2 ring-inset ring-[var(--lg-ink)]' : ''
-                }`}
-                {...drag?.targetProps(node)}
-              >
+              <TreeRowFrame node={node} anchor={node}>
+                {(handleRef) => (
+                  <>
                 {hasChildren && (
                   <TreeToggle
                     open={isOpen}
@@ -454,8 +442,9 @@ function SidebarTree({
                   />
                 )}
                 <Link
+                  ref={handleRef}
                   href={node.url}
-                  {...drag?.sourceProps(node)}
+                  draggable={canWrite && canDragTreePage(node) ? true : undefined}
                   data-tree-row
                   data-active={active ? 'true' : 'false'}
                   onClick={() => {
@@ -475,7 +464,9 @@ function SidebarTree({
                   onPageAction={onPageAction}
                   onCreateChild={onCreateChild}
                 />
-              </div>
+                  </>
+                )}
+              </TreeRowFrame>
               {hasChildren && isOpen && (
                 <div className="mt-0.5">
                   <SidebarTree
@@ -506,10 +497,13 @@ function SidebarTree({
         const home = node.index;
         const hasChildren = node.children.length > 0;
         const icon = <PageIcon icon={node.icon} kind="folder" />;
+        const overviewUrl = home ? null : folderLink(space, node);
         return (
           <li key={node.name} className="mt-2.5 first:mt-0">
             {home ? (
-              <div className="group relative">
+              <TreeRowFrame node={node} anchor={home}>
+                {(handleRef) => (
+                  <>
                 {hasChildren && (
                   <TreeToggle
                     open={isOpen}
@@ -518,7 +512,9 @@ function SidebarTree({
                   />
                 )}
                 <Link
+                  ref={handleRef}
                   href={home.url}
+                  draggable={canWrite && canDragTreePage(home) ? true : undefined}
                   data-tree-row
                   data-folder-home
                   data-active={isOpenPage(pathname, home.url) ? 'true' : 'false'}
@@ -539,7 +535,35 @@ function SidebarTree({
                   onPageAction={onPageAction}
                   onCreateChild={onCreateChild}
                 />
-              </div>
+                  </>
+                )}
+              </TreeRowFrame>
+            ) : overviewUrl && node.path ? (
+              <TreeRowFrame node={node}>
+                {() => (
+                  <>
+                    {hasChildren && (
+                      <TreeToggle
+                        open={isOpen}
+                        label={isOpen ? `收起目录：${node.name}` : `展开目录：${node.name}`}
+                        onToggle={() => onToggleFolder(folderKey, !isOpen)}
+                      />
+                    )}
+                    <Link
+                      href={overviewUrl}
+                      data-tree-row
+                      data-folder-title
+                      data-active={isOpenPage(pathname, overviewUrl) ? 'true' : 'false'}
+                      onClick={() => onNavigate?.()}
+                      className={`lg-nav-item text-[12.5px] font-medium text-[var(--lg-text)] ${canWrite ? 'pe-9' : ''}`}
+                    >
+                      {icon}
+                      <span className="truncate">{node.name}</span>
+                    </Link>
+                    {canWrite && <FolderActionsMenu folder={{ ...node, path: node.path! }} />}
+                  </>
+                )}
+              </TreeRowFrame>
             ) : (
               <button
                 type="button"
@@ -628,7 +652,8 @@ function SidebarBody({
   onCreateChild: (node: PageActionNode) => void;
   isMobile?: boolean;
 }) {
-  const drag = useContext(PageDragContext);
+  const rootDrop = usePageTreeRootDrop();
+  const treeScrollRef = usePageTreeAutoScroll();
   const sky = useContext(SkyShellContext);
   const spaceName = spaces.find((item) => item.slug === activeSpace)?.name || activeSpace;
   const switcher = (
@@ -769,17 +794,17 @@ function SidebarBody({
       )}
 
       {/* Quiet Directory Tree */}
-      <div data-sky="tree" className="min-h-[160px] flex-1 overflow-y-auto pe-0.5">
+      <div ref={treeScrollRef} data-sky="tree" className="min-h-[160px] flex-1 overflow-y-auto pe-0.5">
         <div
+          ref={rootDrop.ref}
           data-page-drop-root
-          data-dragging={drag?.dragging || undefined}
+          data-dragging={rootDrop.dragging || undefined}
           className={`mb-2 flex items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-medium text-[var(--lg-text-3)] ${
-            drag?.overKey === ROOT_DROP_KEY ? 'bg-[var(--lg-accent-soft)] ring-2 ring-inset ring-[var(--lg-ink)]' : ''
+            rootDrop.over ? 'bg-[var(--lg-accent-soft)] ring-2 ring-inset ring-[var(--lg-ink)]' : ''
           }`}
-          {...drag?.targetProps(null)}
         >
           <span className="truncate text-[var(--lg-text-2)]" title={spaceName}>页面</span>
-          {drag?.dragging && <span className="truncate text-[11px]">拖到这里移到根目录</span>}
+          {rootDrop.dragging && <span className="truncate text-[11px]">拖到这里移到根目录</span>}
           {canWrite && !sky && (
             <button
               type="button"
@@ -857,6 +882,7 @@ function PageActionDialog({
   action,
   node,
   initialParentId,
+  initialPlacement,
   onClose,
   onCompleted,
 }: {
@@ -864,6 +890,8 @@ function PageActionDialog({
   tree: NavNode[];
   action: Exclude<PageActionKind, 'permissions'>;
   initialParentId?: string | null;
+  /** Where a drop put the page among its new siblings. Dropped once another parent is picked. */
+  initialPlacement?: Partial<{ beforeId: string; afterId: string }>;
   node: PageActionNode;
   onClose: () => void;
   onCompleted: (outcome: PageActionOutcome) => void;
@@ -933,6 +961,7 @@ function PageActionDialog({
           from: node.path,
           to: moveTargetPath,
           parentId: move.parentId,
+          ...(moveChoice === startChoice ? initialPlacement : {}),
           ...version,
           ...confirmed,
         });
@@ -1666,6 +1695,7 @@ export function AppShell({
     action: PageActionKind;
     node: PageActionNode;
     initialParentId?: string | null;
+    initialPlacement?: Partial<{ beforeId: string; afterId: string }>;
   } | null>(null);
 
   const handlePageAction = useCallback((action: PageActionKind, node: PageActionNode) => {
@@ -1673,10 +1703,69 @@ export function AppShell({
     setPageAction({ action, node });
   }, []);
 
-  const pageDrag = usePageDragState(activeTree, canWriteActiveSpace, (node, parentId) => {
-    setMobileOpen(false);
-    setPageAction({ action: 'move', node, initialParentId: parentId });
-  });
+  const treeIndex = useMemo(() => indexTree(activeTree), [activeTree]);
+
+  const reorderPage = useCallback(
+    async (node: PageActionNode, placement: TreePlacement) => {
+      try {
+        await api('/api/admin/doc', 'PATCH', {
+          space: activeSpace,
+          from: node.path,
+          to: node.path,
+          ...placement,
+          ...(node.version === undefined ? {} : { expectedVersion: node.version }),
+        });
+        toast.success('已调整顺序');
+      } catch (error) {
+        const code = error instanceof ApiError ? error.body.error : undefined;
+        toast.error(
+          code === 'version_conflict' || code === 'not_found'
+            ? '目录已被其他人改动，已刷新，请再试一次。'
+            : (error as Error).message || '调整顺序失败',
+        );
+      }
+      router.refresh();
+    },
+    [activeSpace, router],
+  );
+
+  const handleTreeDrop = useCallback(
+    (node: PageActionNode, plan: TreeDropPlan) => {
+      if (plan.type === 'reorder') {
+        void reorderPage(node, 'beforeId' in plan ? { beforeId: plan.beforeId } : { afterId: plan.afterId });
+        return;
+      }
+      setMobileOpen(false);
+      setPageAction({
+        action: 'move',
+        node,
+        initialParentId: plan.parentId,
+        initialPlacement: plan.beforeId ? { beforeId: plan.beforeId } : plan.afterId ? { afterId: plan.afterId } : undefined,
+      });
+    },
+    [reorderPage],
+  );
+
+  const sidebarTreeActions = useMemo<SidebarTreeActions>(
+    () => ({
+      onStep: (node, placement) => void reorderPage(node, placement),
+      onFolderAction: (action, folder) => {
+        setMobileOpen(false);
+        if (action === 'child') {
+          router.push(`/edit/${encodeURIComponent(activeSpace)}?new=1&folder=${encodeURIComponent(folder.path)}`);
+          return;
+        }
+        createFolderHome(activeSpace, folder.path, folder.name).then(
+          () => {
+            toast.success('已创建目录首页', { description: '链接不变，现在可以像普通页面一样编辑、移动和设置权限。' });
+            router.refresh();
+          },
+          (error: Error) => toast.error(error.message),
+        );
+      },
+    }),
+    [activeSpace, reorderPage, router],
+  );
 
   useEffect(() => {
     setMobileOpen(false);
@@ -1726,7 +1815,8 @@ export function AppShell({
 
   return (
     <SkyShellContext value={sky ? { user: activeUser, needsSetup: Boolean(session?.needsSetup) } : null}>
-    <PageDragContext.Provider value={pageDrag}>
+    <SidebarTreeActionsContext value={sidebarTreeActions}>
+    <PageTreeDndProvider space={activeSpace} index={treeIndex} canWrite={canWriteActiveSpace} onDrop={handleTreeDrop}>
     <div className="flex min-h-dvh w-full bg-[var(--lg-canvas)]">
       <LiveSync rendered={activeSignature} spaceSlug={activeSpace} />
 
@@ -1785,6 +1875,7 @@ export function AppShell({
               transition={APPLE_SPRING}
               className="lg-mobile-drawer fixed inset-y-0 left-0 z-50 border-r border-[var(--lg-border)] bg-[var(--lg-canvas)] shadow-[var(--lg-shadow-float)] lg:hidden"
             >
+              <PageTreeDragOff>
               <SidebarBody
                 spaces={spaces}
                 activeSpace={activeSpace}
@@ -1808,6 +1899,7 @@ export function AppShell({
                 onCreateChild={handleCreateChild}
                 isMobile
               />
+              </PageTreeDragOff>
             </motion.aside>
           </>
         )}
@@ -1870,6 +1962,7 @@ export function AppShell({
             action={pageAction.action}
             node={pageAction.node}
             initialParentId={pageAction.initialParentId}
+            initialPlacement={pageAction.initialPlacement}
             onClose={() => setPageAction(null)}
             onCompleted={({ nextPath, title, deleted }) => {
               const currentPage = pageAction.node;
@@ -1930,7 +2023,8 @@ export function AppShell({
         onInsertMarkdown={insertHandler}
       />
     </div>
-    </PageDragContext.Provider>
+    </PageTreeDndProvider>
+    </SidebarTreeActionsContext>
     </SkyShellContext>
   );
 }
