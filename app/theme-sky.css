@@ -354,7 +354,8 @@
 }
 
 .sky [data-sky='article-crumbs'],
-.sky [data-sky='doc-actions'] .lg-btn {
+/* Copy and llms.txt live in the top bar; editing stays on the page. */
+.sky [data-sky='doc-actions'] .lg-btn:not(.lg-btn-primary) {
   display: none;
 }
 
