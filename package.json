@@ -1,6 +1,6 @@
 {
   "name": "nextstian",
-  "version": "2.0.2",
+  "version": "2.1.0",
   "description": "AI-native open-source documentation platform built on Fumadocs with a 20-tool scoped read/write Streamable HTTP MCP server, live /llms.txt, revision rollback, and Apple Liquid Glass UI.",
   "license": "AGPL-3.0-only",
   "homepage": "https://github.com/caspianchan31/nextStian#readme",
@@ -55,6 +55,7 @@
     "sdk:contract": "node scripts/sdk-contract.mjs",
     "types:check": "next typegen && tsc --noEmit",
     "test": "vitest run",
+    "test:e2e": "playwright test",
     "verify": "node scripts/verify.mjs"
   },
   "dependencies": {
@@ -118,6 +119,7 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "^2.6.0",
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/postcss": "^4.3.5",
     "@types/hast": "^3.0.5",
     "@types/mdast": "^4.0.4",
