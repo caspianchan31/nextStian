@@ -16,7 +16,7 @@ import {
   useRole,
 } from '@floating-ui/react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { Check, ChevronDown, Globe, Lock, Plus, Users, X } from 'lucide-react';
+import { Check, ChevronDown, Globe, Lock, Plus, Settings, Users, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { SPACE_VISIBILITIES, type SpaceVisibility } from '@/lib/auth/types';
 import {
@@ -524,9 +524,27 @@ export function SpaceSwitcher({
                   })}
                 </div>
 
+                {(currentSpace.canManage || canCreateSpace) && (
+                  <div className="my-1.5 border-t border-[var(--lg-hairline)]" />
+                )}
+
+                {currentSpace.canManage && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setOpen(false);
+                      onNavigate?.();
+                      router.push(`/spaces/${encodeURIComponent(currentSpace.slug)}`);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
+                  >
+                    <Settings className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                    <span className="truncate">空间设置：{currentSpace.name || currentSpace.slug}</span>
+                  </button>
+                )}
+
                 {canCreateSpace && (
-                  <>
-                    <div className="my-1.5 border-t border-[var(--lg-hairline)]" />
                     <button
                       type="button"
                       role="menuitem"
@@ -539,7 +557,6 @@ export function SpaceSwitcher({
                       <Plus className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
                       <span>新建知识空间</span>
                     </button>
-                  </>
                 )}
               </motion.div>
             </div>

@@ -6,14 +6,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdminGate } from '@/components/admin-gate';
 import { AppShell, type NavNode } from '@/components/app-shell';
 import { setSessionSnapshot } from '@/lib/client/session';
-import { buildSpaceSwitchUrl } from '@/lib/client/spaces';
+import { buildSpaceSwitchUrl, type SpaceNavItem } from '@/lib/client/spaces';
+
+const look = vi.hoisted(() => ({ theme: 'sky' }));
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ refresh: () => {}, replace: () => {}, push: () => {} }),
   usePathname: () => '/docs/main/guide',
 }));
 vi.mock('fumadocs-ui/provider/base', () => ({
-  useTheme: () => ({ resolvedTheme: 'sky', setTheme: () => {} }),
+  useTheme: () => ({ resolvedTheme: look.theme, setTheme: () => {} }),
 }));
 /* AppShell only needs the shell context from there; the root provider wants a running Next.js. */
 vi.mock('fumadocs-ui/provider/next', () => ({ RootProvider: () => null }));
@@ -28,11 +30,22 @@ const tree: NavNode[] = [
   },
 ];
 const owner = { id: 'owner', name: 'Owner', email: 'owner@example.com', role: 'owner' as const };
+const mainSpace = (canManage: boolean): SpaceNavItem => ({
+  id: 'space_main',
+  slug: 'main',
+  name: '主空间',
+  description: '',
+  visibility: 'public',
+  allowMcpWrite: true,
+  myRole: canManage ? 'owner' : null,
+  canManage,
+});
 
 let root: Root;
 let container: HTMLElement;
 
 beforeEach(() => {
+  look.theme = 'sky';
   setSessionSnapshot(null);
   vi.stubGlobal('fetch', async () => {
     throw new TypeError('Failed to fetch');
@@ -49,6 +62,13 @@ afterEach(() => {
 
 const render = (children: ReactNode) =>
   root.render(createElement(AppShell, { tree, rendered: '', initialUser: owner, initialSky: true, children }));
+const renderAs = (user: typeof owner | null, sky: boolean, spaces = [mainSpace(Boolean(user))]) => {
+  look.theme = sky ? 'sky' : 'light';
+  root.render(createElement(AppShell, { tree, rendered: '', initialUser: user, initialSky: sky, spaces, children: null }));
+};
+const hrefs = () =>
+  [...document.querySelectorAll('a[href]')].map((link) => link.getAttribute('href')!.split('?')[0]);
+const ADMIN_ROUTES = /^\/(spaces|keys|account|proposals|reviews|inbox|edit)(\/|$)/;
 const find = (selector: string) =>
   vi.waitFor(
     () => {
@@ -106,5 +126,50 @@ describe('switching spaces', () => {
   it('stays on the proposals page and puts the space in the address', () => {
     expect(buildSpaceSwitchUrl('/proposals', 'team')).toBe('/proposals?space=team');
     expect(buildSpaceSwitchUrl('/proposals', 'main')).toBe('/proposals?space=main');
+  });
+});
+
+describe('top navigation', () => {
+  it('keeps reading, proposals and the playground as the only tabs, with a pending count', async () => {
+    vi.stubGlobal('fetch', async (input: string) => {
+      if (String(input).startsWith('/api/stats')) return Response.json({ pendingProposals: 3, docs: [] });
+      throw new TypeError('Failed to fetch');
+    });
+    renderAs(owner, false);
+
+    const nav = await find('nav[aria-label="主视图"]');
+    await vi.waitFor(() => expect(nav.querySelector('[data-pending-badge]')?.textContent).toBe('3 条待审'));
+    expect([...nav.querySelectorAll('a')].map((tab) => tab.getAttribute('href'))).toEqual([
+      '/docs/main/guide',
+      '/proposals',
+      '/playground',
+    ]);
+    expect(nav.querySelector('[aria-current="page"]')?.getAttribute('href')).toBe('/docs/main/guide');
+    expect(container.querySelector('[data-pending-badge]')?.closest('a')?.getAttribute('href')).toBe('/proposals');
+  });
+
+  for (const sky of [false, true]) {
+    it(`shows a visitor no management entry (${sky ? 'sky' : 'default'} theme)`, async () => {
+      renderAs(null, sky, [mainSpace(false)]);
+      await find('[data-sky="sidebar"] a[data-folder-home]');
+
+      expect(hrefs().filter((href) => ADMIN_ROUTES.test(href))).toEqual([]);
+      expect(document.body.textContent).not.toMatch(/空间设置|API Key|用户中心|在线编辑|开放 Tools|活跃 Keys/);
+    });
+
+    it(`opens space settings from the space switcher only for a manager (${sky ? 'sky' : 'default'} theme)`, async () => {
+      renderAs(owner, sky);
+      (await find('[aria-label^="切换知识空间"]') as HTMLButtonElement).click();
+      await vi.waitFor(() => expect(document.body.textContent).toContain('空间设置：主空间'));
+      expect(container.querySelector('[aria-label="空间设置"]')).toBeNull();
+      expect(document.body.textContent).not.toMatch(/开放 Tools|活跃 Keys|版本快照/);
+    });
+  }
+
+  it('hides space settings in the switcher from a reader who cannot manage the space', async () => {
+    renderAs({ ...owner, role: 'member' as never }, false, [mainSpace(false)]);
+    (await find('[aria-label^="切换知识空间"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(document.body.querySelector('[role="menuitemradio"]')).not.toBeNull());
+    expect(document.body.textContent).not.toContain('空间设置');
   });
 });

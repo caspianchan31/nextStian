@@ -1,6 +1,6 @@
 'use client';
 
-import { createContext, useEffect, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useTheme } from 'fumadocs-ui/provider/base';
@@ -8,13 +8,11 @@ import {
   ArrowLeft,
   ClipboardCheck,
   FileDiff,
-  KeyRound,
   LogIn,
   PanelLeft,
   Plug,
   Plus,
   Search,
-  Settings,
   ShieldCheck,
   Sparkles,
   X,
@@ -35,13 +33,14 @@ export function useIsSky(initial = false) {
   return mounted ? resolvedTheme === SKY_THEME : initial;
 }
 
+/* Keys live in the account menu, but the keys page keeps this sidebar. */
 const AI_SECTIONS = [
-  { id: 'proposals', label: '待审改动', Icon: FileDiff },
-  { id: 'keys', label: '访问密钥', Icon: KeyRound },
-  { id: 'playground', label: '连接测试', Icon: Plug },
+  { id: 'proposals', label: '待审改动', Icon: FileDiff, signedIn: true },
+  { id: 'playground', label: '连接测试', Icon: Plug, signedIn: false },
 ] as const;
 
-export const isAiSection = (pathname: string) => AI_SECTIONS.some(({ id }) => id === pathname.split('/')[1]);
+export const isAiSection = (pathname: string) =>
+  ['proposals', 'keys', 'playground'].includes(pathname.split('/')[1]);
 
 export const spaceQuery = (space: string) =>
   space === DEFAULT_SPACE_SLUG ? '' : `?space=${encodeURIComponent(space)}`;
@@ -86,6 +85,7 @@ export function SkySidebarHeader({
   onQuickCreate: () => void;
 }) {
   const pathname = usePathname();
+  const signedIn = Boolean(useContext(SkyShellContext)?.user);
   const done = isMobile ? onClose : undefined;
   return (
     <>
@@ -116,28 +116,28 @@ export function SkySidebarHeader({
           搜索
           <span className="ms-auto text-[12px] text-[var(--lg-text-3)]">Ctrl K</span>
         </button>
-        <Link href={`/proposals${spaceQuery(space)}`} onClick={done} className="sky-nav">
+        <Link href={`/${signedIn ? 'proposals' : 'playground'}${spaceQuery(space)}`} onClick={done} className="sky-nav">
           <Sparkles className="h-4 w-4" strokeWidth={1.7} />
           AI 管理
-          <PendingBadge space={space} />
+          {signedIn && <PendingBadge space={space} />}
         </Link>
-        <Link href="/reviews" onClick={done} className="sky-nav" aria-current={pathname === '/reviews' ? 'page' : undefined}>
-          <ClipboardCheck className="h-4 w-4" strokeWidth={1.7} />
-          评审
-        </Link>
+        {signedIn && (
+          <Link href="/reviews" onClick={done} className="sky-nav" aria-current={pathname === '/reviews' ? 'page' : undefined}>
+            <ClipboardCheck className="h-4 w-4" strokeWidth={1.7} />
+            评审
+          </Link>
+        )}
       </nav>
     </>
   );
 }
 
 export function SkySidebarFooter({
-  space,
   user,
   needsSetup,
   isMobile,
   onClose,
 }: {
-  space: string;
   user: SessionUser | null;
   needsSetup: boolean;
   isMobile: boolean;
@@ -160,15 +160,6 @@ export function SkySidebarFooter({
           </button>
         </>
       )}
-      <Link
-        href={`/spaces/${encodeURIComponent(space)}`}
-        onClick={done}
-        aria-label="空间设置"
-        title="空间设置"
-        className="sky-icon-btn ms-auto"
-      >
-        <Settings className="h-4 w-4" strokeWidth={1.7} />
-      </Link>
     </div>
   );
 }
@@ -180,7 +171,6 @@ export function SkyAiSidebar({
   user,
   needsSetup,
   switcher,
-  children,
 }: {
   space: string;
   isMobile: boolean;
@@ -188,7 +178,6 @@ export function SkyAiSidebar({
   user: SessionUser | null;
   needsSetup: boolean;
   switcher: ReactNode;
-  children: ReactNode;
 }) {
   const pathname = usePathname();
   const active = pathname.split('/')[1];
@@ -202,7 +191,7 @@ export function SkyAiSidebar({
           返回文档
         </Link>
         <div className="px-2.5 pt-5 pb-1 text-[12px] font-medium text-[var(--lg-text-3)]">AI 管理</div>
-        {AI_SECTIONS.map(({ id, label, Icon }) => (
+        {AI_SECTIONS.filter((section) => user || !section.signedIn).map(({ id, label, Icon }) => (
           <Link
             key={id}
             href={`/${id}${spaceQuery(space)}`}
@@ -218,8 +207,7 @@ export function SkyAiSidebar({
       </nav>
       <div data-sky="space">{switcher}</div>
       <div className="mt-auto pt-3">
-        {children}
-        <SkySidebarFooter space={space} user={user} needsSetup={needsSetup} isMobile={isMobile} onClose={onClose} />
+        <SkySidebarFooter user={user} needsSetup={needsSetup} isMobile={isMobile} onClose={onClose} />
       </div>
     </div>
   );

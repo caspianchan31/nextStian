@@ -6,12 +6,14 @@ import { Command } from 'cmdk';
 import { useTheme } from 'fumadocs-ui/provider/base';
 import {
   CloudSun,
-  FilePenLine,
+  FileDiff,
   Hash,
   KeyRound,
   Link2,
   Moon,
   Search,
+  Settings,
+  ShieldCheck,
   Sparkles,
   Sun,
   TerminalSquare,
@@ -21,6 +23,7 @@ import { copyText } from '@/lib/client/api';
 import { usePageIcons } from '@/lib/client/page-icons';
 import { pageIconFor } from '@/lib/client/page-tree';
 import { hitTrail, llmsIndexPath, pageHitsById, spaceSlugOfUrl } from '@/lib/client/search-display';
+import { useSessionState } from '@/lib/client/session';
 import { buildSpaceSwitchUrl, DEFAULT_SPACE_SLUG } from '@/lib/client/spaces';
 import { useStats } from '@/lib/client/stats';
 import { SKY_THEME } from '@/lib/client/theme';
@@ -93,6 +96,7 @@ export function CommandPalette({
 }) {
   const router = useRouter();
   const space = useCurrentSpace(open);
+  const signedIn = Boolean(useSessionState()?.user);
   const stats = useStats(space.slug);
   const pageIcons = usePageIcons();
   const { resolvedTheme, setTheme } = useTheme();
@@ -136,13 +140,30 @@ export function CommandPalette({
   const needle = query.trim().toLowerCase();
   const matches = (text: string) => text.toLowerCase().includes(needle);
   const dark = resolvedTheme === 'dark';
-  const goTo = (route: '/playground' | '/edit' | '/keys') =>
+  const goTo = (route: '/proposals' | '/playground' | '/keys') =>
     router.push(space.slug === DEFAULT_SPACE_SLUG ? route : buildSpaceSwitchUrl(route, space.slug));
 
   const actions = [
+    ...(signedIn
+      ? [{ label: '提案审批', hint: 'proposals', Icon: FileDiff, run: () => goTo('/proposals') }]
+      : []),
     { label: 'MCP 演练台', hint: 'mcp', Icon: TerminalSquare, run: () => goTo('/playground') },
-    { label: '在线编辑与版本回滚', hint: 'editor', Icon: FilePenLine, run: () => goTo('/edit') },
-    { label: '签发 Scoped API Key', hint: 'keys', Icon: KeyRound, run: () => goTo('/keys') },
+    ...(signedIn
+      ? [
+          { label: 'API Key 与成员管理', hint: 'keys', Icon: KeyRound, run: () => goTo('/keys') },
+          { label: '用户中心', hint: 'account', Icon: ShieldCheck, run: () => router.push('/account') },
+        ]
+      : []),
+    ...(space.canManage
+      ? [
+          {
+            label: `空间设置：${space.name}`,
+            hint: 'space',
+            Icon: Settings,
+            run: () => router.push(`/spaces/${encodeURIComponent(space.slug)}`),
+          },
+        ]
+      : []),
     { label: 'Ask AI 文档检索', hint: 'ai', Icon: Sparkles, run: onAskAI },
     {
       label: dark ? '切换至浅色模式' : '切换至深色模式',
