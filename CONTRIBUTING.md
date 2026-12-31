@@ -32,6 +32,7 @@ On Windows PowerShell, use `npm.cmd` if script execution policy blocks `npm.ps1`
      npm test
      npm run build && npm run verify
      ```
+   - Browser flows (setup, sign-in, page tree, proposals, read-only invites, in both the default and sky themes) run in CI with Playwright. To run them locally, install Chromium once with `npx playwright install chromium`, then run `npm run build && npm run test:e2e`. Each run starts its own server on an empty PGlite directory.
 3. **Respect NextStian's Security Invariants**:
    - **No arbitrary code execution in MDX**: All user/agent-written MDX must pass `lib/docs/validate.ts` and render strictly through whitelisted components with safe props.
    - **Never leak secrets**: Never commit `.env.local`, API keys, tokens, or local user paths. Ensure server logs never print credentials.
