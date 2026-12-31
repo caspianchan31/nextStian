@@ -4,11 +4,14 @@ import { describe, expect, it } from 'vitest';
 import ErrorPage from '@/app/(shell)/error';
 import GlobalError from '@/app/global-error';
 import {
+  ALL_SPACES,
   buildAskPrompt,
   hitTrail,
   llmsIndexPath,
   pageHitsById,
+  promptPassages,
   resolveCurrentSpace,
+  searchSpaceFilter,
   spaceSlugOfUrl,
   type TrailHit,
 } from '@/lib/client/search-display';
@@ -51,6 +54,24 @@ describe('search result trail', () => {
 });
 
 describe('AI prompt', () => {
+  it('searches the current space unless all spaces are picked', () => {
+    expect(searchSpaceFilter(undefined, 'team')).toBe('team');
+    expect(searchSpaceFilter('main', 'team')).toBe('main');
+    expect(searchSpaceFilter(ALL_SPACES, 'team')).toBeUndefined();
+  });
+
+  it('never hands over a passage from outside the chosen space', () => {
+    const hits = [
+      { text: '甲', url: '/docs/main/a', citationUrl: '/cite/a/1' },
+      { text: '乙', url: '/docs/team/b', citationUrl: '/cite/b/1' },
+    ];
+    const name = (slug: string) => (slug === 'team' ? '产品团队' : '主空间');
+    expect(promptPassages(hits, 'team', name)).toEqual([
+      { text: '乙', citationUrl: '/cite/b/1', space: 'team', spaceName: '产品团队' },
+    ]);
+    expect(promptPassages(hits, undefined, name).map((passage) => passage.space)).toEqual(['main', 'team']);
+  });
+
   it('names the space of every passage and links each space index', () => {
     const prompt = buildAskPrompt('怎么回滚', 'https://docs.example.com', [
       { text: '甲', citationUrl: '/cite/a/1', space: 'team', spaceName: '产品团队' },

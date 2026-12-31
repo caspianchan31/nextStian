@@ -29,7 +29,6 @@ import {
   PanelLeft,
   Search,
   ShieldCheck,
-  Sparkles,
   Sun,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -276,8 +275,6 @@ export function ThemeSwitch() {
 export function TopIsland({
   onToggleSidebar,
   onSearch,
-  onAskAI,
-  aiOpen = false,
   onToggleAssets,
   assetsOpen = false,
   sidebarCollapsed = false,
@@ -288,8 +285,6 @@ export function TopIsland({
 }: {
   onToggleSidebar: () => void;
   onSearch: () => void;
-  onAskAI: () => void;
-  aiOpen?: boolean;
   onToggleAssets?: () => void;
   assetsOpen?: boolean;
   sidebarCollapsed?: boolean;
@@ -397,7 +392,7 @@ export function TopIsland({
           })}
         </nav>
 
-        {/* Right: Assets frosted pill + Ask AI frosted pill + Account Popover + Sun/Moon switcher */}
+        {/* Right: Search + Assets frosted pill + Account Popover + Sun/Moon switcher */}
         <div className="flex shrink-0 items-center justify-end gap-1 sm:gap-1.5 xl:flex-1">
           <button
             type="button"
@@ -422,19 +417,6 @@ export function TopIsland({
               <span className="max-md:hidden">附件库</span>
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={onAskAI}
-            aria-label="打开 Ask AI 检索抽屉"
-            aria-expanded={aiOpen}
-            className={`lg-btn lg-btn-pill !h-8 !px-3 max-sm:!h-7 max-sm:!w-7 max-sm:!px-0 ${
-              aiOpen ? '!border-transparent !bg-[var(--lg-ink)] !text-[var(--lg-ink-fg)]' : ''
-            }`}
-          >
-            <Sparkles className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-            <span className="max-sm:hidden">Ask AI</span>
-          </button>
 
           {activeUser && <NotificationBell />}
 

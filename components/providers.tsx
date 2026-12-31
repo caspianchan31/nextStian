@@ -5,20 +5,14 @@ import { RootProvider } from 'fumadocs-ui/provider/next';
 import { useTheme } from 'fumadocs-ui/provider/base';
 import { Toaster } from 'sonner';
 import { SKY_THEME, SKY_THEME_COOKIE, THEMES } from '@/lib/client/theme';
-import { AskAI } from './ask-ai';
 import { CommandPalette } from './command-palette';
 
 interface ShellContextValue {
-  askAI: (query?: string) => void;
-  toggleAI: () => void;
-  aiOpen: boolean;
-  openSearch: () => void;
+  /** Opens ⌘K, optionally searching for `query` right away. */
+  openSearch: (query?: string) => void;
 }
 
 const ShellContext = createContext<ShellContextValue>({
-  askAI: () => undefined,
-  toggleAI: () => undefined,
-  aiOpen: false,
   openSearch: () => undefined,
 });
 
@@ -26,19 +20,13 @@ export const useShell = () => useContext(ShellContext);
 
 function Chrome({ children }: { children: ReactNode }) {
   const [searching, setSearching] = useState(false);
-  const [asking, setAsking] = useState(false);
-  const [askSeed, setAskSeed] = useState<{ query: string }>();
+  const [seed, setSeed] = useState<{ query: string }>();
   const { resolvedTheme } = useTheme();
-  const askAI = useCallback((query?: string) => {
-    setAskSeed(query?.trim() ? { query } : undefined);
-    setAsking(true);
+  const openSearch = useCallback((query?: string) => {
+    const trimmed = typeof query === 'string' ? query.trim() : '';
+    if (trimmed) setSeed({ query: trimmed });
+    setSearching(true);
   }, []);
-  const toggleAI = useCallback(() => setAsking((value) => !value), []);
-  const closeAI = useCallback(() => {
-    setAskSeed(undefined);
-    setAsking(false);
-  }, []);
-  const openSearch = useCallback(() => setSearching(true), []);
 
   useEffect(() => {
     if (!resolvedTheme) return;
@@ -47,10 +35,9 @@ function Chrome({ children }: { children: ReactNode }) {
   }, [resolvedTheme]);
 
   return (
-    <ShellContext value={{ askAI, toggleAI, aiOpen: asking, openSearch }}>
+    <ShellContext value={{ openSearch }}>
       {children}
-      <CommandPalette open={searching} onOpenChange={setSearching} onAskAI={askAI} />
-      <AskAI open={asking} onClose={closeAI} seed={askSeed} />
+      <CommandPalette open={searching} onOpenChange={setSearching} seed={seed} />
       <Toaster
         position="bottom-right"
         theme={resolvedTheme === 'dark' ? 'dark' : 'light'}

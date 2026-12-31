@@ -1526,7 +1526,7 @@ export function AppShell({
 }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { openSearch, askAI, toggleAI, aiOpen } = useShell();
+  const { openSearch } = useShell();
   const sky = useIsSky(initialSky);
   const session = useSessionState(initialUser);
   const activeUser = session ? session.user : (initialUser ?? null);
@@ -1556,15 +1556,6 @@ export function AppShell({
       return next;
     });
   }, []);
-
-  useEffect(() => {
-    if (aiOpen) closeAssetDrawer();
-  }, [aiOpen]);
-
-  const handleToggleAI = useCallback(() => {
-    closeAssetDrawer();
-    toggleAI();
-  }, [toggleAI]);
 
   useEffect(() => {
     setSpaces(initialSpaces);
@@ -1911,8 +1902,7 @@ export function AppShell({
           {sky ? (
             <SkyTopBar
               onToggleSidebar={handleToggleSidebar}
-              onSearch={openSearch}
-              onAskAI={handleToggleAI}
+              onSearch={() => openSearch()}
               onToggleAssets={toggleAssetDrawer}
               assetsOpen={assetsOpen}
               sidebarCollapsed={collapsed}
@@ -1924,9 +1914,7 @@ export function AppShell({
           ) : (
           <TopIsland
             onToggleSidebar={handleToggleSidebar}
-            onSearch={openSearch}
-            onAskAI={handleToggleAI}
-            aiOpen={aiOpen}
+            onSearch={() => openSearch()}
             onToggleAssets={toggleAssetDrawer}
             assetsOpen={assetsOpen}
             sidebarCollapsed={collapsed}
@@ -1942,7 +1930,7 @@ export function AppShell({
             }`}
           >
             {children}
-            {sky && pathname.startsWith('/docs/') && <SkyAskBar onSubmit={askAI} />}
+            {sky && pathname.startsWith('/docs/') && <SkyAskBar onSubmit={openSearch} />}
           </main>
         </div>
       </div>

@@ -1,6 +1,6 @@
 # 搜索与知识检索
 
-Web 搜索框、Ask AI、`GET /api/search` 和 MCP `search_docs` 用同一套检索。默认走 PostgreSQL 里的中日韩 bigram 索引，PGlite 行为一致。不需要扩展、外部服务或 API Key，页面内容和查询词不离开本机。
+Web 的 `⌘K` 搜索（含“复制给 AI 的提示词”）、`GET /api/search` 和 MCP `search_docs` 用同一套检索。默认走 PostgreSQL 里的中日韩 bigram 索引，PGlite 行为一致。不需要扩展、外部服务或 API Key，页面内容和查询词不离开本机。`⌘K` 默认只搜当前空间，所有空间要在“搜索范围”里自己选。
 
 ## 权限
 
