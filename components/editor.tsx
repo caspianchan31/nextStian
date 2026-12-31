@@ -32,6 +32,7 @@ import {
   type EditorDraft,
 } from '@/lib/client/editor-drafts';
 import { describeSaveFailure } from '@/lib/client/editor-save-error';
+import { editInPlace, noteOwnWrite } from '@/lib/client/edit-in-place';
 import { pageLink } from '@/lib/client/page-tree';
 import { DEFAULT_SPACE_SLUG, extractSpaceFromPathname, fetchSpace } from '@/lib/client/spaces';
 import { refreshStats, useStats } from '@/lib/client/stats';
@@ -1036,6 +1037,7 @@ export function Editor({
 
   /** The page now holds `content` at `version`. What was typed during the save stays a draft. */
   function adoptSave(base: Doc, content: string, version: number, sent: SentDraft) {
+    noteOwnWrite(spaceSlug, normalizeEditorDocPath(base.path), version);
     const parsed = parseEditorFrontmatter(content);
     setDoc((current) =>
       current && current.path === base.path && current.version === base.version
@@ -1235,6 +1237,8 @@ export function Editor({
 
   /* Done in place: what is pending is saved first. What autosave cannot write is left to the writer. */
   const [finishing, setFinishing] = useState(false);
+  const inlinePath = inline && doc ? normalizeEditorDocPath(doc.path) : null;
+  useEffect(() => (inlinePath ? editInPlace(spaceSlug, inlinePath) : undefined), [inlinePath, spaceSlug]);
   function finish() {
     if (!dirty) return onDone?.();
     if (issueActive || viewOnly || compare) {

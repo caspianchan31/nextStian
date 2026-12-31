@@ -2,10 +2,12 @@
 
 import { useState } from 'react';
 import { ArrowUp, Search } from 'lucide-react';
+import { useEditingInPlace } from '@/lib/client/edit-in-place';
 
-/** Opens ⌘K with the query. Results there can be copied as a prompt for your own AI. */
+/** Opens ⌘K with the query. Results there can be copied as a prompt for your own AI. Hidden while a page is edited in place. */
 export function SkyAskBar({ onSubmit }: { onSubmit: (query: string) => void }) {
   const [query, setQuery] = useState('');
+  if (useEditingInPlace()) return null;
   return (
     <div data-sky="ask-bar" className="pointer-events-none sticky bottom-0 z-10 flex justify-center px-4 pt-10 pb-5 sm:pb-6">
       <form
