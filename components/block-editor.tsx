@@ -55,6 +55,8 @@ import { keepSerializable, typedSlash } from '@/lib/editor/guard';
 import { pasteProps } from '@/lib/editor/paste';
 import { BLOCK_EDITOR_RULES, blockExtensions } from '@/lib/editor/schema';
 import { normalizeLink } from '@/lib/editor/shortcuts';
+import { imageUploadExtensions, type ImageUpload } from '@/lib/editor/upload';
+import { refuseImage, uploadNotices } from '@/lib/client/image-upload';
 import { isSafeUrl } from '@/lib/docs/validate';
 
 export interface BlockEditorHandle {
@@ -72,6 +74,8 @@ interface BlockEditorProps {
   onChange: (source: string) => void;
   onExit: () => void;
   handleRef: MutableRefObject<BlockEditorHandle | null>;
+  /** Uploads a pasted or dropped image. Without it, images are not uploaded from the editor. */
+  uploadImage?: ImageUpload;
 }
 
 const chain = (editor: TiptapEditor) => editor.chain().focus();
@@ -438,6 +442,7 @@ function BlockSurface({
   savedDocument,
   editorRef,
   handleRef,
+  uploadRef,
 }: {
   initial: BlockDocument;
   format: BlockFormat;
@@ -447,17 +452,19 @@ function BlockSurface({
   savedDocument: () => BlockDocument | null;
   editorRef: MutableRefObject<TiptapEditor | null>;
   handleRef: MutableRefObject<BlockEditorHandle | null>;
+  uploadRef: MutableRefObject<ImageUpload | undefined>;
 }) {
   const extensions = useMemo(
     () => [
       ...blockExtensions(format),
       SlashCommands,
+      ...imageUploadExtensions(() => uploadRef.current, refuseImage, uploadNotices),
       keepSerializable(
         () => baseRef.current,
         () => toast.error('这一步改动无法写成 Markdown，已取消', { id: 'block-editor-unwritable' }),
       ),
     ],
-    [baseRef, format],
+    [baseRef, format, uploadRef],
   );
   const live = useRef<TiptapEditor | null>(null);
 
@@ -541,10 +548,12 @@ function BlockSurface({
  * A block view over the page's MDX. The MDX string stays the only copy of the page: this reads it,
  * writes changed blocks back into it, and refuses pages it cannot reproduce exactly.
  */
-export function BlockEditor({ value, saved, format, readOnly, onChange, onExit, handleRef }: BlockEditorProps) {
+export function BlockEditor({ value, saved, format, readOnly, onChange, onExit, handleRef, uploadImage }: BlockEditorProps) {
   const [session, setSession] = useState(() => ({ id: 0, opened: openBlockDocument(value, format) }));
   const emitted = useRef(value);
   const editorRef = useRef<TiptapEditor | null>(null);
+  const uploadRef = useRef(uploadImage);
+  uploadRef.current = uploadImage;
   const baseRef = useRef<BlockDocument>(null as unknown as BlockDocument);
   const opened = session.opened;
   if (opened.ok && !baseRef.current) baseRef.current = opened.document;
@@ -619,6 +628,7 @@ export function BlockEditor({ value, saved, format, readOnly, onChange, onExit, 
         savedDocument={savedDocument}
         editorRef={editorRef}
         handleRef={handleRef}
+        uploadRef={uploadRef}
       />
     </div>
   );

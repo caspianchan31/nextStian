@@ -355,21 +355,42 @@ export function pasteProps(
   droppedImages: (count: number) => void,
   notices: PasteNotices,
 ) {
+  /*
+   * Images the HTML could not keep. Told once the paste or drop is known to bring no image files,
+   * since those files upload in their place.
+   */
+  let dropped = 0;
+  const tell = (data: DataTransfer | null) => {
+    const count = dropped;
+    dropped = 0;
+    if (count && !data?.files.length) droppedImages(count);
+  };
   return {
     transformPastedHTML: (html: string) => {
       const cleaned = cleanPastedHtml(html, { callouts: !!editor()?.schema.nodes.callout });
-      if (cleaned.droppedImages) droppedImages(cleaned.droppedImages);
+      dropped = cleaned.droppedImages;
       return cleaned.html;
+    },
+    handleDrop: (_view: EditorView, event: DragEvent) => {
+      tell(event.dataTransfer);
+      return false;
     },
     handlePaste: (view: EditorView, event: ClipboardEvent, slice: Slice) => {
       const current = editor();
-      if (current === null) return false;
       const data = event.clipboardData;
-      return (
+      tell(data?.getData('text/plain').trim() ? null : data);
+      if (current === null) return false;
+      const handled =
         pasteMarkdown(current, view, data, base()) ||
         pasteIntoEmptyItem(current, view, data, slice, base(), notices) ||
-        keepSaveable(view, data, slice, base(), notices)
-      );
+        keepSaveable(view, data, slice, base(), notices);
+      if (handled || !data?.files.length || !data.getData('text/plain').trim()) return handled;
+      /*
+       * Office copies a picture of the selection next to its words. The words are what was copied,
+       * so they are pasted here, before the image upload takes the files and drops the rest.
+       */
+      view.dispatch(view.state.tr.replaceSelection(slice).scrollIntoView().setMeta('paste', true).setMeta('uiEvent', 'paste'));
+      return true;
     },
   };
 }
