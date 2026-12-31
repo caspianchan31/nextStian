@@ -46,8 +46,10 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { isAdminRole, isOwnerRole, type ApiKeyWriteMode, type UserRole } from '@/lib/auth/types';
+import { INVITE_ACCESS_TEXT } from '@/lib/client/invite-access';
 import { ApiError, api, copyPendingText, copyText, formatTime } from '@/lib/client/api';
 import { setPlaygroundKey } from '@/lib/client/key-store';
+import { editablePathPrefixes, spacesWithoutPaths, toggleSpacePrefixes } from '@/lib/client/key-paths';
 import { loadKeyToken, readStoredKeyTokens, uploadStoredKeyTokens } from '@/lib/client/key-token-store';
 import { useSessionState } from '@/lib/client/session';
 import {
@@ -90,6 +92,7 @@ interface Invitation {
   id: string;
   email: string | null;
   role: UserRole;
+  spaceRole: keyof typeof INVITE_ACCESS_TEXT;
   createdBy: string;
   createdByName?: string;
   expiresAt: string;
@@ -295,8 +298,9 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
   const [users, setUsers] = useState<TeamUser[]>([]);
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<'member' | 'admin'>('member');
+  const [spaceRole, setSpaceRole] = useState<'viewer' | 'editor'>('viewer');
   const [expiresInDays, setExpiresInDays] = useState<'1' | '7' | '30'>('7');
-  const [createdInvite, setCreatedInvite] = useState<{ url: string; email: string | null; role: UserRole } | null>(null);
+  const [createdInvite, setCreatedInvite] = useState<{ url: string; email: string | null; access: string } | null>(null);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [confirmDisableId, setConfirmDisableId] = useState<string | null>(null);
@@ -463,15 +467,17 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
               {
                 email: email.trim() || null,
                 role,
+                spaceRole: role === 'member' ? spaceRole : undefined,
                 expiresInDays: Number(expiresInDays),
               },
             );
             setCreatedInvite({
               url: `${origin}${res.invitePath}`,
               email: res.invitation.email,
-              role: res.invitation.role,
+              access: INVITE_ACCESS_TEXT[res.invitation.spaceRole].label,
             });
             setEmail('');
+            setSpaceRole('viewer');
             await loadTeam();
             toast.success('一次性邀请链接已生成');
           } catch (error) {
@@ -494,7 +500,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
           </label>
 
           <div className="flex flex-col gap-1.5">
-            <span className="text-[12px] font-medium text-[var(--lg-text)]">授予角色</span>
+            <span className="text-[12px] font-medium text-[var(--lg-text)]">账号类型</span>
             <SegmentedControl
               value={role}
               onChange={(next) => {
@@ -502,14 +508,14 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                 setRole(next);
               }}
               layoutId="invite-role-pill"
-              ariaLabel="选择邀请角色"
+              ariaLabel="选择账号类型"
               options={
                 canInviteAdmin
                   ? [
-                      { id: 'member', label: 'MEMBER' },
-                      { id: 'admin', label: 'ADMIN' },
+                      { id: 'member', label: '成员' },
+                      { id: 'admin', label: '管理员' },
                     ]
-                  : [{ id: 'member', label: 'MEMBER' }]
+                  : [{ id: 'member', label: '成员' }]
               }
             />
           </div>
@@ -530,9 +536,27 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
           </div>
         </div>
 
+        <div className="flex flex-wrap items-center gap-3">
+          {role === 'member' && (
+            <SegmentedControl
+              value={spaceRole}
+              onChange={setSpaceRole}
+              layoutId="invite-access-pill"
+              ariaLabel="选择对方能做什么"
+              options={[
+                { id: 'viewer', label: INVITE_ACCESS_TEXT.viewer.label },
+                { id: 'editor', label: INVITE_ACCESS_TEXT.editor.label },
+              ]}
+            />
+          )}
+          <p className="text-[12px] text-[var(--lg-text-2)]">
+            对方{INVITE_ACCESS_TEXT[role === 'admin' ? 'admin' : spaceRole].description}
+          </p>
+        </div>
+
         <div className="flex flex-wrap items-center justify-between gap-3">
           <span className="text-[12px] text-[var(--lg-text-3)]">
-            仅限一次消费 · 不可签发 Owner 邀请{canInviteAdmin ? '' : ' · 仅 Owner 可签发 Admin 邀请'}
+            链接只能用一次 · 不能邀请站点所有者{canInviteAdmin ? '' : ' · 只有站点所有者能邀请管理员'}
           </span>
           <PrimaryActionButton type="submit" loading={busy}>
             <UserPlus className="h-3.5 w-3.5" strokeWidth={2} />
@@ -553,7 +577,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
             <span className="inline-flex items-center gap-2 text-[13px] font-semibold text-[var(--lg-text)]">
               <Link2 className="h-4 w-4 text-[var(--lg-text-2)]" />
               <span>
-                邀请链接已生成（{createdInvite.role.toUpperCase()}
+                邀请链接已生成（{createdInvite.access}
                 {createdInvite.email ? ` · ${createdInvite.email}` : ''}）
               </span>
             </span>
@@ -632,7 +656,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                             <span className="font-medium text-[var(--lg-text)]">
                               {inv.email ?? '任意受邀邮箱'}
                             </span>
-                            <span className="lg-chip !text-[10px] uppercase">{inv.role}</span>
+                            <span className="lg-chip !text-[10px]">{INVITE_ACCESS_TEXT[inv.spaceRole].label}</span>
                           </div>
                           <div className="mt-0.5 text-[11px] text-[var(--lg-text-3)]">
                             有效期至 {formatTime(inv.expiresAt)}
@@ -1046,7 +1070,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
     setName(key.name);
     setScopes(key.scopes);
     setWriteMode(key.writeMode === 'propose' ? 'propose' : 'direct');
-    setPrefixes(key.pathPrefixes.map(showPrefix).join(', '));
+    setPrefixes(editablePathPrefixes(key.pathPrefixes, key.spaceSlugs ?? []));
     setSelectedSpaceIds(key.spaceIds && key.spaceIds.length > 0 ? key.spaceIds : ['space_main']);
     window.setTimeout(() => document.getElementById('key-name')?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 0);
   }, []);
@@ -1088,14 +1112,20 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
   }
 
   function toggleSpace(spaceId: string) {
-    setSelectedSpaceIds((prev) => {
-      if (prev.includes(spaceId)) {
-        if (prev.length <= 1) return prev;
-        return prev.filter((id) => id !== spaceId);
-      }
-      return [...prev, spaceId];
-    });
+    const checked = !selectedSpaceIds.includes(spaceId);
+    if (!checked && selectedSpaceIds.length <= 1) return;
+    const slug = spaceSlugById.get(spaceId);
+    if (slug) {
+      const previousSlugs = selectedSpaceIds.flatMap((id) => spaceSlugById.get(id) ?? []);
+      setPrefixes((prev) => toggleSpacePrefixes(prev, previousSlugs, slug, checked));
+    }
+    setSelectedSpaceIds((prev) => (checked ? [...prev, spaceId] : prev.filter((id) => id !== spaceId)));
   }
+
+  const uncoveredSlugs = spacesWithoutPaths(
+    prefixes,
+    selectedSpaceIds.flatMap((id) => spaceSlugById.get(id) ?? []),
+  );
 
   const revokeKey = useCallback(
     async (key: Key) => {
@@ -1491,6 +1521,11 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               );
             })}
           </div>
+          {uncoveredSlugs.length > 0 && (
+            <p role="alert" className="text-[11.5px] text-amber-700 dark:text-amber-400">
+              路径前缀没有覆盖 {uncoveredSlugs.join('、')}，这把 Key 读不到其中任何页面，签发或改动空间、路径前缀时保存会被拒绝。填 * 放行所选空间的全部路径，或追加 {uncoveredSlugs.map((slug) => `${slug}/*`).join(', ')}。
+            </p>
+          )}
         </div>
 
         {/* Write Mode Segmented Control (v0.4 Direct vs Propose) */}

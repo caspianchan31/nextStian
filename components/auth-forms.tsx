@@ -21,6 +21,7 @@ import { toast } from 'sonner';
 import { authClient } from '@/lib/auth/client';
 import type { UserRole } from '@/lib/auth/types';
 import { apiErrorMessage, formatTime } from '@/lib/client/api';
+import { INVITE_ACCESS_TEXT } from '@/lib/client/invite-access';
 import { refreshSession } from '@/lib/client/session';
 import { LoadError } from './load-error';
 import { ThemeSwitch } from './top-island';
@@ -69,12 +70,6 @@ async function postAuthJson<T>(url: string, payload: Record<string, unknown>): P
     throw new AuthRequestError(response.status, apiErrorMessage(response.status, data));
   }
   return data as T;
-}
-
-function roleLabel(role: UserRole): string {
-  if (role === 'owner') return 'OWNER';
-  if (role === 'admin') return 'ADMIN';
-  return 'MEMBER';
 }
 
 function GitHubGlyph() {
@@ -575,6 +570,7 @@ interface InviteInspection {
   reason?: 'not_found' | 'revoked' | 'expired' | 'accepted';
   email?: string | null;
   role?: UserRole;
+  spaceRole?: keyof typeof INVITE_ACCESS_TEXT;
   expiresAt?: string;
 }
 
@@ -747,12 +743,15 @@ export function AcceptInviteForm({
         <div>
           <div className="mb-1 flex items-center justify-center gap-1.5">
             <span className="lg-chip" data-tone="green">
-              受邀角色 · {roleLabel(inspection.role ?? 'member')}
+              受邀权限 · {INVITE_ACCESS_TEXT[inspection.spaceRole ?? 'viewer'].label}
             </span>
           </div>
           <h2 className="text-[17px] font-bold tracking-[-0.025em] text-[var(--lg-text)]">
             接受团队邀请
           </h2>
+          <p className="mt-1 text-[12.5px] text-[var(--lg-text-2)]">
+            加入后，你{INVITE_ACCESS_TEXT[inspection.spaceRole ?? 'viewer'].description}
+          </p>
           {inspection.expiresAt && (
             <p className="mt-1 text-[12px] text-[var(--lg-text-3)]">
               有效期至 {formatTime(inspection.expiresAt)}
