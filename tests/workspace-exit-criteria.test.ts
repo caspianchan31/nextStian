@@ -127,6 +127,40 @@ async function toolText(client: Client, name: string, args: Record<string, unkno
 }
 
 describe('three-level page breadcrumbs', () => {
+  it('opens a directory without a home page, with a menu for writers only', async () => {
+    await docs.createDoc(owner, { space: 'team', path: 'loose/one.mdx', title: 'Loose one', content: 'a' });
+    await docs.createDoc(owner, { space: 'main', path: 'shelf/two.mdx', title: 'Shelf two', content: 'b' });
+
+    const writer = await sidebar(member, '/docs/team/loose');
+    expect(writer).toMatch(/<a[^>]*data-folder-title[^>]*href="\/docs\/team\/loose"/);
+    expect(writer).toMatch(/aria-label="目录操作：[^"]+"/);
+    const overview = await readingPage(member, 'team', 'loose');
+    expect(overview).toContain('data-folder-overview');
+    expect(overview).toContain('href="/docs/team/loose/one"');
+    expect(overview).toContain('创建目录首页');
+
+    const reader = await sidebar(member, '/docs/main/shelf');
+    expect(reader).toMatch(/<a[^>]*href="\/docs\/main\/shelf"/);
+    expect(reader).not.toContain('目录操作：');
+    const readOnly = await readingPage(member, 'main', 'shelf');
+    expect(readOnly).toContain('href="/docs/main/shelf/two"');
+    expect(readOnly).not.toContain('创建目录首页');
+
+    await expect(readingPage(member, 'team', 'no-such-folder')).rejects.toMatchObject({
+      digest: expect.stringContaining('404'),
+    });
+  });
+
+  it('keeps old links redirecting when a directory takes over their address', async () => {
+    await docs.createDoc(owner, { space: 'team', path: 'renamed-old.mdx', title: 'Renamed', content: 'a' });
+    await docs.moveDoc(owner, { space: 'team', from: 'renamed-old.mdx', slug: 'renamed-new' });
+    await docs.createDoc(owner, { space: 'team', path: 'renamed-old/child.mdx', title: 'Child', content: 'b' });
+
+    await expect(readingPage(member, 'team', 'renamed-old')).rejects.toMatchObject({
+      digest: expect.stringContaining('/docs/team/renamed-new'),
+    });
+  });
+
   it('opens a directory home page from its sidebar title, with the page menu', async () => {
     await docs.createDoc(owner, { space: 'team', path: 'manual/index.mdx', title: 'Manual home', content: 'a' });
     await docs.createDoc(owner, { space: 'team', path: 'manual/intro.mdx', title: 'Manual intro', content: 'b' });

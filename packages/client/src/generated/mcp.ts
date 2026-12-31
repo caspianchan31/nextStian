@@ -413,7 +413,7 @@ export interface McpToolInputs {
     )[];
   };
   /**
-   * Move a document or change its link within the same space. To change only the title, use update_frontmatter instead. Pass optional parentId for a parent-page move. Use null for the space root. With parentId, the destination path is generated from the parent page plus the moved page name and its subtree follows that directory. Legacy from/to path calls remain supported; self/descendant targets return 400 and missing or unauthorized pages return 404. Old page links redirect to the new ones. A move that would let more people or API keys read the page fails with "confirmation_required"; ask the user, and only after they agree retry with confirmWiderAccess: true.
+   * Move a document or change its link within the same space. To change only the title, use update_frontmatter instead. Pass optional parentId for a parent-page move. Use null for the space root. With parentId, the destination path is generated from the parent page plus the moved page name and its subtree follows that directory. Legacy from/to path calls remain supported; self/descendant targets return 400 and missing or unauthorized pages return 404. Pass optional beforeId or afterId (the page ID of a sibling at the destination) to set the position in the same write; to only reorder a page among its siblings, pass to equal to from plus beforeId or afterId. Old page links redirect to the new ones. A move that would let more people or API keys read the page fails with "confirmation_required"; ask the user, and only after they agree retry with confirmWiderAccess: true.
    */
   move_doc: {
     /**
@@ -425,6 +425,14 @@ export interface McpToolInputs {
      */
     to: string;
     parentId?: string | null;
+    /**
+     * Page ID of a sibling at the destination. The moved page is placed right before it
+     */
+    beforeId?: string;
+    /**
+     * Page ID of a sibling at the destination. The moved page is placed right after it
+     */
+    afterId?: string;
     /**
      * Optional target space slug (defaults to "main" for single-document tools). When provided, "path", "folder", and "pathPrefix" are treated strictly as paths relative to this space (do NOT repeat the "<space>/" prefix).
      */

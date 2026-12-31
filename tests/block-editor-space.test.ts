@@ -1,4 +1,6 @@
-import { and, asc, eq } from 'drizzle-orm';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { and, asc, eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PUT as adminDocPut } from '@/app/api/admin/doc/route';
 import { purgeAuditEvents } from '@/lib/audit/retention';
@@ -125,19 +127,38 @@ async function expectUntouched(id: string, before: Awaited<ReturnType<typeof row
   expect(await blockEvents()).toHaveLength(0);
 }
 
-describe('per-space opt-in', () => {
-  it('is off by default and only space managers can change it', async () => {
-    expect((await getSpaceForPrincipal(owner, 'main')).blockEditor).toBe(false);
+describe('per-space switch', () => {
+  it('is on by default and only space managers can change it', async () => {
+    expect((await getSpaceForPrincipal(owner, 'main')).blockEditor).toBe(true);
     for (const actor of [editor, viewer]) {
-      await expect(updateSpace(actor, 'main', { blockEditor: true })).rejects.toMatchObject({ code: 'forbidden' });
+      await expect(updateSpace(actor, 'main', { blockEditor: false })).rejects.toMatchObject({ code: 'forbidden' });
     }
     await expect(
       updateSpace(owner, 'main', { blockEditor: 'yes' as unknown as boolean }),
     ).rejects.toMatchObject({ code: 'bad_request' });
 
-    expect((await updateSpace(spaceAdmin, 'main', { blockEditor: true })).blockEditor).toBe(true);
-    expect((await updateSpace(owner, 'main', { name: 'Main' })).blockEditor).toBe(true);
-    expect((await updateSpace(owner, 'main', { blockEditor: false })).blockEditor).toBe(false);
+    expect((await updateSpace(spaceAdmin, 'main', { blockEditor: false })).blockEditor).toBe(false);
+    expect((await updateSpace(owner, 'main', { name: 'Main' })).blockEditor).toBe(false);
+    expect((await updateSpace(owner, 'main', { blockEditor: true })).blockEditor).toBe(true);
+  });
+
+  it('is turned on for existing spaces on upgrade, except where a manager turned it off', async () => {
+    const db = await ensureDbReady();
+    const migration = readFileSync(path.join(process.cwd(), 'drizzle', '0020_block_editor_default.sql'), 'utf8');
+    const upgrade = () =>
+      migration
+        .split('--> statement-breakpoint')
+        .reduce((done, statement) => done.then(() => db.execute(sql.raw(statement))), Promise.resolve() as Promise<unknown>);
+    const blockEditor = async () => (await getSpaceForPrincipal(owner, 'main')).blockEditor;
+
+    /* As a space was before the upgrade: off, because that was the default. */
+    await db.update(schema.spaces).set({ blockEditor: false }).where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+    await upgrade();
+    expect(await blockEditor()).toBe(true);
+
+    await updateSpace(owner, 'main', { blockEditor: false });
+    await upgrade();
+    expect(await blockEditor()).toBe(false);
   });
 });
 
@@ -192,6 +213,7 @@ describe('block save', () => {
   });
 
   it('is refused while the space has block editing off, without affecting source saves', async () => {
+    await updateSpace(owner, 'main', { blockEditor: false });
     const { docId } = await page('off.mdx');
     const before = await row(docId);
 

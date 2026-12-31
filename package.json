@@ -1,6 +1,6 @@
 {
   "name": "nextstian",
-  "version": "2.1.2",
+  "version": "2.2.1",
   "description": "AI-native open-source documentation platform built on Fumadocs with a 20-tool scoped read/write Streamable HTTP MCP server, live /llms.txt, revision rollback, and Apple Liquid Glass UI.",
   "license": "AGPL-3.0-only",
   "homepage": "https://github.com/caspianchan31/nextStian#readme",
@@ -60,6 +60,9 @@
     "verify": "node scripts/verify.mjs"
   },
   "dependencies": {
+    "@atlaskit/pragmatic-drag-and-drop": "^4.0.2",
+    "@atlaskit/pragmatic-drag-and-drop-auto-scroll": "^3.2.3",
+    "@atlaskit/pragmatic-drag-and-drop-hitbox": "^3.0.1",
     "@electric-sql/pglite": "0.6.4",
     "@floating-ui/react": "^0.27.20",
     "@modelcontextprotocol/server": "^2.6.0",

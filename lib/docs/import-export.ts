@@ -1689,6 +1689,9 @@ async function collectSpaceExportFiles(
     .where(eq(schema.folderMeta.spaceId, space.id))
     .orderBy(asc(schema.folderMeta.folder));
 
+  const allPaths = liveDocs.map((doc) => normalizeDocPath(doc.path));
+  const visiblePaths = visibleDocs.map((doc) => normalizeDocPath(doc.path));
+
   const files: Array<{ relPath: string; content: string; kind: 'doc' | 'meta' }> = [];
   let exportedDocs = 0;
   let exportedMeta = 0;
@@ -1709,7 +1712,7 @@ async function collectSpaceExportFiles(
     const metaRelPath = safeFolder ? `${safeFolder}/meta.json` : 'meta.json';
     files.push({
       relPath: metaRelPath,
-      content: `${JSON.stringify(row.meta, null, 2)}\n`,
+      content: `${JSON.stringify(metaForReader(row.meta, safeFolder, allPaths, visiblePaths), null, 2)}\n`,
       kind: 'meta',
     });
     exportedMeta += 1;
@@ -1718,6 +1721,45 @@ async function collectSpaceExportFiles(
   files.sort((a, b) => a.relPath.localeCompare(b.relPath));
 
   return { spaceSlug: space.slug, files, exportedDocs, exportedMeta };
+}
+
+/** The page or directory a `pages` entry names, relative to its folder. `null` for markers, separators and links. */
+function pageEntryTarget(entry: string): string | null {
+  if (entry === '...' || entry === 'z...a' || entry === 'a...z') return null;
+  if (entry.startsWith('---') || entry.startsWith('[') || entry.startsWith('external:')) return null;
+  if (entry.startsWith('...')) return entry.slice(3);
+  if (entry.startsWith('!')) return entry.slice(1);
+  return entry;
+}
+
+function namesExistingPage(target: string, folder: string, paths: readonly string[]): boolean {
+  const base = (folder ? `${folder}/${target}` : target).toLowerCase();
+  return paths.some((docPath) => {
+    const lower = docPath.toLowerCase();
+    return lower === `${base}.mdx` || lower === `${base}.md` || lower.startsWith(`${base}/`);
+  });
+}
+
+/**
+ * Folder metadata as the reader may see it: `pages` entries that name only pages outside the
+ * reader's view are left out. Everything else, including the order of what stays, is unchanged.
+ */
+function metaForReader(
+  meta: unknown,
+  folder: string,
+  allPaths: readonly string[],
+  visiblePaths: readonly string[],
+): unknown {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return meta;
+  const pages = (meta as { pages?: unknown }).pages;
+  if (!Array.isArray(pages)) return meta;
+  const kept = pages.filter((entry) => {
+    if (typeof entry !== 'string') return true;
+    const target = pageEntryTarget(entry);
+    if (target === null || namesExistingPage(target, folder, visiblePaths)) return true;
+    return !namesExistingPage(target, folder, allPaths);
+  });
+  return kept.length === pages.length ? meta : { ...meta, pages: kept };
 }
 
 /**
