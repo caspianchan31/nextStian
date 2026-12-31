@@ -73,6 +73,12 @@ import {
   listPagePermissionsForSpace,
 } from './page-permissions';
 import { findWiderAccessReasonsTx } from './move-access';
+import {
+  AUTOSAVE_SUMMARY,
+  autosaveWebhookDueAt,
+  findAutosaveRunTx,
+  mergeAutosaveRevisionTx,
+} from './autosave';
 
 export const NOT_FOUND_MESSAGE = 'Document or space not found';
 
@@ -1651,6 +1657,8 @@ export async function replaceDoc(
     summary?: string;
     viaMcp?: boolean;
     editor?: 'blocks';
+    /** A web editor autosave: folds into the author's open autosave revision when it can. */
+    autosave?: boolean;
   },
   options?: WriteOptions,
 ): Promise<WriteResult>;
@@ -1664,6 +1672,7 @@ export async function replaceDoc(
     summary?: string;
     viaMcp?: boolean;
     editor?: 'blocks';
+    autosave?: boolean;
   },
   options?: WriteOptions,
 ): Promise<DocWriteResult>;
@@ -1677,11 +1686,15 @@ export async function replaceDoc(
     summary?: string;
     viaMcp?: boolean;
     editor?: 'blocks';
+    autosave?: boolean;
   },
   options?: WriteOptions,
 ): Promise<DocWriteResult> {
   if (!Number.isSafeInteger(input.expectedVersion)) {
     throw new DocsError('bad_request', 'replace_doc requires an integer expectedVersion');
+  }
+  if (input.autosave && principal.kind !== 'user') {
+    throw new DocsError('bad_request', 'Autosave is only available to signed-in editor sessions');
   }
   assertNoNul(input.space, 'Space');
   assertNoNul(input.content, 'Document content');
@@ -1790,12 +1803,15 @@ export async function replaceDoc(
     assertWithinSpacePrefixes(space, row.path, principal);
     await assertPageAccess(tx, principal, space, pageMemberRole, row, 'edit', row.path);
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
+    const now = new Date();
+    const run = input.autosave
+      ? await findAutosaveRunTx(tx, { row, actor: principal.actor, blockSaved: checkedContent !== undefined, now })
+      : undefined;
     if (checkedContent !== undefined) {
       const { recordBlockSaveTx } = await import('../editor/conversion');
-      await recordBlockSaveTx(tx, { principal, row, checked: checkedContent });
+      await recordBlockSaveTx(tx, { principal, row, checked: checkedContent, merge: run !== undefined });
     }
 
-    const now = new Date();
     const nextVersion = row.version + 1;
 
     const updated = await tx
@@ -1826,32 +1842,49 @@ export async function replaceDoc(
     }
 
     const saved = updated[0];
-    await insertRevisionTx(tx, {
-      spaceId: space.id,
-      documentId: saved.id,
-      path: saved.path,
-      title: fm.title,
-      description,
-      content: input.content,
-      frontmatter: fm,
-      contentHash,
-      version: nextVersion,
-      action: 'replace',
-      summary: input.summary?.slice(0, 120) || '整篇替换',
-      actor: principal.actor,
-      blockSaved: checkedContent !== undefined,
-      createdAt: now,
-    });
+    if (run) {
+      await mergeAutosaveRevisionTx(tx, run, {
+        version: nextVersion,
+        title: fm.title,
+        description,
+        content: input.content,
+        frontmatter: fm,
+        contentHash,
+      });
+    } else {
+      await insertRevisionTx(tx, {
+        spaceId: space.id,
+        documentId: saved.id,
+        path: saved.path,
+        title: fm.title,
+        description,
+        content: input.content,
+        frontmatter: fm,
+        contentHash,
+        version: nextVersion,
+        action: 'replace',
+        summary: input.autosave ? AUTOSAVE_SUMMARY : input.summary?.slice(0, 120) || '整篇替换',
+        actor: principal.actor,
+        blockSaved: checkedContent !== undefined,
+        createdAt: now,
+      });
+    }
 
     await bumpSpaceStatsTx(tx, space.id, now);
 
-    queued = await enqueueWebhookEventsTx(tx, [{
-      spaceId: space.id,
-      spaceSlug: space.slug,
-      event: 'doc.updated',
-      actor: principal.actor,
-      data: { path: saved.path, title: fm.title, version: nextVersion },
-    }]);
+    queued = await enqueueWebhookEventsTx(
+      tx,
+      [{
+        spaceId: space.id,
+        spaceSlug: space.slug,
+        event: 'doc.updated',
+        actor: principal.actor,
+        data: { path: saved.path, title: fm.title, version: nextVersion },
+      }],
+      input.autosave
+        ? { holdUntil: autosaveWebhookDueAt(run?.createdAt ?? now, now), merge: run !== undefined }
+        : undefined,
+    );
 
     return {
       path: saved.path,

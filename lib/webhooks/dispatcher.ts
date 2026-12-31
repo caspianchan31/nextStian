@@ -2,7 +2,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
-import { and, desc, eq, isNull, lte, lt, notInArray, or } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, lte, lt, notInArray, or, sql } from 'drizzle-orm';
 import { sanitizeErrorForLog } from '@/lib/auth/guard';
 import { isValidWebhookEvent, type ActorType, type WebhookEvent } from '@/lib/auth/types';
 import { ensureDbReady, getActiveDbIfReady, schema, type AppDb, type AppTx } from '@/lib/db';
@@ -809,18 +809,72 @@ export interface QueuedWebhookEvents {
   occurredAt: Date;
 }
 
+export interface HeldWebhookOptions {
+  /** Rows are sent by the worker at this time instead of right after the commit. */
+  holdUntil: Date;
+  /** Fold into this author's held `doc.updated` for the same page instead of queueing another. */
+  merge: boolean;
+}
+
+const heldDocUpdate = (spaceId: string, path: string, now: Date) =>
+  and(
+    eq(schema.webhookOutbox.spaceId, spaceId),
+    eq(schema.webhookOutbox.event, 'doc.updated'),
+    eq(schema.webhookOutbox.attempts, 0),
+    isNull(schema.webhookOutbox.completedAt),
+    isNull(schema.webhookOutbox.lockedUntil),
+    gt(schema.webhookOutbox.nextAttemptAt, now),
+    sql`${schema.webhookOutbox.data}->>'path' = ${path}`,
+  );
+
+const pagePathsOf = (data: Record<string, unknown>) =>
+  [data.path, data.from, data.to].filter((value): value is string => typeof value === 'string');
+
 /**
  * Writes one outbox row per subscribed webhook inside the transaction that changes the
  * data, so a committed change always has its events queued. Pass the result to
- * `dispatchQueuedWebhookEvents` after the commit.
+ * `dispatchQueuedWebhookEvents` after the commit. Held autosave events for the same page are
+ * released first, so subscribers still get a page's events in the order they happened.
  */
 export async function enqueueWebhookEventsTx(
   tx: AppTx,
   payloads: readonly SpaceWebhookEventPayload[],
+  held?: HeldWebhookOptions,
 ): Promise<QueuedWebhookEvents> {
   const occurredAt = new Date();
   const groups: string[][] = [];
+  /* A save folded into a held event is not announced again to the sinks. */
+  const announced: SpaceWebhookEventPayload[] = [];
   for (const payload of payloads) {
+    const paths = pagePathsOf(payload.data);
+    if (held?.merge && typeof payload.data.path === 'string' && payload.actor.id) {
+      const merged = await tx
+        .update(schema.webhookOutbox)
+        .set({
+          data: sanitizeWebhookData(payload.data),
+          actorName: payload.actor.name,
+          nextAttemptAt: held.holdUntil,
+          createdAt: occurredAt,
+        })
+        .where(
+          and(
+            heldDocUpdate(payload.spaceId, payload.data.path, occurredAt),
+            eq(schema.webhookOutbox.actorId, payload.actor.id),
+          ),
+        )
+        .returning({ id: schema.webhookOutbox.id });
+      if (merged.length > 0) continue;
+    }
+    announced.push(payload);
+    for (const path of paths) {
+      const released = await tx
+        .update(schema.webhookOutbox)
+        .set({ nextAttemptAt: occurredAt })
+        .where(heldDocUpdate(payload.spaceId, path, occurredAt))
+        .returning({ id: schema.webhookOutbox.id });
+      if (released.length > 0) groups.push(released.map((row) => row.id));
+    }
+
     const candidates = await tx
       .select({ id: schema.webhooks.id, events: schema.webhooks.events })
       .from(schema.webhooks)
@@ -843,13 +897,13 @@ export async function enqueueWebhookEventsTx(
       actorName: payload.actor.name,
       data,
       attempts: 0,
-      nextAttemptAt: occurredAt,
+      nextAttemptAt: held?.holdUntil ?? occurredAt,
       createdAt: occurredAt,
     }));
     await tx.insert(schema.webhookOutbox).values(rows);
-    groups.push(rows.map((row) => row.id));
+    if (!held) groups.push(rows.map((row) => row.id));
   }
-  return { payloads, groups, occurredAt };
+  return { payloads: announced, groups, occurredAt };
 }
 
 /**

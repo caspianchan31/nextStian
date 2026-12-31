@@ -19,6 +19,7 @@ let blockEditor = true;
 let level = 'manager';
 let writes: Array<{ content: string; editor?: string }> = [];
 let offline = false;
+let conflict = false;
 let root: Root;
 let container: HTMLElement;
 
@@ -29,6 +30,7 @@ beforeEach(() => {
   level = 'manager';
   writes = [];
   offline = false;
+  conflict = false;
   sessionStorage.clear();
   vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
     const url = new URL(input, 'http://test.local');
@@ -36,6 +38,9 @@ beforeEach(() => {
     if (init?.method === 'PUT') {
       if (offline) throw new TypeError('Failed to fetch');
       writes.push(JSON.parse(String(init.body)));
+      if (conflict) {
+        return new Response(JSON.stringify({ error: 'version_conflict', currentVersion: 3 }), { status: 409 });
+      }
       return answer({ version: 3 });
     }
     if (url.pathname === '/api/admin/spaces/main') return answer({ space: { slug: 'main', blockEditor } });
@@ -62,7 +67,7 @@ function keepDraft(baseVersion: number) {
   );
 }
 
-const render = () => root.render(createElement(Editor, { initialUrl: '/docs/main', canRollback: true, renderPreview: vi.fn() }));
+const render = () => root.render(createElement(Editor, { initialUrl: '/docs/main', canRollback: true, renderPreview: async () => ({ ok: false as const, error: '无预览' }) }));
 
 const button = (label: string) =>
   [...container.querySelectorAll('button')].find((item) => item.textContent?.trim() === label);
@@ -80,7 +85,7 @@ async function until<T>(read: () => T): Promise<NonNullable<T>> {
 
 const prose = () => container.querySelector('.ns-prose');
 const saveButton = () => {
-  const found = button('保存快照');
+  const found = button('立即保存');
   return found && !found.disabled ? found : undefined;
 };
 
@@ -139,5 +144,44 @@ describe('a save that gets no answer', () => {
     const notice = await until(() => container.querySelector('[role="alert"]')?.textContent);
     expect(notice).toContain('不确定这次操作是否已经生效');
     expect(notice).not.toContain('没有写入');
+  });
+});
+
+describe('autosave', () => {
+  function type(text: string) {
+    const area = container.querySelector<HTMLTextAreaElement>('textarea#doc-source')!;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area, text);
+    area.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  const state = () => container.querySelector('[aria-label="保存状态"]')?.getAttribute('data-state');
+
+  it('writes the page after a pause, as an autosave on the open version', async () => {
+    blockEditor = false;
+    render();
+    await until(() => container.querySelector('textarea#doc-source'));
+    await until(() => state() === 'saved');
+    type(`${latest}自动保存的字\n`);
+    expect(state()).toBe('pending');
+    await until(() => writes.length === 1);
+    expect(writes[0]).toMatchObject({ autosave: true, expectedVersion: 2, content: `${latest}自动保存的字\n` });
+    await until(() => state() === 'saved');
+    expect(sessionStorage.getItem(editorDraftKey('main', doc))).toBeNull();
+  });
+
+  it('stops on a conflict without losing what was typed or trying again', async () => {
+    blockEditor = false;
+    conflict = true;
+    render();
+    await until(() => container.querySelector('textarea#doc-source'));
+    type(`${latest}我的字\n`);
+    const banner = await until(() =>
+      [...container.querySelectorAll('[role="alert"]')].find((item) => item.textContent?.includes('自动保存已暂停')),
+    );
+    expect(banner.textContent).toContain('v3');
+    expect(state()).toBe('conflict');
+    expect(container.querySelector<HTMLTextAreaElement>('textarea#doc-source')!.value).toContain('我的字');
+    expect(sessionStorage.getItem(editorDraftKey('main', doc))).toContain('我的字');
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    expect(writes).toHaveLength(1);
   });
 });

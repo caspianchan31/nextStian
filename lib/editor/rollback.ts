@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull } from 'drizzle-orm';
 import {
   canManageSpace,
   createUserPrincipal,
@@ -66,19 +66,37 @@ async function loadActor(db: AppDb, email?: string): Promise<UserPrincipal> {
 }
 
 /**
- * The versions of each page that block saves wrote. Read from the history itself, because audit
- * events are deleted once they pass the retention period.
+ * The history of each page that block saves wrote to, newest first, marking those saves. Read from
+ * the history itself, because audit events are deleted once they pass the retention period.
+ * Merged autosaves leave gaps in the version numbers, so the rows are walked, not the numbers.
  */
 async function loadBlockSaves(db: AppDb, spaceId: string) {
   const rows = await db
-    .select({ documentId: schema.revisions.documentId, version: schema.revisions.version })
+    .select({
+      documentId: schema.revisions.documentId,
+      version: schema.revisions.version,
+      blockSaved: schema.revisions.blockSaved,
+    })
     .from(schema.revisions)
-    .where(and(eq(schema.revisions.spaceId, spaceId), eq(schema.revisions.blockSaved, true)));
-  const pages = new Map<string, Set<number>>();
-  for (const { documentId, version } of rows) {
-    pages.set(documentId, (pages.get(documentId) ?? new Set()).add(version));
+    .where(eq(schema.revisions.spaceId, spaceId))
+    .orderBy(desc(schema.revisions.version));
+  const pages = new Map<string, Array<{ version: number; blockSaved: boolean }>>();
+  for (const { documentId, version, blockSaved } of rows) {
+    const history = pages.get(documentId) ?? [];
+    history.push({ version, blockSaved });
+    pages.set(documentId, history);
   }
-  return pages;
+  return [...pages].filter(([, history]) => history.some((item) => item.blockSaved));
+}
+
+/** The version before the run of block saves that ends at `current`; `current` when there is none. */
+export function versionBeforeBlockSaves(
+  history: ReadonlyArray<{ version: number; blockSaved: boolean }>,
+  current: number,
+): number {
+  const older = history.filter((item) => item.version <= current);
+  if (older[0]?.version !== current || !older[0].blockSaved) return current;
+  return older.find((item) => !item.blockSaved)?.version ?? 0;
 }
 
 /**
@@ -103,7 +121,7 @@ export async function rollbackBlockEditor(
   if (!dryRun && space.blockEditor) await updateSpace(actor, slug, { blockEditor: false });
 
   const pages: BlockEditorRollbackPage[] = [];
-  for (const [documentId, saved] of await loadBlockSaves(db, space.id)) {
+  for (const [documentId, history] of await loadBlockSaves(db, space.id)) {
     const [doc] = await db
       .select({
         path: schema.documents.path,
@@ -118,8 +136,7 @@ export async function rollbackBlockEditor(
       continue;
     }
 
-    let targetVersion = doc.version;
-    while (saved.has(targetVersion)) targetVersion -= 1;
+    const targetVersion = versionBeforeBlockSaves(history, doc.version);
     const page = { documentId, path: doc.path, currentVersion: doc.version };
     if (targetVersion === doc.version) {
       pages.push({

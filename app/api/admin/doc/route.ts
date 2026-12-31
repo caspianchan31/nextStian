@@ -101,6 +101,9 @@ export async function PUT(request: Request) {
     if (body.editor !== undefined && body.editor !== 'blocks') {
       throw new DocsError('bad_request', '"editor" must be "blocks" when provided');
     }
+    if (body.autosave !== undefined && typeof body.autosave !== 'boolean') {
+      throw new DocsError('bad_request', '"autosave" must be a boolean when provided');
+    }
     const summary =
       typeof body.summary === 'string' && body.summary.trim()
         ? body.summary
@@ -114,6 +117,7 @@ export async function PUT(request: Request) {
       expectedVersion: int(body, 'expectedVersion'),
       summary,
       editor: body.editor === 'blocks' ? 'blocks' : undefined,
+      autosave: body.autosave === true,
     });
     return Response.json(result, {
       headers: {
