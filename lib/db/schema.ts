@@ -414,6 +414,7 @@ export const invitations = pgTable(
     id: text('id').primaryKey(),
     email: text('email'),
     role: text('role').$type<UserRole>().notNull().default('member'),
+    spaceRole: text('space_role').$type<'viewer' | 'editor'>(),
     tokenHash: text('token_hash').notNull().unique(),
     createdBy: text('created_by')
       .notNull()

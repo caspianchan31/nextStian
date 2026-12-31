@@ -127,6 +127,13 @@
       "when": 1798700000000,
       "tag": "0017_block_editor",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1798750000000,
+      "tag": "0018_invitation_space_role",
+      "breakpoints": true
     }
   ]
 }

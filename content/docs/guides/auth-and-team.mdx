@@ -60,6 +60,16 @@ NEXTSTIAN_SETUP_TOKEN=你的高熵一次性令牌
 
 点击 **+ 生成一次性邀请链接**，指定受邀者邮箱与站点角色（`admin` 或 `member`，仅 Owner 可签发 `admin` 邀请）。
 
+接受邀请后，对方在 `main` 空间的权限如下。私有空间不会自动加入。
+
+| 邀请 | 对方能做什么 |
+| --- | --- |
+| `member`，只读（默认） | 能阅读、搜索和评论，不能新建、修改或删除页面 |
+| `member`，可编辑 | 能阅读、评论、新建、修改、移动和删除页面 |
+| `admin` | 能编辑和管理 `main` 空间，还能邀请成员、管理成员账号 |
+
+调用 `POST /api/admin/invitations` 时，用 `spaceRole` 指定 `member` 邀请的权限：`viewer`（只读）或 `editor`（可编辑）。省略时是 `viewer`。之前版本省略它时对方是编辑者，需要可编辑的脚本要加上 `"spaceRole": "editor"`。升级前已发出的邀请和现有成员不受影响。
+
   </Step>
   <Step>
 
