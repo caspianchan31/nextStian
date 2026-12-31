@@ -16,31 +16,34 @@ import { DEFAULT_SPACE_SLUG, ensureDbReady, schema } from '@/lib/db';
 import { contentSignature } from '@/lib/docs/signature';
 import { getSource } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
-import { nestPageChildren } from '@/lib/client/page-tree';
+import { nestPageChildren, type PageLeaf } from '@/lib/client/page-tree';
 
-function serializeTree(
-  nodes: PageTree.Node[],
-  pageByUrl: ReadonlyMap<string, { id: string; parentId?: string | null; path: string; version: number; canEdit?: boolean; canManage?: boolean }>,
-): NavNode[] {
+type PageByUrl = ReadonlyMap<string, { id: string; parentId?: string | null; path: string; version: number; canEdit?: boolean; canManage?: boolean }>;
+
+function serializePage(node: PageTree.Item, pageByUrl: PageByUrl): PageLeaf {
+  return {
+    type: 'page',
+    id: pageByUrl.get(node.url)?.id,
+    parentId: pageByUrl.get(node.url)?.parentId,
+    canEdit: pageByUrl.get(node.url)?.canEdit,
+    canManage: pageByUrl.get(node.url)?.canManage,
+    name: typeof node.name === 'string' ? node.name : node.url,
+    url: node.url,
+    path: pageByUrl.get(node.url)?.path ?? (node.url.split('/').slice(3).join('/') || 'index.mdx'),
+    version: pageByUrl.get(node.url)?.version,
+  };
+}
+
+function serializeTree(nodes: PageTree.Node[], pageByUrl: PageByUrl): NavNode[] {
   const result: NavNode[] = [];
   for (const node of nodes) {
     if (node.type === 'page') {
-      result.push({
-        type: 'page',
-        id: pageByUrl.get(node.url)?.id,
-        parentId: pageByUrl.get(node.url)?.parentId,
-        canEdit: pageByUrl.get(node.url)?.canEdit,
-        canManage: pageByUrl.get(node.url)?.canManage,
-        name: typeof node.name === 'string' ? node.name : node.url,
-        url: node.url,
-        path: pageByUrl.get(node.url)?.path ?? (node.url.split('/').slice(3).join('/') || 'index.mdx'),
-        version: pageByUrl.get(node.url)?.version,
-      });
+      result.push(serializePage(node, pageByUrl));
     } else if (node.type === 'folder') {
       result.push({
         type: 'folder',
         name: typeof node.name === 'string' ? node.name : '目录',
-        indexUrl: node.index?.url,
+        index: node.index && pageByUrl.has(node.index.url) ? serializePage(node.index, pageByUrl) : undefined,
         children: serializeTree(node.children, pageByUrl),
       });
     }
