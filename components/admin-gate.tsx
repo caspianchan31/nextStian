@@ -1,11 +1,13 @@
 'use client';
 
 import type { ReactNode } from 'react';
+import { useRouter } from 'next/navigation';
 import { Lock, LogOut, ShieldAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { isAdminRole } from '@/lib/auth/types';
-import { signOut, useSessionState } from '@/lib/client/session';
+import { refreshSession, signOut, useSessionLoadFailed, useSessionState } from '@/lib/client/session';
 import { SetupOwnerForm, SignInForm } from './auth-forms';
+import { LoadError } from './load-error';
 
 /**
  * Protects interactive workspace views using Better Auth sessions.
@@ -22,6 +24,10 @@ export function AdminGate({
   requireAdmin?: boolean;
 }) {
   const session = useSessionState();
+  const sessionFailed = useSessionLoadFailed();
+  const router = useRouter();
+  /* The page around this gate was rendered for a visitor and has to be asked for again. */
+  const reloadPage = () => router.refresh();
 
   async function handleSignOut() {
     try {
@@ -32,6 +38,15 @@ export function AdminGate({
   }
 
   if (!session) {
+    if (sessionFailed) {
+      return (
+        <LoadError
+          title="没能读取账号状态"
+          message="请检查网络后重试。"
+          onRetry={() => void refreshSession()}
+        />
+      );
+    }
     return (
       <div className="flex flex-1 items-center justify-center p-12">
         <div className="flex items-center gap-2 rounded-xl border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-4 py-3 text-[13px] text-[var(--lg-text-2)]">
@@ -45,7 +60,7 @@ export function AdminGate({
   if (session.needsSetup) {
     return (
       <div className="flex min-h-[480px] flex-1 items-center justify-center p-6">
-        <SetupOwnerForm setupTokenConfigured={session.setupTokenConfigured} />
+        <SetupOwnerForm setupTokenConfigured={session.setupTokenConfigured} onSuccess={reloadPage} />
       </div>
     );
   }
@@ -53,7 +68,7 @@ export function AdminGate({
   if (!session.signedIn || !session.user) {
     return (
       <div className="flex min-h-[460px] flex-1 items-center justify-center p-6">
-        <SignInForm oauthProviders={session.oauthProviders} />
+        <SignInForm oauthProviders={session.oauthProviders} onSuccess={reloadPage} />
       </div>
     );
   }

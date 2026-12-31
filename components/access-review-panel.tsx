@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useId, useState } from 'react';
 import { ClipboardCheck } from 'lucide-react';
 import { toast } from 'sonner';
-import { formatTime } from '@/lib/client/api';
+import { formatTime, loadErrorMessage } from '@/lib/client/api';
 import {
   approveReview,
   cancelReview,
@@ -18,6 +18,7 @@ import {
   type ReviewItem,
   type ReviewSummary,
 } from '@/lib/client/governance';
+import { LoadError } from './load-error';
 import { PrimaryActionButton } from './ui/liquid-primitives';
 import { ModalDialog } from './ui/modal-dialog';
 
@@ -55,6 +56,8 @@ export function AccessReviewPanel({
   const [review, setReview] = useState<ReviewDetail | null>(null);
   const [draft, setDraft] = useState<Draft>({});
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState<'approve' | 'cancel' | null>(null);
 
@@ -65,10 +68,12 @@ export function AccessReviewPanel({
   useEffect(() => {
     setReview(null);
     setDraft({});
+    setLoading(true);
+    setLoadError(null);
     load()
-      .catch((error) => toast.error((error as Error).message || '读取访问复查失败'))
+      .catch((error) => setLoadError(loadErrorMessage(error)))
       .finally(() => setLoading(false));
-  }, [load]);
+  }, [load, loadAttempt]);
 
   async function run(action: () => Promise<void>) {
     setBusy(true);
@@ -140,7 +145,7 @@ export function AccessReviewPanel({
         <button
           type="button"
           className="lg-btn lg-btn-sm"
-          disabled={busy || loading || hasOpen}
+          disabled={busy || loading || loadError !== null || hasOpen}
           title={hasOpen ? '已有进行中的复查' : undefined}
           onClick={() =>
             void run(async () => {
@@ -155,6 +160,8 @@ export function AccessReviewPanel({
 
       {loading ? (
         <div className="px-5 py-8 text-center text-[12px] text-[var(--lg-text-3)]">正在加载…</div>
+      ) : loadError ? (
+        <LoadError title="没能读取访问复查记录" message={loadError} onRetry={() => setLoadAttempt((attempt) => attempt + 1)} />
       ) : reviews.length === 0 ? (
         <div className="px-5 py-8 text-center text-[12px] text-[var(--lg-text-3)]">还没有发起过访问复查</div>
       ) : (

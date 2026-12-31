@@ -4,12 +4,18 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { CheckCircle2, Lock } from 'lucide-react';
-import { useSessionState } from '@/lib/client/session';
+import { refreshSession, useSessionLoadFailed, useSessionState } from '@/lib/client/session';
 import { AcceptInviteForm, AuthPageShell, SetupOwnerForm, SignInForm } from './auth-forms';
+import { LoadError } from './load-error';
+
+const sessionError = (
+  <LoadError title="没能读取账号状态" message="请检查网络后重试。" onRetry={() => void refreshSession()} />
+);
 
 export function LoginPageView() {
   const router = useRouter();
   const session = useSessionState();
+  const sessionFailed = useSessionLoadFailed();
   const [callbackURL, setCallbackURL] = useState('/keys');
 
   useEffect(() => {
@@ -35,7 +41,9 @@ export function LoginPageView() {
 
   return (
     <AuthPageShell>
-      {!session ? (
+      {!session && sessionFailed ? (
+        sessionError
+      ) : !session ? (
         <div className="lg-float flex w-full max-w-[400px] items-center justify-center gap-2.5 p-8 text-[13px] text-[var(--lg-text-2)]">
           <Lock className="h-4 w-4 animate-pulse text-[var(--lg-text-3)]" />
           <span>正在加载认证状态…</span>
@@ -59,10 +67,13 @@ export function LoginPageView() {
 export function SetupPageView() {
   const router = useRouter();
   const session = useSessionState();
+  const sessionFailed = useSessionLoadFailed();
 
   return (
     <AuthPageShell>
-      {!session ? (
+      {!session && sessionFailed ? (
+        sessionError
+      ) : !session ? (
         <div className="lg-float flex w-full max-w-[420px] items-center justify-center gap-2.5 p-8 text-[13px] text-[var(--lg-text-2)]">
           <Lock className="h-4 w-4 animate-pulse text-[var(--lg-text-3)]" />
           <span>正在检查初始化状态…</span>
