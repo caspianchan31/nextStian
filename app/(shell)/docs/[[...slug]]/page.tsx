@@ -7,9 +7,13 @@ import { PageCollaboration } from '@/components/collab/page-collaboration';
 import { DocActions } from '@/components/doc-actions';
 import { EmbeddedToc } from '@/components/embedded-toc';
 import { HighlightTerms } from '@/components/highlight-terms';
+import { PageIcon } from '@/components/page-icon';
+import { PageIconPicker } from '@/components/page-icon-picker';
 import { resolvePrincipal } from '@/lib/auth/principal';
 import { canWriteSpaceWithRole, type Principal } from '@/lib/auth/types';
+import { findPageCrumbs } from '@/lib/client/page-tree';
 import { ensureDbReady } from '@/lib/db';
+import { buildNavTree } from '@/lib/docs/nav-tree';
 import { parseDocsRouteSlug } from '@/lib/docs/paths';
 import { renderMarkdown } from '@/lib/docs/render';
 import { listVisibleSpaceSlugs, resolveAuthorizedSpaceWithRole, resolvePageRedirect } from '@/lib/docs/service';
@@ -122,7 +126,10 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
 
   const { summary, body, format } = page.data;
   const slugPath = page.url.replace(/^\/docs/, '');
-  const segments = summary.path.split('/');
+  const pageIcon = typeof page.data.icon === 'string' ? page.data.icon : undefined;
+  const found = findPageCrumbs(buildNavTree(source), page.url);
+  // A page that `meta.json` leaves out of the tree still names itself.
+  const crumbs = found.length > 0 ? found : [{ name: page.data.title, kind: 'page' as const, icon: pageIcon }];
 
   const { body: content, toc } = await timeRender(format, () => renderMarkdown(body, format)).catch((error: Error) => ({
     body: (
@@ -156,10 +163,17 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
         {/* Breadcrumb + inline subtle version pill (Masters 01 & 02) */}
         <div data-sky="article-crumbs" className="mb-2 flex flex-wrap items-center gap-1.5 text-[12px] text-[var(--lg-text-3)]">
           <span title={parsed.spaceSlug}>{getSourceMeta(source)?.spaceName || parsed.spaceSlug}</span>
-          {segments.map((segment) => (
-            <span key={segment} className="inline-flex min-w-0 items-center gap-1">
+          {crumbs.map((crumb, index) => (
+            <span key={`${crumb.name}-${index}`} className="inline-flex min-w-0 items-center gap-1">
               <ChevronRight className="h-3 w-3 shrink-0 opacity-50" />
-              <span className="lg-mono min-w-0 text-[var(--lg-text-2)] [overflow-wrap:anywhere]">{segment}</span>
+              {crumb.icon && <PageIcon icon={crumb.icon} kind={crumb.kind} className="!h-3.5 !w-3.5 !text-[12px]" />}
+              {crumb.url && index < crumbs.length - 1 ? (
+                <Link href={crumb.url} className="min-w-0 text-[var(--lg-text-2)] [overflow-wrap:anywhere] hover:text-[var(--lg-text)] hover:underline">
+                  {crumb.name}
+                </Link>
+              ) : (
+                <span className="min-w-0 text-[var(--lg-text-2)] [overflow-wrap:anywhere]">{crumb.name}</span>
+              )}
             </span>
           ))}
           <span className="lg-chip lg-mono ms-1 !rounded-full !px-2 !py-0 !text-[10.5px]">
@@ -167,6 +181,14 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
           </span>
         </div>
 
+        <PageIconPicker
+          key={`${summary.docId}@${summary.version}`}
+          space={parsed.spaceSlug}
+          path={summary.path}
+          version={summary.version}
+          icon={pageIcon}
+          editable={principal.kind === 'user' && summary.canEdit === true}
+        />
         <h1 data-sky="doc-title" className="text-[1.9rem] font-bold leading-[1.2] tracking-[-0.03em] text-[var(--lg-text)]">
           {page.data.title}
         </h1>

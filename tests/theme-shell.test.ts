@@ -68,7 +68,7 @@ describe('sky theme shell', () => {
     expect(title.textContent).toBe('指南');
     await find('[aria-label="收藏：指南"]');
     await find('[aria-label="收起目录：指南"]');
-    expect(title.parentElement?.querySelectorAll('button')).toHaveLength(2);
+    expect(title.parentElement?.querySelectorAll('button')).toHaveLength(3);
   });
 
   it('shows a failed load with a retry under its own top bar', async () => {

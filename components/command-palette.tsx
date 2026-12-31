@@ -7,7 +7,6 @@ import { useTheme } from 'fumadocs-ui/provider/base';
 import {
   CloudSun,
   FilePenLine,
-  FileText,
   Hash,
   KeyRound,
   Link2,
@@ -19,10 +18,13 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { copyText } from '@/lib/client/api';
+import { usePageIcons } from '@/lib/client/page-icons';
+import { pageIconFor } from '@/lib/client/page-tree';
 import { hitTrail, llmsIndexPath, pageHitsById, spaceSlugOfUrl } from '@/lib/client/search-display';
 import { buildSpaceSwitchUrl, DEFAULT_SPACE_SLUG } from '@/lib/client/spaces';
 import { useStats } from '@/lib/client/stats';
 import { SKY_THEME } from '@/lib/client/theme';
+import { PageIcon } from './page-icon';
 import { useCurrentSpace } from './use-current-space';
 import {
   highlighted,
@@ -92,6 +94,7 @@ export function CommandPalette({
   const router = useRouter();
   const space = useCurrentSpace(open);
   const stats = useStats(space.slug);
+  const pageIcons = usePageIcons();
   const { resolvedTheme, setTheme } = useTheme();
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<Partial<Record<FilterName, Choice>>>({});
@@ -278,7 +281,7 @@ export function CommandPalette({
             {pages.map((doc) => (
               <Command.Item key={doc.path} value={`page:${doc.path}`} onSelect={run(() => router.push(doc.url))}>
                 <span className="flex min-w-0 flex-1 items-center gap-2.5">
-                  <FileText className="h-4 w-4 shrink-0 opacity-60" strokeWidth={1.8} />
+                  <PageIcon icon={pageIconFor(pageIcons, doc.url)} className="!h-4 !w-4 !text-[14px]" />
                   <span className="truncate font-medium">{doc.title}</span>
                 </span>
                 <span className="lg-mono hidden max-w-[40%] truncate text-[11.5px] opacity-55 sm:block">
@@ -298,7 +301,11 @@ export function CommandPalette({
                 onSelect={run(() => router.push(highlightUrl(hit.url, query)))}
               >
                 <span className="flex min-w-0 flex-1 items-center gap-2.5">
-                  <Hash className="h-3.5 w-3.5 shrink-0 opacity-55" strokeWidth={1.9} />
+                  {hit.type === 'page' ? (
+                    <PageIcon icon={pageIconFor(pageIcons, hit.url)} className="!h-4 !w-4 !text-[14px]" />
+                  ) : (
+                    <Hash className="h-3.5 w-3.5 shrink-0 opacity-55" strokeWidth={1.9} />
+                  )}
                   <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <span className="truncate">{highlighted(hit, 16)}</span>
                     <span className="truncate text-[11px] font-normal text-[var(--lg-text-3)]">

@@ -19,6 +19,8 @@ import {
 import { Check, ChevronRight, Copy, FileCode2, Image as ImageIcon, Menu, MoreHorizontal, PanelLeft, Sparkles } from 'lucide-react';
 import { NotificationBell } from '@/components/collab/notification-bell';
 import { copyPageMarkdown } from '@/components/doc-actions';
+import { PageIcon } from '@/components/page-icon';
+import type { PageCrumb } from '@/lib/client/page-tree';
 import { DEFAULT_SPACE_SLUG, extractDocSubpath } from '@/lib/client/spaces';
 import { useStats } from '@/lib/client/stats';
 
@@ -88,7 +90,7 @@ export function SkyTopBar({
   signedIn: boolean;
   activeSpace: string;
   knownSpaces: readonly string[];
-  breadcrumbs: string[];
+  breadcrumbs: PageCrumb[];
 }) {
   const pathname = usePathname();
   const [copied, setCopied] = useState(false);
@@ -100,7 +102,7 @@ export function SkyTopBar({
   const subpath = extractDocSubpath(pathname, knownSpaces);
   const space = encodeURIComponent(activeSpace);
   const llmsHref = activeSpace === DEFAULT_SPACE_SLUG ? '/llms.txt' : `/llms.txt?space=${space}`;
-  const title = isPage ? (breadcrumbs.at(-1) ?? (section === 'edit' ? '编辑' : '文档')) : (SECTION_TITLES[section] ?? '');
+  const title = isPage ? (breadcrumbs.at(-1)?.name ?? (section === 'edit' ? '编辑' : '文档')) : (SECTION_TITLES[section] ?? '');
   const modes = [
     { id: 'docs', label: '阅读', href: `/docs/${space}${subpath}` },
     { id: 'edit', label: '编辑', href: `/edit/${space}${subpath}` },
@@ -131,10 +133,11 @@ export function SkyTopBar({
         {isPage ? (
           <nav aria-label="页面位置" className="flex min-w-0 items-center gap-1.5 text-[13px] text-[var(--lg-text-3)] max-md:hidden">
             {breadcrumbs.map((crumb, index) => (
-              <span key={`${crumb}-${index}`} className="flex min-w-0 items-center gap-1.5">
+              <span key={`${crumb.name}-${index}`} className="flex min-w-0 items-center gap-1.5">
                 {index > 0 && <ChevronRight className="h-[13px] w-[13px] shrink-0" />}
+                {crumb.icon && <PageIcon icon={crumb.icon} kind={crumb.kind} />}
                 <span className={`truncate ${index === breadcrumbs.length - 1 ? 'font-medium text-[var(--lg-text)]' : ''}`}>
-                  {crumb}
+                  {crumb.name}
                 </span>
               </span>
             ))}

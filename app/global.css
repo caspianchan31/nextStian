@@ -564,6 +564,142 @@ body {
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 2px 6px rgba(0, 0, 0, 0.35);
   }
 
+  /* Page tree rows: arrow, icon and title cells. The arrow cell is always reserved so titles line up. */
+  .lg-nav-item[data-tree-row] {
+    position: relative;
+    padding-inline-start: 26px;
+  }
+
+  .lg-tree-toggle {
+    position: absolute;
+    inset-inline-start: 4px;
+    top: 50%;
+    z-index: 1;
+    display: inline-flex;
+    width: 18px;
+    height: 18px;
+    align-items: center;
+    justify-content: center;
+    border-radius: 5px;
+    color: var(--lg-text-3);
+    transform: translateY(-50%);
+  }
+
+  .lg-tree-toggle svg {
+    width: 14px;
+    height: 14px;
+    transition: transform 0.15s ease;
+  }
+
+  .lg-tree-toggle[data-open] svg {
+    transform: rotate(90deg);
+  }
+
+  button.lg-tree-toggle {
+    cursor: pointer;
+  }
+
+  button.lg-tree-toggle:hover {
+    color: var(--lg-text);
+    background: var(--lg-accent-soft);
+  }
+
+  button.lg-tree-toggle:focus-visible {
+    outline: 2px solid var(--lg-focus-ring);
+    outline-offset: 1px;
+  }
+
+  .lg-page-icon {
+    display: inline-flex;
+    width: 16px;
+    height: 16px;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    color: var(--lg-text-3);
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  .lg-page-icon svg {
+    width: 1.08em;
+    height: 1.08em;
+  }
+
+  .lg-page-icon[data-page-icon='line'] {
+    color: var(--lg-text-2);
+  }
+
+  /* Page icon above the title, and its picker. */
+  .lg-title-icon {
+    width: 44px;
+    height: 44px;
+    font-size: 38px;
+  }
+
+  .lg-title-icon-btn,
+  .lg-title-icon-add {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border-radius: 10px;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+
+  .lg-title-icon-btn {
+    padding: 4px;
+  }
+
+  .lg-title-icon-add {
+    padding: 3px 8px;
+    font-size: 12px;
+    color: var(--lg-text-3);
+  }
+
+  .lg-title-icon-btn:hover,
+  .lg-title-icon-add:hover {
+    color: var(--lg-text);
+    background: var(--lg-accent-soft);
+  }
+
+  .lg-title-icon-btn:focus-visible,
+  .lg-title-icon-add:focus-visible,
+  .lg-emoji-viewport:focus-visible,
+  .lg-emoji-cell:focus-visible {
+    outline: 2px solid var(--lg-focus-ring);
+    outline-offset: 1px;
+  }
+
+  .lg-tab[role='tab'][aria-selected='true'] {
+    color: var(--lg-text);
+    font-weight: 600;
+    background: var(--lg-accent-soft);
+  }
+
+  .lg-emoji-viewport {
+    border-radius: 8px;
+  }
+
+  .lg-emoji-cell {
+    display: inline-flex;
+    width: 34px;
+    height: 34px;
+    align-items: center;
+    justify-content: center;
+    border-radius: 8px;
+    font-size: 20px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .lg-emoji-cell:hover,
+  .lg-emoji-cell[data-active],
+  .lg-emoji-cell[aria-pressed='true'] {
+    background: var(--lg-accent-soft);
+  }
+
   .lg-status-dot {
     width: 7px;
     height: 7px;
