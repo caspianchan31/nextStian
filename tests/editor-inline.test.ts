@@ -12,7 +12,6 @@ vi.mock('next/navigation', () => ({
   useRouter: () => ({ replace: () => {}, push: () => {}, refresh: () => {} }),
   usePathname: () => '/docs/main/page',
 }));
-vi.mock('@/lib/docs/preview-action', () => ({ renderDraftPreview: async () => ({ ok: false, error: '无预览' }) }));
 
 const content = '---\ntitle: 页面\n---\n\n正文\n';
 const doc = { path: 'page.mdx', docId: 'doc-1', title: '页面', description: '', version: 2, content };
@@ -65,6 +64,7 @@ afterEach(() => {
 });
 
 const onDone = () => events.push('done');
+const renderPreview = async () => ({ ok: false as const, error: '无预览' });
 const render = (initialUrl = '/docs/main/page') =>
   root.render(
     createElement(Editor, {
@@ -72,7 +72,7 @@ const render = (initialUrl = '/docs/main/page') =>
       onDone,
       initialUrl,
       canRollback: false,
-      renderPreview: async () => ({ ok: false as const, error: '无预览' }),
+      renderPreview,
     }),
   );
 
@@ -165,11 +165,12 @@ describe('editing on the reading page', () => {
 describe('the edit button on the reading page', () => {
   const actions = (editable: boolean, editUrl: string | null = '/edit/main/page') =>
     renderToStaticMarkup(
-      createElement(
-        ReadingEditor,
-        { editable, pageUrl: '/docs/main/page' },
-        createElement(DocActions, { markdownUrl: '/docs/main/page.md', editUrl }),
-      ),
+      createElement(ReadingEditor, {
+        editable,
+        pageUrl: '/docs/main/page',
+        renderPreview,
+        children: createElement(DocActions, { markdownUrl: '/docs/main/page.md', editUrl }),
+      }),
     );
 
   it('edits in place for someone who may edit the page', () => {

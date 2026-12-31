@@ -3,7 +3,7 @@
 import { createContext, useCallback, useContext, useState, useTransition, type ReactNode } from 'react';
 import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
-import { renderDraftPreview } from '@/lib/docs/preview-action';
+import type { RenderPreview } from './editor-preview';
 
 /* The editor only loads once someone starts editing, so reading stays as light as before. */
 const Editor = dynamic(() => import('./editor').then((module) => module.Editor), {
@@ -20,11 +20,14 @@ export const useStartEditing = () => useContext(StartEditing);
 export function ReadingEditor({
   editable,
   pageUrl,
+  renderPreview,
   children,
 }: {
   /** Decided by the server: a signed-in member who may edit this page. Every write is checked again. */
   editable: boolean;
   pageUrl: string;
+  /** Server action handed down by the page, as on the editor page. */
+  renderPreview: RenderPreview;
   children: ReactNode;
 }) {
   const router = useRouter();
@@ -42,7 +45,7 @@ export function ReadingEditor({
   );
 
   if (editing && editable) {
-    return <Editor inline initialUrl={pageUrl} canRollback={false} renderPreview={renderDraftPreview} onDone={done} />;
+    return <Editor inline initialUrl={pageUrl} canRollback={false} renderPreview={renderPreview} onDone={done} />;
   }
   return <StartEditing.Provider value={editable ? start : null}>{children}</StartEditing.Provider>;
 }

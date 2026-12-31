@@ -17,6 +17,7 @@ import { findFolderNode, findPageCrumbs } from '@/lib/client/page-tree';
 import { ensureDbReady } from '@/lib/db';
 import { buildNavTree } from '@/lib/docs/nav-tree';
 import { parseDocsRouteSlug } from '@/lib/docs/paths';
+import { renderDraftPreview } from '@/lib/docs/preview-action';
 import { renderMarkdown } from '@/lib/docs/render';
 import { listVisibleSpaceSlugs, resolveAuthorizedSpaceWithRole, resolvePageRedirect } from '@/lib/docs/service';
 import { getSource, getSourceMeta, type Loader } from '@/lib/docs/source';
@@ -219,7 +220,11 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
           </span>
         </div>
 
-        <ReadingEditor editable={principal.kind === 'user' && summary.canEdit === true} pageUrl={page.url}>
+        <ReadingEditor
+          editable={principal.kind === 'user' && summary.canEdit === true}
+          pageUrl={page.url}
+          renderPreview={renderDraftPreview}
+        >
           <PageIconPicker
             key={`${summary.docId}@${summary.version}`}
             space={parsed.spaceSlug}
