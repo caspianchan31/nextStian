@@ -514,6 +514,7 @@ function SidebarTree({
                 <div className="group relative min-w-0 flex-1">
                   <Link
                     href={home.url}
+                    data-folder-home
                     data-active={isOpenPage(pathname, home.url) ? 'true' : 'false'}
                     onClick={() => {
                       onPageOpen(home);

@@ -114,6 +114,7 @@ export function SkyTopBar({
 
   return (
     <header
+      data-top-bar
       data-sky="topbar"
       className="sticky top-0 z-20 grid h-[54px] shrink-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 px-3 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] md:px-4"
     >

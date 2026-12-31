@@ -296,6 +296,18 @@
   font-weight: 500;
 }
 
+/* A folder title that opens its home page still reads as a folder title. */
+.sky [data-sky='sidebar'] .lg-nav-item[data-folder-home] {
+  padding-inline-start: 10px;
+  color: var(--lg-text-3);
+  font-size: 12px;
+}
+
+.sky [data-sky='sidebar'] .lg-nav-item[data-folder-home]:hover,
+.sky [data-sky='sidebar'] .lg-nav-item[data-folder-home][data-active='true'] {
+  color: var(--lg-text);
+}
+
 .sky-account {
   display: flex;
   align-items: center;
