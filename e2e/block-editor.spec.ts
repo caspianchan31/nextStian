@@ -3,7 +3,8 @@ import { expect, expectToast, seedPage, test } from './fixtures';
 const editUrl = (url: string) => url.replace('/docs/', '/edit/');
 
 test('a page opens in the block editor, takes typing and Chinese text, and saves as MDX', async ({ page, tag }) => {
-  const url = await seedPage(page, { path: `e2e-${tag}-blocks.mdx`, title: `E2E Blocks ${tag}`, content: '第一段。' });
+  const path = `e2e-${tag}-blocks.mdx`;
+  const url = await seedPage(page, { path, title: `E2E Blocks ${tag}`, content: '第一段。' });
   await page.goto(editUrl(url));
 
   const views = page.getByRole('group', { name: '编辑视图模式' });
@@ -24,8 +25,9 @@ test('a page opens in the block editor, takes typing and Chinese text, and saves
   await page.getByRole('button', { name: '保存快照' }).click();
   await expectToast(page, '保存成功');
 
-  await page.goto(url);
-  await expect(page.getByRole('heading', { level: 2, name: '中文标题' })).toBeVisible();
+  const saved = await page.request.get(`/api/admin/doc?space=main&path=${encodeURIComponent(path)}`);
+  expect(saved.status()).toBe(200);
+  expect((await saved.json()).content).toMatch(/第一段。\n\n## 中文标题\n?$/);
 });
 
 test('a page that is mostly components opens in source, and the block editor is a click away', async ({ page, tag }) => {
