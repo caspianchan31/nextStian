@@ -1636,10 +1636,11 @@ body {
   }
 
   /* One scroller on a narrow screen, so nothing is typed behind the sticky bars. The toolbar sticks
-     under the top bar, whose height is measured. */
+     under the top bar, whose height is measured, or at the top of what is in sight once a phone
+     keyboard has panned the view past the top bar. */
   @media (max-width: 1023px) {
     .ns-toolbar {
-      top: var(--ns-top-bar, 88px);
+      top: max(var(--ns-top-bar, 88px), var(--ns-viewport-top, 0px));
     }
 
     .ns-blocks-body {

@@ -420,6 +420,8 @@ export function Editor({
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
+  /* An input method is spelling a word; its letters are not saved until the word is chosen. */
+  const [composing, setComposing] = useState(false);
   /* Set before the first await, so a second save cannot start in the same tick. */
   const savingRef = useRef(false);
   /* What the save in flight writes; leaving the page does not stop it. */
@@ -1100,6 +1102,7 @@ export function Editor({
 
   async function save(auto = false) {
     if (!doc || savingRef.current || !dirty || compare || viewOnly) return;
+    if (auto && composing) return;
     const prepared = contentToSave(auto);
     if (!prepared) return;
     const base = doc;
@@ -1190,11 +1193,11 @@ export function Editor({
       : null;
 
   useEffect(() => {
-    if (!dirty || saving || busy || compare || viewOnly || createOpen) return;
+    if (!dirty || saving || busy || compare || viewOnly || createOpen || composing) return;
     if (issueActive && retryIn === null) return;
     const timer = setTimeout(() => void saveRef.current(true), retryIn ?? AUTOSAVE_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [busy, compare, contentForSave, createOpen, dirty, issueActive, retryIn, saving, viewOnly]);
+  }, [busy, compare, composing, contentForSave, createOpen, dirty, issueActive, retryIn, saving, viewOnly]);
 
   useEffect(() => {
     const online = () => void saveRef.current(true);
@@ -1783,11 +1786,15 @@ export function Editor({
                 </span>
               </div>
 
-              {/* On a narrow screen the block editor grows with its page, so the window is the only scroller. */}
+              {/* On a narrow screen the block editor grows with its page, so the window is the only scroller.
+                  Leaving the field ends a composition too, in case the input method never says so. */}
               <div
                 className={`relative flex min-h-[480px] flex-1 max-lg:flex-none lg:min-h-[240px] ${
                   blocks ? '' : 'max-lg:h-[calc(100dvh-270px)] max-lg:min-h-[320px]'
                 }`}
+                onCompositionStart={() => setComposing(true)}
+                onCompositionEnd={() => setComposing(false)}
+                onBlur={() => setComposing(false)}
               >
                 {blocks ? (
                   <BlockEditor

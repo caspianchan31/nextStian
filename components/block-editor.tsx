@@ -413,6 +413,32 @@ function useTopBarHeight(): void {
 }
 
 /**
+ * A phone keyboard shrinks only the visual viewport and pans it down the page, past the top bar and
+ * the toolbar stuck to it. How far it panned is kept up to date so the toolbar can stick below that.
+ */
+function useViewportTop(): void {
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const root = document.documentElement;
+    let frame = 0;
+    const sync = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => root.style.setProperty('--ns-viewport-top', `${Math.max(0, viewport.offsetTop)}px`));
+    };
+    sync();
+    viewport.addEventListener('resize', sync);
+    viewport.addEventListener('scroll', sync);
+    return () => {
+      cancelAnimationFrame(frame);
+      viewport.removeEventListener('resize', sync);
+      viewport.removeEventListener('scroll', sync);
+      root.style.removeProperty('--ns-viewport-top');
+    };
+  }, []);
+}
+
+/**
  * On a narrow screen the whole page scrolls, under the sticky top bar and toolbar. The caret has to
  * be kept below them; `top` is read at each scroll.
  */
@@ -558,6 +584,7 @@ export function BlockEditor({ value, saved, format, readOnly, onChange, onExit, 
   const opened = session.opened;
   if (opened.ok && !baseRef.current) baseRef.current = opened.document;
   useTopBarHeight();
+  useViewportTop();
 
   /* Parsed only when asked, and once for each version of the page. */
   const savedRef = useRef({ saved, format });

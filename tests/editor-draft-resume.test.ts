@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
+import type { Editor as TiptapEditor } from '@tiptap/core';
 import { createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Editor } from '@/components/editor';
+import { AUTOSAVE_DELAY_MS, Editor } from '@/components/editor';
 import { editorDraftKey } from '@/lib/client/editor-drafts';
 
 vi.mock('next/navigation', () => ({
@@ -183,5 +184,53 @@ describe('autosave', () => {
     expect(sessionStorage.getItem(editorDraftKey('main', doc))).toContain('我的字');
     await new Promise((resolve) => setTimeout(resolve, 2000));
     expect(writes).toHaveLength(1);
+  });
+
+  const compose = (target: Element, phase: 'start' | 'end') =>
+    target.dispatchEvent(new CompositionEvent(`composition${phase}`, { bubbles: true, data: '' }));
+  const pause = () => new Promise((resolve) => setTimeout(resolve, AUTOSAVE_DELAY_MS + 500));
+
+  it('waits in the source while an input method is spelling a word', async () => {
+    blockEditor = false;
+    render();
+    const area = await until(() => container.querySelector('textarea#doc-source'));
+    await until(() => state() === 'saved');
+    compose(area, 'start');
+    type(`${latest}ni'hao\n`);
+    await pause();
+    expect(writes).toEqual([]);
+    type(`${latest}你好\n`);
+    compose(area, 'end');
+    await until(() => writes.length === 1);
+    expect(writes[0]).toMatchObject({ autosave: true, content: `${latest}你好\n` });
+  });
+
+  it('waits in the block editor while an input method is spelling a word', async () => {
+    render();
+    const surface = await until(prose);
+    await until(() => state() === 'saved');
+    const editor = (surface as unknown as { editor: TiptapEditor }).editor;
+    compose(surface, 'start');
+    editor.commands.insertContent('nihao');
+    await until(() => state() === 'pending');
+    await pause();
+    expect(writes).toEqual([]);
+    compose(surface, 'end');
+    await until(() => writes.length === 1);
+    expect(writes[0]).toMatchObject({ autosave: true, editor: 'blocks' });
+    expect(writes[0].content).toContain('nihao');
+  });
+
+  it('still sends what is typed when the page is left mid-word', async () => {
+    blockEditor = false;
+    render();
+    const area = await until(() => container.querySelector('textarea#doc-source'));
+    await until(() => state() === 'saved');
+    type(`${latest}确认的字\n`);
+    compose(area, 'start');
+    type(`${latest}确认的字ni\n`);
+    window.dispatchEvent(new Event('beforeunload'));
+    await until(() => writes.length === 1);
+    expect(writes[0].content).toContain('确认的字');
   });
 });
