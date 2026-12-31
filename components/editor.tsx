@@ -20,7 +20,9 @@ import { api, ApiError, copyText, formatTime, loadErrorMessage } from '@/lib/cli
 import {
   registerAssetInsertHandler,
   setAssetDrawerDocumentId,
+  uploadAssetFile,
 } from '@/lib/client/assets';
+import { sourceImageFiles, uploadIntoSource } from '@/lib/client/image-upload';
 import {
   editorDraftKey,
   readEditorDraft,
@@ -519,6 +521,30 @@ export function Editor({
     if (!doc || createOpen || compare) return;
     return registerAssetInsertHandler(insertAtCursor);
   }, [compare, createOpen, doc, insertAtCursor]);
+
+  const uploadImage = useCallback(
+    (file: File) => uploadAssetFile(spaceSlug, file, undefined, doc?.docId).then((result) => result.markdownRef),
+    [doc?.docId, spaceSlug],
+  );
+
+  /** Pasted or dropped images upload and go in at the caret, as the block editor does. */
+  const draftNow = useRef(draft);
+  draftNow.current = draft;
+  const uploadToSource = (data: DataTransfer | null, paste: boolean, event: { preventDefault: () => void }) => {
+    const files = sourceImageFiles(data, paste);
+    const textarea = textareaRef.current;
+    if (!files.length || !textarea || textarea.readOnly) return;
+    event.preventDefault();
+    handEdited.current = true;
+    void uploadIntoSource(
+      files,
+      textarea.selectionStart ?? textarea.value.length,
+      () => draftNow.current,
+      setDraft,
+      uploadImage,
+      (source, markdown, at) => insertEditorMarkdown(source, markdown, at, at),
+    );
+  };
 
   useEffect(() => {
     setAssetDrawerDocumentId(doc?.docId);
@@ -1413,6 +1439,7 @@ export function Editor({
                     }}
                     onExit={() => setMode('edit')}
                     handleRef={blockHandle}
+                    uploadImage={uploadImage}
                   />
                 ) : (
                   <>
@@ -1432,6 +1459,8 @@ export function Editor({
                       spellCheck={false}
                       value={draft}
                       readOnly={busy || viewOnly}
+                      onPaste={(event) => uploadToSource(event.clipboardData, true, event)}
+                      onDrop={(event) => uploadToSource(event.dataTransfer, false, event)}
                       onScroll={(event) => {
                         if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
                       }}

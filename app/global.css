@@ -1747,6 +1747,18 @@ body {
     border-radius: 4px;
   }
 
+  .ns-upload-placeholder {
+    display: inline-block;
+    border: 1px dashed var(--lg-border-strong);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 0.85em;
+    color: var(--lg-text-2);
+    background: var(--lg-accent-soft);
+    vertical-align: middle;
+    user-select: none;
+  }
+
   .ns-slash button {
     flex-shrink: 0;
     border-radius: 8px;
