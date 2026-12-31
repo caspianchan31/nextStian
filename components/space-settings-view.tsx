@@ -51,6 +51,7 @@ import {
 import { IOSSwitch, PrimaryActionButton } from './ui/liquid-primitives';
 import { endOfDayIso, todayInputValue } from '@/lib/client/governance';
 import { loadErrorMessage } from '@/lib/client/api';
+import { describeSpaceAccess, INVITE_ACCESS_TEXT } from '@/lib/client/invite-access';
 import { LoadError } from './load-error';
 import { AccessReviewPanel } from './access-review-panel';
 import { MemberGrantControls } from './member-grant-controls';
@@ -124,8 +125,8 @@ function AddMemberModal({
 }: AddMemberModalProps) {
   const prefersReducedMotion = useReducedMotion();
   const titleId = useId();
-  const defaultRole: SpaceRole = assignableRoles.includes('editor')
-    ? 'editor'
+  const defaultRole: SpaceRole = assignableRoles.includes('viewer')
+    ? 'viewer'
     : (assignableRoles[0] ?? 'viewer');
 
   const [mode, setMode] = useState<'pick' | 'email'>('pick');
@@ -318,7 +319,9 @@ function AddMemberModal({
                     >
                       {assignableRoles.map((r) => (
                         <option key={r} value={r}>
-                          {SPACE_ROLE_LABELS[r]}
+                          {r === 'viewer' || r === 'editor'
+                            ? `${INVITE_ACCESS_TEXT[r].label}（${SPACE_ROLE_LABELS[r]}）`
+                            : SPACE_ROLE_LABELS[r]}
                         </option>
                       ))}
                     </select>
@@ -332,9 +335,7 @@ function AddMemberModal({
                       ? '拥有该空间全部治理权，可增删空间与任意角色成员。'
                       : role === 'admin'
                         ? '可管理可见性、MCP 策略、Key 与 Editor/Viewer 成员。'
-                        : role === 'editor'
-                          ? '可阅读、检索、编辑与提交审批。'
-                          : '仅可阅读与检索本空间文档。'}
+                        : `对方${describeSpaceAccess(role, spaceSlug)}`}
                   </span>
                 </label>
 

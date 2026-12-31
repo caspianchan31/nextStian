@@ -70,6 +70,8 @@ NEXTSTIAN_SETUP_TOKEN=你的高熵一次性令牌
 
 调用 `POST /api/admin/invitations` 时，用 `spaceRole` 指定 `member` 邀请的权限：`viewer`（只读）或 `editor`（可编辑）。省略时是 `viewer`。之前版本省略它时对方是编辑者，需要可编辑的脚本要加上 `"spaceRole": "editor"`。升级前已发出的邀请和现有成员不受影响。
 
+在空间设置里把已有账号加入空间时，角色默认选「只读（Viewer）」，需要对方改页面时再选「可编辑（Editor）」。调用 `POST /api/admin/spaces/<space>/members` 必须写明 `role`，缺少时返回 `400`，不会替你选一个角色。已是成员的人再次添加会返回 `409`，原有角色不变。
+
   </Step>
   <Step>
 
