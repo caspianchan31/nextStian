@@ -308,6 +308,11 @@
   color: var(--lg-text);
 }
 
+/* Same arrow cell as the default theme, so titles of sibling rows line up. */
+.sky [data-sky='sidebar'] .lg-nav-item[data-tree-row] {
+  padding-inline-start: 26px;
+}
+
 .sky-account {
   display: flex;
   align-items: center;
@@ -344,7 +349,7 @@
   border-inline-start: 0;
 }
 
-.sky [data-sky='tree'] ul ul ul {
+.sky [data-sky='tree'] ul ul {
   padding-inline-start: 12px;
 }
 

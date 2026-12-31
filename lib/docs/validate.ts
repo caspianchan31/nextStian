@@ -18,6 +18,7 @@ import {
   type OpenApiOutputBudget,
 } from './openapi';
 import { WRITE_PARSE_BUDGET_MS, withParseBudget } from './parse-budget';
+import { isValidPageIcon, PAGE_ICON_MAX_LENGTH } from './page-icon';
 
 export { MAX_MATH_EXPRESSIONS };
 
@@ -135,6 +136,12 @@ export function checkFrontmatter(data: Record<string, unknown>): Frontmatter {
     if (data[key] !== undefined && typeof data[key] !== 'string') {
       throw new DocsError('invalid_content', `Frontmatter "${key}" must be a string`);
     }
+  }
+  if (typeof data.icon === 'string' && !isValidPageIcon(data.icon)) {
+    throw new DocsError(
+      'invalid_content',
+      `Frontmatter "icon" must be a non-empty string of at most ${PAGE_ICON_MAX_LENGTH} characters without control characters`,
+    );
   }
   if (data.full !== undefined && typeof data.full !== 'boolean') {
     throw new DocsError('invalid_content', 'Frontmatter "full" must be true or false');

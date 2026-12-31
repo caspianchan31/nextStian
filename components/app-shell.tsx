@@ -28,7 +28,7 @@ import {
   useRole,
 } from '@floating-ui/react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ChevronDown, ChevronRight, FileText, Folder, History, MoreHorizontal, PanelLeft, Plus, Search, Star, X } from 'lucide-react';
+import { ChevronRight, FileText, Folder, History, MoreHorizontal, PanelLeft, Plus, Search, Star, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { isAdminRole } from '@/lib/auth/types';
 import { api, ApiError } from '@/lib/client/api';
@@ -48,7 +48,7 @@ import {
 } from '@/lib/client/spaces';
 import {
   collectPageNodes,
-  findPageBreadcrumbs,
+  findPageCrumbs,
   locksSelfOut,
   MOVE_TO_ROOT,
   pageAfterDelete,
@@ -58,6 +58,7 @@ import {
   resolveMoveChoice,
   splitPageLink,
   visibleRecentPages,
+  type PageCrumb,
   type PageMenuAction,
   type PageTreeNode,
 } from '@/lib/client/page-tree';
@@ -73,11 +74,13 @@ import {
   type PagePreferences,
   type RecentPagePreference,
 } from '@/lib/client/page-preferences';
+import { publishPageIcons } from '@/lib/client/page-icons';
 import { AssetDrawer } from './asset-drawer';
 import { ConflictDialog } from './collab/conflict-dialog';
 import { GrantExpiryField } from './grant-expiry-field';
 import { endOfDayIso, todayInputValue } from '@/lib/client/governance';
 import { LiveSync } from './live-sync';
+import { PageIcon } from './page-icon';
 import { useShell } from './providers';
 import { SidebarMetrics } from './sidebar-metrics';
 import { SkyAskBar } from './sky/ask-bar';
@@ -344,6 +347,22 @@ function isOpenPage(pathname: string, url: string) {
   return pathname === url || pathname === `/edit${url.replace(/^\/docs/, '')}`;
 }
 
+/** The arrow cell of a tree row. Rows without children leave the cell empty so titles line up. */
+function TreeToggle({ open, label, onToggle }: { open: boolean; label: string; onToggle: () => void }) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      aria-expanded={open}
+      data-open={open || undefined}
+      onClick={onToggle}
+      className="lg-tree-toggle"
+    >
+      <ChevronRight strokeWidth={1.8} />
+    </button>
+  );
+}
+
 function PageRowActions({
   node,
   isFavorite,
@@ -366,7 +385,7 @@ function PageRowActions({
         aria-label={isFavorite(node) ? `取消收藏：${node.name}` : `收藏：${node.name}`}
         title={isFavorite(node) ? '取消收藏' : '收藏页面'}
         onClick={() => onToggleFavorite(node)}
-        className="lg-mobile-touch-visible absolute end-7 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 touch-manipulation items-center justify-center rounded-md text-[var(--lg-text-3)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-amber)]"
+        className="lg-mobile-touch-visible absolute end-7 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 touch-manipulation items-center justify-center rounded-md text-[var(--lg-text-3)] opacity-0 transition focus-visible:opacity-100 group-hover:opacity-100 hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-amber)]"
       >
         <Star
           className={isFavorite(node) ? 'fill-[var(--lg-amber)] text-[var(--lg-amber)]' : ''}
@@ -412,7 +431,7 @@ function SidebarTree({
 }) {
   const drag = useContext(PageDragContext);
   return (
-    <ul className={`flex flex-col gap-0.5 ${depth > 0 ? 'ms-3 border-l border-[var(--lg-hairline)] ps-2.5' : ''}`}>
+    <ul className={`flex flex-col gap-0.5 ${depth > 0 ? 'ms-3.5 border-l border-[var(--lg-hairline)] ps-1.5' : ''}`}>
       {nodes.map((node) => {
         if (node.type === 'page') {
           const active = isOpenPage(pathname, node.url);
@@ -427,9 +446,17 @@ function SidebarTree({
                 }`}
                 {...drag?.targetProps(node)}
               >
+                {hasChildren && (
+                  <TreeToggle
+                    open={isOpen}
+                    label={isOpen ? `收起子页面：${node.name}` : `展开子页面：${node.name}`}
+                    onToggle={() => onToggleFolder(pageKey, !isOpen)}
+                  />
+                )}
                 <Link
                   href={node.url}
                   {...drag?.sourceProps(node)}
+                  data-tree-row
                   data-active={active ? 'true' : 'false'}
                   onClick={() => {
                     onPageOpen(node);
@@ -437,29 +464,7 @@ function SidebarTree({
                   }}
                   className="lg-nav-item pe-9"
                 >
-                  {hasChildren ? (
-                    <button
-                      type="button"
-                      aria-label={isOpen ? `收起子页面：${node.name}` : `展开子页面：${node.name}`}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        onToggleFolder(pageKey, !isOpen);
-                      }}
-                      className="lg-mobile-touch-visible -ms-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--lg-text-3)] hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
-                    >
-                      {isOpen ? (
-                        <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.8} />
-                      ) : (
-                        <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.8} />
-                      )}
-                    </button>
-                  ) : depth === 0 ? (
-                    <FileText
-                      className={`h-3.5 w-3.5 shrink-0 ${active ? 'text-[var(--lg-text)]' : 'text-[var(--lg-text-3)]'}`}
-                      strokeWidth={1.8}
-                    />
-                  ) : null}
+                  <PageIcon icon={node.icon} kind={hasChildren ? 'parent' : 'page'} />
                   <span className="truncate">{node.name}</span>
                 </Link>
                 <PageRowActions
@@ -499,60 +504,56 @@ function SidebarTree({
         const folderKey = `${space}:${nextFolderPath}`;
         const isOpen = expandedFolders[folderKey] ?? true;
         const home = node.index;
-        const chevron = (
-          <ChevronDown
-            className={`h-3.5 w-3.5 shrink-0 text-[var(--lg-text-3)] transition-transform duration-200 ${
-              isOpen ? '' : '-rotate-90'
-            }`}
-            strokeWidth={1.8}
-          />
-        );
+        const hasChildren = node.children.length > 0;
+        const icon = <PageIcon icon={node.icon} kind="folder" />;
         return (
           <li key={node.name} className="mt-2.5 first:mt-0">
             {home ? (
-              <div className="flex items-center gap-0.5">
-                <div className="group relative min-w-0 flex-1">
-                  <Link
-                    href={home.url}
-                    data-folder-home
-                    data-active={isOpenPage(pathname, home.url) ? 'true' : 'false'}
-                    onClick={() => {
-                      onPageOpen(home);
-                      onNavigate?.();
-                    }}
-                    className="lg-nav-item px-2.5 py-1.5 pe-9 text-[12.5px] font-medium text-[var(--lg-text)]"
-                  >
-                    <span className="truncate">{node.name}</span>
-                  </Link>
-                  <PageRowActions
-                    node={home}
-                    isFavorite={isFavorite}
-                    onToggleFavorite={onToggleFavorite}
-                    canWrite={canWrite}
-                    onPageAction={onPageAction}
-                    onCreateChild={onCreateChild}
+              <div className="group relative">
+                {hasChildren && (
+                  <TreeToggle
+                    open={isOpen}
+                    label={isOpen ? `收起目录：${node.name}` : `展开目录：${node.name}`}
+                    onToggle={() => onToggleFolder(folderKey, !isOpen)}
                   />
-                </div>
-                {node.children.length > 0 && (
-                  <button
-                    type="button"
-                    aria-label={isOpen ? `收起目录：${node.name}` : `展开目录：${node.name}`}
-                    aria-expanded={isOpen}
-                    onClick={() => onToggleFolder(folderKey, !isOpen)}
-                    className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-[var(--lg-accent-soft)]"
-                  >
-                    {chevron}
-                  </button>
                 )}
+                <Link
+                  href={home.url}
+                  data-tree-row
+                  data-folder-home
+                  data-active={isOpenPage(pathname, home.url) ? 'true' : 'false'}
+                  onClick={() => {
+                    onPageOpen(home);
+                    onNavigate?.();
+                  }}
+                  className="lg-nav-item pe-9 text-[12.5px] font-medium text-[var(--lg-text)]"
+                >
+                  {icon}
+                  <span className="truncate">{node.name}</span>
+                </Link>
+                <PageRowActions
+                  node={home}
+                  isFavorite={isFavorite}
+                  onToggleFavorite={onToggleFavorite}
+                  canWrite={canWrite}
+                  onPageAction={onPageAction}
+                  onCreateChild={onCreateChild}
+                />
               </div>
             ) : (
               <button
                 type="button"
+                aria-expanded={isOpen}
+                data-tree-row
+                data-folder-title
                 onClick={() => onToggleFolder(folderKey, !isOpen)}
-                className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--lg-text)] transition-colors hover:bg-[var(--lg-accent-soft)]"
+                className="lg-nav-item cursor-pointer text-start text-[12.5px] font-medium text-[var(--lg-text)]"
               >
+                <span aria-hidden="true" data-open={isOpen || undefined} className="lg-tree-toggle">
+                  <ChevronRight strokeWidth={1.8} />
+                </span>
+                {icon}
                 <span className="truncate">{node.name}</span>
-                {chevron}
               </button>
             )}
             {isOpen && (
@@ -623,7 +624,7 @@ function SidebarBody({
   onToggleFolder: (key: string, open: boolean) => void;
   recentPages: RecentPagePreference[];
   favoritePages: PageActionNode[];
-  breadcrumbs: string[];
+  breadcrumbs: PageCrumb[];
   canWrite: boolean;
   onPageAction: (action: PageActionKind, node: PageActionNode) => void;
   onCreateChild: (node: PageActionNode) => void;
@@ -799,9 +800,10 @@ function SidebarBody({
         {breadcrumbs.length > 0 && (
           <div data-sky="sidebar-crumbs" className="mb-2 flex items-center gap-1 overflow-hidden px-2.5 text-[10.5px] text-[var(--lg-text-3)]" aria-label="面包屑">
             {breadcrumbs.map((crumb, index) => (
-              <span key={`${crumb}-${index}`} className="inline-flex min-w-0 items-center gap-1">
+              <span key={`${crumb.name}-${index}`} className="inline-flex min-w-0 items-center gap-1">
                 {index > 0 && <ChevronRight className="h-3 w-3 shrink-0" strokeWidth={1.8} />}
-                <span className={index === breadcrumbs.length - 1 ? 'truncate text-[var(--lg-text-2)]' : 'truncate'}>{crumb}</span>
+                {crumb.icon && <PageIcon icon={crumb.icon} kind={crumb.kind} className="!h-3.5 !w-3.5 !text-[11px]" />}
+                <span className={index === breadcrumbs.length - 1 ? 'truncate text-[var(--lg-text-2)]' : 'truncate'}>{crumb.name}</span>
               </span>
             ))}
           </div>
@@ -1584,6 +1586,9 @@ export function AppShell({
   }, [knownSlugs, rememberedSpace, routeSpace]);
 
   const activeTree = treesBySpace[activeSpace] ?? (activeSpace === DEFAULT_SPACE_SLUG ? tree : []);
+  useEffect(() => {
+    publishPageIcons({ [DEFAULT_SPACE_SLUG]: tree, ...treesBySpace });
+  }, [tree, treesBySpace]);
   const activeSignature =
     signaturesBySpace[activeSpace] ?? (activeSpace === DEFAULT_SPACE_SLUG ? rendered : '');
   const activePages = useMemo(() => collectPageNodes(activeTree), [activeTree]);
@@ -1597,7 +1602,7 @@ export function AppShell({
     [activePages, activeSpace, pagePreferences.favorites],
   );
   const breadcrumbs = useMemo(
-    () => findPageBreadcrumbs(activeTree, pathname),
+    () => findPageCrumbs(activeTree, pathname),
     [activeTree, pathname],
   );
 

@@ -140,14 +140,25 @@ export async function PATCH(request: Request) {
       Vary: 'Authorization, Cookie',
     };
     const expectedVersion = body.expectedVersion === undefined ? undefined : int(body, 'expectedVersion');
-    // Title-only rename: { path, title }. The path, and with it the link, stays as it is.
+    // Title or icon change: { path, title?, icon? }. The path, and with it the link, stays as it is.
+    // `icon: null` or an empty string removes the icon.
     if (body.from === undefined && body.to === undefined && body.path !== undefined) {
-      const title = str(body, 'title').trim();
-      if (!title) throw new DocsError('bad_request', 'Missing "title"');
+      const set: Record<string, string | null> = {};
+      if (body.icon !== undefined) {
+        if (body.icon !== null && typeof body.icon !== 'string') {
+          throw new DocsError('bad_request', '"icon" must be a string or null');
+        }
+        set.icon = body.icon?.trim() || null;
+      }
+      if (body.title !== undefined || body.icon === undefined) {
+        const title = str(body, 'title').trim();
+        if (!title) throw new DocsError('bad_request', 'Missing "title"');
+        set.title = title;
+      }
       const renamed = await updateFrontmatter(principal, {
         path: str(body, 'path'),
         space: optionalSpaceField(body),
-        set: { title },
+        set,
         expectedVersion,
       });
       return Response.json(renamed, { headers });

@@ -8,11 +8,15 @@ export type PageLeaf = {
   url: string;
   path: string;
   version?: number;
+  /** Emoji or lucide icon name from the frontmatter `icon` field. */
+  icon?: string;
   children?: PageTreeNode[];
 };
 
-/** `index` is the directory's home page. It is not repeated in `children`. */
-export type PageTreeNode = PageLeaf | { type: 'folder'; name: string; index?: PageLeaf; children: PageTreeNode[] };
+/** `index` is the directory's home page. It is not repeated in `children`. `icon` comes from `meta.json`. */
+export type PageTreeNode =
+  | PageLeaf
+  | { type: 'folder'; name: string; icon?: string; index?: PageLeaf; children: PageTreeNode[] };
 
 /** Path without extension; a folder index stands for its folder. `index.mdx` -> `[]`. */
 function linkSegments(path: string): string[] {
@@ -205,21 +209,56 @@ export function pageMenuAccess(page: { path: string; canEdit?: boolean; canManag
 export function findPageBreadcrumbs(
   nodes: PageTreeNode[],
   pathname: string,
-  trail: string[] = [],
 ): string[] {
+  return findPageCrumbs(nodes, pathname).map((crumb) => crumb.name);
+}
+
+export type PageCrumb = { name: string; icon?: string; url?: string; kind: 'page' | 'parent' | 'folder' };
+
+/** The trail from the tree root to the page open at `pathname`, with each entry's icon and link. */
+export function findPageCrumbs(nodes: PageTreeNode[], pathname: string, trail: PageCrumb[] = []): PageCrumb[] {
+  const crumb = (node: PageTreeNode): PageCrumb => {
+    const url = node.type === 'page' ? node.url : node.index?.url;
+    const kind = node.type === 'folder' ? 'folder' : node.children?.length ? 'parent' : 'page';
+    return { name: node.name, kind, ...(node.icon ? { icon: node.icon } : {}), ...(url ? { url } : {}) };
+  };
   for (const node of nodes) {
     const isCurrent = (url: string) => pathname === url || pathname === `/edit${url.replace(/^\/docs/, '')}`;
     if (node.type === 'page') {
-      if (isCurrent(node.url)) return [...trail, node.name];
+      if (isCurrent(node.url)) return [...trail, crumb(node)];
       if (node.children) {
-        const found = findPageBreadcrumbs(node.children, pathname, [...trail, node.name]);
+        const found = findPageCrumbs(node.children, pathname, [...trail, crumb(node)]);
         if (found.length > 0) return found;
       }
       continue;
     }
-    if (node.index && isCurrent(node.index.url)) return [...trail, node.name];
-    const found = findPageBreadcrumbs(node.children, pathname, [...trail, node.name]);
+    if (node.index && isCurrent(node.index.url)) return [...trail, crumb(node)];
+    const found = findPageCrumbs(node.children, pathname, [...trail, crumb(node)]);
     if (found.length > 0) return found;
   }
   return [];
+}
+
+function decodedUrl(url: string): string {
+  const base = url.split(/[?#]/)[0];
+  try {
+    return decodeURI(base);
+  } catch {
+    return base;
+  }
+}
+
+/** Page icons keyed by page link, so search results can show the icon the tree shows. */
+export function collectPageIcons(trees: Record<string, PageTreeNode[]>): Map<string, string> {
+  const icons = new Map<string, string>();
+  for (const nodes of Object.values(trees)) {
+    for (const page of collectPageNodes(nodes)) {
+      if (page.icon) icons.set(decodedUrl(page.url), page.icon);
+    }
+  }
+  return icons;
+}
+
+export function pageIconFor(icons: ReadonlyMap<string, string>, url: string): string | undefined {
+  return icons.get(decodedUrl(url));
 }
