@@ -72,7 +72,7 @@ describe('bulk approval summary', () => {
     expect(calls).toEqual(['newer', 'other']);
     expect(result.approved.map((item) => item.id)).toEqual(['other']);
     expect(result.failed.map((item) => [item.proposal.id, item.reason])).toEqual([
-      ['newer', '请求失败 (500)'],
+      ['newer', '服务器处理失败，请稍后重试。'],
       ['older', expect.stringContaining('仍是待审')],
     ]);
   });

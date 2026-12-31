@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { parse as parseYaml } from 'yaml';
-import { api, ApiError, copyText, formatTime } from '@/lib/client/api';
+import { api, ApiError, copyText, formatTime, loadErrorMessage } from '@/lib/client/api';
 import {
   registerAssetInsertHandler,
   setAssetDrawerDocumentId,
@@ -46,6 +46,7 @@ import {
   PrimaryActionButton,
   SegmentedControl,
 } from './ui/liquid-primitives';
+import { LoadError } from './load-error';
 
 const BlockEditor = dynamic(() => import('./block-editor').then((module) => module.BlockEditor), {
   ssr: false,
@@ -748,6 +749,8 @@ export function Editor({
   const [deleted, setDeleted] = useState<DeletedDoc[]>([]);
   const [doc, setDoc] = useState<Doc | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [draft, setDraft] = useState('');
   const [pageTitle, setPageTitle] = useState('');
   const [pageDescription, setPageDescription] = useState('');
@@ -780,6 +783,8 @@ export function Editor({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   /* `null` until the server says. */
   const [blockSpace, setBlockSpace] = useState<boolean | null>(null);
+  const [blockSpaceFailed, setBlockSpaceFailed] = useState(false);
+  const [blockSpaceAttempt, setBlockSpaceAttempt] = useState(0);
   const blocks = mode === 'blocks' && blockSpace === true;
   const blockHandle = useRef<BlockEditorHandle | null>(null);
   /* The last source the block editor wrote; a save of exactly that text is still a block save. */
@@ -790,14 +795,15 @@ export function Editor({
   useEffect(() => {
     let active = true;
     setBlockSpace(null);
+    setBlockSpaceFailed(false);
     fetchSpace(spaceSlug).then(
       (space) => active && setBlockSpace(space.blockEditor === true),
-      () => active && setBlockSpace(false),
+      () => active && setBlockSpaceFailed(true),
     );
     return () => {
       active = false;
     };
-  }, [spaceSlug]);
+  }, [blockSpaceAttempt, spaceSlug]);
 
   /* A draft may ask for the block editor after the space turned it off. */
   useEffect(() => {
@@ -1023,10 +1029,13 @@ export function Editor({
   );
 
   useEffect(() => {
+    let active = true;
     setLoaded(false);
+    setLoadError(null);
     setDoc(null);
     loadList()
       .then((list) => {
+        if (!active) return undefined;
         const target =
           list.find((item) => comparableDocumentUrl(item.url) === comparableDocumentUrl(initialUrl)) ??
           list.find((item) => item.url === `/docs/${spaceSlug}`) ??
@@ -1042,9 +1051,16 @@ export function Editor({
         }
         return open(target.path);
       })
-      .catch(fail)
-      .finally(() => setLoaded(true));
-  }, [beginCreate, initialUrl, loadList, open, spaceSlug, startCreate]);
+      .catch((error) => {
+        if (active) setLoadError(loadErrorMessage(error));
+      })
+      .finally(() => {
+        if (active) setLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [beginCreate, initialUrl, loadAttempt, loadList, open, spaceSlug, startCreate]);
 
   useEffect(() => {
     /* An undecided draft must not be overwritten by whatever is typed meanwhile. */
@@ -1490,6 +1506,16 @@ export function Editor({
         </div>
       );
     }
+    /* A list or page that did not arrive says nothing about whether the space is empty. */
+    if (loadError) {
+      return (
+        <LoadError
+          title={`没能载入空间 ${spaceSlug} 的文档`}
+          message={loadError}
+          onRetry={() => setLoadAttempt((attempt) => attempt + 1)}
+        />
+      );
+    }
     return (
       <div className="flex min-w-0 flex-1 flex-col">
         {createOpen ? (
@@ -1596,7 +1622,7 @@ export function Editor({
             </span>
           </button>
           <SegmentedControl
-            value={mode}
+            value={blockSpaceFailed && mode === 'blocks' ? 'edit' : mode}
             onChange={changeMode}
             layoutId="editor-mode-pill"
             ariaLabel="编辑视图模式"
@@ -1618,6 +1644,23 @@ export function Editor({
           </PrimaryActionButton>
         </div>
       </div>
+
+      {blockSpaceFailed && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-3 border-b border-[var(--lg-hairline)] bg-[var(--lg-amber-soft)] px-5 py-2.5 text-[12.5px] text-[var(--lg-amber)]"
+        >
+          <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={2} />
+          <span className="min-w-0 flex-1">没能读取本空间的块编辑设置，现在只能编辑源码。</span>
+          <button
+            type="button"
+            className="lg-btn lg-btn-sm shrink-0"
+            onClick={() => setBlockSpaceAttempt((attempt) => attempt + 1)}
+          >
+            重试
+          </button>
+        </div>
+      )}
 
       {viewOnly && (
         <div

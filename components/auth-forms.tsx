@@ -20,8 +20,9 @@ import {
 import { toast } from 'sonner';
 import { authClient } from '@/lib/auth/client';
 import type { UserRole } from '@/lib/auth/types';
-import { formatTime } from '@/lib/client/api';
+import { apiErrorMessage, formatTime } from '@/lib/client/api';
 import { refreshSession } from '@/lib/client/session';
+import { LoadError } from './load-error';
 import { ThemeSwitch } from './top-island';
 import { APPLE_SPRING, PrimaryActionButton } from './ui/liquid-primitives';
 
@@ -65,11 +66,7 @@ async function postAuthJson<T>(url: string, payload: Record<string, unknown>): P
       const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'), data);
       throw new AuthRequestError(429, formatRateLimitMessage(retryAfterSeconds), retryAfterSeconds);
     }
-    const message =
-      typeof data.message === 'string' && data.message.trim()
-        ? data.message
-        : `请求失败 (${response.status})`;
-    throw new AuthRequestError(response.status, message);
+    throw new AuthRequestError(response.status, apiErrorMessage(response.status, data));
   }
   return data as T;
 }
@@ -597,7 +594,8 @@ export function AcceptInviteForm({
   onSuccess?: () => void;
 }) {
   const [inspection, setInspection] = useState<InviteInspection | null>(null);
-  const [verifyErrorMsg, setVerifyErrorMsg] = useState<string | null>(null);
+  const [verifyFailure, setVerifyFailure] = useState<{ title: string; message: string } | null>(null);
+  const [verifyAttempt, setVerifyAttempt] = useState(0);
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
@@ -608,7 +606,8 @@ export function AcceptInviteForm({
 
   useEffect(() => {
     let active = true;
-    setVerifyErrorMsg(null);
+    setVerifyFailure(null);
+    setInspection(null);
     postAuthJson<InviteInspection>('/api/auth/invite', { action: 'verify', token })
       .then((info) => {
         if (!active) return;
@@ -617,17 +616,30 @@ export function AcceptInviteForm({
       })
       .catch((error) => {
         if (!active) return;
-        if (error instanceof AuthRequestError && error.status === 429) {
-          setVerifyErrorMsg(error.message);
-          setInspection({ valid: false });
+        const status = error instanceof AuthRequestError ? error.status : undefined;
+        if (status === 400 || status === 404) {
+          setInspection({ valid: false, reason: 'not_found' });
           return;
         }
-        setInspection({ valid: false, reason: 'not_found' });
+        /* Nothing was learned about the link, so it must not be called broken. */
+        setVerifyFailure({
+          title: status === 429 ? '请求过于频繁' : '没能校验邀请链接',
+          message:
+            error instanceof AuthRequestError ? error.message : '网络异常，请检查连接后重试。',
+        });
       });
     return () => {
       active = false;
     };
-  }, [token]);
+  }, [token, verifyAttempt]);
+
+  if (verifyFailure) {
+    return (
+      <div className="lg-float flex w-full max-w-[420px] flex-col">
+        <LoadError {...verifyFailure} onRetry={() => setVerifyAttempt((attempt) => attempt + 1)} />
+      </div>
+    );
+  }
 
   if (!inspection) {
     return (
@@ -677,10 +689,10 @@ export function AcceptInviteForm({
         </span>
         <div>
           <h2 className="text-[17px] font-bold tracking-[-0.025em] text-[var(--lg-text)]">
-            {verifyErrorMsg ? '请求过于频繁' : '邀请链接不可用'}
+            邀请链接不可用
           </h2>
           <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--lg-text-2)]">
-            {verifyErrorMsg ?? INVITE_REASON_TEXT[inspection.reason ?? 'not_found']}
+            {INVITE_REASON_TEXT[inspection.reason ?? 'not_found']}
           </p>
         </div>
         <div className="flex w-full gap-2">

@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { ProposalStatus } from '@/lib/auth/types';
-import { ApiError, formatTime } from '@/lib/client/api';
+import { ApiError, formatTime, loadErrorMessage } from '@/lib/client/api';
 import {
   PROPOSAL_ACTION_LABELS,
   approveProposal,
@@ -40,6 +40,7 @@ import {
 import { refreshStats } from '@/lib/client/stats';
 import { ConflictDialog } from './collab/conflict-dialog';
 import { DiffViewer, type DiffViewMode } from './diff-viewer';
+import { LoadError } from './load-error';
 import { BulkApprove } from './proposals-bulk-approve';
 import { PrimaryActionButton, SegmentedControl } from './ui/liquid-primitives';
 
@@ -169,6 +170,7 @@ export function ProposalsView({
   const [actionBusy, setActionBusy] = useState<'approve' | 'reject' | null>(null);
   const [conflict, setConflict] = useState<{ documentId: string; baseVersion: number } | null>(null);
   const [listError, setListError] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialSpaceSlug) {
@@ -282,6 +284,7 @@ export function ProposalsView({
     }
     let active = true;
     setDetailLoading(true);
+    setDetailError(null);
     setReviewNote('');
     fetchProposal(selectedId)
       .then((next) => {
@@ -290,7 +293,7 @@ export function ProposalsView({
       })
       .catch((error) => {
         if (!active) return;
-        toast.error((error as Error).message || '加载提案详情失败');
+        setDetailError(loadErrorMessage(error));
         setDetail(null);
       })
       .finally(() => {
@@ -348,7 +351,10 @@ export function ProposalsView({
     toast.error('这个提案刚刚已被别人处理', { description: '已刷新到最新状态，请确认后再操作。' });
     await Promise.all([
       loadList(true),
-      fetchProposal(detail.id).then(setDetail, () => setDetail(null)),
+      fetchProposal(detail.id).then(setDetail, (failed) => {
+        setDetail(null);
+        setDetailError(loadErrorMessage(failed));
+      }),
     ]);
     return true;
   }
@@ -628,6 +634,12 @@ export function ProposalsView({
               <code className="lg-mono">/llms.txt</code>。
             </p>
           </div>
+        ) : !detailLoading && !detail && detailError ? (
+          <LoadError
+            title="没能读取提案详情"
+            message={detailError}
+            onRetry={() => setDetailRevision((revision) => revision + 1)}
+          />
         ) : detailLoading || !detail ? (
           <div className="flex flex-1 items-center justify-center gap-2 p-10 text-[13px] text-[var(--lg-text-3)]">
             <RefreshCw className="h-4 w-4 animate-spin" />

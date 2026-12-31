@@ -5,6 +5,8 @@ import { Download, Search, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
 import { fetchSpaceAudit, type AuditEventItem } from '@/lib/client/audit';
 import { downloadAuditExport } from '@/lib/client/governance';
+import { loadErrorMessage } from '@/lib/client/api';
+import { LoadError } from './load-error';
 
 const LABELS: Record<string, string> = {
   'space.created': '创建空间',
@@ -40,6 +42,8 @@ export function AuditPanel({ spaceSlug }: { spaceSlug: string }) {
   const [query, setQuery] = useState('');
   const [applied, setApplied] = useState('');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [since, setSince] = useState('');
   const [until, setUntil] = useState('');
   const [exporting, setExporting] = useState(false);
@@ -62,18 +66,21 @@ export function AuditPanel({ spaceSlug }: { spaceSlug: string }) {
   useEffect(() => {
     let active = true;
     setLoading(true);
+    setLoadError(null);
     fetchSpaceAudit(spaceSlug, applied)
       .then((result) => {
         if (active) setEvents(result.events);
       })
-      .catch((error) => toast.error((error as Error).message || '读取操作记录失败'))
+      .catch((error) => {
+        if (active) setLoadError(loadErrorMessage(error));
+      })
       .finally(() => {
         if (active) setLoading(false);
       });
     return () => {
       active = false;
     };
-  }, [applied, spaceSlug]);
+  }, [applied, loadAttempt, spaceSlug]);
 
   return (
     <section className="overflow-hidden rounded-[16px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] shadow-[var(--lg-shadow-xs)]">
@@ -112,7 +119,7 @@ export function AuditPanel({ spaceSlug }: { spaceSlug: string }) {
           </button>
         </div>
       </div>
-      {loading ? <div className="px-5 py-8 text-center text-[12px] text-[var(--lg-text-3)]">正在加载…</div> : events.length === 0 ? <div className="px-5 py-8 text-center text-[12px] text-[var(--lg-text-3)]">暂无操作记录</div> : (
+      {loading ? <div className="px-5 py-8 text-center text-[12px] text-[var(--lg-text-3)]">正在加载…</div> : loadError ? <LoadError title="没能读取操作记录" message={loadError} onRetry={() => setLoadAttempt((attempt) => attempt + 1)} /> : events.length === 0 ? <div className="px-5 py-8 text-center text-[12px] text-[var(--lg-text-3)]">暂无操作记录</div> : (
         <div className="divide-y divide-[var(--lg-hairline)]">
           {events.map((event) => (
             <div key={event.id} className="flex items-center justify-between gap-3 px-5 py-3 text-[12.5px]">

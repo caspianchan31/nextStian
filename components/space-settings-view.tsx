@@ -50,6 +50,8 @@ import {
 } from '@/lib/client/spaces';
 import { IOSSwitch, PrimaryActionButton } from './ui/liquid-primitives';
 import { endOfDayIso, todayInputValue } from '@/lib/client/governance';
+import { loadErrorMessage } from '@/lib/client/api';
+import { LoadError } from './load-error';
 import { AccessReviewPanel } from './access-review-panel';
 import { MemberGrantControls } from './member-grant-controls';
 import { WebhooksPanel } from './webhooks-panel';
@@ -761,6 +763,9 @@ export function SpaceSettingsView({
   const [removeTarget, setRemoveTarget] = useState<SpaceMemberItem | null>(null);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [confirmPublicOpen, setConfirmPublicOpen] = useState(false);
+  const [spaceLoadError, setSpaceLoadError] = useState<string | null>(null);
+  const [membersLoadError, setMembersLoadError] = useState<string | null>(null);
+  const loadError = membersLoadError ?? spaceLoadError;
 
   useEffect(() => {
     setSpace(initialSpace);
@@ -781,19 +786,23 @@ export function SpaceSettingsView({
         setAvailableUsers(data.availableUsers);
       }
       setSpace((prev) => ({ ...prev, memberCount: data.members.length }));
-    } catch {
-      // Gracefully keep SSR state if Wave 2A endpoint isn't live yet.
+      setMembersLoadError(null);
+    } catch (error) {
+      setMembersLoadError(loadErrorMessage(error));
     }
   }, [space.canManage, space.slug]);
 
-  const reloadSpace = useCallback(async () => {
+  const reloadSpace = useCallback(async (keepDrafts = false) => {
     try {
       const latest = await fetchSpace(space.slug);
       setSpace(latest);
-      setDraftName(latest.name);
-      setDraftDescription(latest.description);
-    } catch {
-      // Gracefully keep SSR state.
+      if (!keepDrafts) {
+        setDraftName(latest.name);
+        setDraftDescription(latest.description);
+      }
+      setSpaceLoadError(null);
+    } catch (error) {
+      setSpaceLoadError(loadErrorMessage(error));
     }
   }, [space.slug]);
 
@@ -1149,6 +1158,18 @@ export function SpaceSettingsView({
 
   return (
     <div className="mx-auto flex w-full max-w-[1060px] flex-1 flex-col gap-5 px-5 py-7 sm:px-9 sm:py-8">
+      {loadError && (
+        <div className="rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)]">
+          <LoadError
+            title="没能读取最新的空间数据，下面显示的内容可能已过时"
+            message={loadError}
+            onRetry={() => {
+              void reloadSpace(editingMeta);
+              void reloadMembers();
+            }}
+          />
+        </div>
+      )}
       {/* Page Header (Screen B exact typography & hierarchy) */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
