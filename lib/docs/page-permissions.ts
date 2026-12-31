@@ -46,11 +46,22 @@ function spaceAdmin(principal: Principal, memberRole: SpaceRole | null): boolean
   return isAdminRole(principal.userRole) || effectiveSpaceRole(principal.userRole, memberRole) === 'owner' || effectiveSpaceRole(principal.userRole, memberRole) === 'admin';
 }
 
-function matchingGrant(principal: Principal, grants: readonly PagePermissionGrant[]): PageRole | null {
+function grantSubject(principal: Principal): { subjectType: PagePermissionSubjectType; subjectId: string } | null {
   const subjectType: PagePermissionSubjectType = principal.kind === 'api_key' ? principal.pagePermissionSubject.type : 'user';
   const subjectId = principal.kind === 'api_key' ? principal.pagePermissionSubject.id : principal.kind === 'user' ? principal.userId : null;
-  if (!subjectId) return null;
-  return grants.find((grant) => grant.subjectType === subjectType && grant.subjectId === subjectId)?.role ?? null;
+  return subjectId ? { subjectType, subjectId } : null;
+}
+
+function matchingGrant(principal: Principal, grants: readonly PagePermissionGrant[]): PageRole | null {
+  const subject = grantSubject(principal);
+  if (!subject) return null;
+  return grants.find((grant) => grant.subjectType === subject.subjectType && grant.subjectId === subject.subjectId)?.role ?? null;
+}
+
+/** The grant subject that stands for `principal`, and whether a restricted page shuts it out without one. */
+export function pageGrantSelf(principal: Principal, memberRole: SpaceRole | null) {
+  const subject = grantSubject(principal);
+  return subject && { ...subject, needsGrant: !spaceAdmin(principal, memberRole) };
 }
 
 function allowsRole(role: PageRole | null, action: PagePermissionAction): boolean {
@@ -291,6 +302,16 @@ export async function updatePageAccess(
       ...grant,
       expiresAt: grant.expiresAt === undefined ? (stored.get(key(grant))?.expiresAt ?? null) : grant.expiresAt,
     }));
+    const effective = next
+      .filter((grant) => !isExpired(grant.expiresAt))
+      .map(({ subjectType, subjectId, role }) => ({ subjectType, subjectId, role }));
+    if (!canReadPage(principal, space, memberRole, { ...document, accessMode: input.accessMode }, effective, document.path)) {
+      throw new DocsError(
+        'bad_request',
+        'Saving would remove your own access to this page. Add yourself to the grants and save again',
+        { reasons: ['self_lockout'] },
+      );
+    }
     await tx
       .update(schema.documents)
       .set({ accessMode: input.accessMode, updatedAt: now })

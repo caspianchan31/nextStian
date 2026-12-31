@@ -8,6 +8,7 @@ import {
   pageLink,
   resolveMoveChoice,
   splitPageLink,
+  type PageLeaf,
   type PageTreeNode,
 } from '@/lib/client/page-tree';
 
@@ -107,7 +108,7 @@ describe('page to show after deleting the open page', () => {
   });
 
   it('uses a directory home page that the tree only lists as a folder', () => {
-    const folder: PageTreeNode = { type: 'folder', name: 'Guides', indexUrl: '/docs/main/guides', children: [intro] };
+    const folder: PageTreeNode = { type: 'folder', name: 'Guides', index: guides as PageLeaf, children: [intro] };
     expect(after(intro, [home, folder])).toBe('/docs/main/guides');
   });
 
