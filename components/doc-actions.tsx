@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { Check, Copy, FileCode2, FilePenLine } from 'lucide-react';
 import { toast } from 'sonner';
 import { DEFAULT_SPACE_SLUG } from '@/lib/client/spaces';
+import { useStartEditing } from './reading-editor';
 
 function inferSpaceFromMarkdownUrl(markdownUrl: string): string {
   const clean = markdownUrl.replace(/\.md$/i, '');
@@ -41,6 +42,7 @@ export function DocActions({
   spaceSlug?: string;
 }) {
   const [copied, setCopied] = useState(false);
+  const startEditing = useStartEditing();
   const activeSpace = spaceSlug?.trim().toLowerCase() || inferSpaceFromMarkdownUrl(markdownUrl);
   const llmsHref =
     activeSpace && activeSpace !== DEFAULT_SPACE_SLUG
@@ -71,6 +73,11 @@ export function DocActions({
 
       {editUrl === null ? (
         <span className="text-[12px] text-[var(--lg-text-3)]">你没有编辑本页的权限</span>
+      ) : startEditing ? (
+        <button type="button" className="lg-btn lg-btn-primary" onClick={startEditing}>
+          <FilePenLine className="h-3.5 w-3.5" strokeWidth={1.9} />
+          <span>编辑本页</span>
+        </button>
       ) : (
         <Link className="lg-btn lg-btn-primary" href={editUrl}>
           <FilePenLine className="h-3.5 w-3.5" strokeWidth={1.9} />

@@ -1652,6 +1652,26 @@ body {
     }
   }
 
+  /* On the reading page the window scrolls at every width, so the toolbar sticks below the top bar. */
+  .ns-inline .ns-toolbar {
+    top: var(--ns-top-bar, 0px);
+    border-radius: 12px 12px 0 0;
+  }
+
+  .ns-inline .ns-blocks-body {
+    overflow: visible;
+  }
+
+  html:has(.ns-inline) {
+    scroll-padding-top: calc(var(--ns-top-bar, 64px) + 92px);
+  }
+
+  @media (max-width: 1023px) {
+    .ns-inline .ns-toolbar {
+      top: max(var(--ns-top-bar, 88px), var(--ns-viewport-top, 0px));
+    }
+  }
+
   .ns-prose {
     min-height: 420px;
     padding: 16px 24px 64px 44px;

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { motion } from 'motion/react';
 import {
@@ -384,6 +385,8 @@ export function Editor({
   folder,
   canRollback,
   renderPreview,
+  inline = false,
+  onDone,
 }: {
   initialUrl: string;
   startCreate?: boolean;
@@ -393,6 +396,10 @@ export function Editor({
   canRollback: boolean;
   /** Server action that renders the draft like the reading page. */
   renderPreview: RenderPreview;
+  /** Edits the page in place on the reading page: one page, block or source view, no history column. */
+  inline?: boolean;
+  /** Called once the writer is done and everything typed is saved, or the writer chose to leave it. */
+  onDone?: () => void;
 }) {
   const router = useRouter();
   const spaceSlug = useMemo(
@@ -412,6 +419,7 @@ export function Editor({
   const [pageDescription, setPageDescription] = useState('');
   const [revisions, setRevisions] = useState<Revision[]>([]);
   const [preview, setPreview] = useState<{ version: number; content: string } | null>(null);
+  /* In place there is no split view: `split` only means the opening rule below has not picked one yet. */
   const [mode, setMode] = useState<ViewMode>('split');
   const [confirmVersion, setConfirmVersion] = useState<number | null>(null);
   const [conflict, setConflict] = useState<{
@@ -476,8 +484,9 @@ export function Editor({
 
   /* A draft may ask for the block editor after the space turned it off. */
   useEffect(() => {
-    if (blockSpace === false && mode === 'blocks') setMode('edit');
-  }, [blockSpace, mode]);
+    if (blockSpace === false && (mode === 'blocks' || (inline && mode === 'split'))) setMode('edit');
+    else if (inline && blockSpaceFailed && mode === 'split') setMode('edit');
+  }, [blockSpace, blockSpaceFailed, inline, mode]);
 
   /* The page whose view is still to be chosen. A restored draft or the writer's own choice settles it. */
   const pendingOpening = useRef<string | null>(null);
@@ -488,8 +497,9 @@ export function Editor({
   const reopenDraft = useCallback((mine: EditorDraft) => {
     pendingOpening.current = null;
     if (mine.blocks) setMode('blocks');
+    else if (inline) setMode('edit');
     handEdited.current = !mine.blocks;
-  }, []);
+  }, [inline]);
 
   /* With block editing on, a page opens in it, unless it cannot or would be mostly read only blocks. */
   useEffect(() => {
@@ -502,14 +512,14 @@ export function Editor({
       const choice = openingMode(doc.content, doc.path.endsWith('.md') ? 'md' : 'mdx');
       if (choice.blocks) setMode('blocks');
       else {
-        setMode((current) => (current === 'blocks' ? 'edit' : current));
+        setMode((current) => (current === 'blocks' || (inline && current === 'split') ? 'edit' : current));
         toast.info('已用源码打开', { id: 'editor-opening', description: choice.reason });
       }
     });
     return () => {
       active = false;
     };
-  }, [blockSpace, doc]);
+  }, [blockSpace, doc, inline]);
   const [pageAccess, setPageAccess] = useState<{ documentId: string; level: string } | null>(null);
 
   const createParentOptions = useMemo(() => {
@@ -663,6 +673,7 @@ export function Editor({
 
   /* Auto-fallback from split to edit on viewports < 1024px where split tab is hidden */
   useEffect(() => {
+    if (inline) return;
     const mq = window.matchMedia('(max-width: 1023px)');
     const sync = () => {
       if (mq.matches) setMode((current) => (current === 'split' ? 'edit' : current));
@@ -670,7 +681,7 @@ export function Editor({
     sync();
     mq.addEventListener('change', sync);
     return () => mq.removeEventListener('change', sync);
-  }, []);
+  }, [inline]);
 
   const fail = (error: unknown) => toast.error((error as Error).message);
 
@@ -765,10 +776,13 @@ export function Editor({
     loadList()
       .then((list) => {
         if (!active) return undefined;
-        const target =
-          list.find((item) => comparableDocumentUrl(item.url) === comparableDocumentUrl(initialUrl)) ??
-          list.find((item) => item.url === `/docs/${spaceSlug}`) ??
-          list[0];
+        const exact = list.find((item) => comparableDocumentUrl(item.url) === comparableDocumentUrl(initialUrl));
+        /* In place, only the page being read may open; another one would be edited unseen. */
+        if (inline && !exact) {
+          setLoadError('没有找到这个页面，它可能刚被移动或删除。请刷新后再试。');
+          return undefined;
+        }
+        const target = exact ?? list.find((item) => item.url === `/docs/${spaceSlug}`) ?? list[0];
         if (!target) {
           beginCreate(list.map((item) => item.path));
           return undefined;
@@ -789,7 +803,7 @@ export function Editor({
     return () => {
       active = false;
     };
-  }, [beginCreate, initialUrl, loadAttempt, loadList, open, spaceSlug, startCreate]);
+  }, [beginCreate, initialUrl, inline, loadAttempt, loadList, open, spaceSlug, startCreate]);
 
   useEffect(() => {
     /* An undecided draft must not be overwritten by whatever is typed meanwhile. */
@@ -1112,11 +1126,12 @@ export function Editor({
     else if (failure.kind === 'blocked' && !transient) setRefusal(failure);
   }
 
-  async function save(auto = false) {
-    if (!doc || savingRef.current || !dirty || compare || viewOnly) return;
-    if (auto && composing) return;
+  /** Resolves `false` when nothing was sent. */
+  async function save(auto = false): Promise<boolean> {
+    if (!doc || savingRef.current || !dirty || compare || viewOnly) return false;
+    if (auto && composing) return false;
     const prepared = contentToSave(auto);
-    if (!prepared) return;
+    if (!prepared) return false;
     const base = doc;
     const sent: SentDraft = { draft, title: pageTitle, description: pageDescription, metadata: metadataDirty };
     savingRef.current = true;
@@ -1135,6 +1150,7 @@ export function Editor({
       inFlight.current = null;
       setSaving(false);
     }
+    return true;
   }
 
   /**
@@ -1216,6 +1232,30 @@ export function Editor({
     window.addEventListener('online', online);
     return () => window.removeEventListener('online', online);
   }, []);
+
+  /* Done in place: what is pending is saved first. What autosave cannot write is left to the writer. */
+  const [finishing, setFinishing] = useState(false);
+  function finish() {
+    if (!dirty) return onDone?.();
+    if (issueActive || viewOnly || compare) {
+      if (window.confirm('修改没能自动保存。离开后草稿只暂存在当前标签页，确定离开？')) onDone?.();
+      return;
+    }
+    setFinishing(true);
+  }
+  useEffect(() => {
+    if (!finishing) return;
+    if (!dirty) {
+      setFinishing(false);
+      onDone?.();
+    } else if (issueActive || compare || viewOnly) {
+      setFinishing(false);
+    } else if (!saving && !composing) {
+      void saveRef.current(true).then((sent) => {
+        if (!sent) setFinishing(false);
+      });
+    }
+  }, [compare, composing, dirty, finishing, issueActive, onDone, saving, viewOnly]);
 
   /* Leaving while autosave works: what is pending is sent on the way out, without asking. */
   useEffect(() => {
@@ -1498,12 +1538,117 @@ export function Editor({
     return <div className="flex min-w-0 flex-1 flex-col">{renderCreatePanel(true)}</div>;
   }
 
+  const statusChip = (
+    <GlassTooltip label={`乐观锁校验：expectedVersion = ${doc.version}`}>
+      <span
+        className="inline-flex cursor-default items-center gap-1.5 rounded-full border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3 py-1 text-[12px] font-medium text-[var(--lg-text-2)]"
+      >
+        <span
+          className={`h-1.5 w-1.5 rounded-full ${
+            stale
+              ? 'bg-[var(--lg-red-dot)]'
+              : dirty
+                ? 'bg-[var(--lg-amber-dot)]'
+                : 'bg-[var(--lg-green-dot)]'
+          }`}
+        />
+        <span className="lg-mono">v{doc.version}</span>
+        <span>·</span>
+        <span role="status" aria-label="保存状态" data-state={saveState}>
+          {saveState === 'confirm' ? '待确认' : SAVE_STATE_LABELS[saveState]}
+        </span>
+        {stale && <span>· 远端已更新</span>}
+      </span>
+    </GlassTooltip>
+  );
+
+  /* In place the editor grows with the reading page; in the editor page it fills its column. */
+  const surfaceClass = inline
+    ? `relative flex ${blocks ? '' : 'min-h-[60dvh]'}`
+    : `relative flex min-h-[480px] flex-1 max-lg:flex-none lg:min-h-[240px] ${
+        blocks ? '' : 'max-lg:h-[calc(100dvh-270px)] max-lg:min-h-[320px]'
+      }`;
+  const blocksPending =
+    inline && (mode === 'split' || mode === 'preview' || (mode === 'blocks' && blockSpace === null && !blockSpaceFailed));
+
+  /* On a narrow screen the block editor grows with its page, so the window is the only scroller.
+     Leaving the field ends a composition too, in case the input method never says so. */
+  const surface = (
+    <div
+      className={surfaceClass}
+      onCompositionStart={() => setComposing(true)}
+      onCompositionEnd={() => setComposing(false)}
+      onBlur={() => setComposing(false)}
+    >
+      {blocksPending ? (
+        <div className="ns-blocks-loading">正在载入块编辑…</div>
+      ) : blocks ? (
+        <BlockEditor
+          key={doc.docId ?? doc.path}
+          value={draft}
+          saved={handEdited.current ? undefined : doc.content}
+          format={doc.path.endsWith('.md') ? 'md' : 'mdx'}
+          readOnly={busy || viewOnly}
+          onChange={(source) => {
+            blockOutput.current = source;
+            setDraft(source);
+          }}
+          onExit={() => setMode('edit')}
+          handleRef={blockHandle}
+          uploadImage={uploadImage}
+        />
+      ) : (
+        <>
+          <div
+            ref={gutterRef}
+            aria-hidden
+            className="lg-mono hidden w-11 shrink-0 select-none overflow-hidden pb-8 pe-3 pt-4 text-end text-[11.5px] leading-[21.5px] text-[var(--lg-text-3)] sm:block"
+          >
+            {lines.map((_, idx) => (
+              <div key={idx}>{idx + 1}</div>
+            ))}
+          </div>
+          <textarea
+            ref={textareaRef}
+            id="doc-source"
+            aria-label={inline ? 'Markdown / MDX 源码' : undefined}
+            className="lg-mono w-full flex-1 resize-none overflow-x-auto whitespace-pre-wrap break-words bg-transparent py-4 pe-5 ps-4 text-[12.5px] leading-[21.5px] text-[var(--lg-text)] outline-none sm:whitespace-pre sm:break-normal sm:ps-1"
+            spellCheck={false}
+            value={draft}
+            readOnly={busy || viewOnly}
+            onPaste={(event) => uploadToSource(event.clipboardData, true, event)}
+            onDrop={(event) => uploadToSource(event.dataTransfer, false, event)}
+            onScroll={(event) => {
+              if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
+            }}
+            onChange={(event) => {
+              const nextDraft = event.target.value;
+              handEdited.current = true;
+              const before = parseEditorFrontmatter(draft);
+              const after = parseEditorFrontmatter(nextDraft);
+              setDraft(nextDraft);
+              if (after.title !== null && after.title !== before.title) setPageTitle(after.title ?? '');
+              if (after.description !== null && after.description !== before.description) {
+                setPageDescription(after.description ?? '');
+              }
+            }}
+          />
+        </>
+      )}
+    </div>
+  );
+
   return (
     <div className="flex min-w-0 flex-1 flex-col">
-      <div className="border-b border-[var(--lg-hairline)] px-4 py-2 sm:px-7 sm:py-5">
+      <div className={inline ? '' : 'border-b border-[var(--lg-hairline)] px-4 py-2 sm:px-7 sm:py-5'}>
         <input
           aria-label="页面标题"
-          className="w-full bg-transparent text-[18px] font-semibold tracking-[-0.035em] text-[var(--lg-text)] outline-none placeholder:text-[var(--lg-text-3)] sm:text-[26px]"
+          data-sky={inline ? 'doc-title' : undefined}
+          className={
+            inline
+              ? 'w-full bg-transparent text-[1.9rem] font-bold leading-[1.2] tracking-[-0.03em] text-[var(--lg-text)] outline-none placeholder:text-[var(--lg-text-3)]'
+              : 'w-full bg-transparent text-[18px] font-semibold tracking-[-0.035em] text-[var(--lg-text)] outline-none placeholder:text-[var(--lg-text-3)] sm:text-[26px]'
+          }
           value={pageTitle}
           readOnly={busy || viewOnly || compare !== null}
           onChange={(event) => setPageTitle(event.target.value)}
@@ -1511,101 +1656,111 @@ export function Editor({
         />
         <input
           aria-label="页面描述"
-          className="w-full bg-transparent text-[13px] text-[var(--lg-text-2)] outline-none placeholder:text-[var(--lg-text-3)] sm:mt-2"
+          data-sky={inline ? 'doc-lead' : undefined}
+          className={
+            inline
+              ? 'mt-2 w-full bg-transparent text-[14.5px] leading-relaxed text-[var(--lg-text-2)] outline-none placeholder:text-[var(--lg-text-3)]'
+              : 'w-full bg-transparent text-[13px] text-[var(--lg-text-2)] outline-none placeholder:text-[var(--lg-text-3)] sm:mt-2'
+          }
           value={pageDescription}
           readOnly={busy || viewOnly || compare !== null}
           onChange={(event) => setPageDescription(event.target.value)}
           placeholder="添加页面描述…"
         />
       </div>
-      {/* Compact 1-row Editor Toolbar directly under integrated topbar (Design Master 03) */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--lg-hairline)] px-4 py-3 max-sm:flex-col max-sm:items-stretch max-sm:gap-2 max-sm:px-3 max-sm:py-2 sm:px-5">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5 max-sm:w-full max-sm:flex-nowrap">
-          <span className="lg-chip lg-mono !rounded-full !px-2.5 !py-0.5">{spaceSlug}</span>
-          <select
-            aria-label="选择文档"
-            className="lg-input !w-auto max-w-[260px] !rounded-[9px] !py-1.5 font-medium max-sm:min-w-0 max-sm:flex-1"
-            value={doc.path}
-            onChange={(event) => {
-              const next = docs.find((item) => item.path === event.target.value);
-              if (!next) return;
-              /* What autosave can still write is sent; the rest is only dropped when the writer says so. */
-              if (dirty && !flushPending().safe) {
-                if (!window.confirm('放弃未保存的修改？')) return;
-                /* A draft still waiting for a decision stays for the next visit. */
-                if (!compare?.stored) discardDraft();
-              }
-              if (comparableDocumentUrl(next.url) === comparableDocumentUrl(initialUrl)) {
-                open(next.path).catch(fail);
-              } else {
-                router.replace(next.url.replace(/^\/docs/, '/edit'));
-              }
-            }}
-          >
-            {docs.map((item) => (
-              <option key={item.path} value={item.path}>
-                {item.title} ({item.path})
-              </option>
-            ))}
-          </select>
-
-          <GlassTooltip label={`乐观锁校验：expectedVersion = ${doc.version}`}>
-            <span
-              className="inline-flex cursor-default items-center gap-1.5 rounded-full border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3 py-1 text-[12px] font-medium text-[var(--lg-text-2)]"
+      {inline ? (
+        <div className="mt-4 mb-3 flex flex-wrap items-center gap-2">
+          {statusChip}
+          {blockSpace && (
+            <SegmentedControl
+              value={blockSpaceFailed && mode === 'blocks' ? 'edit' : mode}
+              onChange={changeMode}
+              layoutId="inline-editor-mode-pill"
+              ariaLabel="编辑视图模式"
+              options={[
+                { id: 'blocks' as const, label: '块编辑' },
+                { id: 'edit', label: '源码' },
+              ]}
+            />
+          )}
+          <div className="ms-auto flex items-center gap-2">
+            <Link className="lg-btn lg-btn-sm !h-[32px]" href={initialUrl.replace(/^\/docs/, '/edit')}>
+              完整编辑器
+            </Link>
+            <PrimaryActionButton loading={finishing} onClick={finish} className="!h-[32px]">
+              <span>完成</span>
+            </PrimaryActionButton>
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--lg-hairline)] px-4 py-3 max-sm:flex-col max-sm:items-stretch max-sm:gap-2 max-sm:px-3 max-sm:py-2 sm:px-5">
+          <div className="flex min-w-0 flex-wrap items-center gap-2.5 max-sm:w-full max-sm:flex-nowrap">
+            <span className="lg-chip lg-mono !rounded-full !px-2.5 !py-0.5">{spaceSlug}</span>
+            <select
+              aria-label="选择文档"
+              className="lg-input !w-auto max-w-[260px] !rounded-[9px] !py-1.5 font-medium max-sm:min-w-0 max-sm:flex-1"
+              value={doc.path}
+              onChange={(event) => {
+                const next = docs.find((item) => item.path === event.target.value);
+                if (!next) return;
+                /* What autosave can still write is sent; the rest is only dropped when the writer says so. */
+                if (dirty && !flushPending().safe) {
+                  if (!window.confirm('放弃未保存的修改？')) return;
+                  /* A draft still waiting for a decision stays for the next visit. */
+                  if (!compare?.stored) discardDraft();
+                }
+                if (comparableDocumentUrl(next.url) === comparableDocumentUrl(initialUrl)) {
+                  open(next.path).catch(fail);
+                } else {
+                  router.replace(next.url.replace(/^\/docs/, '/edit'));
+                }
+              }}
             >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  stale
-                    ? 'bg-[var(--lg-red-dot)]'
-                    : dirty
-                      ? 'bg-[var(--lg-amber-dot)]'
-                      : 'bg-[var(--lg-green-dot)]'
-                }`}
-              />
-              <span className="lg-mono">v{doc.version}</span>
-              <span>·</span>
-              <span role="status" aria-label="保存状态" data-state={saveState}>
-                {saveState === 'confirm' ? '待确认' : SAVE_STATE_LABELS[saveState]}
+              {docs.map((item) => (
+                <option key={item.path} value={item.path}>
+                  {item.title} ({item.path})
+                </option>
+              ))}
+            </select>
+
+            {statusChip}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 max-sm:flex-nowrap max-sm:gap-2">
+            <button
+              type="button"
+              className="lg-btn lg-btn-sm !h-[32px]"
+              onClick={() => leaveBlocks() && beginCreate(docs.map((item) => item.path))}
+            >
+              <Plus className="h-3.5 w-3.5" strokeWidth={1.9} />
+              <span>
+                新建<span className="max-sm:hidden">文档</span>
               </span>
-              {stale && <span>· 远端已更新</span>}
-            </span>
-          </GlassTooltip>
-        </div>
+            </button>
+            <SegmentedControl
+              value={blockSpaceFailed && mode === 'blocks' ? 'edit' : mode}
+              onChange={changeMode}
+              layoutId="editor-mode-pill"
+              ariaLabel="编辑视图模式"
+              options={[
+                { id: 'edit', label: '源码' },
+                ...(blockSpace ? [{ id: 'blocks' as const, label: '块编辑' }] : []),
+                { id: 'split', label: '分栏', hideOnMobile: true },
+                { id: 'preview', label: '预览' },
+              ]}
+            />
 
-        <div className="flex flex-wrap items-center gap-2.5 max-sm:flex-nowrap max-sm:gap-2">
-          <button
-            type="button"
-            className="lg-btn lg-btn-sm !h-[32px]"
-            onClick={() => leaveBlocks() && beginCreate(docs.map((item) => item.path))}
-          >
-            <Plus className="h-3.5 w-3.5" strokeWidth={1.9} />
-            <span>
-              新建<span className="max-sm:hidden">文档</span>
-            </span>
-          </button>
-          <SegmentedControl
-            value={blockSpaceFailed && mode === 'blocks' ? 'edit' : mode}
-            onChange={changeMode}
-            layoutId="editor-mode-pill"
-            ariaLabel="编辑视图模式"
-            options={[
-              { id: 'edit', label: '源码' },
-              ...(blockSpace ? [{ id: 'blocks' as const, label: '块编辑' }] : []),
-              { id: 'split', label: '分栏', hideOnMobile: true },
-              { id: 'preview', label: '预览' },
-            ]}
-          />
-
-          <PrimaryActionButton
-            loading={saving}
-            disabled={!dirty || busy || viewOnly || compare !== null}
-            onClick={() => void save()}
-            className="!h-[32px] max-sm:flex-1"
-          >
-            <span>立即保存</span>
-          </PrimaryActionButton>
+            <PrimaryActionButton
+              loading={saving}
+              disabled={!dirty || busy || viewOnly || compare !== null}
+              onClick={() => void save()}
+              className="!h-[32px] max-sm:flex-1"
+            >
+              <span>立即保存</span>
+            </PrimaryActionButton>
+          </div>
         </div>
-      </div>
+      )}
 
       {blockSpaceFailed && (
         <div
@@ -1782,6 +1937,10 @@ export function Editor({
           onCopy={() => void copyText(compare.mine.content).then(() => toast.success('草稿已复制'), fail)}
           onDiscard={takeLatest}
         />
+      ) : inline ? (
+        <div className="ns-inline flex min-w-0 flex-col rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-surface)]">
+          {surface}
+        </div>
       ) : (
         /* Architectural 3-column / 2-column split separated by 1px hairline dividers (Design Master 03) */
         <div
@@ -1803,69 +1962,7 @@ export function Editor({
                 </span>
               </div>
 
-              {/* On a narrow screen the block editor grows with its page, so the window is the only scroller.
-                  Leaving the field ends a composition too, in case the input method never says so. */}
-              <div
-                className={`relative flex min-h-[480px] flex-1 max-lg:flex-none lg:min-h-[240px] ${
-                  blocks ? '' : 'max-lg:h-[calc(100dvh-270px)] max-lg:min-h-[320px]'
-                }`}
-                onCompositionStart={() => setComposing(true)}
-                onCompositionEnd={() => setComposing(false)}
-                onBlur={() => setComposing(false)}
-              >
-                {blocks ? (
-                  <BlockEditor
-                    key={doc.docId ?? doc.path}
-                    value={draft}
-                    saved={handEdited.current ? undefined : doc.content}
-                    format={doc.path.endsWith('.md') ? 'md' : 'mdx'}
-                    readOnly={busy || viewOnly}
-                    onChange={(source) => {
-                      blockOutput.current = source;
-                      setDraft(source);
-                    }}
-                    onExit={() => setMode('edit')}
-                    handleRef={blockHandle}
-                    uploadImage={uploadImage}
-                  />
-                ) : (
-                  <>
-                    <div
-                      ref={gutterRef}
-                      aria-hidden
-                      className="lg-mono hidden w-11 shrink-0 select-none overflow-hidden pb-8 pe-3 pt-4 text-end text-[11.5px] leading-[21.5px] text-[var(--lg-text-3)] sm:block"
-                    >
-                      {lines.map((_, idx) => (
-                        <div key={idx}>{idx + 1}</div>
-                      ))}
-                    </div>
-                    <textarea
-                      ref={textareaRef}
-                      id="doc-source"
-                      className="lg-mono w-full flex-1 resize-none overflow-x-auto whitespace-pre-wrap break-words bg-transparent py-4 pe-5 ps-4 text-[12.5px] leading-[21.5px] text-[var(--lg-text)] outline-none sm:whitespace-pre sm:break-normal sm:ps-1"
-                      spellCheck={false}
-                      value={draft}
-                      readOnly={busy || viewOnly}
-                      onPaste={(event) => uploadToSource(event.clipboardData, true, event)}
-                      onDrop={(event) => uploadToSource(event.dataTransfer, false, event)}
-                      onScroll={(event) => {
-                        if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
-                      }}
-                      onChange={(event) => {
-                        const nextDraft = event.target.value;
-                        handEdited.current = true;
-                        const before = parseEditorFrontmatter(draft);
-                        const after = parseEditorFrontmatter(nextDraft);
-                        setDraft(nextDraft);
-                        if (after.title !== null && after.title !== before.title) setPageTitle(after.title ?? '');
-                        if (after.description !== null && after.description !== before.description) {
-                          setPageDescription(after.description ?? '');
-                        }
-                      }}
-                    />
-                  </>
-                )}
-              </div>
+              {surface}
 
               {preview && (
                 <motion.div
