@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import { principalAuditActor, recordAuditEvent } from '../audit/service';
 import type { Principal } from '../auth/types';
 import { schema, type AppDbOrTx, type AppTx } from '../db';
@@ -81,10 +81,11 @@ export async function assertBlockSaveAllowed(
 /**
  * The part of a block save that belongs to the write transaction: the switch is read again, the
  * replaced content is kept and the save is recorded. `checked` is the content that was validated.
+ * With `merge`, the save joins the author's open autosave revision, and its audit event too.
  */
 export async function recordBlockSaveTx(
   tx: AppTx,
-  input: { principal: Principal; row: DocumentRow; checked: string },
+  input: { principal: Principal; row: DocumentRow; checked: string; merge?: boolean },
 ): Promise<void> {
   const { principal, row, checked } = input;
   await assertEnabled(tx, row.spaceId);
@@ -92,9 +93,33 @@ export async function recordBlockSaveTx(
     throw new DocsError('version_conflict', '页面在保存过程中发生了变化。', { currentVersion: row.version });
   }
   await ensureSnapshotTx(tx, row);
+  const actor = principalAuditActor(principal);
+  if (input.merge && actor.actorId) {
+    const [event] = await tx
+      .select({ id: schema.auditEvents.id, metadata: schema.auditEvents.metadata })
+      .from(schema.auditEvents)
+      .where(
+        and(
+          eq(schema.auditEvents.spaceId, row.spaceId),
+          eq(schema.auditEvents.eventType, BLOCK_SAVE_EVENT),
+          eq(schema.auditEvents.targetId, row.id),
+          eq(schema.auditEvents.actorId, actor.actorId),
+          sql`${schema.auditEvents.metadata}->>'toVersion' = ${String(row.version)}`,
+        ),
+      )
+      .orderBy(desc(schema.auditEvents.createdAt))
+      .limit(1);
+    if (event) {
+      await tx
+        .update(schema.auditEvents)
+        .set({ metadata: { ...event.metadata, path: row.path, toVersion: row.version + 1 } })
+        .where(eq(schema.auditEvents.id, event.id));
+      return;
+    }
+  }
   await recordAuditEvent(tx, {
     spaceId: row.spaceId,
-    ...principalAuditActor(principal),
+    ...actor,
     eventType: BLOCK_SAVE_EVENT,
     targetType: 'document',
     targetId: row.id,
