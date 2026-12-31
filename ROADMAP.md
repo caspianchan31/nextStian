@@ -265,18 +265,21 @@ The release does not force existing workspaces into block storage, remove Markdo
 
 Exit criteria require round-trip fixtures, revision recovery after conversion failure, page ACL enforcement during live sessions, offline conflict tests, and a workspace-level opt-in migration with a rollback command.
 
-### v2.0.1 and v2.0.2 — Usability Fixes *(Current Release: v2.0.2)*
+### v2.0.1 and v2.0.2 — Usability Fixes *(Released)*
 
 Fixes self-locking page permissions, unopenable folder home pages, silent load failures, keys that could not read a selected space, and keys shown in full in the playground. Invitations are read-only unless editing is chosen. See `docs/releases/2026-12-31-v2.0.1-release.md` and `docs/releases/2026-12-31-v2.0.2-release.md`.
+
+### v2.1 — Optional Sky Theme *(Current Release: v2.1.0)*
+
+Adds the sky theme as an opt-in appearance; the default appearance is unchanged. Adding an existing account to a space now defaults to read-only. See `docs/releases/2026-12-31-v2.1.0-release.md`.
 
 ## Planned Order
 
 Order decided on 2026-12-31. Dates and detailed scope are set per release.
 
-1. **v2.1 — Optional sky theme.** The default appearance stays as it is.
-2. **v2.2 — One navigation and hierarchy.** Each feature gets a single entry point, and the editor preview matches the published page.
-3. **v2.3 — Recovery and AI control.** Space recycle bin, clearer restore previews, stale proposal marking, one place to review and revoke keys and apps.
-4. **v2.4 — Take content with you.** Export with images, PGlite backup drills, backlinks and broken link checks.
+1. **v2.2 — One navigation and hierarchy.** Each feature gets a single entry point, and the editor preview matches the published page.
+2. **v2.3 — Recovery and AI control.** Space recycle bin, clearer restore previews, stale proposal marking, one place to review and revoke keys and apps.
+3. **v2.4 — Take content with you.** Export with images, PGlite backup drills, backlinks and broken link checks.
 
 ## Cross-release commitments
 
