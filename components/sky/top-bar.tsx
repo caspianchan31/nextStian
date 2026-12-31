@@ -16,7 +16,7 @@ import {
   useInteractions,
   useRole,
 } from '@floating-ui/react';
-import { Check, ChevronRight, Copy, FileCode2, Image as ImageIcon, Menu, MoreHorizontal, PanelLeft, Sparkles } from 'lucide-react';
+import { Check, ChevronRight, Copy, FileCode2, Image as ImageIcon, Menu, MoreHorizontal, PanelLeft, Search, Sparkles } from 'lucide-react';
 import { NotificationBell } from '@/components/collab/notification-bell';
 import { copyPageMarkdown } from '@/components/doc-actions';
 import { PageIcon } from '@/components/page-icon';
@@ -73,6 +73,7 @@ function MoreMenu({ children }: { children: (close: () => void) => ReactNode }) 
 
 export function SkyTopBar({
   onToggleSidebar,
+  onSearch,
   onAskAI,
   onToggleAssets,
   assetsOpen,
@@ -83,6 +84,7 @@ export function SkyTopBar({
   breadcrumbs,
 }: {
   onToggleSidebar: () => void;
+  onSearch: () => void;
   onAskAI: () => void;
   onToggleAssets: () => void;
   assetsOpen: boolean;
@@ -130,15 +132,26 @@ export function SkyTopBar({
           <Menu className="h-[19px] w-[19px] lg:hidden" />
           <PanelLeft className="h-4 w-4 max-lg:hidden" />
         </button>
+        {sidebarCollapsed && (
+          <button type="button" onClick={onSearch} aria-label="打开命令面板" className="sky-icon-btn max-lg:!hidden">
+            <Search className="h-4 w-4" />
+          </button>
+        )}
         {isPage ? (
           <nav aria-label="页面位置" className="flex min-w-0 items-center gap-1.5 text-[13px] text-[var(--lg-text-3)] max-md:hidden">
             {breadcrumbs.map((crumb, index) => (
               <span key={`${crumb.name}-${index}`} className="flex min-w-0 items-center gap-1.5">
                 {index > 0 && <ChevronRight className="h-[13px] w-[13px] shrink-0" />}
                 {crumb.icon && <PageIcon icon={crumb.icon} kind={crumb.kind} />}
-                <span className={`truncate ${index === breadcrumbs.length - 1 ? 'font-medium text-[var(--lg-text)]' : ''}`}>
-                  {crumb.name}
-                </span>
+                {crumb.url && index < breadcrumbs.length - 1 ? (
+                  <Link href={crumb.url} className="truncate hover:text-[var(--lg-text)]">
+                    {crumb.name}
+                  </Link>
+                ) : (
+                  <span className={`truncate ${index === breadcrumbs.length - 1 ? 'font-medium text-[var(--lg-text)]' : ''}`}>
+                    {crumb.name}
+                  </span>
+                )}
               </span>
             ))}
           </nav>
