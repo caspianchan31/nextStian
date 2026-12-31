@@ -819,3 +819,24 @@ describe('a table the editor repairs as it goes in', () => {
     }
   });
 });
+
+describe('a phone keyboard panning the view down the page', () => {
+  it('tells the toolbar how far, and forgets it once the editor closes', async () => {
+    const viewport = Object.assign(new EventTarget(), { offsetTop: 0 });
+    vi.stubGlobal('visualViewport', viewport);
+    try {
+      const { container } = await mount('正文');
+      const root = document.documentElement;
+      await vi.waitFor(() => expect(root.style.getPropertyValue('--ns-viewport-top')).toBe('0px'));
+      viewport.offsetTop = 312;
+      viewport.dispatchEvent(new Event('scroll'));
+      await vi.waitFor(() => expect(root.style.getPropertyValue('--ns-viewport-top')).toBe('312px'));
+      roots.find((item) => item.container === container)!.root.unmount();
+      roots.splice(roots.findIndex((item) => item.container === container), 1);
+      container.remove();
+      expect(root.style.getPropertyValue('--ns-viewport-top')).toBe('');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
