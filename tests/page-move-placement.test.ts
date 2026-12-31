@@ -9,6 +9,8 @@ import {
   type UserPrincipal,
 } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema, type AppDb } from '@/lib/db';
+import { strFromU8, unzipSync } from 'fflate';
+import { exportToZip } from '@/lib/docs/import-export';
 import { updatePageAccess } from '@/lib/docs/page-permissions';
 import { buildSource } from '@/lib/docs/source';
 import * as docs from '@/lib/docs/service';
@@ -355,5 +357,24 @@ describe('moveDoc position', () => {
       await client.close();
       await server.close();
     }
+  });
+
+  it('exports folder order with only the pages the reader can see', async () => {
+    const { b } = await family();
+    const secret = await page('p/secret.mdx');
+    await restrict(secret.docId, [{ subjectType: 'user', subjectId: editor.userId, role: 'viewer' }]);
+    await setFolderPages('p', ['---Team---', 'c', 'secret', 'a', '...', '[Home](/docs/main)']);
+    await move(owner, { from: b.path, to: b.path, afterId: secret.docId });
+    const stored = ['---Team---', 'c', 'secret', 'b', 'a', '...', '[Home](/docs/main)'];
+    expect(await folderPages('p')).toEqual(stored);
+
+    const exportedPages = async (principal: Principal) => {
+      const files = unzipSync(await exportToZip(principal, 'main'));
+      return (JSON.parse(strFromU8(files['p/meta.json']!)) as { pages: string[] }).pages;
+    };
+    expect(await exportedPages(viewer)).toEqual(['---Team---', 'c', 'b', 'a', '...', '[Home](/docs/main)']);
+    expect(await exportedPages(editor)).toEqual(stored);
+    expect(await exportedPages(owner)).toEqual(stored);
+    expect(await folderPages('p')).toEqual(stored);
   });
 });
