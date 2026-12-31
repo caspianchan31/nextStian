@@ -582,6 +582,15 @@ export function BlockEditor({ value, saved, format, readOnly, onChange, onExit, 
     if (!unchanged) setSession((current) => ({ id: current.id + 1, opened: next }));
   }, [format, value]);
 
+  /* A page the block editor cannot open goes to source rather than stopping the writer. */
+  const exitRef = useRef(onExit);
+  exitRef.current = onExit;
+  useEffect(() => {
+    if (opened.ok) return;
+    toast.info('这个页面已切换到源码编辑', { id: 'block-editor-refused', description: opened.reason });
+    exitRef.current();
+  }, [opened]);
+
   if (!opened.ok) {
     return (
       <div className="flex flex-col items-start gap-3 p-5">

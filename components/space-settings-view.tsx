@@ -1364,17 +1364,17 @@ export function SpaceSettingsView({
       <section className="flex items-center justify-between gap-4 rounded-[16px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] p-5 shadow-[var(--lg-shadow-xs)]">
         <div className="min-w-0">
           <h2 className="text-[14px] font-semibold tracking-[-0.015em] text-[var(--lg-text)]">
-            块编辑（可选）
+            块编辑
           </h2>
           <p className="mt-1 text-[12px] leading-relaxed text-[var(--lg-text-2)]">
-            开启后，编辑页可以切换到块编辑。页面仍以 MDX 源码保存，可随时关闭。无法原样往返的页面只能用源码编辑。
+            默认开启，编辑页默认用块编辑打开，随时可以切到源码。页面仍以 MDX 源码保存。打不开块编辑或大部分是组件的页面会用源码打开。关闭后只能编辑源码。
           </p>
         </div>
         <IOSSwitch
           checked={space.blockEditor}
           disabled={!space.canManage || updatingBlockEditor}
           onChange={(next) => void handleBlockEditorToggle(next)}
-          label="块编辑（可选）"
+          label="块编辑"
         />
       </section>
 

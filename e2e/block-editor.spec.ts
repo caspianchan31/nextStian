@@ -1,0 +1,46 @@
+import { expect, expectToast, seedPage, test } from './fixtures';
+
+const editUrl = (url: string) => url.replace('/docs/', '/edit/');
+
+test('a page opens in the block editor, takes typing and Chinese text, and saves as MDX', async ({ page, tag }) => {
+  const url = await seedPage(page, { path: `e2e-${tag}-blocks.mdx`, title: `E2E Blocks ${tag}`, content: '第一段。' });
+  await page.goto(editUrl(url));
+
+  const views = page.getByRole('group', { name: '编辑视图模式' });
+  await expect(views.getByRole('button', { name: '块编辑', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  const prose = page.locator('.ns-prose');
+  await prose.getByText('第一段。').click();
+  await page.keyboard.press('End');
+  await page.keyboard.press('Enter');
+
+  await page.keyboard.type('/');
+  const menu = page.getByRole('listbox', { name: '插入内容块' });
+  await expect(menu).toBeVisible();
+  await menu.getByRole('option', { name: '标题 2', exact: true }).click();
+  /* What an input method hands over once a word is chosen. */
+  await page.keyboard.insertText('中文标题');
+  await expect(prose.getByRole('heading', { level: 2, name: '中文标题' })).toBeVisible();
+
+  await page.getByRole('button', { name: '保存快照' }).click();
+  await expectToast(page, '保存成功');
+
+  await page.goto(url);
+  await expect(page.getByRole('heading', { level: 2, name: '中文标题' })).toBeVisible();
+});
+
+test('a page that is mostly components opens in source, and the block editor is a click away', async ({ page, tag }) => {
+  const url = await seedPage(page, {
+    path: `e2e-${tag}-components.mdx`,
+    title: `E2E Components ${tag}`,
+    content: ['<Steps>', '<Step>', '', '第一步', '', '</Step>', '</Steps>', '', '<Cards>', '<Card title="卡片" href="/" />', '</Cards>', '', '说明'].join('\n'),
+  });
+  await page.goto(editUrl(url));
+
+  await expectToast(page, '已用源码打开');
+  await expect(page.locator('#doc-source')).toBeVisible();
+  await expect(page.locator('.ns-prose')).toHaveCount(0);
+
+  await page.getByRole('group', { name: '编辑视图模式' }).getByRole('button', { name: '块编辑', exact: true }).click();
+  await expect(page.locator('.ns-prose')).toBeVisible();
+  await expect(page.locator('.ns-blocks-note')).toContainText('只读');
+});

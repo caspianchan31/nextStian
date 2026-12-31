@@ -430,11 +430,37 @@ export function Editor({
     if (blockSpace === false && mode === 'blocks') setMode('edit');
   }, [blockSpace, mode]);
 
+  /* The page whose view is still to be chosen. A restored draft or the writer's own choice settles it. */
+  const pendingOpening = useRef<string | null>(null);
+  /* Once the writer picks another view, later pages keep it rather than opening in blocks. */
+  const choseView = useRef(false);
+
   /** A draft written in the block editor goes back there, so removals are still asked about. */
   const reopenDraft = useCallback((mine: EditorDraft) => {
+    pendingOpening.current = null;
     if (mine.blocks) setMode('blocks');
     handEdited.current = !mine.blocks;
   }, []);
+
+  /* With block editing on, a page opens in it, unless it cannot or would be mostly read only blocks. */
+  useEffect(() => {
+    const key = doc && (doc.docId ?? doc.path);
+    if (!doc || blockSpace !== true || choseView.current || pendingOpening.current !== key) return;
+    let active = true;
+    void import('@/lib/editor/opening').then(({ openingMode }) => {
+      if (!active || pendingOpening.current !== key) return;
+      pendingOpening.current = null;
+      const choice = openingMode(doc.content, doc.path.endsWith('.md') ? 'md' : 'mdx');
+      if (choice.blocks) setMode('blocks');
+      else {
+        setMode((current) => (current === 'blocks' ? 'edit' : current));
+        toast.info('已用源码打开', { id: 'editor-opening', description: choice.reason });
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [blockSpace, doc]);
   const [pageAccess, setPageAccess] = useState<{ documentId: string; level: string } | null>(null);
 
   const createParentOptions = useMemo(() => {
@@ -604,6 +630,7 @@ export function Editor({
       ]);
       setDoc(next);
       setDraft(next.content);
+      pendingOpening.current = next.docId ?? next.path;
       blockOutput.current = null;
       handEdited.current = false;
       const parsed = parseEditorFrontmatter(next.content);
@@ -793,6 +820,8 @@ export function Editor({
 
   function changeMode(next: ViewMode) {
     if (next !== 'blocks' && !leaveBlocks()) return;
+    pendingOpening.current = null;
+    choseView.current = next !== 'blocks';
     setMode(next);
   }
 

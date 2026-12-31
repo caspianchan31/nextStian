@@ -15,6 +15,8 @@ process.env.E2E_AUTH_SECRET ??= `e2e-secret-${randomBytes(24).toString('hex')}`;
 process.env.E2E_DATA_DIR ??= mkdtempSync(path.join(os.tmpdir(), 'nextstian-e2e-'));
 
 const desktop = { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 900 } };
+/* The editor flows also run in Safari's engine and on phones, where the block editor has the most to get wrong. */
+const editorFlows = /(block-editor|editor-preview)\.spec\.ts$/;
 
 export default defineConfig<ThemeOptions>({
   testDir: 'e2e',
@@ -44,6 +46,24 @@ export default defineConfig<ThemeOptions>({
       testMatch: /\.spec\.ts$/,
       dependencies: ['setup'],
       use: { ...desktop, storageState: OWNER_STATE, theme: 'sky' },
+    },
+    {
+      name: 'webkit',
+      testMatch: editorFlows,
+      dependencies: ['setup'],
+      use: { ...devices['Desktop Safari'], viewport: { width: 1440, height: 900 }, storageState: OWNER_STATE, theme: 'light' },
+    },
+    {
+      name: 'iphone',
+      testMatch: editorFlows,
+      dependencies: ['setup'],
+      use: { ...devices['iPhone 13'], storageState: OWNER_STATE, theme: 'light' },
+    },
+    {
+      name: 'android',
+      testMatch: editorFlows,
+      dependencies: ['setup'],
+      use: { ...devices['Pixel 7'], storageState: OWNER_STATE, theme: 'light' },
     },
   ],
   webServer: {
