@@ -21,3 +21,8 @@ next-env.d.ts
 # logs
 *.log
 .DS_Store
+
+# browser tests
+/e2e/.auth/
+/playwright-report/
+/test-results/

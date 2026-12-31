@@ -55,6 +55,7 @@
     "sdk:contract": "node scripts/sdk-contract.mjs",
     "types:check": "next typegen && tsc --noEmit",
     "test": "vitest run",
+    "test:e2e": "playwright test",
     "verify": "node scripts/verify.mjs"
   },
   "dependencies": {
@@ -118,6 +119,7 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "^2.6.0",
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/postcss": "^4.3.5",
     "@types/hast": "^3.0.5",
     "@types/mdast": "^4.0.4",
