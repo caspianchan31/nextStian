@@ -1,16 +1,14 @@
 'use client';
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import { motion } from 'motion/react';
 import {
   AlertTriangle,
-  Check,
   Copy,
   Eye,
   EyeOff,
-  Info,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -40,6 +38,7 @@ import { mayLeaveBlocks, removedQuestion } from '@/lib/editor/leave';
 import { isSaveShortcut } from '@/lib/editor/shortcuts';
 import { ConflictDialog } from './collab/conflict-dialog';
 import { DiffViewer } from './diff-viewer';
+import { EditorPreview, type RenderPreview } from './editor-preview';
 import {
   APPLE_SPRING,
   GlassTooltip,
@@ -88,16 +87,6 @@ type ViewMode = 'edit' | 'blocks' | 'split' | 'preview';
 
 /* One id, so a later success can take the refusal away. */
 const SAVE_REFUSED_TOAST = 'editor-save-refused';
-
-type PreviewBlock =
-  | { type: 'h1' | 'h2' | 'h3'; text: string }
-  | { type: 'code'; text: string; lang?: string }
-  | { type: 'list'; ordered: boolean; items: string[] }
-  | { type: 'quote'; text: string }
-  | { type: 'table'; headers: string[]; rows: string[][] }
-  | { type: 'callout'; title?: string; body: string }
-  | { type: 'cards'; cards: { title: string; description?: string }[] }
-  | { type: 'p'; text: string };
 
 /** End of a top-level key: folded and block values continue on indented or blank lines. */
 function frontmatterKeyEnd(lines: readonly string[], start: number): number {
@@ -188,120 +177,6 @@ export function updateEditorFrontmatter(source: string, title: string, descripti
   return `---\n${nextLines.join('\n')}\n---\n${body.startsWith('\n') ? '' : '\n'}${body}`;
 }
 
-function readAttr(tag: string, name: string): string | undefined {
-  const match = new RegExp(`${name}=(?:"([^"]*)"|'([^']*)')`).exec(tag);
-  return match?.[1] ?? match?.[2];
-}
-
-function splitTableRow(line: string): string[] {
-  return line
-    .trim()
-    .replace(/^\|/, '')
-    .replace(/\|$/, '')
-    .split('|')
-    .map((cell) => cell.trim());
-}
-
-function renderInline(text: string): ReactNode[] {
-  /* The pattern below retries from every opening mark, so a very long run is shown as it is. */
-  if (text.length > 10_000) return [text];
-  const tokens: ReactNode[] = [];
-  const pattern = /(!\[([^\]]*)\]\(([^)]+)\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\(([^)]+)\))/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  let idx = 0;
-
-  while ((match = pattern.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      tokens.push(<Fragment key={idx++}>{text.slice(lastIndex, match.index)}</Fragment>);
-    }
-    const raw = match[0];
-    if (raw.startsWith('![')) {
-      const alt = match[2] ?? '';
-      const src = match[3] ?? '';
-      const safe = /^(?:https?:\/\/|\/)/.test(src);
-      if (safe) {
-        tokens.push(
-          <img
-            key={idx++}
-            src={src}
-            alt={alt}
-            loading="lazy"
-            decoding="async"
-            className="my-2 max-h-[320px] max-w-full rounded-[10px] border border-[var(--lg-border)] object-contain"
-          />,
-        );
-      } else {
-        tokens.push(<span key={idx++}>{alt || src}</span>);
-      }
-    } else if (raw.startsWith('`')) {
-      tokens.push(
-        <code
-          key={idx++}
-          className="lg-mono rounded-md border border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] px-1.5 py-0.5 text-[12px] text-[var(--lg-text)]"
-        >
-          {raw.slice(1, -1)}
-        </code>,
-      );
-    } else if (raw.startsWith('**')) {
-      tokens.push(
-        <strong key={idx++} className="font-semibold text-[var(--lg-text)]">
-          {raw.slice(2, -2)}
-        </strong>,
-      );
-    } else if (raw.startsWith('*')) {
-      tokens.push(<em key={idx++}>{raw.slice(1, -1)}</em>);
-    } else if (match[4] && match[5]) {
-      const href = match[5];
-      const safe = /^(?:https?:\/\/|\/|#)/.test(href);
-      tokens.push(
-        safe ? (
-          <a key={idx++} href={href} className="underline decoration-[var(--lg-border-strong)] underline-offset-2 text-[var(--lg-text)]">
-            {match[4]}
-          </a>
-        ) : (
-          <span key={idx++}>{match[4]}</span>
-        ),
-      );
-    }
-    lastIndex = pattern.lastIndex;
-  }
-  if (lastIndex < text.length) {
-    tokens.push(<Fragment key={idx++}>{text.slice(lastIndex)}</Fragment>);
-  }
-  return tokens;
-}
-
-function PreviewCodeBlock({ code, lang }: { code: string; lang?: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <div className="relative overflow-hidden rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-code-bg)]">
-      <div className="flex items-center justify-between border-b border-[var(--lg-hairline)] px-3.5 py-1.5">
-        <span className="lg-mono text-[10.5px] uppercase tracking-wider text-[var(--lg-text-3)]">
-          {lang || 'text'}
-        </span>
-        <button
-          type="button"
-          aria-label="复制代码"
-          className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--lg-text-3)] hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
-          onClick={() =>
-            copyText(code).then(
-              () => {
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1500);
-              },
-              () => undefined,
-            )
-          }
-        >
-          {copied ? <Check className="h-3.5 w-3.5 text-[var(--lg-green-dot)]" /> : <Copy className="h-3.5 w-3.5" />}
-        </button>
-      </div>
-      <pre className="lg-mono overflow-x-auto p-3.5 text-[12px] leading-relaxed text-[var(--lg-text)]">{code}</pre>
-    </div>
-  );
-}
-
 /** Shown when the page moved on under a draft: the writer compares, then picks what to keep. */
 function DraftCompare({
   latest,
@@ -344,286 +219,28 @@ function DraftCompare({
   );
 }
 
-/** Lightweight safe preview renderer (pure React elements, zero HTML injection). */
-function SafeMarkdownPreview({ source }: { source: string }) {
-  const { title, description, blocks } = useMemo(() => {
-    const { title: fmTitle, description: fmDesc, body } = parseEditorFrontmatter(source);
-    const lines = body.split(/\r?\n/);
-    const out: PreviewBlock[] = [];
-    let i = 0;
-
-    while (i < lines.length) {
-      const startI = i;
-      const line = lines[i];
-      const trimmed = line.trim();
-
-      if (!trimmed) {
-        i++;
-        continue;
-      }
-
-      if (trimmed.startsWith('```')) {
-        const lang = trimmed.slice(3).trim();
-        const codeLines: string[] = [];
-        i++;
-        while (i < lines.length && !lines[i].trimStart().startsWith('```')) {
-          codeLines.push(lines[i]);
-          i++;
-        }
-        if (i < lines.length) i++;
-        out.push({ type: 'code', text: codeLines.join('\n'), lang });
-        continue;
-      }
-
-      if (/^<Callout\b/.test(trimmed)) {
-        const titleAttr = readAttr(trimmed, 'title');
-        const bodyLines: string[] = [];
-        if (!trimmed.includes('</Callout>')) {
-          const rest = trimmed.replace(/^<Callout\b[^>]*>/, '').trim();
-          if (rest) bodyLines.push(rest);
-          i++;
-          while (i < lines.length && !lines[i].includes('</Callout>')) {
-            bodyLines.push(lines[i]);
-            i++;
-          }
-          if (i < lines.length) {
-            const beforeClose = lines[i].replace(/<\/Callout>.*$/, '').trim();
-            if (beforeClose) bodyLines.push(beforeClose);
-            i++;
-          }
-        } else {
-          const inner = trimmed.replace(/^<Callout\b[^>]*>/, '').replace(/<\/Callout>.*$/, '').trim();
-          if (inner) bodyLines.push(inner);
-          i++;
-        }
-        out.push({ type: 'callout', title: titleAttr, body: bodyLines.join(' ').trim() });
-        continue;
-      }
-
-      if (/^<Cards\b/.test(trimmed)) {
-        const cards: { title: string; description?: string }[] = [];
-        i++;
-        while (i < lines.length && !lines[i].includes('</Cards>')) {
-          const cardLine = lines[i].trim();
-          if (/^<Card\b/.test(cardLine)) {
-            const cTitle = readAttr(cardLine, 'title');
-            const cDesc = readAttr(cardLine, 'description');
-            if (cTitle) cards.push({ title: cTitle, description: cDesc });
-          }
-          i++;
-        }
-        if (i < lines.length) i++;
-        if (cards.length > 0) out.push({ type: 'cards', cards });
-        continue;
-      }
-
-      if (
-        trimmed.includes('|') &&
-        i + 1 < lines.length &&
-        /^\|?\s*[-:]+\s*(\|\s*[-:]+\s*)+\|?$/.test(lines[i + 1].trim())
-      ) {
-        const headers = splitTableRow(trimmed);
-        i += 2;
-        const rows: string[][] = [];
-        while (i < lines.length && lines[i].trim().includes('|')) {
-          rows.push(splitTableRow(lines[i]));
-          i++;
-        }
-        out.push({ type: 'table', headers, rows });
-        continue;
-      }
-
-      if (line.startsWith('### ')) {
-        out.push({ type: 'h3', text: line.slice(4) });
-        i++;
-        continue;
-      }
-      if (line.startsWith('## ')) {
-        out.push({ type: 'h2', text: line.slice(3) });
-        i++;
-        continue;
-      }
-      if (line.startsWith('# ')) {
-        out.push({ type: 'h1', text: line.slice(2) });
-        i++;
-        continue;
-      }
-
-      if (trimmed.startsWith('> ')) {
-        const qLines: string[] = [];
-        while (i < lines.length && lines[i].trim().startsWith('> ')) {
-          qLines.push(lines[i].trim().slice(2));
-          i++;
-        }
-        out.push({ type: 'quote', text: qLines.join(' ') });
-        continue;
-      }
-
-      if (/^\s*[-*]\s+/.test(line)) {
-        const items: string[] = [];
-        while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-          items.push(lines[i].replace(/^\s*[-*]\s+/, ''));
-          i++;
-        }
-        out.push({ type: 'list', ordered: false, items });
-        continue;
-      }
-
-      if (/^\s*\d+\.\s+/.test(line)) {
-        const items: string[] = [];
-        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-          items.push(lines[i].replace(/^\s*\d+\.\s+/, ''));
-          i++;
-        }
-        out.push({ type: 'list', ordered: true, items });
-        continue;
-      }
-
-      const para: string[] = [];
-      while (
-        i < lines.length &&
-        lines[i].trim() &&
-        !lines[i].startsWith('#') &&
-        !lines[i].trimStart().startsWith('```') &&
-        !lines[i].trim().startsWith('> ') &&
-        !/^\s*(?:[-*]|\d+\.)\s+/.test(lines[i]) &&
-        !/^<(?:Callout|Cards)\b/.test(lines[i].trim())
-      ) {
-        para.push(lines[i]);
-        i++;
-      }
-      if (para.length > 0) {
-        out.push({ type: 'p', text: para.join(' ') });
-      }
-      if (i === startI) i++;
-    }
-
-    return { title: fmTitle, description: fmDesc, blocks: out };
-  }, [source]);
-
-  if (!title && blocks.length === 0) {
-    return <p className="text-[13px] text-[var(--lg-text-3)]">暂无正文内容可预览。</p>;
-  }
-
+/** The draft as the reading page will show it: its title and description, then the rendered body. */
+function DraftPreview({
+  space,
+  path,
+  content,
+  render,
+}: {
+  space: string;
+  path: string;
+  content: string;
+  render: RenderPreview;
+}) {
+  const { title, description } = useMemo(() => parseEditorFrontmatter(content), [content]);
   return (
-    <div className="flex flex-col gap-3.5 break-words text-[13.5px] leading-[1.75] text-[var(--lg-text-2)]">
+    <div className="flex flex-col gap-3.5 break-words">
       {title && (
         <div className="border-b border-[var(--lg-hairline)] pb-3">
           <h1 className="text-[1.45rem] font-bold tracking-[-0.025em] text-[var(--lg-text)]">{title}</h1>
           {description && <p className="mt-1 text-[13px] text-[var(--lg-text-2)]">{description}</p>}
         </div>
       )}
-
-      {blocks.map((block, index) => {
-        if (block.type === 'h1') {
-          return (
-            <h1 key={index} className="text-[1.3rem] font-bold tracking-tight text-[var(--lg-text)]">
-              {renderInline(block.text)}
-            </h1>
-          );
-        }
-        if (block.type === 'h2') {
-          return (
-            <h2 key={index} className="mt-2 text-[1.1rem] font-semibold tracking-tight text-[var(--lg-text)]">
-              {renderInline(block.text)}
-            </h2>
-          );
-        }
-        if (block.type === 'h3') {
-          return (
-            <h3 key={index} className="mt-1 text-[0.95rem] font-semibold text-[var(--lg-text)]">
-              {renderInline(block.text)}
-            </h3>
-          );
-        }
-        if (block.type === 'code') {
-          return <PreviewCodeBlock key={index} code={block.text} lang={block.lang} />;
-        }
-        if (block.type === 'callout') {
-          return (
-            <div
-              key={index}
-              className="flex flex-col gap-1 rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-4 py-3"
-            >
-              <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--lg-text)]">
-                <Info className="h-3.5 w-3.5 shrink-0 text-[var(--lg-text-2)]" strokeWidth={2} />
-                <span>{block.title ?? '提示'}</span>
-              </div>
-              {block.body && <p className="text-[13px] text-[var(--lg-text-2)]">{renderInline(block.body)}</p>}
-            </div>
-          );
-        }
-        if (block.type === 'cards') {
-          return (
-            <div key={index} className="grid gap-2.5 sm:grid-cols-2">
-              {block.cards.map((card, cIdx) => (
-                <div
-                  key={cIdx}
-                  className="rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] p-3.5"
-                >
-                  <div className="text-[13px] font-semibold text-[var(--lg-text)]">{card.title}</div>
-                  {card.description && (
-                    <div className="mt-1 text-[12px] leading-snug text-[var(--lg-text-2)]">{card.description}</div>
-                  )}
-                </div>
-              ))}
-            </div>
-          );
-        }
-        if (block.type === 'table') {
-          return (
-            <div key={index} className="overflow-x-auto rounded-[12px] border border-[var(--lg-border)]">
-              <table className="w-full border-collapse text-[12.5px]">
-                <thead>
-                  <tr className="border-b border-[var(--lg-border)] bg-[var(--lg-surface-subtle)]">
-                    {block.headers.map((h, hIdx) => (
-                      <th key={hIdx} className="px-3 py-2 text-start font-semibold text-[var(--lg-text-2)]">
-                        {renderInline(h)}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--lg-hairline)]">
-                  {block.rows.map((row, rIdx) => (
-                    <tr key={rIdx}>
-                      {row.map((cell, cIdx) => (
-                        <td key={cIdx} className="px-3 py-2 text-[var(--lg-text-2)]">
-                          {renderInline(cell)}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          );
-        }
-        if (block.type === 'quote') {
-          return (
-            <blockquote
-              key={index}
-              className="border-l-2 border-[var(--lg-border-strong)] ps-3.5 text-[13px] italic text-[var(--lg-text-2)]"
-            >
-              {renderInline(block.text)}
-            </blockquote>
-          );
-        }
-        if (block.type === 'list') {
-          const Tag = block.ordered ? 'ol' : 'ul';
-          return (
-            <Tag key={index} className={`${block.ordered ? 'list-decimal' : 'list-disc'} space-y-1 ps-5`}>
-              {block.items.map((item, idx) => (
-                <li key={idx}>{renderInline(item)}</li>
-              ))}
-            </Tag>
-          );
-        }
-        return (
-          <p key={index} className="break-words">
-            {renderInline(block.text)}
-          </p>
-        );
-      })}
+      <EditorPreview space={space} format={path.endsWith('.md') ? 'md' : 'mdx'} content={content} render={render} />
     </div>
   );
 }
@@ -732,11 +349,14 @@ export function Editor({
   startCreate = false,
   parentId,
   canRollback,
+  renderPreview,
 }: {
   initialUrl: string;
   startCreate?: boolean;
   parentId?: string;
   canRollback: boolean;
+  /** Server action that renders the draft like the reading page. */
+  renderPreview: RenderPreview;
 }) {
   const router = useRouter();
   const spaceSlug = useMemo(
@@ -1860,7 +1480,13 @@ export function Editor({
                 实时预览
               </div>
               <div className="min-h-[480px] flex-1 overflow-y-auto px-6 py-5 lg:min-h-0">
-                <SafeMarkdownPreview source={draft} />
+                <DraftPreview
+                  key={`${spaceSlug}/${doc.path}`}
+                  space={spaceSlug}
+                  path={doc.path}
+                  content={contentForSave}
+                  render={renderPreview}
+                />
               </div>
             </div>
           )}

@@ -9,6 +9,7 @@ import { resolvePrincipal } from '@/lib/auth/principal';
 import { canWriteSpaceWithRole } from '@/lib/auth/types';
 import { ensureDbReady } from '@/lib/db';
 import { DEFAULT_SPACE_SLUG, parseDocsRouteSlug } from '@/lib/docs/paths';
+import { renderDraftPreview } from '@/lib/docs/preview-action';
 import {
   listVisibleSpaceSlugs,
   resolveAuthorizedSpaceWithRole,
@@ -106,6 +107,7 @@ export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
             startCreate={startCreate}
             parentId={parentId || undefined}
             canRollback={canRollback}
+            renderPreview={renderDraftPreview}
           />
         ) : (
           <div className="flex flex-1 items-center justify-center p-8">
