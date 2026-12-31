@@ -249,7 +249,7 @@ Exit criteria require tests for group removal, manual-grant preservation, expire
 
 Hardens sign-in and page access checks, refuses Markdown and formulas that take too long to parse, delivers webhooks from a transactional outbox with a built-in worker, adds PGlite backup and restore, and closes the remaining v0.6 to v0.8 exit-criteria gaps. See `docs/releases/2026-12-30-v1.6.1-release.md`.
 
-### v2.0 — Optional Structured Editing *(Current Release)*
+### v2.0 — Optional Structured Editing *(Released)*
 
 Released as v2.0.0. Block editing is optional per space and off by default; pages stay stored as MDX. Real-time collaboration and block-level comments were evaluated and not implemented. The release also adds bulk approval of pending proposals and bounds page rendering resources. See `docs/releases/2026-12-30-v2.0.0-release.md`, `docs/decisions/2026-12-30-v2.0-block-editor.md` and `docs/decisions/2026-12-30-v2.0-collab-evaluation.md`.
 
@@ -264,6 +264,19 @@ This release is the first point at which a structured editor may become a storag
 The release does not force existing workspaces into block storage, remove Markdown/MDX, or require a hosted collaboration service.
 
 Exit criteria require round-trip fixtures, revision recovery after conversion failure, page ACL enforcement during live sessions, offline conflict tests, and a workspace-level opt-in migration with a rollback command.
+
+### v2.0.1 and v2.0.2 — Usability Fixes *(Current Release: v2.0.2)*
+
+Fixes self-locking page permissions, unopenable folder home pages, silent load failures, keys that could not read a selected space, and keys shown in full in the playground. Invitations are read-only unless editing is chosen. See `docs/releases/2026-12-31-v2.0.1-release.md` and `docs/releases/2026-12-31-v2.0.2-release.md`.
+
+## Planned Order
+
+Order decided on 2026-12-31. Dates and detailed scope are set per release.
+
+1. **v2.1 — Optional sky theme.** The default appearance stays as it is.
+2. **v2.2 — One navigation and hierarchy.** Each feature gets a single entry point, and the editor preview matches the published page.
+3. **v2.3 — Recovery and AI control.** Space recycle bin, clearer restore previews, stale proposal marking, one place to review and revoke keys and apps.
+4. **v2.4 — Take content with you.** Export with images, PGlite backup drills, backlinks and broken link checks.
 
 ## Cross-release commitments
 
