@@ -4,9 +4,11 @@ const mocks = vi.hoisted(() => ({
   assertTrustedRequest: vi.fn(),
   ensureDbReady: vi.fn(),
   getDbDriver: vi.fn(),
+  checkAssetStorage: vi.fn(),
 }));
 
 vi.mock('@/lib/auth/network', () => ({ assertTrustedRequest: mocks.assertTrustedRequest }));
+vi.mock('@/lib/assets/health', () => ({ checkAssetStorage: mocks.checkAssetStorage }));
 vi.mock('@/lib/db', () => ({
   ensureDbReady: mocks.ensureDbReady,
   getDbDriver: mocks.getDbDriver,
@@ -18,6 +20,7 @@ import { GET as readyGET } from '@/app/api/health/ready/route';
 describe('health probes', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.checkAssetStorage.mockResolvedValue('ok');
   });
 
   it('returns liveness without initializing the database', async () => {
@@ -36,9 +39,20 @@ describe('health probes', () => {
     const response = await readyGET(new Request('https://nextstian.test/api/health/ready'));
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ status: 'ok', check: 'ready', database: 'postgres' });
+    expect(await response.json()).toMatchObject({ status: 'ok', check: 'ready', database: 'postgres', storage: 'ok' });
     expect(mocks.assertTrustedRequest).toHaveBeenCalledOnce();
     expect(execute).toHaveBeenCalledOnce();
+  });
+
+  it('stays ready when asset storage is unavailable', async () => {
+    mocks.ensureDbReady.mockResolvedValue({ execute: vi.fn().mockResolvedValue({ rows: [] }) });
+    mocks.getDbDriver.mockReturnValue('pglite');
+    mocks.checkAssetStorage.mockResolvedValue('unavailable');
+
+    const response = await readyGET(new Request('https://nextstian.test/api/health/ready'));
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ status: 'ok', storage: 'unavailable' });
   });
 
   it('returns 503 with a safe error when the database is unavailable', async () => {

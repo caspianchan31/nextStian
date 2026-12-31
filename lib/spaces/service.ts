@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
+import { assetPurgeAfter, queueAssetPurges } from '@/lib/assets/retention';
 import { getAssetStorageDriver } from '@/lib/assets/storage';
 import { principalAuditActor, recordAuditEventSafe } from '@/lib/audit/service';
 import { sanitizeErrorForLog } from '@/lib/auth/guard';
@@ -780,11 +781,13 @@ export async function deleteSpace(
         throw new DocsError('forbidden', 'Only the site owner or a space owner can delete a space');
       }
 
-      // Query all asset storage keys before cascading DELETE removes `assets` rows.
+      // Query all asset storage keys before cascading DELETE removes `assets` rows, and queue them
+      // for removal after the trash window so the files stay recoverable from a database backup.
       const assetRows = await tx
         .select({ storageKey: schema.assets.storageKey })
         .from(schema.assets)
         .where(eq(schema.assets.spaceId, space.id));
+      await queueAssetPurges(tx, assetRows.map((row) => row.storageKey), assetPurgeAfter(now));
 
       // Remove this space from all API keys & strip bound pathPrefixes.
       // Lock keys in deterministic ID order (`FOR UPDATE`) to prevent concurrent deletes of
@@ -848,30 +851,18 @@ export async function deleteSpace(
     mapSpaceDbError(error);
   }
 
-  // After transaction commit, clean up underlying local disk / S3 asset files.
-  // Best-effort: log sanitized errors per object and never fail the committed deletion or block remaining files.
+  // The stored objects are removed later by the purge job. Only drop locally cached copies now.
   if (result.assetStorageKeys.length > 0) {
-    let driver: ReturnType<typeof getAssetStorageDriver> | null = null;
     try {
-      driver = getAssetStorageDriver();
+      const driver = getAssetStorageDriver();
+      for (const storageKey of result.assetStorageKeys) {
+        await driver.evict?.(storageKey).catch(() => undefined);
+      }
     } catch (error) {
       console.error(
-        `Failed to initialize asset storage driver when cleaning up space "${result.slug}":`,
+        `Failed to initialize asset storage driver when evicting cached files of space "${result.slug}":`,
         sanitizeErrorForLog(error),
       );
-    }
-
-    if (driver) {
-      for (const storageKey of result.assetStorageKeys) {
-        try {
-          await driver.delete(storageKey);
-        } catch (error) {
-          console.error(
-            `Failed to delete asset object "${storageKey}" for deleted space "${result.slug}":`,
-            sanitizeErrorForLog(error),
-          );
-        }
-      }
     }
   }
 

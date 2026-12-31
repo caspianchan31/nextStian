@@ -8,6 +8,7 @@ const CODE_MESSAGES: Record<string, string> = {
   confirmation_required: '这个操作需要确认后才能执行。',
   invalid_content: '内容格式不符合要求，没有保存。',
   payload_too_large: '内容或文件太大。',
+  storage_unavailable: '附件存储暂时连不上，请稍后重试；一直不行请联系管理员检查存储设置。',
   too_many_requests: '操作过于频繁，请稍后再试。',
   internal_error: '服务器处理失败，请稍后重试。',
 };
@@ -25,6 +26,7 @@ const STATUS_MESSAGES: Record<number, string> = {
 const SERVER_MESSAGES: Array<[RegExp, string]> = [
   [/^A document already exists at (.+)$/, '「$1」已经存在，请换一个名称或路径。'],
   [/^Uploaded file exceeds the (\d+) MiB size limit$/, '文件超过了 $1 MiB 的大小限制。'],
+  [/^Asset storage is unavailable\. Nothing was saved, try again later$/, '附件存储暂时连不上，这次没有保存文件。请稍后重试；一直不行请联系管理员检查存储设置。'],
   [/^Space ".+" already exists$/, '这个空间标识已经被使用，请换一个。'],
   [/^User is already a member of this space$/, '这个人已经是空间成员。'],
   [/^An account with this email already exists$/, '这个邮箱已经有账号了，请直接登录。'],

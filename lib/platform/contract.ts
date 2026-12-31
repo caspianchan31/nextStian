@@ -49,6 +49,7 @@ export const PLATFORM_MIGRATIONS = [
   '0016_governance',
   '0017_block_editor',
   '0018_invitation_space_role',
+  '0019_asset_safety',
 ] as const;
 
 export function platformContractPayload(origin: string) {

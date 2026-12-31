@@ -21,14 +21,14 @@ export interface AssetMagicMatch {
 
 /**
  * Specialized DocsError subclass for HTTP statuses not present in core ErrorCode
- * (specifically 410 Gone for expired/used upload tokens and 413 Payload Too Large).
+ * (410 Gone for expired/used upload tokens, 413 Payload Too Large, 503 when the store is unreachable).
  */
 export class AssetStatusError extends DocsError {
-  readonly httpStatus: 410 | 413 | 415;
+  readonly httpStatus: 410 | 413 | 415 | 503;
   readonly errorKey: string;
 
   constructor(
-    httpStatus: 410 | 413 | 415,
+    httpStatus: 410 | 413 | 415 | 503,
     errorKey: string,
     code: ErrorCode,
     message: string,
@@ -64,6 +64,15 @@ export function tokenGoneError(
   message: string,
 ): AssetStatusError {
   return new AssetStatusError(410, reason, 'bad_request', message);
+}
+
+/** The store could not be reached. Uploads say nothing was saved so clients can retry safely. */
+export function storageUnavailableError(action: 'upload' | 'read'): AssetStatusError {
+  const message =
+    action === 'upload'
+      ? 'Asset storage is unavailable. Nothing was saved, try again later'
+      : 'Asset storage is unavailable, try again later';
+  return new AssetStatusError(503, 'storage_unavailable', 'bad_request', message);
 }
 
 function readAscii(bytes: Uint8Array, offset: number, length: number): string {

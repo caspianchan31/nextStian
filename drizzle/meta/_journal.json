@@ -134,6 +134,13 @@
       "when": 1798750000000,
       "tag": "0018_invitation_space_role",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1798800000000,
+      "tag": "0019_asset_safety",
+      "breakpoints": true
     }
   ]
 }

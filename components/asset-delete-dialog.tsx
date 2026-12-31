@@ -2,7 +2,12 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
-import { fetchAssetReferences, type AssetItem, type AssetReferences } from '@/lib/client/assets';
+import {
+  ASSET_TRASH_DAYS,
+  fetchAssetReferences,
+  type AssetItem,
+  type AssetReferences,
+} from '@/lib/client/assets';
 import { ModalDialog } from './ui/modal-dialog';
 
 export function AssetReferenceSummary({
@@ -82,7 +87,7 @@ export function AssetDeleteDialog({
         删除图片“{asset.filename}”？
       </h2>
       <p id="asset-delete-warning" className="mt-2 text-[12.5px] leading-relaxed text-[var(--lg-red)]">
-        删除后无法恢复。图片文件会被永久删除，页面的历史版本里也无法再显示它。
+        删除后 {ASSET_TRASH_DAYS} 天内，空间管理者可以在空间设置的“已删除的图片”里恢复，之后文件会被永久删除。
       </p>
       <div className="mt-3" aria-live="polite">
         {references ? (
@@ -106,7 +111,7 @@ export function AssetDeleteDialog({
           取消
         </button>
         <button type="submit" className="lg-btn-destructive" disabled={busy || !references}>
-          {busy ? '删除中…' : '永久删除'}
+          {busy ? '删除中…' : '删除'}
         </button>
       </div>
     </ModalDialog>
