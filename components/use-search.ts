@@ -35,13 +35,23 @@ export interface SearchFacets {
   complete: boolean;
 }
 
-/** Blanks markup with NULs so that highlight offsets into the raw content stay valid. */
+const WORD_BEFORE = /[\p{L}\p{N}]\0*$/u;
+const WORD_AFTER = /^\0*[\p{L}\p{N}]/u;
+
+/** Blanks markup with NULs so that highlight offsets into the raw content stay valid. Underscores inside words, as in `batch_write`, are kept. */
 const mask = (value: string) =>
   value
     .replace(/<\/?mark[^>]*>/g, (tag) => '\0'.repeat(tag.length))
-    .replace(/[`*_#>|]+/g, (run) => ' ' + '\0'.repeat(run.length - 1));
+    .replace(/[`*_#>|]+/g, (run, offset: number, text: string) =>
+      /^_+$/.test(run) &&
+      WORD_BEFORE.test(text.slice(0, offset)) &&
+      WORD_AFTER.test(text.slice(offset + run.length))
+        ? run
+        : ' ' + '\0'.repeat(run.length - 1),
+    );
 const unmask = (value: string) => value.replaceAll('\0', '');
-const plain = (value: string) => unmask(mask(value)).trim();
+/** Search result text with Markdown emphasis, code and heading markers removed. */
+export const plain = (value: string) => unmask(mask(value)).trim();
 
 /** A result link that also marks the query in the page it opens. */
 export function highlightUrl(url: string, query: string): string {
