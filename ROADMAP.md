@@ -275,11 +275,15 @@ Adds the sky theme as an opt-in appearance; the default appearance is unchanged.
 
 ## Planned Order
 
-Order decided on 2026-12-31. Dates and detailed scope are set per release.
+Order decided on 2026-12-31 and revised the same day. Dates and detailed scope are set per release.
 
-1. **v2.2 — One navigation and hierarchy.** Each feature gets a single entry point, and the editor preview matches the published page.
-2. **v2.3 — Recovery and AI control.** Space recycle bin, clearer restore previews, stale proposal marking, one place to review and revoke keys and apps.
-3. **v2.4 — Take content with you.** Export with images, PGlite backup drills, backlinks and broken link checks.
+1. **v2.1.1 — Off-site database backups.** Scheduled off-site database backups with a restore drill. This is a deployment change, not a code release. See `docs/planning/2026-12-31-backup-restore-plan.md`.
+2. **v2.1.2 — Safer attachment storage.** Attachments are soft-deleted and purged after 30 days, a bounded local read cache, a checksum-verified storage migration command, and a clear error when storage is unavailable.
+3. **v2.2 — One navigation and hierarchy, and writing.** Each feature gets a single entry point, and the editor preview matches the published page. Aligned page tree rows and page icons (`docs/planning/2026-12-31-sidebar-icons-plan.md`). Autosave, block editing on by default, and moves across parents in one transaction (`docs/planning/2026-12-31-reuse-review.md`).
+4. **v2.3 — Recovery and AI control.** Space recycle bin, clearer restore previews, stale proposal marking, one place to review and revoke keys and apps. One command to back up and restore the database and attachments on both engines.
+5. **v2.4 — Take content with you.** Export with images, backlinks and broken link checks.
+6. **v2.5 — Database views.** Table, board and calendar views over page properties.
+7. **v2.6 — Real-time collaboration.** Simultaneous editing on top of the existing revision history.
 
 ## Cross-release commitments
 
