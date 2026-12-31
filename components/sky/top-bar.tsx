@@ -16,7 +16,7 @@ import {
   useInteractions,
   useRole,
 } from '@floating-ui/react';
-import { Check, ChevronRight, Copy, FileCode2, Image as ImageIcon, Menu, MoreHorizontal, PanelLeft, Search, Sparkles } from 'lucide-react';
+import { ArrowLeft, Check, ChevronRight, Copy, FileCode2, Image as ImageIcon, Menu, MoreHorizontal, PanelLeft, Search, Sparkles } from 'lucide-react';
 import { NotificationBell } from '@/components/collab/notification-bell';
 import { copyPageMarkdown } from '@/components/doc-actions';
 import { PageIcon } from '@/components/page-icon';
@@ -99,16 +99,14 @@ export function SkyTopBar({
   const pending = useStats(activeSpace)?.pendingProposals ?? 0;
   const section = pathname.split('/')[1] || 'docs';
   const isDocs = section === 'docs';
-  const isPage = isDocs || section === 'edit';
+  const isEdit = section === 'edit';
+  const isPage = isDocs || isEdit;
   const hasPage = isPage && breadcrumbs.length > 0;
   const subpath = extractDocSubpath(pathname, knownSpaces);
   const space = encodeURIComponent(activeSpace);
   const llmsHref = activeSpace === DEFAULT_SPACE_SLUG ? '/llms.txt' : `/llms.txt?space=${space}`;
-  const title = isPage ? (breadcrumbs.at(-1)?.name ?? (section === 'edit' ? '编辑' : '文档')) : (SECTION_TITLES[section] ?? '');
-  const modes = [
-    { id: 'docs', label: '阅读', href: `/docs/${space}${subpath}` },
-    { id: 'edit', label: '编辑', href: `/edit/${space}${subpath}` },
-  ];
+  const title = isPage ? (breadcrumbs.at(-1)?.name ?? (isEdit ? '编辑' : '文档')) : (SECTION_TITLES[section] ?? '');
+  const readHref = `/docs/${space}${subpath}`;
 
   async function copy() {
     if (!(await copyPageMarkdown(`/docs/${space}${subpath}.md`))) return;
@@ -167,14 +165,11 @@ export function SkyTopBar({
 
       <div className="flex min-w-0 justify-center">
         <span className="truncate text-[15px] font-semibold text-[var(--lg-text)] md:hidden">{title}</span>
-        {isPage && (
-          <nav aria-label="阅读或编辑" className="sky-seg max-md:!hidden">
-            {modes.map((mode) => (
-              <Link key={mode.id} href={mode.href} aria-current={section === mode.id ? 'page' : undefined}>
-                {mode.label}
-              </Link>
-            ))}
-          </nav>
+        {isEdit && (
+          <Link href={readHref} className="lg-btn max-md:!hidden">
+            <ArrowLeft className="h-3.5 w-3.5" />
+            返回阅读
+          </Link>
         )}
       </div>
 
@@ -204,18 +199,12 @@ export function SkyTopBar({
         <MoreMenu>
           {(close) => (
             <>
-              {isPage &&
-                modes.map((mode) => (
-                  <Link
-                    key={mode.id}
-                    href={mode.href}
-                    className="sky-nav md:!hidden"
-                    aria-current={section === mode.id ? 'page' : undefined}
-                    onClick={close}
-                  >
-                    {mode.label}
-                  </Link>
-                ))}
+              {isEdit && (
+                <Link href={readHref} className="sky-nav md:!hidden" onClick={close}>
+                  <ArrowLeft className="h-4 w-4" />
+                  返回阅读
+                </Link>
+              )}
               {hasPage && (
                 <button
                   type="button"

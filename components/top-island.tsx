@@ -36,6 +36,7 @@ import { toast } from 'sonner';
 import type { UserRole } from '@/lib/auth/types';
 import { signOut, useSessionState, type SessionUser } from '@/lib/client/session';
 import { DEFAULT_SPACE_SLUG, extractDocSubpath } from '@/lib/client/spaces';
+import { useStats } from '@/lib/client/stats';
 import { SKY_THEME } from '@/lib/client/theme';
 import { APPLE_SPRING } from './ui/liquid-primitives';
 import { NotificationBell } from './collab/notification-bell';
@@ -307,17 +308,15 @@ export function TopIsland({
 
   const encodedSpace = encodeURIComponent(activeSpace);
   const spaceSuffix = activeSpace === DEFAULT_SPACE_SLUG ? '' : `?space=${encodedSpace}`;
+  const pending = useStats(activeSpace)?.pendingProposals ?? 0;
 
   const tabs = [
-    { id: 'docs', label: '文档阅读', shortLabel: '文档', href: `/docs/${encodedSpace}${subpath}` },
-    { id: 'edit', label: '在线编辑', shortLabel: '编辑', href: `/edit/${encodedSpace}${subpath}` },
-    { id: 'proposals', label: '提案审批', shortLabel: '提案', href: `/proposals${spaceSuffix}` },
-    { id: 'playground', label: 'MCP 演练台', shortLabel: '演练台', href: `/playground${spaceSuffix}` },
-    { id: 'spaces', label: '空间设置', shortLabel: '空间', href: `/spaces/${encodedSpace}` },
-    { id: 'keys', label: 'API Key', shortLabel: 'Keys', href: `/keys${spaceSuffix}` },
-    { id: 'account', label: '用户中心', shortLabel: '我的', href: '/account' },
+    { id: 'docs', label: '阅读', href: `/docs/${encodedSpace}${subpath}`, badge: 0 },
+    ...(activeUser ? [{ id: 'proposals', label: '提案', href: `/proposals${spaceSuffix}`, badge: pending }] : []),
+    { id: 'playground', label: '演练台', href: `/playground${spaceSuffix}`, badge: 0 },
   ];
-  const active = pathname.split('/')[1] || 'docs';
+  const section = pathname.split('/')[1] || 'docs';
+  const active = section === 'edit' ? 'docs' : section;
 
   return (
     <header data-top-bar className="sticky top-0 z-20 rounded-t-[20px] border-b border-[var(--lg-hairline)] bg-[var(--lg-glass)] px-3 py-2 backdrop-blur-xl sm:px-5 sm:py-2.5">
@@ -366,23 +365,33 @@ export function TopIsland({
 
         {/* Center: Apple iOS 26 Liquid Glass Segmented Lens Nav */}
         <nav
-          className={`lg-tabs ${refract ? 'lg-refract' : ''} max-[860px]:order-3 max-[860px]:grid max-[860px]:w-full max-[860px]:grid-cols-7`}
+          className={`lg-tabs ${refract ? 'lg-refract' : ''} max-[860px]:order-3 max-[860px]:grid max-[860px]:w-full ${
+            tabs.length === 3 ? 'max-[860px]:grid-cols-3' : 'max-[860px]:grid-cols-2'
+          }`}
           aria-label="主视图"
         >
-          {tabs.map(({ id, label, shortLabel, href }) => {
+          {tabs.map(({ id, label, href, badge }) => {
             const isCurrent = active === id;
             return (
               <Link
                 key={id}
                 href={href}
-                className="lg-tab !px-2.5 max-[860px]:!px-1 max-[860px]:py-1.5 max-[860px]:text-[11px] xl:!px-3"
+                className="lg-tab !px-3 max-[860px]:!px-1 max-[860px]:py-1.5 max-[860px]:text-[11px] xl:!px-3.5"
                 aria-current={isCurrent ? 'page' : undefined}
               >
                 {isCurrent && (
                   <motion.span layoutId="lg-tab-lens" className="lg-tab-lens" transition={APPLE_SPRING} />
                 )}
-                <span className="relative z-10 max-sm:hidden">{label}</span>
-                <span className="relative z-10 sm:hidden">{shortLabel}</span>
+                <span className="relative z-10">{label}</span>
+                {badge > 0 && (
+                  <span
+                    data-pending-badge
+                    className="relative z-10 inline-grid h-4 min-w-4 place-items-center rounded-full bg-[var(--lg-amber-soft)] px-1 text-[10px] font-semibold tabular-nums text-[var(--lg-amber)]"
+                  >
+                    {badge > 99 ? '99+' : badge}
+                    <span className="sr-only"> 条待审</span>
+                  </span>
+                )}
               </Link>
             );
           })}

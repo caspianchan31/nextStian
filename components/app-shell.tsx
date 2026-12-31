@@ -101,7 +101,6 @@ import {
   usePageTreeRow,
 } from './page-tree-dnd';
 import { useShell } from './providers';
-import { SidebarMetrics } from './sidebar-metrics';
 import { SkyAskBar } from './sky/ask-bar';
 import { isAiSection, SkyAiSidebar, SkyShellContext, SkySidebarFooter, SkySidebarHeader, useIsSky } from './sky/shell';
 import { SkyTopBar } from './sky/top-bar';
@@ -676,9 +675,7 @@ function SidebarBody({
         user={sky.user}
         needsSetup={sky.needsSetup}
         switcher={switcher}
-      >
-        <SidebarMetrics spaceSlug={activeSpace} />
-      </SkyAiSidebar>
+      />
     );
   }
   return (
@@ -842,13 +839,8 @@ function SidebarBody({
         )}
       </div>
 
-      {/* Bottom 2x2 Bento Telemetry Card */}
-      {sky ? (
-        <SkySidebarFooter space={activeSpace} user={sky.user} needsSetup={sky.needsSetup} isMobile={isMobile} onClose={onClose} />
-      ) : (
-        <div className="mt-3 pt-1">
-          <SidebarMetrics spaceSlug={activeSpace} />
-        </div>
+      {sky && (
+        <SkySidebarFooter user={sky.user} needsSetup={sky.needsSetup} isMobile={isMobile} onClose={onClose} />
       )}
     </div>
   );

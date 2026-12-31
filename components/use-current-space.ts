@@ -27,5 +27,6 @@ export function useCurrentSpace(open: boolean) {
     [spaces],
   );
   const slug = resolveCurrentSpace(remembered, spaces);
-  return { slug, name: nameOf(slug), nameOf };
+  const current = spaces.find((space) => space.slug === slug);
+  return { slug, name: nameOf(slug), nameOf, canManage: current?.canManage ?? false };
 }
