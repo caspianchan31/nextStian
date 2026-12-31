@@ -1222,15 +1222,25 @@ describe('v0.3 identity × outlet space isolation security matrix', () => {
     const issuedTeamKey = await issueUserKey(env.privAdmin.cookie, {
       name: 'Bound Team Key',
       scopes: ['read', 'write'],
-      pathPrefixes: ['team'],
+      pathPrefixes: ['*'],
       spaceIds: [DEFAULT_SPACE_ID, teamSpace.id],
     });
     const issuedSquadKey = await issueUserKey(env.ownerCookie, {
       name: 'Bound Squad Multi-Space Key',
       scopes: ['read', 'write'],
-      pathPrefixes: ['squad'],
+      pathPrefixes: ['*'],
       spaceIds: [DEFAULT_SPACE_ID, squadSpace.id],
     });
+    // Keys saved before every space needed a path.
+    for (const [issued, spaceId] of [
+      [issuedTeamKey, teamSpace.id],
+      [issuedSquadKey, squadSpace.id],
+    ] as const) {
+      await getDb()
+        .update(schema.apiKeys)
+        .set({ pathPrefixes: [`space:${spaceId}:`] })
+        .where(eq(schema.apiKeys.id, issued.key.id));
+    }
 
     // Remove privAdmin from `team` -> team/* returns 404, main/team/* returns 403 (zero re-interpretation!)
     const removeFromTeam = await deleteSpaceMemberRoute(

@@ -33,8 +33,12 @@ export function setSessionSnapshot(next: SessionSnapshot | null) {
   notify();
 }
 
+let loadFailed = false;
+
 export async function refreshSession(): Promise<SessionSnapshot | null> {
   if (inflight) return inflight;
+  loadFailed = false;
+  notify();
   inflight = fetch('/api/admin/session', { cache: 'no-store' })
     .then(async (response) => {
       if (!response.ok) return null;
@@ -44,6 +48,11 @@ export async function refreshSession(): Promise<SessionSnapshot | null> {
       return data;
     })
     .catch(() => null)
+    .then((data) => {
+      loadFailed = data === null;
+      notify();
+      return data;
+    })
     .finally(() => {
       inflight = null;
     });
@@ -55,6 +64,18 @@ function subscribe(listener: () => void) {
   return () => {
     listeners.delete(listener);
   };
+}
+
+/**
+ * True when the last session request got no usable answer. Without it a view that has no
+ * snapshot yet cannot tell a failed request from one still on its way.
+ */
+export function useSessionLoadFailed() {
+  return useSyncExternalStore(
+    subscribe,
+    () => loadFailed,
+    () => false,
+  );
 }
 
 /**

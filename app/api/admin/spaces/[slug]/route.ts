@@ -61,6 +61,7 @@ export async function PATCH(request: Request, context: SpaceRouteContext) {
       visibility:
         body.visibility !== undefined ? (str(body, 'visibility') as SpaceVisibility) : undefined,
       allowMcpWrite: optionalBool(body, 'allowMcpWrite'),
+      blockEditor: optionalBool(body, 'blockEditor'),
     });
     return Response.json(
       { space },

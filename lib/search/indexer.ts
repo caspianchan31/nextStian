@@ -1,8 +1,8 @@
 import { and, eq, inArray, sql, type SQL } from 'drizzle-orm';
-import { structure, type StructuredData } from 'fumadocs-core/mdx-plugins/remark-structure';
 import { sanitizeDbErrorMessage } from '../db';
 import { schema } from '../db/schema';
 import type { AppDb } from '../db/types';
+import { searchStructure } from '../docs/search-structure';
 import { splitFrontmatter } from '../docs/validate';
 import { contentKinds } from './facets';
 import { toTsVector } from './tokenize';
@@ -44,15 +44,6 @@ async function findStaleIds(db: AppDb, limit: number, spaceIds?: readonly string
   return rows.map((row) => row.id);
 }
 
-function sectionsOf(body: string): StructuredData {
-  try {
-    const { headings, contents } = structure(body);
-    return { headings, contents };
-  } catch {
-    return { headings: [], contents: [] };
-  }
-}
-
 async function indexDocuments(db: AppDb, ids: readonly string[]): Promise<{ indexed: number; failed: string[] }> {
   const rows = await db
     .select({
@@ -72,7 +63,7 @@ async function indexDocuments(db: AppDb, ids: readonly string[]): Promise<{ inde
     await new Promise((resolve) => setImmediate(resolve));
     try {
       const { body } = splitFrontmatter(row.content);
-      const sections = sectionsOf(body);
+      const sections = searchStructure(body);
       if (row.description && !sections.contents.some((item) => item.content === row.description)) {
         sections.contents.unshift({ heading: undefined, content: row.description });
       }

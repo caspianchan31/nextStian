@@ -1,6 +1,7 @@
 'use client';
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import { motion } from 'motion/react';
 import {
@@ -17,7 +18,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { parse as parseYaml } from 'yaml';
-import { api, ApiError, copyText, formatTime } from '@/lib/client/api';
+import { api, ApiError, copyText, formatTime, loadErrorMessage } from '@/lib/client/api';
 import {
   registerAssetInsertHandler,
   setAssetDrawerDocumentId,
@@ -27,18 +28,30 @@ import {
   readEditorDraft,
   removeEditorDraft,
   writeEditorDraft,
+  type EditorDraft,
 } from '@/lib/client/editor-drafts';
+import { describeSaveFailure } from '@/lib/client/editor-save-error';
 import { pageLink } from '@/lib/client/page-tree';
-import { DEFAULT_SPACE_SLUG, extractSpaceFromPathname } from '@/lib/client/spaces';
+import { DEFAULT_SPACE_SLUG, extractSpaceFromPathname, fetchSpace } from '@/lib/client/spaces';
 import { refreshStats, useStats } from '@/lib/client/stats';
 import { useUnsavedGuard } from '@/lib/client/unsaved-guard';
+import type { BlockEditorHandle } from './block-editor';
+import { mayLeaveBlocks, removedQuestion } from '@/lib/editor/leave';
+import { isSaveShortcut } from '@/lib/editor/shortcuts';
 import { ConflictDialog } from './collab/conflict-dialog';
+import { DiffViewer } from './diff-viewer';
 import {
   APPLE_SPRING,
   GlassTooltip,
   PrimaryActionButton,
   SegmentedControl,
 } from './ui/liquid-primitives';
+import { LoadError } from './load-error';
+
+const BlockEditor = dynamic(() => import('./block-editor').then((module) => module.BlockEditor), {
+  ssr: false,
+  loading: () => <div className="ns-blocks-loading">正在载入块编辑…</div>,
+});
 
 interface Actor {
   type: 'user' | 'api_key' | 'system';
@@ -71,7 +84,10 @@ interface Revision {
   summary: string;
 }
 
-type ViewMode = 'edit' | 'split' | 'preview';
+type ViewMode = 'edit' | 'blocks' | 'split' | 'preview';
+
+/* One id, so a later success can take the refusal away. */
+const SAVE_REFUSED_TOAST = 'editor-save-refused';
 
 type PreviewBlock =
   | { type: 'h1' | 'h2' | 'h3'; text: string }
@@ -187,6 +203,8 @@ function splitTableRow(line: string): string[] {
 }
 
 function renderInline(text: string): ReactNode[] {
+  /* The pattern below retries from every opening mark, so a very long run is shown as it is. */
+  if (text.length > 10_000) return [text];
   const tokens: ReactNode[] = [];
   const pattern = /(!\[([^\]]*)\]\(([^)]+)\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\(([^)]+)\))/g;
   let lastIndex = 0;
@@ -281,6 +299,48 @@ function PreviewCodeBlock({ code, lang }: { code: string; lang?: string }) {
       </div>
       <pre className="lg-mono overflow-x-auto p-3.5 text-[12px] leading-relaxed text-[var(--lg-text)]">{code}</pre>
     </div>
+  );
+}
+
+/** Shown when the page moved on under a draft: the writer compares, then picks what to keep. */
+function DraftCompare({
+  latest,
+  mine,
+  onResume,
+  onCopy,
+  onDiscard,
+}: {
+  latest: Doc;
+  mine: EditorDraft;
+  onResume: () => void;
+  onCopy: () => void;
+  onDiscard: () => void;
+}) {
+  const retitled =
+    mine.title.trim() !== latest.title.trim() || mine.description.trim() !== (latest.description ?? '').trim();
+  return (
+    <section aria-label="草稿对比" className="flex min-h-[540px] flex-1 flex-col lg:h-[calc(100dvh-252px)] lg:flex-none">
+      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--lg-hairline)] px-4 py-3 text-[12.5px] sm:px-5">
+        <p className="min-w-0 flex-1 basis-[240px] text-[var(--lg-text)]">
+          页面现在是 v{latest.version}，你的草稿基于 v{mine.baseVersion}，还没有保存。
+        </p>
+        <button type="button" className="lg-btn lg-btn-sm" onClick={onResume}>
+          用草稿继续编辑
+        </button>
+        <button type="button" className="lg-btn lg-btn-sm" onClick={onCopy}>
+          复制草稿
+        </button>
+        <button type="button" className="lg-btn lg-btn-sm" onClick={onDiscard}>
+          丢弃草稿
+        </button>
+      </div>
+      <DiffViewer
+        original={latest.content}
+        proposed={retitled ? updateEditorFrontmatter(mine.content, mine.title, mine.description) : mine.content}
+        originalLabel={`服务器 v${latest.version}`}
+        proposedLabel="我的草稿"
+      />
+    </section>
   );
 }
 
@@ -635,14 +695,48 @@ export function buildEditorDocumentPath(spaceSlug: string, relPath: string): str
   return pageLink(spaceSlug.trim().replace(/^\/+|\/+$/g, ''), normalizeEditorDocPath(relPath), '/edit');
 }
 
+const ROLLBACK_DENIED = '回滚到旧版本需要空间的 admin 或 owner 角色';
+
+/** Mirrors `restoreRevision`: rolling back needs the space `admin` scope, whatever the page grant says. */
+export function RollbackButton({
+  allowed,
+  busy,
+  confirming,
+  onClick,
+  onBlur,
+}: {
+  allowed: boolean;
+  busy: boolean;
+  confirming: boolean;
+  onClick: () => void;
+  onBlur: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={`lg-btn lg-btn-sm !h-[26px] !px-2.5 !text-[11.5px] ${
+        confirming ? '!border-[var(--lg-red)] !text-[var(--lg-red)]' : ''
+      }`}
+      disabled={busy || !allowed}
+      title={allowed ? undefined : ROLLBACK_DENIED}
+      onClick={onClick}
+      onBlur={onBlur}
+    >
+      {confirming ? '确认回滚' : '回滚'}
+    </button>
+  );
+}
+
 export function Editor({
   initialUrl,
   startCreate = false,
   parentId,
+  canRollback,
 }: {
   initialUrl: string;
   startCreate?: boolean;
   parentId?: string;
+  canRollback: boolean;
 }) {
   const router = useRouter();
   const spaceSlug = useMemo(
@@ -655,6 +749,8 @@ export function Editor({
   const [deleted, setDeleted] = useState<DeletedDoc[]>([]);
   const [doc, setDoc] = useState<Doc | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [draft, setDraft] = useState('');
   const [pageTitle, setPageTitle] = useState('');
   const [pageDescription, setPageDescription] = useState('');
@@ -670,6 +766,10 @@ export function Editor({
     refusedAsMissing?: boolean;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  /* The server's page next to the writer's draft. `stored`: the draft is only in storage so far. */
+  const [compare, setCompare] = useState<{ latest: Doc; mine: EditorDraft; stored: boolean } | null>(null);
+  const [refusal, setRefusal] = useState<{ message: string; uncertain?: boolean } | null>(null);
+  const writtenDraftKey = useRef<string | null>(null);
   const [createOpen, setCreateOpen] = useState(startCreate);
   const [createBusy, setCreateBusy] = useState(false);
   const [createPath, setCreatePath] = useState('index.mdx');
@@ -681,6 +781,40 @@ export function Editor({
   const [createParentId, setCreateParentId] = useState(parentId ?? '');
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  /* `null` until the server says. */
+  const [blockSpace, setBlockSpace] = useState<boolean | null>(null);
+  const [blockSpaceFailed, setBlockSpaceFailed] = useState(false);
+  const [blockSpaceAttempt, setBlockSpaceAttempt] = useState(0);
+  const blocks = mode === 'blocks' && blockSpace === true;
+  const blockHandle = useRef<BlockEditorHandle | null>(null);
+  /* The last source the block editor wrote; a save of exactly that text is still a block save. */
+  const blockOutput = useRef<string | null>(null);
+  /* Once the source was edited by hand, the block editor counts removals from what it opened with. */
+  const handEdited = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    setBlockSpace(null);
+    setBlockSpaceFailed(false);
+    fetchSpace(spaceSlug).then(
+      (space) => active && setBlockSpace(space.blockEditor === true),
+      () => active && setBlockSpaceFailed(true),
+    );
+    return () => {
+      active = false;
+    };
+  }, [blockSpaceAttempt, spaceSlug]);
+
+  /* A draft may ask for the block editor after the space turned it off. */
+  useEffect(() => {
+    if (blockSpace === false && mode === 'blocks') setMode('edit');
+  }, [blockSpace, mode]);
+
+  /** A draft written in the block editor goes back there, so removals are still asked about. */
+  const reopenDraft = useCallback((mine: EditorDraft) => {
+    if (mine.blocks) setMode('blocks');
+    handEdited.current = !mine.blocks;
+  }, []);
   const [pageAccess, setPageAccess] = useState<{ documentId: string; level: string } | null>(null);
 
   const createParentOptions = useMemo(() => {
@@ -734,6 +868,11 @@ export function Editor({
   }, [createParentId, createPath, createPathTouched, createTitle, docs]);
 
   const insertAtCursor = useCallback((markdown: string) => {
+    if (blockHandle.current) {
+      blockHandle.current.insertImage(markdown);
+      toast.success('已插入图片', { description: markdown });
+      return;
+    }
     const textarea = textareaRef.current;
     if (!textarea) {
       setDraft((prev) => (prev.endsWith('\n') || prev === '' ? `${prev}${markdown}\n` : `${prev}\n${markdown}\n`));
@@ -757,9 +896,9 @@ export function Editor({
   }, []);
 
   useEffect(() => {
-    if (!doc || createOpen) return;
+    if (!doc || createOpen || compare) return;
     return registerAssetInsertHandler(insertAtCursor);
-  }, [createOpen, doc, insertAtCursor]);
+  }, [compare, createOpen, doc, insertAtCursor]);
 
   useEffect(() => {
     setAssetDrawerDocumentId(doc?.docId);
@@ -784,7 +923,6 @@ export function Editor({
   /* Unknown access keeps the controls on; the server still checks every write. */
   const accessLevel = doc && pageAccess?.documentId === doc.docId ? pageAccess?.level : undefined;
   const viewOnly = accessLevel === 'viewer' || accessLevel === 'none';
-  const cannotRestore = accessLevel !== undefined && accessLevel !== 'manager';
 
   const metadataDirty =
     doc !== null &&
@@ -846,6 +984,8 @@ export function Editor({
       ]);
       setDoc(next);
       setDraft(next.content);
+      blockOutput.current = null;
+      handEdited.current = false;
       const parsed = parseEditorFrontmatter(next.content);
       const title = next.title || parsed.title || '';
       const description = next.description ?? parsed.description ?? '';
@@ -854,6 +994,8 @@ export function Editor({
       setRevisions(history.revisions);
       setPreview(null);
       setConfirmVersion(null);
+      setCompare(null);
+      setRefusal(null);
 
       const key = editorDraftKey(spaceSlug, next);
       const kept = readEditorDraft(key);
@@ -861,6 +1003,7 @@ export function Editor({
       if (kept.content === next.content && kept.title === title && kept.description === description) {
         removeEditorDraft(key);
       } else if (kept.baseVersion === next.version) {
+        reopenDraft(kept);
         setDraft(kept.content);
         setPageTitle(kept.title);
         setPageDescription(kept.description);
@@ -878,29 +1021,21 @@ export function Editor({
           },
         });
       } else {
-        toast.warning(`有一份基于 v${kept.baseVersion} 的草稿没有保存`, {
-          id: key,
-          description: `页面现在是 v${next.version}，草稿没有自动套用。`,
-          duration: 20000,
-          action: {
-            label: '复制草稿',
-            onClick: () =>
-              void copyText(kept.content).then(() => {
-                removeEditorDraft(key);
-                toast.success('草稿已复制');
-              }, fail),
-          },
-        });
+        writtenDraftKey.current = null;
+        setCompare({ latest: next, mine: kept, stored: true });
       }
     },
-    [spaceSlug],
+    [reopenDraft, spaceSlug],
   );
 
   useEffect(() => {
+    let active = true;
     setLoaded(false);
+    setLoadError(null);
     setDoc(null);
     loadList()
       .then((list) => {
+        if (!active) return undefined;
         const target =
           list.find((item) => comparableDocumentUrl(item.url) === comparableDocumentUrl(initialUrl)) ??
           list.find((item) => item.url === `/docs/${spaceSlug}`) ??
@@ -916,18 +1051,26 @@ export function Editor({
         }
         return open(target.path);
       })
-      .catch(fail)
-      .finally(() => setLoaded(true));
-  }, [beginCreate, initialUrl, loadList, open, spaceSlug, startCreate]);
+      .catch((error) => {
+        if (active) setLoadError(loadErrorMessage(error));
+      })
+      .finally(() => {
+        if (active) setLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [beginCreate, initialUrl, loadAttempt, loadList, open, spaceSlug, startCreate]);
 
-  const writtenDraftKey = useRef<string | null>(null);
   useEffect(() => {
-    if (!doc) return;
+    /* An undecided draft must not be overwritten by whatever is typed meanwhile. */
+    if (!doc || compare?.stored) return;
     const key = editorDraftKey(spaceSlug, doc);
     if (dirty) {
       const kept = writeEditorDraft(key, {
         baseVersion: doc.version,
         content: draft,
+        ...(mode === 'blocks' ? { blocks: true } : {}),
         title: pageTitle,
         description: pageDescription,
       });
@@ -936,7 +1079,7 @@ export function Editor({
       removeEditorDraft(key);
       writtenDraftKey.current = null;
     }
-  }, [dirty, doc, draft, pageDescription, pageTitle, spaceSlug]);
+  }, [compare, dirty, doc, draft, mode, pageDescription, pageTitle, spaceSlug]);
 
   const discardDraft = () => {
     if (!doc) return;
@@ -1004,22 +1147,127 @@ export function Editor({
     }
   }
 
+  /** The block editor's verified MDX, or `null` once the writer declines to go on. */
+  function checkedBlocks(handle: BlockEditorHandle): string | null {
+    const result = handle.check();
+    if (!result.ok) {
+      /* What the block editor cannot save may still be saved from source, as a source save. */
+      blockOutput.current = null;
+      toast.error('无法保存为 MDX', { id: SAVE_REFUSED_TOAST, description: result.reason, duration: 10000 });
+      return null;
+    }
+    const question = removedQuestion(result.removed, '确定保存？');
+    if (question && !window.confirm(question)) return null;
+    return result.source;
+  }
+
+  /** Before anything that takes the block editor off the screen while keeping its content. */
+  function leaveBlocks(): boolean {
+    const handle = blockHandle.current;
+    if (!handle) return true;
+    const result = handle.check();
+    if (!mayLeaveBlocks(result, (question) => window.confirm(question))) return false;
+    if (!result.ok) blockOutput.current = null;
+    return true;
+  }
+
+  function changeMode(next: ViewMode) {
+    if (next !== 'blocks' && !leaveBlocks()) return;
+    setMode(next);
+  }
+
+  function reportRefusal(error: unknown) {
+    const failure = describeSaveFailure(error);
+    if (failure.kind === 'other') return void toast.error(failure.message, { id: SAVE_REFUSED_TOAST });
+    if (failure.kind !== 'blocked') return fail(error);
+    setRefusal(failure);
+    toast.error(failure.message, { id: SAVE_REFUSED_TOAST });
+  }
+
+  /** A refused write may mean access was withdrawn while the page was open. */
+  async function recheckAccess(error: unknown) {
+    const documentId = doc?.docId;
+    if (!documentId || !(error instanceof ApiError) || ![403, 404].includes(error.status)) return;
+    if (error.body.blockEditor === 'disabled') return;
+    const query = new URLSearchParams({ space: spaceSlug, documentId });
+    try {
+      const data = await api<{ effective: { viewer: { level: string } } }>(`/api/admin/doc/permissions?${query}`);
+      setPageAccess({ documentId, level: data.effective.viewer.level });
+    } catch (failed) {
+      if (failed instanceof ApiError && [403, 404].includes(failed.status)) {
+        setPageAccess({ documentId, level: 'none' });
+      }
+    }
+  }
+
+  /** Shows the server's current page next to `mine`; nothing is written until the writer decides. */
+  async function openCompare(mine: EditorDraft) {
+    if (!doc) return;
+    try {
+      const latest = await api<Doc>(`/api/admin/doc?${buildEditorDocQuery(spaceSlug, doc.path)}`);
+      setCompare({ latest, mine, stored: false });
+    } catch (error) {
+      reportRefusal(error);
+    }
+  }
+
+  function resumeDraft() {
+    if (!compare) return;
+    const { latest, mine } = compare;
+    setDoc(latest);
+    setDraft(mine.content);
+    setPageTitle(mine.title);
+    setPageDescription(mine.description);
+    reopenDraft(mine);
+    blockOutput.current = null;
+    setCompare(null);
+    setRefusal(null);
+    api<{ revisions: Revision[] }>(`/api/admin/revisions?${buildEditorDocQuery(spaceSlug, latest.path)}`).then(
+      (history) => setRevisions(history.revisions),
+      fail,
+    );
+  }
+
+  function takeLatest() {
+    if (!compare || !window.confirm('丢弃这份草稿并使用服务器上的版本？')) return;
+    const { latest } = compare;
+    discardDraft();
+    /* The editor state must match the server before the draft effect runs, or it writes the draft back. */
+    setDoc(latest);
+    setDraft(latest.content);
+    setPageTitle(latest.title);
+    setPageDescription(latest.description ?? '');
+    setCompare(null);
+    open(latest.path).catch(reportRefusal);
+  }
+
   async function save() {
-    if (!doc || busy || !dirty || viewOnly) return;
+    if (!doc || busy || !dirty || compare || viewOnly) return;
+    let content = contentForSave;
+    if (blockHandle.current) {
+      const source = checkedBlocks(blockHandle.current);
+      if (source === null) return;
+      content = metadataDirty ? updateEditorFrontmatter(source, pageTitle, pageDescription) : source;
+    }
+    const fromBlocks = blockHandle.current !== null || draft === blockOutput.current;
     setBusy(true);
     try {
       const relPath = normalizeEditorDocPath(doc.path);
       const result = await api<{ version: number }>('/api/admin/doc', 'PUT', {
         space: spaceSlug,
         path: relPath,
-        content: contentForSave,
+        content,
         expectedVersion: doc.version,
+        ...(fromBlocks ? { editor: 'blocks' } : {}),
       });
+      toast.dismiss(SAVE_REFUSED_TOAST);
       discardDraft();
       await afterWrite(relPath);
       toast.success('保存成功', { description: `${spaceSlug}/${relPath} 已写入 v${result.version}` });
     } catch (error) {
+      void recheckAccess(error);
       // A moved or deleted page answers `not_found` to a save by path.
+      if (error instanceof ApiError && error.body.error === 'invalid_content') blockOutput.current = null;
       if (doc.docId && error instanceof ApiError && ['version_conflict', 'not_found'].includes(error.body.error ?? '')) {
         setConflict({
           operation: 'save',
@@ -1027,7 +1275,15 @@ export function Editor({
           baseVersion: doc.version,
           refusedAsMissing: error.body.error === 'not_found',
         });
-      } else fail(error);
+      } else if (describeSaveFailure(error).kind === 'blocks_disabled') {
+        blockOutput.current = null;
+        setBlockSpace(false);
+        setMode('edit');
+        toast.error('该空间已关闭块编辑', {
+          description: '草稿仍在源码编辑框中，再次保存会按源码写入。',
+          duration: 10000,
+        });
+      } else reportRefusal(error);
     } finally {
       setBusy(false);
     }
@@ -1038,8 +1294,9 @@ export function Editor({
   useEffect(() => {
     if (createOpen) return;
     const onKey = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's') return;
+      if (!isSaveShortcut(event)) return;
       event.preventDefault();
+      if (event.isComposing) return;
       void saveRef.current();
     };
     window.addEventListener('keydown', onKey);
@@ -1083,7 +1340,7 @@ export function Editor({
           fail(error);
           await loadList().catch(fail);
         }
-      } else fail(error);
+      } else reportRefusal(error);
     } finally {
       setBusy(false);
       setConfirmVersion(null);
@@ -1249,6 +1506,16 @@ export function Editor({
         </div>
       );
     }
+    /* A list or page that did not arrive says nothing about whether the space is empty. */
+    if (loadError) {
+      return (
+        <LoadError
+          title={`没能载入空间 ${spaceSlug} 的文档`}
+          message={loadError}
+          onRetry={() => setLoadAttempt((attempt) => attempt + 1)}
+        />
+      );
+    }
     return (
       <div className="flex min-w-0 flex-1 flex-col">
         {createOpen ? (
@@ -1261,7 +1528,7 @@ export function Editor({
             <p className="max-w-md text-[12.5px] text-[var(--lg-text-2)]">
               现在可以直接在这里创建首篇文档，也可以通过 MCP <code className="lg-mono">create_doc</code> 或 ZIP 导入。
             </p>
-            <button type="button" className="lg-btn lg-btn-primary" onClick={() => beginCreate([])}>
+            <button type="button" className="lg-btn lg-btn-primary" onClick={() => leaveBlocks() && beginCreate([])}>
               <Plus className="h-3.5 w-3.5" />
               新建第一篇文档
             </button>
@@ -1282,7 +1549,7 @@ export function Editor({
           aria-label="页面标题"
           className="w-full bg-transparent text-[18px] font-semibold tracking-[-0.035em] text-[var(--lg-text)] outline-none placeholder:text-[var(--lg-text-3)] sm:text-[26px]"
           value={pageTitle}
-          readOnly={busy || viewOnly}
+          readOnly={busy || viewOnly || compare !== null}
           onChange={(event) => setPageTitle(event.target.value)}
           placeholder="未命名页面"
         />
@@ -1290,7 +1557,7 @@ export function Editor({
           aria-label="页面描述"
           className="w-full bg-transparent text-[13px] text-[var(--lg-text-2)] outline-none placeholder:text-[var(--lg-text-3)] sm:mt-2"
           value={pageDescription}
-          readOnly={busy || viewOnly}
+          readOnly={busy || viewOnly || compare !== null}
           onChange={(event) => setPageDescription(event.target.value)}
           placeholder="添加页面描述…"
         />
@@ -1307,7 +1574,8 @@ export function Editor({
               const next = docs.find((item) => item.path === event.target.value);
               if (!next) return;
               if (dirty && !window.confirm('放弃未保存的修改？')) return;
-              discardDraft();
+              /* A draft still waiting for a decision stays for the next visit. */
+              if (!compare?.stored) discardDraft();
               if (comparableDocumentUrl(next.url) === comparableDocumentUrl(initialUrl)) {
                 open(next.path).catch(fail);
               } else {
@@ -1346,7 +1614,7 @@ export function Editor({
           <button
             type="button"
             className="lg-btn lg-btn-sm !h-[32px]"
-            onClick={() => beginCreate(docs.map((item) => item.path))}
+            onClick={() => leaveBlocks() && beginCreate(docs.map((item) => item.path))}
           >
             <Plus className="h-3.5 w-3.5" strokeWidth={1.9} />
             <span>
@@ -1354,45 +1622,112 @@ export function Editor({
             </span>
           </button>
           <SegmentedControl
-            value={mode}
-            onChange={setMode}
+            value={blockSpaceFailed && mode === 'blocks' ? 'edit' : mode}
+            onChange={changeMode}
             layoutId="editor-mode-pill"
             ariaLabel="编辑视图模式"
             options={[
               { id: 'edit', label: '源码' },
+              ...(blockSpace ? [{ id: 'blocks' as const, label: '块编辑' }] : []),
               { id: 'split', label: '分栏', hideOnMobile: true },
               { id: 'preview', label: '预览' },
             ]}
           />
 
-          <PrimaryActionButton loading={busy} disabled={!dirty || viewOnly} onClick={save} className="!h-[32px] max-sm:flex-1">
+          <PrimaryActionButton
+            loading={busy}
+            disabled={!dirty || viewOnly || compare !== null}
+            onClick={save}
+            className="!h-[32px] max-sm:flex-1"
+          >
             <span>保存快照</span>
           </PrimaryActionButton>
         </div>
       </div>
+
+      {blockSpaceFailed && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-3 border-b border-[var(--lg-hairline)] bg-[var(--lg-amber-soft)] px-5 py-2.5 text-[12.5px] text-[var(--lg-amber)]"
+        >
+          <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={2} />
+          <span className="min-w-0 flex-1">没能读取本空间的块编辑设置，现在只能编辑源码。</span>
+          <button
+            type="button"
+            className="lg-btn lg-btn-sm shrink-0"
+            onClick={() => setBlockSpaceAttempt((attempt) => attempt + 1)}
+          >
+            重试
+          </button>
+        </div>
+      )}
 
       {viewOnly && (
         <div
           role="status"
           className="border-b border-[var(--lg-hairline)] bg-[var(--lg-amber-soft)] px-5 py-2.5 text-[12.5px] text-[var(--lg-amber)]"
         >
-          你对本页只有查看权限，修改无法保存。需要编辑请联系页面管理者。
+          {accessLevel === 'none'
+            ? '你已经看不到这个页面（权限被收回，或页面已删除），修改无法保存。需要保留请先复制内容。'
+            : '你对本页只有查看权限，修改无法保存。需要编辑请联系页面管理者。'}
         </div>
       )}
 
-      {stale && (
+      {refusal && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-3 border-b border-[var(--lg-hairline)] bg-[var(--lg-amber-soft)] px-5 py-2.5 text-[12.5px] text-[var(--lg-amber)]"
+        >
+          <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={2} />
+          <span className="min-w-0 flex-1">
+            {refusal.message}。
+            {refusal.uncertain ? '不确定这次操作是否已经生效，请刷新确认' : '这次操作没有写入任何内容'}
+            {dirty ? '，未保存的草稿仍保留在本标签页' : ''}。
+          </span>
+          {dirty && (
+            <button
+              type="button"
+              className="lg-btn lg-btn-sm shrink-0"
+              onClick={() => void copyText(contentForSave).then(() => toast.success('草稿已复制'), fail)}
+            >
+              <Copy className="h-3 w-3" />
+              复制草稿
+            </button>
+          )}
+        </div>
+      )}
+
+      {stale && !compare && (
         <div className="flex flex-wrap items-center gap-3 border-b border-[var(--lg-hairline)] bg-[var(--lg-amber-soft)] px-5 py-2.5 text-[12.5px] text-[var(--lg-amber)]">
           <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={2} />
           <span className="min-w-0 flex-1">
             远端文档已更新至 <strong className="lg-mono">v{remoteVersion}</strong>，当前草稿基于{' '}
             <code className="lg-mono">v{doc.version}</code>，直接保存将被乐观锁拒绝。
           </span>
+          {dirty && (
+            <button
+              type="button"
+              className="lg-btn lg-btn-sm shrink-0"
+              onClick={() => {
+                if (!leaveBlocks()) return;
+                void openCompare({
+                  baseVersion: doc.version,
+                  content: draft,
+                  ...(mode === 'blocks' ? { blocks: true } : {}),
+                  title: pageTitle,
+                  description: pageDescription,
+                });
+              }}
+            >
+              对比改动
+            </button>
+          )}
           <button
             type="button"
             className="lg-btn lg-btn-sm shrink-0"
             onClick={() => {
               if (dirty && !window.confirm('载入最新版本会丢弃草稿，继续？')) return;
-                discardDraft();
+              discardDraft();
               open(doc.path).catch(fail);
             }}
           >
@@ -1402,219 +1737,259 @@ export function Editor({
         </div>
       )}
 
-      {/* Architectural 3-column / 2-column split separated by 1px hairline dividers (Design Master 03) */}
-      <div
-        className={`grid min-h-[540px] flex-1 divide-y divide-[var(--lg-hairline)] lg:h-[calc(100dvh-252px)] lg:min-h-[360px] lg:flex-none lg:grid-rows-[minmax(0,1fr)] lg:divide-x lg:divide-y-0 ${
-          mode === 'split'
-            ? 'lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_300px]'
-            : 'lg:grid-cols-[minmax(0,1fr)_300px]'
-        }`}
-      >
-        {/* Column 1: Markdown / MDX Source Editor with Line Number Gutter */}
-        {mode !== 'preview' && (
-          <div className="flex min-w-0 flex-col lg:min-h-0 lg:overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-[var(--lg-hairline)] px-5 py-2.5 text-[12px] max-sm:sr-only">
-              <label htmlFor="doc-source" className="font-medium text-[var(--lg-text)]">
-                Markdown / MDX 源码 · ⌘S 保存
-              </label>
-              <span className="lg-mono text-[11px] text-[var(--lg-text-3)]">
-                {lines.length} 行 · {draft.length} 字
-              </span>
-            </div>
-
-            <div className="relative flex min-h-[480px] flex-1 max-lg:h-[calc(100dvh-270px)] max-lg:min-h-[320px] max-lg:flex-none lg:min-h-[240px]">
-              <div
-                ref={gutterRef}
-                aria-hidden
-                className="lg-mono hidden w-11 shrink-0 select-none overflow-hidden pb-8 pe-3 pt-4 text-end text-[11.5px] leading-[21.5px] text-[var(--lg-text-3)] sm:block"
-              >
-                {lines.map((_, idx) => (
-                  <div key={idx}>{idx + 1}</div>
-                ))}
+      {compare ? (
+        <DraftCompare
+          latest={compare.latest}
+          mine={compare.mine}
+          onResume={() => {
+            if (
+              window.confirm(
+                `之后保存会用草稿整篇替换 v${compare.latest.version}，对方的改动需要你手动合并进草稿。继续？`,
+              )
+            ) {
+              resumeDraft();
+            }
+          }}
+          onCopy={() => void copyText(compare.mine.content).then(() => toast.success('草稿已复制'), fail)}
+          onDiscard={takeLatest}
+        />
+      ) : (
+        /* Architectural 3-column / 2-column split separated by 1px hairline dividers (Design Master 03) */
+        <div
+          className={`grid min-h-[540px] flex-1 divide-y divide-[var(--lg-hairline)] lg:h-[calc(100dvh-252px)] lg:min-h-[360px] lg:flex-none lg:grid-rows-[minmax(0,1fr)] lg:divide-x lg:divide-y-0 ${
+            mode === 'split'
+              ? 'lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_300px]'
+              : 'lg:grid-cols-[minmax(0,1fr)_300px]'
+          }`}
+        >
+          {/* Column 1: Markdown / MDX Source Editor with Line Number Gutter */}
+          {mode !== 'preview' && (
+            <div className="flex min-w-0 flex-col lg:min-h-0 lg:overflow-y-auto">
+              <div className="flex items-center justify-between border-b border-[var(--lg-hairline)] px-5 py-2.5 text-[12px] max-sm:sr-only">
+                <label htmlFor={blocks ? undefined : 'doc-source'} className="font-medium text-[var(--lg-text)]">
+                  {blocks ? '块编辑' : 'Markdown / MDX 源码'} · ⌘S 保存
+                </label>
+                <span className="lg-mono text-[11px] text-[var(--lg-text-3)]">
+                  {lines.length} 行 · {draft.length} 字
+                </span>
               </div>
-              <textarea
-                ref={textareaRef}
-                id="doc-source"
-                className="lg-mono w-full flex-1 resize-none overflow-x-auto whitespace-pre-wrap break-words bg-transparent py-4 pe-5 ps-4 text-[12.5px] leading-[21.5px] text-[var(--lg-text)] outline-none sm:whitespace-pre sm:break-normal sm:ps-1"
-                spellCheck={false}
-                value={draft}
-                readOnly={busy || viewOnly}
-                onScroll={(event) => {
-                  if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
-                }}
-                onChange={(event) => {
-                  const nextDraft = event.target.value;
-                  const before = parseEditorFrontmatter(draft);
-                  const after = parseEditorFrontmatter(nextDraft);
-                  setDraft(nextDraft);
-                  if (after.title !== null && after.title !== before.title) setPageTitle(after.title ?? '');
-                  if (after.description !== null && after.description !== before.description) {
-                    setPageDescription(after.description ?? '');
-                  }
-                }}
-              />
-            </div>
 
-            {preview && (
-              <motion.div
-                ref={previewRef}
-                className="border-t border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] p-4"
-                initial={{ opacity: 0, y: 4 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={APPLE_SPRING}
+              {/* On a narrow screen the block editor grows with its page, so the window is the only scroller. */}
+              <div
+                className={`relative flex min-h-[480px] flex-1 max-lg:flex-none lg:min-h-[240px] ${
+                  blocks ? '' : 'max-lg:h-[calc(100dvh-270px)] max-lg:min-h-[320px]'
+                }`}
               >
-                <div className="mb-2 flex items-center justify-between">
-                  <span className="text-[12px] font-semibold text-[var(--lg-text)]">
-                    历史快照 <span className="lg-mono">v{preview.version}</span>（只读）
-                  </span>
-                  <button type="button" className="lg-btn lg-btn-sm" onClick={() => setPreview(null)}>
-                    收起
-                  </button>
-                </div>
-                <pre className="lg-code max-h-60">{preview.content}</pre>
-              </motion.div>
-            )}
-          </div>
-        )}
+                {blocks ? (
+                  <BlockEditor
+                    key={doc.docId ?? doc.path}
+                    value={draft}
+                    saved={handEdited.current ? undefined : doc.content}
+                    format={doc.path.endsWith('.md') ? 'md' : 'mdx'}
+                    readOnly={busy || viewOnly}
+                    onChange={(source) => {
+                      blockOutput.current = source;
+                      setDraft(source);
+                    }}
+                    onExit={() => setMode('edit')}
+                    handleRef={blockHandle}
+                  />
+                ) : (
+                  <>
+                    <div
+                      ref={gutterRef}
+                      aria-hidden
+                      className="lg-mono hidden w-11 shrink-0 select-none overflow-hidden pb-8 pe-3 pt-4 text-end text-[11.5px] leading-[21.5px] text-[var(--lg-text-3)] sm:block"
+                    >
+                      {lines.map((_, idx) => (
+                        <div key={idx}>{idx + 1}</div>
+                      ))}
+                    </div>
+                    <textarea
+                      ref={textareaRef}
+                      id="doc-source"
+                      className="lg-mono w-full flex-1 resize-none overflow-x-auto whitespace-pre-wrap break-words bg-transparent py-4 pe-5 ps-4 text-[12.5px] leading-[21.5px] text-[var(--lg-text)] outline-none sm:whitespace-pre sm:break-normal sm:ps-1"
+                      spellCheck={false}
+                      value={draft}
+                      readOnly={busy || viewOnly}
+                      onScroll={(event) => {
+                        if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
+                      }}
+                      onChange={(event) => {
+                        const nextDraft = event.target.value;
+                        handEdited.current = true;
+                        const before = parseEditorFrontmatter(draft);
+                        const after = parseEditorFrontmatter(nextDraft);
+                        setDraft(nextDraft);
+                        if (after.title !== null && after.title !== before.title) setPageTitle(after.title ?? '');
+                        if (after.description !== null && after.description !== before.description) {
+                          setPageDescription(after.description ?? '');
+                        }
+                      }}
+                    />
+                  </>
+                )}
+              </div>
 
-        {/* Column 2: Real-time Safe Preview */}
-        {mode !== 'edit' && (
-          <div className="flex min-w-0 flex-col lg:min-h-0">
-            <div className="border-b border-[var(--lg-hairline)] px-5 py-2.5 text-[12px] font-medium text-[var(--lg-text)]">
-              实时预览
-            </div>
-            <div className="min-h-[480px] flex-1 overflow-y-auto px-6 py-5 lg:min-h-0">
-              <SafeMarkdownPreview source={draft} />
-            </div>
-          </div>
-        )}
-
-        {/* Column 3: Revision Timeline (Design Master 03) */}
-        <aside className="flex min-w-0 flex-col lg:min-h-0">
-          <div className="border-b border-[var(--lg-hairline)] px-5 py-2.5 text-[12px] font-medium text-[var(--lg-text)]">
-            修订时间轴 · {revisions.length} 个快照
-          </div>
-
-          <ol className="flex max-h-[620px] flex-1 flex-col gap-2.5 overflow-y-auto p-4 lg:max-h-none lg:min-h-0">
-            {revisions.map((revision, index) => {
-              const isAgent = revision.actor.type === 'api_key';
-              const isSystem = revision.actor.type === 'system';
-              const isViewing = preview?.version === revision.version;
-              const isConfirming = confirmVersion === revision.version;
-              const actorLabel = isAgent
-                ? `AI Agent · ${revision.actor.name}`
-                : isSystem
-                  ? `系统 · ${revision.actor.name}`
-                  : `成员 · ${revision.actor.name}`;
-
-              return (
-                <motion.li
-                  layout
-                  key={`${doc.path}-${revision.version}`}
-                  initial={{ opacity: 0, y: 6 }}
+              {preview && (
+                <motion.div
+                  ref={previewRef}
+                  className="border-t border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] p-4"
+                  initial={{ opacity: 0, y: 4 }}
                   animate={{ opacity: 1, y: 0 }}
                   transition={APPLE_SPRING}
-                  className={`flex flex-col gap-2 rounded-[12px] border p-3.5 transition-colors ${
-                    index === 0
-                      ? 'border-[var(--lg-border-strong)] bg-[var(--lg-surface-subtle)]'
-                      : 'border-[var(--lg-border)] bg-[var(--lg-sheet)] hover:border-[var(--lg-border-strong)]'
-                  }`}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
-                    <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11.5px] font-medium text-[var(--lg-text)]">
-                      {index === 0 && <span className="lg-status-dot !h-1.5 !w-1.5" />}
-                      <span className="lg-mono font-semibold">v{revision.version}</span>
-                      {index === 0 && <span className="text-[var(--lg-text-2)]">· 当前生效</span>}
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-[12px] font-semibold text-[var(--lg-text)]">
+                      历史快照 <span className="lg-mono">v{preview.version}</span>（只读）
                     </span>
-
-                    <span
-                      className="lg-chip !shrink min-w-0 max-w-full truncate !rounded-full !text-[10.5px]"
-                      title={actorLabel}
-                    >
-                      <span className="truncate">{actorLabel}</span>
-                    </span>
+                    <button type="button" className="lg-btn lg-btn-sm" onClick={() => setPreview(null)}>
+                      收起
+                    </button>
                   </div>
+                  <pre className="lg-code max-h-60">{preview.content}</pre>
+                </motion.div>
+              )}
+            </div>
+          )}
 
-                  <div className="text-[13px] font-medium leading-snug text-[var(--lg-text)]">
-                    {revision.summary}
-                  </div>
+          {/* Column 2: Real-time Safe Preview */}
+          {(mode === 'split' || mode === 'preview') && (
+            <div className="flex min-w-0 flex-col lg:min-h-0">
+              <div className="border-b border-[var(--lg-hairline)] px-5 py-2.5 text-[12px] font-medium text-[var(--lg-text)]">
+                实时预览
+              </div>
+              <div className="min-h-[480px] flex-1 overflow-y-auto px-6 py-5 lg:min-h-0">
+                <SafeMarkdownPreview source={draft} />
+              </div>
+            </div>
+          )}
 
-                  <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
-                    <span className="lg-mono shrink-0 text-[11px] text-[var(--lg-text-3)]">
-                      {formatTime(revision.timestamp)}
-                    </span>
+          {/* Column 3: Revision Timeline (Design Master 03) */}
+          <aside className="flex min-w-0 flex-col lg:min-h-0">
+            <div className="border-b border-[var(--lg-hairline)] px-5 py-2.5 text-[12px] font-medium text-[var(--lg-text)]">
+              修订时间轴 · {revisions.length} 个快照
+            </div>
 
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        className="lg-btn lg-btn-sm !h-[26px] !px-2.5 !text-[11.5px]"
-                        onClick={() => show(revision.version)}
+            {!canRollback && revisions.length > 1 && (
+              <p className="px-5 pt-3 text-[11.5px] leading-relaxed text-[var(--lg-text-3)]">{ROLLBACK_DENIED}。</p>
+            )}
+            <ol className="flex max-h-[620px] flex-1 flex-col gap-2.5 overflow-y-auto p-4 lg:max-h-none lg:min-h-0">
+              {revisions.map((revision, index) => {
+                const isAgent = revision.actor.type === 'api_key';
+                const isSystem = revision.actor.type === 'system';
+                const isViewing = preview?.version === revision.version;
+                const isConfirming = confirmVersion === revision.version;
+                const actorLabel = isAgent
+                  ? `AI Agent · ${revision.actor.name}`
+                  : isSystem
+                    ? `系统 · ${revision.actor.name}`
+                    : `成员 · ${revision.actor.name}`;
+
+                return (
+                  <motion.li
+                    layout
+                    key={`${doc.path}-${revision.version}`}
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={APPLE_SPRING}
+                    className={`flex flex-col gap-2 rounded-[12px] border p-3.5 transition-colors ${
+                      index === 0
+                        ? 'border-[var(--lg-border-strong)] bg-[var(--lg-surface-subtle)]'
+                        : 'border-[var(--lg-border)] bg-[var(--lg-sheet)] hover:border-[var(--lg-border-strong)]'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+                      <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11.5px] font-medium text-[var(--lg-text)]">
+                        {index === 0 && <span className="lg-status-dot !h-1.5 !w-1.5" />}
+                        <span className="lg-mono font-semibold">v{revision.version}</span>
+                        {index === 0 && <span className="text-[var(--lg-text-2)]">· 当前生效</span>}
+                      </span>
+
+                      <span
+                        className="lg-chip !shrink min-w-0 max-w-full truncate !rounded-full !text-[10.5px]"
+                        title={actorLabel}
                       >
-                        {isViewing ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
-                        {isViewing ? '收起' : '查看'}
-                      </button>
+                        <span className="truncate">{actorLabel}</span>
+                      </span>
+                    </div>
 
-                      {index === 0 ? (
-                        <span className="whitespace-nowrap rounded-md bg-[var(--lg-tile)] px-2 py-1 text-[11px] font-medium text-[var(--lg-text-3)]">
-                          当前版本
-                        </span>
-                      ) : (
+                    <div className="text-[13px] font-medium leading-snug text-[var(--lg-text)]">
+                      {revision.summary}
+                    </div>
+
+                    <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+                      <span className="lg-mono shrink-0 text-[11px] text-[var(--lg-text-3)]">
+                        {formatTime(revision.timestamp)}
+                      </span>
+
+                      <div className="flex shrink-0 items-center gap-1.5">
                         <button
                           type="button"
-                          className={`lg-btn lg-btn-sm !h-[26px] !px-2.5 !text-[11.5px] ${
-                            isConfirming ? '!border-[var(--lg-red)] !text-[var(--lg-red)]' : ''
-                          }`}
-                          disabled={busy || cannotRestore}
-                          title={cannotRestore ? '需要本页的管理权限' : undefined}
-                          onClick={() => {
-                            if (!isConfirming) return setConfirmVersion(revision.version);
-                            if (dirty && !window.confirm('回滚会丢弃未保存的草稿，继续？')) {
-                              setConfirmVersion(null);
-                              return;
-                            }
-                            void restore(doc.path, revision.version, doc.version);
-                          }}
-                          onBlur={() => setConfirmVersion(null)}
+                          className="lg-btn lg-btn-sm !h-[26px] !px-2.5 !text-[11.5px]"
+                          onClick={() => show(revision.version)}
                         >
-                          {isConfirming ? '确认回滚' : '回滚'}
+                          {isViewing ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                          {isViewing ? '收起' : '查看'}
                         </button>
-                      )}
-                    </div>
-                  </div>
-                </motion.li>
-              );
-            })}
 
-            {deleted.length > 0 && (
-              <li className="mt-2 border-t border-[var(--lg-hairline)] pt-3">
-                <div className="mb-2 flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--lg-text-2)]">
-                  <Trash2 className="h-3.5 w-3.5 text-[var(--lg-red)]" />
-                  已删除页面
-                </div>
-                <div className="flex flex-col gap-2">
-                  {deleted.map((item) => (
-                    <div
-                      key={item.path}
-                      className="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--lg-border)] px-3 py-2"
-                    >
-                      <span className="lg-mono truncate text-[11.5px] text-[var(--lg-text-2)]">{item.path}</span>
-                      <button
-                        type="button"
-                        className="lg-btn lg-btn-sm !h-[26px] shrink-0"
-                        disabled={busy}
-                        onClick={() => void restore(item.path, item.version, item.version)}
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        恢复
-                      </button>
+                        {index === 0 ? (
+                          <span className="whitespace-nowrap rounded-md bg-[var(--lg-tile)] px-2 py-1 text-[11px] font-medium text-[var(--lg-text-3)]">
+                            当前版本
+                          </span>
+                        ) : (
+                          <RollbackButton
+                            allowed={canRollback}
+                            busy={busy}
+                            confirming={isConfirming}
+                            onClick={() => {
+                              if (!isConfirming) return setConfirmVersion(revision.version);
+                              if (dirty && !window.confirm('回滚会丢弃未保存的草稿，继续？')) {
+                                setConfirmVersion(null);
+                                return;
+                              }
+                              void restore(doc.path, revision.version, doc.version);
+                            }}
+                            onBlur={() => setConfirmVersion(null)}
+                          />
+                        )}
+                      </div>
                     </div>
-                  ))}
-                </div>
-              </li>
-            )}
-          </ol>
-        </aside>
-      </div>
+                  </motion.li>
+                );
+              })}
+
+              {deleted.length > 0 && (
+                <li className="mt-2 border-t border-[var(--lg-hairline)] pt-3">
+                  <div className="mb-2 flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--lg-text-2)]">
+                    <Trash2 className="h-3.5 w-3.5 text-[var(--lg-red)]" />
+                    已删除页面
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    {deleted.map((item) => (
+                      <div
+                        key={item.path}
+                        className="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--lg-border)] px-3 py-2"
+                      >
+                        <span className="lg-mono truncate text-[11.5px] text-[var(--lg-text-2)]">{item.path}</span>
+                        <button
+                          type="button"
+                          className="lg-btn lg-btn-sm !h-[26px] shrink-0"
+                          disabled={busy}
+                          onClick={() => void restore(item.path, item.version, item.version)}
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          恢复
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </li>
+              )}
+            </ol>
+          </aside>
+        </div>
+      )}
 
       {conflict && (
         <ConflictDialog

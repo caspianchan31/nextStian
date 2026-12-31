@@ -3,6 +3,8 @@ export interface EditorDraft {
   content: string;
   title: string;
   description: string;
+  /** Written in the block editor, so a restored draft opens there again. */
+  blocks?: boolean;
 }
 
 const PREFIX = 'nextstian:draft:';

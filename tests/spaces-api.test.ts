@@ -2091,19 +2091,24 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
     ]);
 
     // 4. Multi-space key bound to [main, design] whose ONLY pathPrefix targets design/only/*
+    // can no longer be issued, so shape one the way it was saved before that rule.
     const designOnlyPrefixedRes = await issueKeyRoute(
       makeRequest('/api/admin/keys', {
         cookie: owner.cookie,
         body: {
           name: 'Design Prefix Only Multi Key',
           scopes: ['read'],
-          pathPrefixes: ['design/only/*'],
+          pathPrefixes: ['*'],
           spaceIds: [DEFAULT_SPACE_ID, designSpace.id],
         },
       }),
     );
     expect(designOnlyPrefixedRes.status).toBe(200);
     const designOnlyPrefixed = await designOnlyPrefixedRes.json();
+    await getDb()
+      .update(schema.apiKeys)
+      .set({ pathPrefixes: [`space:${designSpace.id}:only`] })
+      .where(eq(schema.apiKeys.id, designOnlyPrefixed.key.id));
     expect((await verifyToken(designOnlyPrefixed.token))?.pathPrefixes).toEqual([
       `space:${designSpace.id}:only`,
     ]);

@@ -1394,3 +1394,394 @@ body {
     backdrop-filter: blur(16px) saturate(175%);
   }
 }
+
+/* ---------- Block editor ---------- */
+
+@layer components {
+  .ns-blocks {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .ns-blocks-loading,
+  .ns-blocks-note {
+    padding: 10px 20px;
+    font-size: 12px;
+    color: var(--lg-text-3);
+  }
+
+  .ns-blocks-note {
+    border-bottom: 1px solid var(--lg-hairline);
+    background: var(--lg-surface-subtle);
+    color: var(--lg-text-2);
+  }
+
+  .ns-toolbar {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    border-bottom: 1px solid var(--lg-hairline);
+    background: var(--lg-surface);
+  }
+
+  @media (max-width: 639px) {
+    .ns-toolbar-row > .lg-btn {
+      min-height: 36px;
+      min-width: 56px;
+    }
+  }
+
+  .ns-toolbar-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 12px;
+  }
+
+  .ns-tool {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    color: var(--lg-text-2);
+    cursor: pointer;
+  }
+
+  .ns-tool:hover,
+  .ns-tool[aria-pressed='true'] {
+    background: var(--lg-accent-soft);
+    color: var(--lg-text);
+  }
+
+  .ns-tool:focus-visible,
+  .ns-slash button:focus-visible {
+    outline: 2px solid var(--lg-focus-ring);
+  }
+
+  .ns-tool:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
+  .ns-toolbar .ns-tool-select {
+    width: auto;
+    flex-shrink: 0;
+    padding: 4px 8px;
+  }
+
+  .ns-tool-field {
+    display: inline-flex;
+    flex: 1;
+    align-items: center;
+    gap: 8px;
+    min-width: 200px;
+    font-size: 12px;
+    white-space: nowrap;
+    color: var(--lg-text-2);
+  }
+
+  .ns-tool-field .lg-input {
+    max-width: 320px;
+    padding: 4px 8px;
+  }
+
+  .ns-blocks-body {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  /* One scroller on a narrow screen, so nothing is typed behind the sticky bars. The toolbar sticks
+     under the top bar, whose height is measured. */
+  @media (max-width: 1023px) {
+    .ns-toolbar {
+      top: var(--ns-top-bar, 88px);
+    }
+
+    .ns-blocks-body {
+      overflow: visible;
+    }
+
+    html:has(.ns-blocks) {
+      scroll-padding-top: calc(var(--ns-top-bar, 88px) + 92px);
+    }
+  }
+
+  .ns-prose {
+    min-height: 420px;
+    padding: 16px 24px 64px 44px;
+    color: var(--lg-text);
+    font-size: 14px;
+    line-height: 1.75;
+    outline: none;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  .ns-prose > * + *,
+  .ns-callout > * + *,
+  .ns-prose blockquote > * + * {
+    margin-top: 0.75em;
+  }
+
+  .ns-prose h1,
+  .ns-prose h2,
+  .ns-prose h3,
+  .ns-prose h4,
+  .ns-prose h5,
+  .ns-prose h6 {
+    font-weight: 650;
+    line-height: 1.35;
+    letter-spacing: -0.02em;
+  }
+
+  .ns-prose h1 {
+    font-size: 24px;
+  }
+
+  .ns-prose h2 {
+    font-size: 20px;
+  }
+
+  .ns-prose h3 {
+    font-size: 17px;
+  }
+
+  .ns-prose ul {
+    list-style: disc;
+    padding-left: 1.5em;
+  }
+
+  .ns-prose ol {
+    list-style: decimal;
+    padding-left: 1.5em;
+  }
+
+  .ns-prose ul[data-type='taskList'] {
+    list-style: none;
+    padding-left: 0.25em;
+  }
+
+  .ns-prose ul[data-type='taskList'] > li {
+    display: flex;
+    gap: 8px;
+  }
+
+  .ns-prose ul[data-type='taskList'] > li > div {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .ns-prose a {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .ns-prose blockquote {
+    border-left: 3px solid var(--lg-border-strong);
+    padding-left: 12px;
+    color: var(--lg-text-2);
+  }
+
+  .ns-prose :not(pre) > code {
+    border: 1px solid var(--lg-hairline);
+    border-radius: 6px;
+    background: var(--lg-surface-subtle);
+    padding: 1px 5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.88em;
+  }
+
+  .ns-prose pre {
+    overflow-x: auto;
+    border: 1px solid var(--lg-border);
+    border-radius: 12px;
+    background: var(--lg-code-bg);
+    padding: 12px 14px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.65;
+    white-space: pre;
+  }
+
+  .ns-prose hr {
+    border: 0;
+    border-top: 1px solid var(--lg-border-strong);
+  }
+
+  .ns-prose .tableWrapper {
+    overflow-x: auto;
+  }
+
+  .ns-prose table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+
+  .ns-prose th,
+  .ns-prose td {
+    position: relative;
+    min-width: 6em;
+    border: 1px solid var(--lg-border);
+    padding: 6px 10px;
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .ns-prose th {
+    background: var(--lg-surface-subtle);
+    font-weight: 600;
+  }
+
+  .ns-prose .selectedCell {
+    background: var(--lg-accent-soft);
+  }
+
+  .ns-callout {
+    border: 1px solid var(--lg-border);
+    border-radius: 12px;
+    background: var(--lg-surface-subtle);
+    padding: 10px 14px;
+  }
+
+  .ns-callout::before {
+    display: block;
+    content: '提示框' ' ' attr(data-title);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--lg-text-3);
+  }
+
+  .ns-opaque-block {
+    border: 1px dashed var(--lg-border-strong);
+    border-radius: 12px;
+    padding: 8px 12px;
+    cursor: default;
+    user-select: none;
+  }
+
+  .ns-opaque-label {
+    margin-bottom: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--lg-text-3);
+  }
+
+  .ns-prose .ns-opaque-block pre {
+    max-height: 220px;
+    overflow: auto;
+    border: 0;
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+
+  .ns-opaque-inline {
+    border: 1px dashed var(--lg-border-strong);
+    border-radius: 6px;
+    padding: 0 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.85em;
+    color: var(--lg-text-2);
+  }
+
+  .ns-prose .ProseMirror-selectednode {
+    outline: 2px solid var(--lg-focus-ring);
+    outline-offset: 2px;
+  }
+
+  .ns-drag-handle {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 24px;
+    margin-right: 6px;
+    border-radius: 6px;
+    color: var(--lg-text-3);
+    cursor: grab;
+  }
+
+  .ns-drag-handle:hover {
+    background: var(--lg-accent-soft);
+    color: var(--lg-text);
+  }
+
+  .ns-slash-layer {
+    z-index: 60;
+  }
+
+  .ns-slash {
+    display: flex;
+    flex-direction: column;
+    width: 180px;
+    max-height: min(420px, 50dvh);
+    overflow-y: auto;
+    border-radius: 12px;
+    padding: 4px;
+  }
+
+  /* The glass material lets the page text through where backdrop blur is weak. */
+  .ns-slash.lg-float {
+    background-color: var(--lg-surface);
+  }
+
+  .ns-opaque-image {
+    display: inline-block;
+    padding: 2px;
+    line-height: 0;
+    vertical-align: middle;
+  }
+
+  .ns-opaque-image img {
+    max-width: 100%;
+    max-height: 240px;
+    border-radius: 4px;
+  }
+
+  .ns-slash button {
+    flex-shrink: 0;
+    border-radius: 8px;
+    padding: 6px 10px;
+    text-align: left;
+    font-size: 13px;
+    color: var(--lg-text);
+    cursor: pointer;
+  }
+
+  .ns-slash button[aria-selected='true'],
+  .ns-slash button:hover {
+    background: var(--lg-accent-soft);
+  }
+}
+
+@media (max-width: 639px) {
+  .ns-prose {
+    padding: 12px 16px 64px;
+    font-size: 16px;
+  }
+}
+
+/* Dragging needs a hover pointer; touch screens move blocks with the toolbar arrows. */
+@media (hover: none), (pointer: coarse) {
+  .ns-drag-handle {
+    display: none;
+  }
+
+  .ns-tool {
+    width: 40px;
+    height: 40px;
+  }
+
+  .ns-slash button {
+    padding-block: 10px;
+  }
+}

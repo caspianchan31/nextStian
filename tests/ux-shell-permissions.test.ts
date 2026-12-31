@@ -2,11 +2,11 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { PUT as permissionsPut } from '@/app/api/admin/doc/permissions/route';
+import { GET as permissionsGet, PUT as permissionsPut } from '@/app/api/admin/doc/permissions/route';
 import { DocActions } from '@/components/doc-actions';
 import * as principalMod from '@/lib/auth/principal';
 import { createUserPrincipal, type Principal } from '@/lib/auth/types';
-import { pageMenuAccess, pathAfterLinkChange, visibleRecentPages } from '@/lib/client/page-tree';
+import { locksSelfOut, pageMenuAccess, pathAfterLinkChange, visibleRecentPages } from '@/lib/client/page-tree';
 import { signOut } from '@/lib/client/session';
 import { closeDb, DEFAULT_SPACE_ID, ensureDbReady, resetDbForTests, schema } from '@/lib/db';
 import { listPagePermissions, updatePageAccess } from '@/lib/docs/page-permissions';
@@ -105,6 +105,68 @@ describe('page grants and access mode', () => {
 });
 
 describe('page controls', () => {
+  const request = (principal: Principal, body?: unknown) => {
+    vi.spyOn(principalMod, 'requireAuthenticated').mockResolvedValue(principal as never);
+    return new Request(`http://127.0.0.1:3000/api/admin/doc/permissions?space=main&documentId=${docId}`, {
+      method: body ? 'PUT' : 'GET',
+      headers: { origin: 'http://127.0.0.1:3000', host: '127.0.0.1:3000', 'content-type': 'application/json' },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+  };
+
+  it('refuses a save that would take away the writer’s own access', async () => {
+    await setAccess('inherit', []);
+    const other = { ...grant, subjectId: viewer.userId };
+    for (const grants of [[], [other]]) {
+      const response = await permissionsPut(request(editor, { accessMode: 'restricted', grants }));
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'bad_request', reasons: ['self_lockout'] });
+      expect(await stored()).toEqual([]);
+      expect(await pageFlags(editor)).toEqual({ canEdit: true, canManage: true });
+    }
+
+    const grants = [other, { ...grant, role: 'manager' }];
+    expect((await permissionsPut(request(editor, { accessMode: 'restricted', grants }))).status).toBe(200);
+    expect(await pageFlags(editor)).toEqual({ canEdit: true, canManage: true });
+  });
+
+  it('does not count a grant of their own that has already expired', async () => {
+    await setAccess('inherit', []);
+    const db = await ensureDbReady();
+    await db
+      .insert(schema.documentPermissionGrants)
+      .values({ ...grant, spaceId: DEFAULT_SPACE_ID, documentId: docId, expiresAt: new Date('2000-01-01') });
+
+    const response = await permissionsPut(request(editor, { accessMode: 'restricted', grants: [grant] }));
+    expect(await response.json()).toMatchObject({ reasons: ['self_lockout'] });
+    expect(await pageFlags(editor)).toEqual({ canEdit: true, canManage: true });
+
+    await db.delete(schema.documentPermissionGrants).where(eq(schema.documentPermissionGrants.documentId, docId));
+  });
+
+  it('lets a space admin restrict a page without naming themselves', async () => {
+    await setAccess('inherit', []);
+    expect((await permissionsPut(request(owner, { accessMode: 'restricted', grants: [] }))).status).toBe(200);
+    await setAccess('inherit', []);
+  });
+
+  it('tells the permission dialog whether the reader needs a grant of their own', async () => {
+    await setAccess('inherit', []);
+    const self = async (principal: Principal) => (await (await permissionsGet(request(principal))).json()).self;
+    expect(await self(editor)).toEqual({ subjectType: 'user', subjectId: editor.userId, needsGrant: true });
+    expect(await self(owner)).toEqual({ subjectType: 'user', subjectId: owner.userId, needsGrant: false });
+  });
+
+  it('warns before a save that leaves the reader out', () => {
+    const self = { subjectType: 'user', subjectId: editor.userId, needsGrant: true };
+    const other = { ...grant, subjectId: viewer.userId };
+    expect(locksSelfOut(self, 'restricted', [])).toBe(true);
+    expect(locksSelfOut(self, 'restricted', [other, { ...grant, subjectType: 'api_key' }])).toBe(true);
+    expect(locksSelfOut(self, 'restricted', [other, grant])).toBe(false);
+    expect(locksSelfOut(self, 'inherit', [])).toBe(false);
+    expect(locksSelfOut({ ...self, needsGrant: false }, 'restricted', [])).toBe(false);
+  });
+
   it('offers only the menu entries the reader can carry out', () => {
     expect(pageMenuAccess({ path: 'guide.mdx', canEdit: false, canManage: false }).actions).toEqual(['permissions']);
     expect(pageMenuAccess({ path: 'guide.mdx', canEdit: true, canManage: false }).actions).toEqual([

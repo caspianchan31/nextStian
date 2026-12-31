@@ -32,8 +32,9 @@ import { DocsError } from '../errors';
 import { createProposal } from '../proposals/service';
 import { notifyProposalChange } from '../collab/events';
 import {
-  emitSpaceWebhookEvent,
-  emitSpaceWebhookEvents,
+  dispatchQueuedWebhookEvents,
+  enqueueWebhookEventsTx,
+  type QueuedWebhookEvents,
   type SpaceWebhookEventPayload,
 } from '../webhooks/dispatcher';
 import { registerStarterDocsBootstrap } from './bootstrap';
@@ -64,7 +65,7 @@ import {
 } from './revisions';
 import { findSection, listSections, patchSectionBody, type PatchMode } from './sections';
 import { contentSignature } from './signature';
-import { assertNoNul, splitFrontmatter, validateDocument } from './validate';
+import { assertNoNul, firstSubheading, splitFrontmatter, validateDocument } from './validate';
 import {
   assertPageAccess,
   canReadPage,
@@ -97,10 +98,7 @@ function targetParentDirectory(docPath: string): string {
   return path.posix.dirname(stem).replace(/^\.\/?$/, '');
 }
 
-const firstHeadingOf = (source: string): string | undefined => {
-  const { body } = splitFrontmatter(source);
-  return /^#{2,6}[ \t]+(.+?)[ \t]*$/m.exec(body)?.[1];
-};
+const firstHeadingOf = (source: string): string | undefined => firstSubheading(splitFrontmatter(source).body);
 
 function getPgErrorCode(error: unknown): string | undefined {
   let current: unknown = error;
@@ -1301,6 +1299,7 @@ export async function createDoc(
     };
   }
 
+  let queued: QueuedWebhookEvents | undefined;
   const created = await runWriteTx(db, space.id, async (tx) => {
     const now = new Date();
     let lockedParentPath = parentPath;
@@ -1403,6 +1402,14 @@ export async function createDoc(
     await releaseRedirectsTx(tx, space.id, [docPath]);
     await bumpSpaceStatsTx(tx, space.id, now);
 
+    queued = await enqueueWebhookEventsTx(tx, [{
+      spaceId: space.id,
+      spaceSlug: space.slug,
+      event: 'doc.created',
+      actor: principal.actor,
+      data: { path: docPath, title: fm.title, version: startVersion },
+    }]);
+
     return {
       path: docPath,
       url: spaceDocUrl(docPath, space.slug),
@@ -1413,17 +1420,7 @@ export async function createDoc(
     };
   });
 
-  void emitSpaceWebhookEvent({
-    spaceId: space.id,
-    spaceSlug: space.slug,
-    event: 'doc.created',
-    actor: principal.actor,
-    data: {
-      path: created.path,
-      title: fm.title,
-      version: created.version,
-    },
-  });
+  void dispatchQueuedWebhookEvents(queued);
 
   return created;
 }
@@ -1530,6 +1527,7 @@ export async function patchSection(
     });
   }
 
+  let queued: QueuedWebhookEvents | undefined;
   const patched = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
@@ -1620,6 +1618,14 @@ export async function patchSection(
 
     await bumpSpaceStatsTx(tx, space.id, now);
 
+    queued = await enqueueWebhookEventsTx(tx, [{
+      spaceId: space.id,
+      spaceSlug: space.slug,
+      event: 'doc.updated',
+      actor: principal.actor,
+      data: { path: row.path, title: fm.title, version: nextVersion },
+    }]);
+
     return {
       result: {
         path: row.path,
@@ -1627,21 +1633,10 @@ export async function patchSection(
         version: nextVersion,
         docId: row.id,
       },
-      title: fm.title,
     };
   });
 
-  void emitSpaceWebhookEvent({
-    spaceId: space.id,
-    spaceSlug: space.slug,
-    event: 'doc.updated',
-    actor: principal.actor,
-    data: {
-      path: patched.result.path,
-      title: patched.title,
-      version: patched.result.version,
-    },
-  });
+  void dispatchQueuedWebhookEvents(queued);
 
   return patched.result;
 }
@@ -1655,6 +1650,7 @@ export async function replaceDoc(
     expectedVersion: number;
     summary?: string;
     viaMcp?: boolean;
+    editor?: 'blocks';
   },
   options?: WriteOptions,
 ): Promise<WriteResult>;
@@ -1667,6 +1663,7 @@ export async function replaceDoc(
     expectedVersion: number;
     summary?: string;
     viaMcp?: boolean;
+    editor?: 'blocks';
   },
   options?: WriteOptions,
 ): Promise<DocWriteResult>;
@@ -1679,6 +1676,7 @@ export async function replaceDoc(
     expectedVersion: number;
     summary?: string;
     viaMcp?: boolean;
+    editor?: 'blocks';
   },
   options?: WriteOptions,
 ): Promise<DocWriteResult> {
@@ -1741,6 +1739,37 @@ export async function replaceDoc(
     });
   }
 
+  /* The block editor is loaded and run only for its own saves, outside the write transaction. */
+  let checkedContent: string | undefined;
+  if (input.editor === 'blocks') {
+    const [row] = await db
+      .select()
+      .from(schema.documents)
+      .where(
+        and(
+          eq(schema.documents.spaceId, space.id),
+          sql`lower(${schema.documents.path}) = lower(${docPath})`,
+          isNull(schema.documents.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (!row) {
+      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+    }
+    assertWithinSpacePrefixes(space, row.path, principal);
+    await assertPageAccess(db, principal, space, pageMemberRole, row, 'edit', row.path);
+    checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
+    const { assertBlockSaveAllowed } = await import('../editor/conversion');
+    await assertBlockSaveAllowed(db, {
+      spaceId: space.id,
+      before: row.content,
+      after: input.content,
+      format: formatOf(row.path),
+    });
+    checkedContent = row.content;
+  }
+
+  let queued: QueuedWebhookEvents | undefined;
   const replaced = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
@@ -1761,6 +1790,10 @@ export async function replaceDoc(
     assertWithinSpacePrefixes(space, row.path, principal);
     await assertPageAccess(tx, principal, space, pageMemberRole, row, 'edit', row.path);
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
+    if (checkedContent !== undefined) {
+      const { recordBlockSaveTx } = await import('../editor/conversion');
+      await recordBlockSaveTx(tx, { principal, row, checked: checkedContent });
+    }
 
     const now = new Date();
     const nextVersion = row.version + 1;
@@ -1806,10 +1839,19 @@ export async function replaceDoc(
       action: 'replace',
       summary: input.summary?.slice(0, 120) || '整篇替换',
       actor: principal.actor,
+      blockSaved: checkedContent !== undefined,
       createdAt: now,
     });
 
     await bumpSpaceStatsTx(tx, space.id, now);
+
+    queued = await enqueueWebhookEventsTx(tx, [{
+      spaceId: space.id,
+      spaceSlug: space.slug,
+      event: 'doc.updated',
+      actor: principal.actor,
+      data: { path: saved.path, title: fm.title, version: nextVersion },
+    }]);
 
     return {
       path: saved.path,
@@ -1819,17 +1861,7 @@ export async function replaceDoc(
     };
   });
 
-  void emitSpaceWebhookEvent({
-    spaceId: space.id,
-    spaceSlug: space.slug,
-    event: 'doc.updated',
-    actor: principal.actor,
-    data: {
-      path: replaced.path,
-      title: fm.title,
-      version: replaced.version,
-    },
-  });
+  void dispatchQueuedWebhookEvents(queued);
 
   return replaced;
 }
@@ -1927,6 +1959,7 @@ export async function updateFrontmatter(
     });
   }
 
+  let queued: QueuedWebhookEvents | undefined;
   const updatedFm = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
@@ -2006,6 +2039,14 @@ export async function updateFrontmatter(
 
     await bumpSpaceStatsTx(tx, space.id, now);
 
+    queued = await enqueueWebhookEventsTx(tx, [{
+      spaceId: space.id,
+      spaceSlug: space.slug,
+      event: 'doc.updated',
+      actor: principal.actor,
+      data: { path: row.path, title: fm.title, version: nextVersion },
+    }]);
+
     return {
       result: {
         path: row.path,
@@ -2013,21 +2054,10 @@ export async function updateFrontmatter(
         version: nextVersion,
         docId: row.id,
       },
-      title: fm.title,
     };
   });
 
-  void emitSpaceWebhookEvent({
-    spaceId: space.id,
-    spaceSlug: space.slug,
-    event: 'doc.updated',
-    actor: principal.actor,
-    data: {
-      path: updatedFm.result.path,
-      title: updatedFm.title,
-      version: updatedFm.result.version,
-    },
-  });
+  void dispatchQueuedWebhookEvents(queued);
 
   return updatedFm.result;
 }
@@ -2194,6 +2224,7 @@ async function runMove(
   }
   options?.onAuthorizedSpace?.(space.id);
 
+  let queued: QueuedWebhookEvents | undefined;
   const moved = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
@@ -2611,6 +2642,19 @@ async function runMove(
     }
     await bumpSpaceStatsTx(tx, space.id, now);
 
+    queued = await enqueueWebhookEventsTx(tx, [{
+      spaceId: space.id,
+      spaceSlug: space.slug,
+      event: 'doc.updated',
+      actor: principal.actor,
+      data: {
+        path: targetPath,
+        fromPath: row.path,
+        title: synchronizedTitle || row.title,
+        version: resultVersion,
+      },
+    }]);
+
     return {
       result: {
         path: targetPath,
@@ -2618,25 +2662,12 @@ async function runMove(
         version: resultVersion,
         docId: row.id,
       },
-      fromPath: row.path,
-      title: synchronizedTitle || row.title,
     };
   });
 
   if (moved.preview) return moved.preview;
 
-  void emitSpaceWebhookEvent({
-    spaceId: space.id,
-    spaceSlug: space.slug,
-    event: 'doc.updated',
-    actor: principal.actor,
-    data: {
-      path: moved.result.path,
-      fromPath: moved.fromPath,
-      title: moved.title,
-      version: moved.result.version,
-    },
-  });
+  void dispatchQueuedWebhookEvents(queued);
 
   return moved.result;
 }
@@ -2870,6 +2901,7 @@ export async function deleteDoc(
   });
   const pageMemberRole = await getPrincipalMemberRole(db, principal, space.id);
 
+  let queued: QueuedWebhookEvents | undefined;
   const deleted = await runWriteTx(db, space.id, async (tx) => {
     const [row] = await tx
       .select()
@@ -2947,6 +2979,14 @@ export async function deleteDoc(
     await removeFromFolderMetaTx(tx, space.id, row.path, now);
     await bumpSpaceStatsTx(tx, space.id, now);
 
+    queued = await enqueueWebhookEventsTx(tx, [{
+      spaceId: space.id,
+      spaceSlug: space.slug,
+      event: 'doc.deleted',
+      actor: principal.actor,
+      data: { path: row.path, title: row.title, version: nextVersion },
+    }]);
+
     return {
       result: {
         path: row.path,
@@ -2955,21 +2995,10 @@ export async function deleteDoc(
         docId: row.id,
         deleted: true as const,
       },
-      title: row.title,
     };
   });
 
-  void emitSpaceWebhookEvent({
-    spaceId: space.id,
-    spaceSlug: space.slug,
-    event: 'doc.deleted',
-    actor: principal.actor,
-    data: {
-      path: deleted.result.path,
-      title: deleted.title,
-      version: deleted.result.version,
-    },
-  });
+  void dispatchQueuedWebhookEvents(queued);
 
   return deleted.result;
 }
@@ -3135,6 +3164,7 @@ export async function restoreRevision(
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
 
+  let queued: QueuedWebhookEvents | undefined;
   const restored = await runWriteTx(db, space.id, async (tx) => {
     const doc = await locateDoc(tx, space.id, docPath, true);
     if (!doc) {
@@ -3231,6 +3261,19 @@ export async function restoreRevision(
     }
     await bumpSpaceStatsTx(tx, space.id, now);
 
+    queued = await enqueueWebhookEventsTx(tx, [{
+      spaceId: space.id,
+      spaceSlug: space.slug,
+      event: 'doc.restored',
+      actor: principal.actor,
+      data: {
+        path: doc.path,
+        title: fm.title,
+        version: nextVersion,
+        restoredFromVersion: input.version,
+      },
+    }]);
+
     return {
       result: {
         path: doc.path,
@@ -3238,22 +3281,10 @@ export async function restoreRevision(
         version: nextVersion,
         docId: doc.id,
       },
-      title: fm.title,
     };
   });
 
-  void emitSpaceWebhookEvent({
-    spaceId: space.id,
-    spaceSlug: space.slug,
-    event: 'doc.restored',
-    actor: principal.actor,
-    data: {
-      path: restored.result.path,
-      title: restored.title,
-      version: restored.result.version,
-      restoredFromVersion: input.version,
-    },
-  });
+  void dispatchQueuedWebhookEvents(queued);
 
   return restored.result;
 }
@@ -3407,7 +3438,8 @@ export async function getTree(
     });
   }
 
-  if (start !== '' && visiblePages.length === 0 && !metaByFolder.has(start)) {
+  // Folder metadata alone must not tell a hidden or emptied folder apart from one that never existed.
+  if (start !== '' && visiblePages.length === 0) {
     throw new DocsError('not_found', NOT_FOUND_MESSAGE);
   }
 
@@ -3816,6 +3848,7 @@ export async function batchWriteDocs(
 
   let authorizedSpaceIds: string[] = [];
   const postCommitEvents: SpaceWebhookEventPayload[] = [];
+  let queued: QueuedWebhookEvents | undefined;
 
   try {
     const result = await db.transaction(async (tx): Promise<BatchWriteResult> => {
@@ -4159,6 +4192,7 @@ export async function batchWriteDocs(
         }
 
         authorizedSpaceIds = sortedSpaceIds;
+        queued = await enqueueWebhookEventsTx(tx, postCommitEvents);
         return {
           mode: 'propose',
           count: results.length,
@@ -4493,6 +4527,7 @@ export async function batchWriteDocs(
       }
 
       authorizedSpaceIds = sortedSpaceIds;
+      queued = await enqueueWebhookEventsTx(tx, postCommitEvents);
       return {
         mode: 'direct',
         count: results.length,
@@ -4505,9 +4540,7 @@ export async function batchWriteDocs(
       options?.onAuthorizedSpace?.(spaceId);
     }
 
-    if (postCommitEvents.length > 0) {
-      void emitSpaceWebhookEvents(postCommitEvents);
-    }
+    void dispatchQueuedWebhookEvents(queued);
     for (const event of postCommitEvents) {
       if (event.event === 'proposal.created') await notifyProposalChange(String(event.data.proposalId));
     }

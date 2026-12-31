@@ -236,6 +236,9 @@ export function buildPlaygroundTemplate(
   return templates[name];
 }
 
+/** Enough of a key to tell which one it is, safe to show on a shared screen. */
+const maskKey = (value: string) => (value.length > 11 ? `${value.slice(0, 11)}••••` : '••••');
+
 /** A Streamable HTTP response is either JSON or a short SSE stream. */
 async function readRpc(response: Response): Promise<unknown> {
   const text = await response.text();
@@ -438,15 +441,15 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
   const request = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool, arguments: parsed } };
 
   const mcpUrl = `${origin}/api/mcp`;
-  const connectSnippet =
+  const connectSnippet = (token: string) =>
     connectTab === 'claude'
-      ? `claude mcp add --transport http nextstian ${mcpUrl} --header "Authorization: Bearer ${key.trim() || '$NEXTSTIAN_API_KEY'}"`
+      ? `claude mcp add --transport http nextstian ${mcpUrl} --header "Authorization: Bearer ${token || '$NEXTSTIAN_API_KEY'}"`
       : JSON.stringify(
           {
             mcpServers: {
               nextstian: {
                 url: mcpUrl,
-                headers: { Authorization: `Bearer ${key.trim() || '${env:NEXTSTIAN_API_KEY}'}` },
+                headers: { Authorization: `Bearer ${token || '${env:NEXTSTIAN_API_KEY}'}` },
               },
             },
           },
@@ -772,7 +775,7 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
                   type="button"
                   className="lg-btn lg-btn-sm"
                   onClick={() =>
-                    copyText(connectSnippet).then(
+                    copyText(connectSnippet(key.trim())).then(
                       () => {
                         setCopiedConnect(true);
                         setTimeout(() => setCopiedConnect(false), 1600);
@@ -791,7 +794,7 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
                 </button>
               </div>
             </div>
-            <pre className="lg-code !bg-[var(--lg-sheet)]">{connectSnippet}</pre>
+            <pre className="lg-code !bg-[var(--lg-sheet)]">{connectSnippet(key.trim() && maskKey(key.trim()))}</pre>
           </div>
         </div>
       </div>

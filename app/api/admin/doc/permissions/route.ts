@@ -8,6 +8,7 @@ import { checkGrantSubjects, listGrantCandidates } from '@/lib/docs/grant-subjec
 import {
   assertPageAccess,
   listPagePermissions,
+  pageGrantSelf,
   updatePageAccess,
   type SetPageAccessInput,
 } from '@/lib/docs/page-permissions';
@@ -52,7 +53,7 @@ export async function GET(request: Request) {
         ? await listGrantCandidates(db, { principal, spaceId: space.id, memberRole, grants })
         : null;
     return Response.json(
-      { documentId: document.id, accessMode: document.accessMode, grants, effective, candidates },
+      { documentId: document.id, accessMode: document.accessMode, grants, effective, candidates, self: pageGrantSelf(principal, memberRole) },
       { headers: { 'Cache-Control': cacheControlFor(principal), Vary: 'Authorization, Cookie' } },
     );
   } catch (error) {

@@ -49,11 +49,11 @@ NextStian is an open-source (**AGPL-3.0**) AI-native documentation platform buil
 
 The next release sequence follows the product decision to improve the human knowledge-base workflow while keeping AI and MCP as first-class collaboration paths. Dates are intentionally omitted until each release has a testable scope and a deployment target.
 
-### v0.6 — Human Workspace *(Released in v1.0.0)*
+### v0.6 — Human Workspace *(Released in v1.0.0; exit criteria covered by tests since v1.6.1)*
 
 This release completes the first Notion-oriented workflow on top of the existing MDX storage model.
 
-Shipped as part of v1.0.0 (2026-12-28). Some exit-criteria checks still lack automated tests.
+Shipped as part of v1.0.0 (2026-12-28).
 
 - Make page hierarchy and page-level access control the foundation of the release. A space remains the top boundary, while every document becomes a page node that can contain child pages.
 - Finish the current quick-create flow for empty and populated spaces.
@@ -68,7 +68,7 @@ The release keeps `path` and `folder_meta` as compatibility projections for URLs
 
 Exit criteria require the empty-space and populated-space creation paths to work after refresh and space switching. Root, nested, and deep child pages must render with stable breadcrumbs. Viewer and read-only principals must not see write controls. Hidden pages and their descendants must return uniform 404 responses across page reads, trees, search, `llms.txt`, exports, attachments, proposals, and MCP. Rename, subtree move, delete, restore, page ACL, and version-conflict cases must be covered by the permission matrix. The existing MCP, REST, import/export, and revision tests must remain green.
 
-### v0.7 — Production Operations *(Released in v1.0.0; exit criteria partially met)*
+### v0.7 — Production Operations *(Released in v1.0.0; exit criteria met in v1.6.1)*
 
 This release makes self-hosted deployments easier to operate and recover.
 
@@ -76,6 +76,7 @@ This release makes self-hosted deployments easier to operate and recover.
 - Add structured application and security events with a searchable audit view for space administrators.
 - Move webhook delivery to a durable outbox and worker model with exponential backoff, idempotency, retry limits, and a dead-letter state.
 - Add backup and restore commands with a documented restore drill for PGlite and PostgreSQL 19.
+  - PGlite: `npm run pglite:backup` / `pglite:restore`, offline and database only, drilled by `tests/pglite-backup.test.ts`. PostgreSQL: `scripts/backup-postgres.sh`, `restore-postgres.sh` and `restore-drill.sh`. Attachments are backed up separately on both.
 - Add migration preflight, failure handling, and rollback guidance without silently deleting user data.
 - Expose basic request, webhook, and database timing metrics while preserving the existing privacy model.
 
@@ -83,7 +84,7 @@ The release does not promise managed hosting, Kubernetes operators, or a new obs
 
 Exit criteria require a successful backup and restore drill on both supported database engines. A process restart must not lose a queued webhook. Readiness must fail when the database cannot serve requests. The Docker smoke job, dual-engine tests, security matrix, and `npm run verify` must cover the new operational surfaces.
 
-### v0.8 — Identity and Team Interop *(Released in v1.0.0; exit criteria partially met)*
+### v0.8 — Identity and Team Interop *(Released in v1.0.0; exit criteria met in v1.6.1; email-domain mapping not implemented)*
 
 This release adds organization identity without weakening the existing invite and password paths.
 
@@ -96,6 +97,8 @@ This release adds organization identity without weakening the existing invite an
 SCIM provisioning stays in evaluation until a real team workflow requires it. This release does not add a second authorization model or change the meaning of the current API key intersection rules.
 
 Exit criteria require tests for login, callback failures, group-to-role mapping, revoked users, and cross-space isolation. Existing local authentication, API keys, MCP permissions, and proposal approval must behave the same for users who do not enable OIDC.
+
+Not implemented: mapping verified email domains to spaces. Only group claims are mapped. Setup is described in [`docs/guides/oidc.md`](docs/guides/oidc.md) and the threat model in [`docs/security/oidc-threat-model.md`](docs/security/oidc-threat-model.md).
 
 ### v0.9 — Search and Retrieval *(Completed across v1.0.0, v1.2.0 and v1.3.0)*
 
@@ -222,11 +225,13 @@ Exit criteria require generated clients to pass contract tests against the runni
 
 Fixes the highest-priority product review findings in search scope, sign-out, permissions, OAuth consent and destructive dialogs. See `docs/releases/2026-12-30-v1.5.1-release.md`.
 
-### v1.5.2 — MCP Plugins *(Current Release)*
+### v1.5.2 — MCP Plugins *(Released)*
 
 Adds installable Claude Code and Codex plugins, editor install links and a copyable setup prompt. See `docs/releases/2026-12-30-v1.5.2-release.md`.
 
-### v1.6 — Identity and Governance
+### v1.6 — Identity and Governance *(Released)*
+
+Released as v1.6.0. See `docs/releases/2026-12-30-v1.6.0-release.md` and `docs/guides/governance.md`. SCIM was evaluated and not adopted, so the SCIM duplicate-event criterion does not apply.
 
 This release completes the organization lifecycle after the local and OIDC paths have proven stable.
 
@@ -240,7 +245,13 @@ SCIM remains optional and cannot create a second role model. Local invite-based 
 
 Exit criteria require tests for group removal, manual-grant preservation, expired grants, SCIM duplicate events, access-review approval, audit export isolation, and emergency key rotation.
 
-### v2.0 — Optional Structured Editing
+### v1.6.1 — Security and Reliability Fixes *(Released)*
+
+Hardens sign-in and page access checks, refuses Markdown and formulas that take too long to parse, delivers webhooks from a transactional outbox with a built-in worker, adds PGlite backup and restore, and closes the remaining v0.6 to v0.8 exit-criteria gaps. See `docs/releases/2026-12-30-v1.6.1-release.md`.
+
+### v2.0 — Optional Structured Editing *(Current Release)*
+
+Released as v2.0.0. Block editing is optional per space and off by default; pages stay stored as MDX. Real-time collaboration and block-level comments were evaluated and not implemented. The release also adds bulk approval of pending proposals and bounds page rendering resources. See `docs/releases/2026-12-30-v2.0.0-release.md`, `docs/decisions/2026-12-30-v2.0-block-editor.md` and `docs/decisions/2026-12-30-v2.0-collab-evaluation.md`.
 
 This release is the first point at which a structured editor may become a storage projection rather than a replacement for the existing MDX workflow.
 
@@ -282,7 +293,7 @@ Candidate projects are references for evaluation, not commitments to add depende
 | --- | --- | --- | --- |
 | [Better Auth](https://github.com/better-auth/better-auth) | Keep as the local auth foundation | MIT metadata; review the exact version before upgrades | Provider callbacks must still use the existing principal and session revocation service |
 | [panva/openid-client](https://github.com/panva/openid-client) | Fallback for OIDC protocol gaps | MIT metadata; add only when Better Auth cannot expose a safe flow | Never create a second account or role model outside the existing OIDC membership sync |
-| [graphile/worker](https://github.com/graphile/worker) | Evaluate before scaling the custom outbox worker | MIT metadata; verify PostgreSQL 19 compatibility and queue security | Jobs receive a constrained webhook context and must preserve idempotency, lease, retry and dead-letter semantics |
+| [graphile/worker](https://github.com/graphile/worker) | Not adopted (evaluated 0.18.1): it needs a `pg` pool and a `LISTEN` connection, which the embedded PGlite default cannot provide. The `webhook_outbox` table has a built-in worker instead. [pg-boss](https://github.com/timgit/pg-boss) ships a PGlite adapter and is the next candidate if queue needs grow | MIT metadata | Jobs receive a constrained webhook context and must preserve idempotency, lease, retry and dead-letter semantics |
 | [OpenTelemetry JS](https://github.com/open-telemetry/opentelemetry-js) | Evaluate for request, DB, search, MCP and webhook traces | Apache-2.0 metadata; keep instrumentation optional | Span attributes must exclude secrets, tokens and document bodies |
 | [Tiptap](https://github.com/ueberdosis/tiptap) + ProseMirror | Evaluate for v2.0 structured editing | Tiptap repository metadata is MIT. Review any paid or separate extensions independently | Editor output must round-trip through a loss-aware IR and keep stable page IDs, revisions and ACL |
 | [Yjs](https://github.com/yjs/yjs) + [Hocuspocus](https://github.com/ueberdosis/hocuspocus) | Evaluate only after page review workflows | GitHub metadata does not provide a single SPDX result for Yjs in this review. Confirm repository and transitive licenses before adoption | Synchronization cannot replace PostgreSQL revisions or bypass ancestor ACL |

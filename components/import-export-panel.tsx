@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { ApiError, apiErrorMessage } from '@/lib/client/api';
 import {
   DEFAULT_SPACE_SLUG,
   fetchSpaces,
@@ -210,7 +211,7 @@ export function ImportExportPanel({
 
       if (!response.ok) {
         const body = await response.json().catch(() => null);
-        throw new Error(body?.message || `导出失败（HTTP ${response.status}）`);
+        throw new ApiError(response.status, body ?? {});
       }
 
       const blob = await response.blob();
@@ -276,7 +277,7 @@ export function ImportExportPanel({
             message:
               data?.error === 'version_conflict'
                 ? '导入时有页面刚被别人修改，没有写入任何内容。请刷新确认后重新导入。'
-                : data?.message || `导入失败（HTTP ${response.status}）`,
+                : apiErrorMessage(response.status, data ?? {}),
           };
           setResult(normalized);
           toast.error(normalized.message || '导入被安全策略拦截');

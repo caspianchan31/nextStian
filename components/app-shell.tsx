@@ -49,6 +49,7 @@ import {
 import {
   collectPageNodes,
   findPageBreadcrumbs,
+  locksSelfOut,
   MOVE_TO_ROOT,
   pageAfterDelete,
   pageLink,
@@ -74,6 +75,8 @@ import {
 } from '@/lib/client/page-preferences';
 import { AssetDrawer } from './asset-drawer';
 import { ConflictDialog } from './collab/conflict-dialog';
+import { GrantExpiryField } from './grant-expiry-field';
+import { endOfDayIso, todayInputValue } from '@/lib/client/governance';
 import { LiveSync } from './live-sync';
 import { useShell } from './providers';
 import { SidebarMetrics } from './sidebar-metrics';
@@ -337,6 +340,45 @@ function PageActionsMenu({
   );
 }
 
+function isOpenPage(pathname: string, url: string) {
+  return pathname === url || pathname === `/edit${url.replace(/^\/docs/, '')}`;
+}
+
+function PageRowActions({
+  node,
+  isFavorite,
+  onToggleFavorite,
+  canWrite,
+  onPageAction,
+  onCreateChild,
+}: {
+  node: PageActionNode;
+  isFavorite: (node: PageLinkNode) => boolean;
+  onToggleFavorite: (node: PageLinkNode) => void;
+  canWrite: boolean;
+  onPageAction: (action: PageActionKind, node: PageActionNode) => void;
+  onCreateChild: (node: PageActionNode) => void;
+}) {
+  return (
+    <>
+      <button
+        type="button"
+        aria-label={isFavorite(node) ? `取消收藏：${node.name}` : `收藏：${node.name}`}
+        title={isFavorite(node) ? '取消收藏' : '收藏页面'}
+        onClick={() => onToggleFavorite(node)}
+        className="lg-mobile-touch-visible absolute end-7 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 touch-manipulation items-center justify-center rounded-md text-[var(--lg-text-3)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-amber)]"
+      >
+        <Star
+          className={isFavorite(node) ? 'fill-[var(--lg-amber)] text-[var(--lg-amber)]' : ''}
+          size={13}
+          strokeWidth={1.8}
+        />
+      </button>
+      {canWrite && <PageActionsMenu node={node} onPageAction={onPageAction} onCreateChild={onCreateChild} />}
+    </>
+  );
+}
+
 function SidebarTree({
   nodes,
   pathname,
@@ -373,7 +415,7 @@ function SidebarTree({
     <ul className={`flex flex-col gap-0.5 ${depth > 0 ? 'ms-3 border-l border-[var(--lg-hairline)] ps-2.5' : ''}`}>
       {nodes.map((node) => {
         if (node.type === 'page') {
-          const active = pathname === node.url || pathname === `/edit${node.url.replace(/^\/docs/, '')}`;
+          const active = isOpenPage(pathname, node.url);
           const pageKey = `${space}:page:${node.id ?? node.url}`;
           const hasChildren = Boolean(node.children && node.children.length > 0);
           const isOpen = expandedFolders[pageKey] ?? true;
@@ -420,22 +462,14 @@ function SidebarTree({
                   ) : null}
                   <span className="truncate">{node.name}</span>
                 </Link>
-                <button
-                  type="button"
-                  aria-label={isFavorite(node) ? `取消收藏：${node.name}` : `收藏：${node.name}`}
-                  title={isFavorite(node) ? '取消收藏' : '收藏页面'}
-                  onClick={() => onToggleFavorite(node)}
-                  className="lg-mobile-touch-visible absolute end-7 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 touch-manipulation items-center justify-center rounded-md text-[var(--lg-text-3)] opacity-0 transition group-hover:opacity-100 hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-amber)]"
-                >
-                  <Star
-                    className={isFavorite(node) ? 'fill-[var(--lg-amber)] text-[var(--lg-amber)]' : ''}
-                    size={13}
-                    strokeWidth={1.8}
-                  />
-                </button>
-                {canWrite && (
-                  <PageActionsMenu node={node} onPageAction={onPageAction} onCreateChild={onCreateChild} />
-                )}
+                <PageRowActions
+                  node={node}
+                  isFavorite={isFavorite}
+                  onToggleFavorite={onToggleFavorite}
+                  canWrite={canWrite}
+                  onPageAction={onPageAction}
+                  onCreateChild={onCreateChild}
+                />
               </div>
               {hasChildren && isOpen && (
                 <div className="mt-0.5">
@@ -464,21 +498,62 @@ function SidebarTree({
         const nextFolderPath = folderPath ? `${folderPath}/${node.name}` : node.name;
         const folderKey = `${space}:${nextFolderPath}`;
         const isOpen = expandedFolders[folderKey] ?? true;
+        const home = node.index;
+        const chevron = (
+          <ChevronDown
+            className={`h-3.5 w-3.5 shrink-0 text-[var(--lg-text-3)] transition-transform duration-200 ${
+              isOpen ? '' : '-rotate-90'
+            }`}
+            strokeWidth={1.8}
+          />
+        );
         return (
           <li key={node.name} className="mt-2.5 first:mt-0">
-            <button
-              type="button"
-              onClick={() => onToggleFolder(folderKey, !isOpen)}
-              className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--lg-text)] transition-colors hover:bg-[var(--lg-accent-soft)]"
-            >
-              <span className="truncate">{node.name}</span>
-              <ChevronDown
-                className={`h-3.5 w-3.5 shrink-0 text-[var(--lg-text-3)] transition-transform duration-200 ${
-                  isOpen ? '' : '-rotate-90'
-                }`}
-                strokeWidth={1.8}
-              />
-            </button>
+            {home ? (
+              <div className="flex items-center gap-0.5">
+                <div className="group relative min-w-0 flex-1">
+                  <Link
+                    href={home.url}
+                    data-active={isOpenPage(pathname, home.url) ? 'true' : 'false'}
+                    onClick={() => {
+                      onPageOpen(home);
+                      onNavigate?.();
+                    }}
+                    className="lg-nav-item px-2.5 py-1.5 pe-9 text-[12.5px] font-medium text-[var(--lg-text)]"
+                  >
+                    <span className="truncate">{node.name}</span>
+                  </Link>
+                  <PageRowActions
+                    node={home}
+                    isFavorite={isFavorite}
+                    onToggleFavorite={onToggleFavorite}
+                    canWrite={canWrite}
+                    onPageAction={onPageAction}
+                    onCreateChild={onCreateChild}
+                  />
+                </div>
+                {node.children.length > 0 && (
+                  <button
+                    type="button"
+                    aria-label={isOpen ? `收起目录：${node.name}` : `展开目录：${node.name}`}
+                    aria-expanded={isOpen}
+                    onClick={() => onToggleFolder(folderKey, !isOpen)}
+                    className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-[var(--lg-accent-soft)]"
+                  >
+                    {chevron}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onToggleFolder(folderKey, !isOpen)}
+                className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--lg-text)] transition-colors hover:bg-[var(--lg-accent-soft)]"
+              >
+                <span className="truncate">{node.name}</span>
+                {chevron}
+              </button>
+            )}
             {isOpen && (
               <div className="mt-0.5">
                 <SidebarTree
@@ -1090,9 +1165,14 @@ type PagePermissionGrantState = {
   subjectType: PagePermissionSubjectType;
   subjectId: string;
   role: PagePermissionRole;
+  expiresAt?: string | null;
+  expiresOn?: string;
 };
 
 const ACCESS_LEVELS = { none: '无法访问', viewer: '可查看', editor: '可编辑', manager: '可管理' } as const;
+
+const SELF_LOCKOUT_MESSAGE =
+  '保存后你将无法访问本页。请在页面授权里加上你自己（还要继续管理权限请选 manager），再保存。';
 
 function accessReason(subject: AccessSubject): string {
   if (subject.reason === 'space_admin') return '空间管理员，不受页面限制';
@@ -1157,6 +1237,7 @@ function PagePermissionDialog({
   const [grants, setGrants] = useState<PagePermissionGrantState[]>([]);
   const [effective, setEffective] = useState<EffectiveAccess | null>(null);
   const [candidates, setCandidates] = useState<GrantCandidate[] | null>(null);
+  const [grantSelf, setGrantSelf] = useState<Parameters<typeof locksSelfOut>[0] | null>(null);
   const [loading, setLoading] = useState(true);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -1178,6 +1259,7 @@ function PagePermissionDialog({
       grants: PagePermissionGrantState[];
       effective?: EffectiveAccess;
       candidates?: GrantCandidate[] | null;
+      self?: Parameters<typeof locksSelfOut>[0] | null;
     }>(
       `/api/admin/doc/permissions?space=${encodeURIComponent(space)}&documentId=${encodeURIComponent(node.id)}`,
     )
@@ -1187,6 +1269,7 @@ function PagePermissionDialog({
         setGrants(result.grants ?? []);
         setEffective(result.effective ?? null);
         setCandidates(result.candidates ?? null);
+        setGrantSelf(result.self ?? null);
         setLoaded(true);
         setError(null);
       })
@@ -1211,20 +1294,35 @@ function PagePermissionDialog({
       setError('请为每条授权选择对象，或移除空白行');
       return;
     }
+    if (grants.some((grant) => grant.expiresOn && grant.expiresOn < todayInputValue())) {
+      setError('到期日不能早于今天');
+      return;
+    }
+    if (grantSelf && locksSelfOut(grantSelf, accessMode, grants)) {
+      setError(SELF_LOCKOUT_MESSAGE);
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
       await api(`/api/admin/doc/permissions?space=${encodeURIComponent(space)}&documentId=${encodeURIComponent(node.id)}`, 'PUT', {
         accessMode,
-        grants,
+        grants: grants.map(({ subjectType, subjectId, role, expiresOn }) => ({
+          subjectType,
+          subjectId,
+          role,
+          ...(expiresOn === undefined ? {} : { expiresAt: expiresOn ? endOfDayIso(expiresOn) : null }),
+        })),
       });
       toast.success('页面权限已保存');
       onClose();
     } catch (err) {
       setError(
-        err instanceof ApiError && err.body.error === 'bad_request'
-          ? '有授权对象不是本空间成员或可用的 API Key，请移除该行后再保存。'
-          : (err as Error).message || '保存页面权限失败',
+        err instanceof ApiError && err.body.reasons?.includes('self_lockout')
+          ? SELF_LOCKOUT_MESSAGE
+          : err instanceof ApiError && err.body.error === 'bad_request'
+            ? '有授权对象不是本空间成员或可用的 API Key，请移除该行后再保存。'
+            : (err as Error).message || '保存页面权限失败',
       );
     } finally {
       setBusy(false);
@@ -1278,7 +1376,9 @@ function PagePermissionDialog({
               type="button"
               disabled={!manager || !restricted}
               className="lg-btn lg-btn-sm shrink-0"
-              onClick={() => setGrants((current) => [...current, { subjectType: 'user', subjectId: '', role: 'viewer' }])}
+              onClick={() =>
+                setGrants((current) => [...current, { subjectType: 'user', subjectId: '', role: 'viewer', expiresOn: '' }])
+              }
             >
               添加授权
             </button>
@@ -1303,7 +1403,12 @@ function PagePermissionDialog({
                     className="lg-input !py-1.5 text-[12px]"
                     value={grant.subjectType}
                     onChange={(event) =>
-                      updateGrant(index, { subjectType: event.target.value as PagePermissionSubjectType, subjectId: '' })
+                      updateGrant(index, {
+                        subjectType: event.target.value as PagePermissionSubjectType,
+                        subjectId: '',
+                        expiresAt: null,
+                        expiresOn: '',
+                      })
                     }
                   >
                     <option value="user">成员</option>
@@ -1313,7 +1418,9 @@ function PagePermissionDialog({
                     aria-label={`授权对象 ${index + 1}`}
                     className="lg-input !py-1.5 text-[12px]"
                     value={grant.subjectId}
-                    onChange={(event) => updateGrant(index, { subjectId: event.target.value })}
+                    onChange={(event) =>
+                      updateGrant(index, { subjectId: event.target.value, expiresAt: null, expiresOn: grant.expiresOn ?? '' })
+                    }
                   >
                     <option value="" disabled>
                       {options.length === 0
@@ -1361,6 +1468,12 @@ function PagePermissionDialog({
                   >
                     移除
                   </button>
+                  <GrantExpiryField
+                    label={`授权到期日 ${index + 1}`}
+                    expiresAt={grant.expiresAt}
+                    value={grant.expiresOn}
+                    onChange={(expiresOn) => updateGrant(index, { expiresOn })}
+                  />
                 </div>
                 );
               })

@@ -1,17 +1,18 @@
-export type PageTreeNode =
-  | {
-      type: 'page';
-      id?: string;
-      parentId?: string | null;
-      canEdit?: boolean;
-      canManage?: boolean;
-      name: string;
-      url: string;
-      path: string;
-      version?: number;
-      children?: PageTreeNode[];
-    }
-  | { type: 'folder'; name: string; indexUrl?: string; children: PageTreeNode[] };
+export type PageLeaf = {
+  type: 'page';
+  id?: string;
+  parentId?: string | null;
+  canEdit?: boolean;
+  canManage?: boolean;
+  name: string;
+  url: string;
+  path: string;
+  version?: number;
+  children?: PageTreeNode[];
+};
+
+/** `index` is the directory's home page. It is not repeated in `children`. */
+export type PageTreeNode = PageLeaf | { type: 'folder'; name: string; index?: PageLeaf; children: PageTreeNode[] };
 
 /** Path without extension; a folder index stands for its folder. `index.mdx` -> `[]`. */
 function linkSegments(path: string): string[] {
@@ -92,7 +93,7 @@ export function nestPageChildren(nodes: PageTreeNode[]): PageTreeNode[] {
         continue;
       }
       const children = prune(node.children, false);
-      if (children.length > 0) result.push({ ...node, children });
+      if (children.length > 0 || node.index) result.push({ ...node, children });
     }
     return result;
   };
@@ -100,24 +101,18 @@ export function nestPageChildren(nodes: PageTreeNode[]): PageTreeNode[] {
   return prune(cloned);
 }
 
-export function collectPageNodes(nodes: PageTreeNode[]): Extract<PageTreeNode, { type: 'page' }>[] {
-  const pages: Extract<PageTreeNode, { type: 'page' }>[] = [];
+export function collectPageNodes(nodes: PageTreeNode[]): PageLeaf[] {
+  const pages: PageLeaf[] = [];
   for (const node of nodes) {
     if (node.type === 'page') {
       pages.push(node);
       if (node.children) pages.push(...collectPageNodes(node.children));
     } else {
+      if (node.index) pages.push(node.index);
       pages.push(...collectPageNodes(node.children));
     }
   }
   return pages;
-}
-
-function collectFolderIndexUrls(nodes: PageTreeNode[]): string[] {
-  return nodes.flatMap((node) => [
-    ...(node.type === 'folder' && node.indexUrl ? [node.indexUrl] : []),
-    ...collectFolderIndexUrls(node.children ?? []),
-  ]);
 }
 
 /**
@@ -132,7 +127,7 @@ export function pageAfterDelete(
   const pages = collectPageNodes(nodes).filter((page) => page.url !== deleted.url);
   const parent = deleted.parentId ? pages.find((page) => page.id === deleted.parentId) : undefined;
   if (parent) return parent.url;
-  const urls = new Set([...pages.map((page) => page.url), ...collectFolderIndexUrls(nodes)]);
+  const urls = new Set(pages.map((page) => page.url));
   const segments = linkSegments(deleted.path);
   while (segments.length > 0) {
     segments.pop();
@@ -175,6 +170,19 @@ export function visibleRecentPages<T extends { space: string; path: string; name
   });
 }
 
+/** Whether saving these page permissions would leave the person saving them unable to open the page. */
+export function locksSelfOut(
+  self: { subjectType: string; subjectId: string; needsGrant: boolean },
+  accessMode: 'inherit' | 'restricted',
+  grants: ReadonlyArray<{ subjectType: string; subjectId: string }>,
+): boolean {
+  return (
+    accessMode === 'restricted' &&
+    self.needsGrant &&
+    !grants.some((grant) => grant.subjectType === self.subjectType && grant.subjectId === self.subjectId)
+  );
+}
+
 export type PageMenuAction = 'permissions' | 'child' | 'rename' | 'link' | 'move' | 'delete';
 
 /** Page menu entries the reader can carry out, with a note when some are left out. */
@@ -200,15 +208,16 @@ export function findPageBreadcrumbs(
   trail: string[] = [],
 ): string[] {
   for (const node of nodes) {
+    const isCurrent = (url: string) => pathname === url || pathname === `/edit${url.replace(/^\/docs/, '')}`;
     if (node.type === 'page') {
-      const editUrl = `/edit${node.url.replace(/^\/docs/, '')}`;
-      if (pathname === node.url || pathname === editUrl) return [...trail, node.name];
+      if (isCurrent(node.url)) return [...trail, node.name];
       if (node.children) {
         const found = findPageBreadcrumbs(node.children, pathname, [...trail, node.name]);
         if (found.length > 0) return found;
       }
       continue;
     }
+    if (node.index && isCurrent(node.index.url)) return [...trail, node.name];
     const found = findPageBreadcrumbs(node.children, pathname, [...trail, node.name]);
     if (found.length > 0) return found;
   }
