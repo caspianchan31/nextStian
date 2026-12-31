@@ -48,6 +48,7 @@ import { toast } from 'sonner';
 import { isAdminRole, isOwnerRole, type ApiKeyWriteMode, type UserRole } from '@/lib/auth/types';
 import { ApiError, api, copyPendingText, copyText, formatTime } from '@/lib/client/api';
 import { setPlaygroundKey } from '@/lib/client/key-store';
+import { editablePathPrefixes, spacesWithoutPaths, toggleSpacePrefixes } from '@/lib/client/key-paths';
 import { loadKeyToken, readStoredKeyTokens, uploadStoredKeyTokens } from '@/lib/client/key-token-store';
 import { useSessionState } from '@/lib/client/session';
 import {
@@ -1046,7 +1047,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
     setName(key.name);
     setScopes(key.scopes);
     setWriteMode(key.writeMode === 'propose' ? 'propose' : 'direct');
-    setPrefixes(key.pathPrefixes.map(showPrefix).join(', '));
+    setPrefixes(editablePathPrefixes(key.pathPrefixes, key.spaceSlugs ?? []));
     setSelectedSpaceIds(key.spaceIds && key.spaceIds.length > 0 ? key.spaceIds : ['space_main']);
     window.setTimeout(() => document.getElementById('key-name')?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 0);
   }, []);
@@ -1088,14 +1089,20 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
   }
 
   function toggleSpace(spaceId: string) {
-    setSelectedSpaceIds((prev) => {
-      if (prev.includes(spaceId)) {
-        if (prev.length <= 1) return prev;
-        return prev.filter((id) => id !== spaceId);
-      }
-      return [...prev, spaceId];
-    });
+    const checked = !selectedSpaceIds.includes(spaceId);
+    if (!checked && selectedSpaceIds.length <= 1) return;
+    const slug = spaceSlugById.get(spaceId);
+    if (slug) {
+      const previousSlugs = selectedSpaceIds.flatMap((id) => spaceSlugById.get(id) ?? []);
+      setPrefixes((prev) => toggleSpacePrefixes(prev, previousSlugs, slug, checked));
+    }
+    setSelectedSpaceIds((prev) => (checked ? [...prev, spaceId] : prev.filter((id) => id !== spaceId)));
   }
+
+  const uncoveredSlugs = spacesWithoutPaths(
+    prefixes,
+    selectedSpaceIds.flatMap((id) => spaceSlugById.get(id) ?? []),
+  );
 
   const revokeKey = useCallback(
     async (key: Key) => {
@@ -1491,6 +1498,11 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               );
             })}
           </div>
+          {uncoveredSlugs.length > 0 && (
+            <p role="alert" className="text-[11.5px] text-amber-700 dark:text-amber-400">
+              路径前缀没有覆盖 {uncoveredSlugs.join('、')}，这把 Key 读不到其中任何页面，签发或改动空间、路径前缀时保存会被拒绝。填 * 放行所选空间的全部路径，或追加 {uncoveredSlugs.map((slug) => `${slug}/*`).join(', ')}。
+            </p>
+          )}
         </div>
 
         {/* Write Mode Segmented Control (v0.4 Direct vs Propose) */}
