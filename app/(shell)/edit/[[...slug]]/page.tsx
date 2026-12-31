@@ -26,6 +26,8 @@ export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
   const searchParams = await props.searchParams;
   const startCreate = searchParams.new === '1';
   const parentId = typeof searchParams.parentId === 'string' ? searchParams.parentId.trim() : '';
+  const folder =
+    typeof searchParams.folder === 'string' ? searchParams.folder.trim().replace(/^\/+|\/+$/g, '') : '';
   const principal = await resolvePrincipal();
   const db = await ensureDbReady();
   const visibleSpaces = await listVisibleSpaceSlugs(principal, db);
@@ -106,6 +108,7 @@ export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
             initialUrl={initialUrl}
             startCreate={startCreate}
             parentId={parentId || undefined}
+            folder={folder || undefined}
             canRollback={canRollback}
             renderPreview={renderDraftPreview}
           />

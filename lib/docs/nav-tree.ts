@@ -38,6 +38,7 @@ function serializeTree(nodes: PageTree.Node[], pageByUrl: PageByUrl): PageTreeNo
       result.push({
         type: 'folder',
         name: typeof node.name === 'string' ? node.name : '目录',
+        ...(node.$ref?.folder ? { path: node.$ref.folder } : {}),
         ...iconField(node.icon),
         index: node.index && pageByUrl.has(node.index.url) ? serializePage(node.index, pageByUrl) : undefined,
         children: serializeTree(node.children, pageByUrl),

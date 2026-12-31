@@ -13,10 +13,15 @@ export type PageLeaf = {
   children?: PageTreeNode[];
 };
 
-/** `index` is the directory's home page. It is not repeated in `children`. `icon` comes from `meta.json`. */
+/**
+ * `index` is the directory's home page. It is not repeated in `children`. `icon` comes from `meta.json`.
+ * `path` is the space-relative directory, e.g. `guides/setup`.
+ */
 export type PageTreeNode =
   | PageLeaf
-  | { type: 'folder'; name: string; icon?: string; index?: PageLeaf; children: PageTreeNode[] };
+  | { type: 'folder'; name: string; path?: string; icon?: string; index?: PageLeaf; children: PageTreeNode[] };
+
+export type PageFolderNode = Extract<PageTreeNode, { type: 'folder' }>;
 
 /** Path without extension; a folder index stands for its folder. `index.mdx` -> `[]`. */
 function linkSegments(path: string): string[] {
@@ -261,4 +266,195 @@ export function collectPageIcons(trees: Record<string, PageTreeNode[]>): Map<str
 
 export function pageIconFor(icons: ReadonlyMap<string, string>, url: string): string | undefined {
   return icons.get(decodedUrl(url));
+}
+
+/** The link of a directory. Without a home page it opens the directory overview. */
+export function folderLink(space: string, folder: PageFolderNode): string | null {
+  if (folder.index) return folder.index.url;
+  return folder.path ? pageLink(space, folder.path) : null;
+}
+
+/** The directory at `segments`, searched by its path. Only directories without a home page have no page there. */
+export function findFolderNode(nodes: PageTreeNode[], folderPath: string): PageFolderNode | null {
+  for (const node of nodes) {
+    if (node.type === 'folder' && node.path === folderPath) return node;
+    if (node.children) {
+      const found = findFolderNode(node.children, folderPath);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+/** Key of a sidebar row, shared by the tree renderer and the drag-and-drop planner. */
+export function treeRowKey(node: PageTreeNode): string {
+  if (node.type === 'page') return `page:${node.id ?? node.url}`;
+  return `folder:${node.path ?? node.name}`;
+}
+
+/**
+ * Where a dropped page goes. `reorder` keeps the page under its current parent and only changes
+ * its place; `move` also changes the parent and asks for confirmation because links change.
+ */
+export type TreePlacement = { beforeId: string } | { afterId: string };
+export type TreeDropPlan =
+  | ({ type: 'reorder' } & TreePlacement)
+  | ({ type: 'move'; parentId: string | null } & Partial<{ beforeId: string; afterId: string }>);
+export type TreeDropOperation = 'reorder-before' | 'reorder-after' | 'combine';
+
+type TreeContainer = {
+  key: string;
+  /** The page whose children these rows are. `null` for the space root and for directories without a home page. */
+  parent: PageLeaf | null;
+  /** Directories without a home page have no page to move into. */
+  droppable: boolean;
+  owner: TreeRow | null;
+  rows: TreeRow[];
+};
+
+type TreeRow = {
+  key: string;
+  /** The page that moves with this row: the page itself, or a directory's home page. */
+  anchor?: PageLeaf;
+  container: TreeContainer;
+  childContainer?: TreeContainer;
+};
+
+const ROOT_CONTAINER = 'root';
+
+function pageContainerKey(page: PageLeaf) {
+  return `page:${page.id}`;
+}
+
+export type TreeIndex = {
+  rows: Map<string, TreeRow>;
+  byAnchor: Map<string, TreeRow>;
+  root: TreeContainer;
+};
+
+export function indexTree(nodes: PageTreeNode[]): TreeIndex {
+  const rows = new Map<string, TreeRow>();
+  const byAnchor = new Map<string, TreeRow>();
+  const root: TreeContainer = { key: ROOT_CONTAINER, parent: null, droppable: true, owner: null, rows: [] };
+  const visit = (items: PageTreeNode[], container: TreeContainer) => {
+    for (const node of items) {
+      const anchor = node.type === 'page' ? node : node.index;
+      const row: TreeRow = { key: treeRowKey(node), anchor: anchor?.id ? anchor : undefined, container };
+      container.rows.push(row);
+      rows.set(row.key, row);
+      if (row.anchor) byAnchor.set(row.anchor.id!, row);
+      const children = node.children ?? [];
+      if (node.type === 'folder' || children.length > 0) {
+        row.childContainer = {
+          key: row.anchor ? pageContainerKey(row.anchor) : row.key,
+          parent: row.anchor ?? null,
+          droppable: Boolean(row.anchor),
+          owner: row,
+          rows: [],
+        };
+        visit(children, row.childContainer);
+      }
+    }
+  };
+  visit(nodes, root);
+  return { rows, byAnchor, root };
+}
+
+function isInside(row: TreeRow, ancestor: TreeRow): boolean {
+  let current: TreeRow | null = row;
+  while (current) {
+    if (current === ancestor) return true;
+    current = current.container.owner;
+  }
+  return false;
+}
+
+function lastAnchor(rows: readonly TreeRow[], skip: TreeRow): PageLeaf | undefined {
+  return rows.filter((row) => row !== skip && row.anchor).at(-1)?.anchor;
+}
+
+function placementNextTo(
+  container: TreeContainer,
+  target: TreeRow,
+  source: TreeRow,
+  side: 'before' | 'after',
+): TreePlacement | null {
+  const rows = container.rows.filter((row) => row !== source);
+  const at = rows.indexOf(target);
+  if (container === source.container) {
+    const sourceAt = container.rows.indexOf(source);
+    const targetAt = container.rows.indexOf(target);
+    if (side === 'before' ? sourceAt === targetAt - 1 : sourceAt === targetAt + 1) return null;
+  }
+  if (target.anchor) return side === 'before' ? { beforeId: target.anchor.id! } : { afterId: target.anchor.id! };
+  const neighbour =
+    side === 'before'
+      ? rows.slice(0, at).reverse().find((row) => row.anchor)
+      : rows.slice(at + 1).find((row) => row.anchor);
+  if (!neighbour?.anchor) return null;
+  return side === 'before' ? { afterId: neighbour.anchor.id! } : { beforeId: neighbour.anchor.id! };
+}
+
+function canMoveFrom(source: TreeRow | undefined): source is TreeRow & { anchor: PageLeaf } {
+  return Boolean(source?.anchor && canDragTreePage(source.anchor));
+}
+
+/** Pages the reader may pick up in the sidebar. The space home page stays where it is. */
+export function canDragTreePage(page: PageLeaf): boolean {
+  return Boolean(page.id) && page.canManage !== false && !/^index\.(?:md|mdx)$/i.test(page.path);
+}
+
+/** Pages only move into a directory that has a page to hang them under; reordering in place is always possible. */
+function canPlaceIn(container: TreeContainer, source: TreeRow): boolean {
+  if (container.parent?.canEdit === false) return false;
+  return container.droppable || container === source.container;
+}
+
+/** What dropping the page `sourceId` on the row `targetKey` would do, or `null` when it is not allowed or changes nothing. */
+export function planTreeDrop(
+  index: TreeIndex,
+  sourceId: string,
+  targetKey: string,
+  operation: TreeDropOperation,
+): TreeDropPlan | null {
+  const source = index.byAnchor.get(sourceId);
+  const target = index.rows.get(targetKey);
+  if (!canMoveFrom(source) || !target || isInside(target, source)) return null;
+  if (operation === 'combine') {
+    const parent = target.anchor;
+    if (!parent || parent.canEdit === false || pageContainerKey(parent) === source.container.key) return null;
+    const after = target.childContainer && lastAnchor(target.childContainer.rows, source);
+    return { type: 'move', parentId: parent.id!, ...(after ? { afterId: after.id! } : {}) };
+  }
+  const container = target.container;
+  if (!canPlaceIn(container, source)) return null;
+  const placement = placementNextTo(container, target, source, operation === 'reorder-before' ? 'before' : 'after');
+  if (!placement) return null;
+  if (container === source.container) return { type: 'reorder', ...placement };
+  return { type: 'move', parentId: container.parent?.id ?? null, ...placement };
+}
+
+/** Dropping on the "页面" heading: the end of the space root. */
+export function planRootDrop(index: TreeIndex, sourceId: string): TreeDropPlan | null {
+  const source = index.byAnchor.get(sourceId);
+  if (!canMoveFrom(source) || source.container === index.root) return null;
+  const after = lastAnchor(index.root.rows, source);
+  return { type: 'move', parentId: null, ...(after ? { afterId: after.id! } : {}) };
+}
+
+/** Menu and keyboard alternative to dragging: one step up or down among the page's siblings. */
+export function treeStepPlans(index: TreeIndex, pageId: string): { up?: TreePlacement; down?: TreePlacement } {
+  const source = index.byAnchor.get(pageId);
+  if (!canMoveFrom(source)) return {};
+  const container = source.container;
+  if (!canPlaceIn(container, source)) return {};
+  const at = container.rows.indexOf(source);
+  const previous = container.rows[at - 1];
+  const next = container.rows[at + 1];
+  const up = previous && placementNextTo(container, previous, source, 'before');
+  const down = next && placementNextTo(container, next, source, 'after');
+  return {
+    ...(up ? { up } : {}),
+    ...(down ? { down } : {}),
+  };
 }
