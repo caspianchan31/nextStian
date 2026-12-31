@@ -269,21 +269,24 @@ Exit criteria require round-trip fixtures, revision recovery after conversion fa
 
 Fixes self-locking page permissions, unopenable folder home pages, silent load failures, keys that could not read a selected space, and keys shown in full in the playground. Invitations are read-only unless editing is chosen. See `docs/releases/2026-12-31-v2.0.1-release.md` and `docs/releases/2026-12-31-v2.0.2-release.md`.
 
-### v2.1 — Optional Sky Theme *(Current Release: v2.1.0)*
+### v2.1 — Optional Sky Theme *(Released: v2.1.0)*
 
 Adds the sky theme as an opt-in appearance; the default appearance is unchanged. Adding an existing account to a space now defaults to read-only. See `docs/releases/2026-12-31-v2.1.0-release.md`.
+
+### v2.1.2 — Safer Attachment Storage *(Current Release: v2.1.2)*
+
+Deleted attachments can be restored for 30 days. Adds a read cache for S3-compatible storage, a storage migration command and a clear upload error when storage is unavailable. The editor preview now matches the published page. See `docs/releases/2026-12-31-v2.1.2-release.md`.
 
 ## Planned Order
 
 Order decided on 2026-12-31 and revised the same day. Dates and detailed scope are set per release.
 
 1. **v2.1.1 — Off-site database backups.** Scheduled off-site database backups with a restore drill. This is a deployment change, not a code release. See `docs/planning/2026-12-31-backup-restore-plan.md`.
-2. **v2.1.2 — Safer attachment storage.** Attachments are soft-deleted and purged after 30 days, a bounded local read cache, a checksum-verified storage migration command, and a clear error when storage is unavailable.
-3. **v2.2 — One navigation and hierarchy, and writing.** Each feature gets a single entry point, and the editor preview matches the published page. Aligned page tree rows and page icons (`docs/planning/2026-12-31-sidebar-icons-plan.md`). Autosave, block editing on by default, and moves across parents in one transaction (`docs/planning/2026-12-31-reuse-review.md`).
-4. **v2.3 — Recovery and AI control.** Space recycle bin, clearer restore previews, stale proposal marking, one place to review and revoke keys and apps. One command to back up and restore the database and attachments on both engines.
-5. **v2.4 — Take content with you.** Export with images, backlinks and broken link checks.
-6. **v2.5 — Database views.** Table, board and calendar views over page properties.
-7. **v2.6 — Real-time collaboration.** Simultaneous editing on top of the existing revision history.
+2. **v2.2 — One navigation and hierarchy, and writing.** Each feature gets a single entry point. Aligned page tree rows and page icons (`docs/planning/2026-12-31-sidebar-icons-plan.md`). Autosave, block editing on by default, and moves across parents in one transaction (`docs/planning/2026-12-31-reuse-review.md`).
+3. **v2.3 — Recovery and AI control.** Space recycle bin, clearer restore previews, stale proposal marking, one place to review and revoke keys and apps. One command to back up and restore the database and attachments on both engines.
+4. **v2.4 — Take content with you.** Export with images, backlinks and broken link checks.
+5. **v2.5 — Database views.** Table, board and calendar views over page properties.
+6. **v2.6 — Real-time collaboration.** Simultaneous editing on top of the existing revision history.
 
 ## Cross-release commitments
 
