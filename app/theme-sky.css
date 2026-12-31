@@ -265,10 +265,6 @@
   color: var(--lg-text-3);
 }
 
-.sky [data-sky='sidebar-crumbs'] {
-  display: none;
-}
-
 .sky [data-sky='tree'] li > button,
 .sky [data-page-shortcuts] section > div:first-child {
   padding-inline: 10px;

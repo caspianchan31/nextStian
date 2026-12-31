@@ -394,7 +394,7 @@ export function TopIsland({
             type="button"
             onClick={onSearch}
             aria-label="打开命令面板"
-            className="lg-btn lg-btn-pill lg-btn-icon max-sm:!h-7 max-sm:!w-7 lg:hidden"
+            className={`lg-btn lg-btn-pill lg-btn-icon max-sm:!h-7 max-sm:!w-7 ${sidebarCollapsed ? '' : 'lg:hidden'}`}
           >
             <Search className="h-3.5 w-3.5 text-[var(--lg-text-2)]" strokeWidth={1.9} />
           </button>

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdminGate } from '@/components/admin-gate';
 import { AppShell, type NavNode } from '@/components/app-shell';
 import { setSessionSnapshot } from '@/lib/client/session';
+import { buildSpaceSwitchUrl } from '@/lib/client/spaces';
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ refresh: () => {}, replace: () => {}, push: () => {} }),
@@ -78,5 +79,32 @@ describe('sky theme shell', () => {
     const alert = await find('[role="alert"]');
     expect(alert.textContent).toContain('没能读取账号状态');
     expect(alert.querySelector('button')?.textContent).toBe('重试');
+  });
+
+  it('remembers a collapsed sidebar, keeps it out of the tab order and offers search in the top bar', async () => {
+    window.localStorage.setItem('nextstian:sidebar-collapsed:v1', '1');
+    render(null);
+
+    const aside = await find('aside[aria-label="文档目录"][inert]');
+    expect(aside.querySelector('[data-sky="sidebar"]')).not.toBeNull();
+    await find('header[data-sky="topbar"] [aria-label="打开命令面板"]');
+
+    (await find('header[data-sky="topbar"] [aria-label="切换目录侧栏"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(container.querySelector('aside[aria-label="文档目录"]')?.hasAttribute('inert')).toBe(false));
+    expect(window.localStorage.getItem('nextstian:sidebar-collapsed:v1')).toBeNull();
+    expect(container.querySelector('header[data-sky="topbar"] [aria-label="打开命令面板"]')).toBeNull();
+  });
+
+  it('has no second breadcrumb in the sidebar', async () => {
+    render(null);
+    await find('[data-sky="sidebar"] a[data-folder-home]');
+    expect(container.querySelector('[aria-label="面包屑"]')).toBeNull();
+  });
+});
+
+describe('switching spaces', () => {
+  it('stays on the proposals page and puts the space in the address', () => {
+    expect(buildSpaceSwitchUrl('/proposals', 'team')).toBe('/proposals?space=team');
+    expect(buildSpaceSwitchUrl('/proposals', 'main')).toBe('/proposals?space=main');
   });
 });

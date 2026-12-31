@@ -94,4 +94,26 @@ export function toggleFavorite(preferences: PagePreferences, space: string, path
   };
 }
 
+const SIDEBAR_KEY = 'nextstian:sidebar-collapsed:v1';
+
+/** Whether the reader collapsed the desktop sidebar last time. */
+export function readSidebarCollapsed(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(SIDEBAR_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function writeSidebarCollapsed(collapsed: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (collapsed) window.localStorage.setItem(SIDEBAR_KEY, '1');
+    else window.localStorage.removeItem(SIDEBAR_KEY);
+  } catch {
+    // Storage errors only mean the choice is not remembered.
+  }
+}
+
 export { MAX_RECENT };

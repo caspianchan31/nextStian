@@ -170,8 +170,9 @@ describe('three-level page breadcrumbs', () => {
     const props = await shellProps(owner);
     expect(findPageBreadcrumbs(props.treesBySpace!.main, url)).toEqual(titles);
 
-    const trail = /aria-label="面包屑">(.*?)<ul/.exec(await sidebar(owner, url))![1];
-    expect(trail.replace(/<[^>]+>/g, '|').split('|').filter(Boolean)).toEqual(titles);
+    const html = await sidebar(owner, url);
+    expect(html).not.toContain('aria-label="面包屑"');
+    expect(html).toMatch(/data-page-drop-root[^>]*>.*?title="Main"[^>]*>页面</);
 
     const header = /data-sky="article-crumbs"[^>]*>(.*?)<\/div>/.exec(
       await readingPage(owner, 'main', 'handbook', 'release', 'rollback'),

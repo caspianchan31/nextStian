@@ -28,7 +28,7 @@ import {
   useRole,
 } from '@floating-ui/react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ChevronRight, FileText, Folder, History, MoreHorizontal, PanelLeft, Plus, Search, Star, X } from 'lucide-react';
+import { ChevronRight, FileText, History, MoreHorizontal, PanelLeft, Plus, Search, Star, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { isAdminRole } from '@/lib/auth/types';
 import { api, ApiError } from '@/lib/client/api';
@@ -58,7 +58,6 @@ import {
   resolveMoveChoice,
   splitPageLink,
   visibleRecentPages,
-  type PageCrumb,
   type PageMenuAction,
   type PageTreeNode,
 } from '@/lib/client/page-tree';
@@ -68,9 +67,11 @@ import {
   emptyPagePreferences,
   pagePreferenceKey,
   readPagePreferences,
+  readSidebarCollapsed,
   rememberRecentPage,
   toggleFavorite,
   writePagePreferences,
+  writeSidebarCollapsed,
   type PagePreferences,
   type RecentPagePreference,
 } from '@/lib/client/page-preferences';
@@ -601,7 +602,6 @@ function SidebarBody({
   onToggleFolder,
   recentPages,
   favoritePages,
-  breadcrumbs,
   canWrite,
   onPageAction,
   onCreateChild,
@@ -624,7 +624,6 @@ function SidebarBody({
   onToggleFolder: (key: string, open: boolean) => void;
   recentPages: RecentPagePreference[];
   favoritePages: PageActionNode[];
-  breadcrumbs: PageCrumb[];
   canWrite: boolean;
   onPageAction: (action: PageActionKind, node: PageActionNode) => void;
   onCreateChild: (node: PageActionNode) => void;
@@ -782,8 +781,7 @@ function SidebarBody({
           }`}
           {...drag?.targetProps(null)}
         >
-          {!sky && <Folder className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />}
-          <span className="truncate text-[var(--lg-text-2)]" title={activeSpace}>{sky ? '页面' : spaceName}</span>
+          <span className="truncate text-[var(--lg-text-2)]" title={spaceName}>页面</span>
           {drag?.dragging && <span className="truncate text-[11px]">拖到这里移到根目录</span>}
           {canWrite && !sky && (
             <button
@@ -797,17 +795,6 @@ function SidebarBody({
             </button>
           )}
         </div>
-        {breadcrumbs.length > 0 && (
-          <div data-sky="sidebar-crumbs" className="mb-2 flex items-center gap-1 overflow-hidden px-2.5 text-[10.5px] text-[var(--lg-text-3)]" aria-label="面包屑">
-            {breadcrumbs.map((crumb, index) => (
-              <span key={`${crumb.name}-${index}`} className="inline-flex min-w-0 items-center gap-1">
-                {index > 0 && <ChevronRight className="h-3 w-3 shrink-0" strokeWidth={1.8} />}
-                {crumb.icon && <PageIcon icon={crumb.icon} kind={crumb.kind} className="!h-3.5 !w-3.5 !text-[11px]" />}
-                <span className={index === breadcrumbs.length - 1 ? 'truncate text-[var(--lg-text-2)]' : 'truncate'}>{crumb.name}</span>
-              </span>
-            ))}
-          </div>
-        )}
         {tree.length > 0 ? (
           <SidebarTree
             nodes={tree}
@@ -1533,6 +1520,12 @@ export function AppShell({
 
   useEffect(() => {
     setPagePreferences(readPagePreferences());
+    setCollapsed(readSidebarCollapsed());
+  }, []);
+
+  const collapseSidebar = useCallback((next: boolean) => {
+    setCollapsed(next);
+    writeSidebarCollapsed(next);
   }, []);
 
   const updatePagePreferences = useCallback((update: (previous: PagePreferences) => PagePreferences) => {
@@ -1735,7 +1728,7 @@ export function AppShell({
     if (typeof window !== 'undefined' && window.innerWidth < 1024) {
       setMobileOpen((v) => !v);
     } else {
-      setCollapsed((v) => !v);
+      collapseSidebar(!collapsed);
     }
   }
 
@@ -1748,6 +1741,7 @@ export function AppShell({
       {/* Left Zone: Borderless Architectural Sidebar directly on #F5F5F4 / #090A0D canvas */}
       <aside
         aria-label="文档目录"
+        inert={collapsed}
         className={`hidden shrink-0 transition-[width,opacity] duration-200 lg:block ${
           collapsed ? 'w-0 overflow-hidden opacity-0' : 'w-[264px] opacity-100'
         }`}
@@ -1760,7 +1754,7 @@ export function AppShell({
             tree={activeTree}
             pathname={pathname}
             onSearch={openSearch}
-            onClose={() => setCollapsed(true)}
+            onClose={() => collapseSidebar(true)}
             onSpacesSync={setSpaces}
             onSpaceCreated={handleSpaceCreated}
             onQuickCreate={handleQuickCreate}
@@ -1771,7 +1765,6 @@ export function AppShell({
             onToggleFolder={handleToggleFolder}
             recentPages={recentPages}
             favoritePages={favoritePages}
-            breadcrumbs={breadcrumbs}
             canWrite={canWriteActiveSpace}
             onPageAction={handlePageAction}
             onCreateChild={handleCreateChild}
@@ -1818,7 +1811,6 @@ export function AppShell({
                 onToggleFolder={handleToggleFolder}
                 recentPages={recentPages}
                 favoritePages={favoritePages}
-                breadcrumbs={breadcrumbs}
                 canWrite={canWriteActiveSpace}
                 onPageAction={handlePageAction}
                 onCreateChild={handleCreateChild}
@@ -1835,6 +1827,7 @@ export function AppShell({
           {sky ? (
             <SkyTopBar
               onToggleSidebar={handleToggleSidebar}
+              onSearch={openSearch}
               onAskAI={handleToggleAI}
               onToggleAssets={toggleAssetDrawer}
               assetsOpen={assetsOpen}
