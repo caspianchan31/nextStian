@@ -59,6 +59,7 @@ export interface ApiErrorBody {
   currentVersion?: number;
   reasons?: string[];
   blockEditor?: string;
+  spacesWithoutPaths?: string[];
 }
 
 /** The Chinese sentence for a refused request. The API and MCP keep answering in English. */
@@ -68,6 +69,10 @@ export function apiErrorMessage(status: number, body: ApiErrorBody): string {
   }
   const raw = typeof body.message === 'string' ? body.message.trim() : '';
   if (/^[\u4e00-\u9fff]/.test(raw)) return raw;
+  if (body.spacesWithoutPaths?.length) {
+    const examples = body.spacesWithoutPaths.map((slug) => `${slug}/*`).join(', ');
+    return `路径前缀没有覆盖 ${body.spacesWithoutPaths.join('、')}，这把 Key 读不到其中任何页面。填 * 放行所选空间的全部路径，或追加 ${examples}。`;
+  }
   const known = SERVER_MESSAGES.find(([pattern]) => pattern.test(raw));
   if (known) return raw.replace(known[0], known[1]);
   const code = body.error ?? '';

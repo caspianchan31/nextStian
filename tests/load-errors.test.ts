@@ -3,6 +3,7 @@ import { createElement, type ReactElement } from 'react';
 import { MotionGlobalConfig } from 'motion/react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AccessReviewPanel } from '@/components/access-review-panel';
 import { AdminGate } from '@/components/admin-gate';
 import { AuditPanel } from '@/components/audit-panel';
 import { AcceptInviteForm } from '@/components/auth-forms';
@@ -103,6 +104,9 @@ describe('the wording of a refused request', () => {
       '该空间未开启块编辑，请改用源码编辑保存。',
     );
     expect(apiErrorMessage(409, { error: 'version_conflict', currentVersion: 3 })).toContain('现在是 v3');
+    expect(apiErrorMessage(400, { error: 'bad_request', message: 'No path prefix covers space "team"', spacesWithoutPaths: ['team'] })).toBe(
+      '路径前缀没有覆盖 team，这把 Key 读不到其中任何页面。填 * 放行所选空间的全部路径，或追加 team/*。',
+    );
   });
 
   it('has a readable fallback for codes it does not know', () => {
@@ -210,6 +214,20 @@ describe('the audit panel', () => {
     broken = false;
     await retry();
     await shows('暂无操作记录');
+  });
+});
+
+describe('the access review panel', () => {
+  it('does not call a failed request no reviews', async () => {
+    let broken = true;
+    route = () => (broken ? down : { body: { reviews: [] } });
+    render(createElement(AccessReviewPanel, { spaceSlug: 'main', onApproved: async () => {} }));
+    await shows('没能读取访问复查记录');
+    expect(text()).not.toContain('还没有发起过访问复查');
+
+    broken = false;
+    await retry();
+    await shows('还没有发起过访问复查');
   });
 });
 
