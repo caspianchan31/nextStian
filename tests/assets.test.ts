@@ -1460,6 +1460,7 @@ describe('page-bound asset ACL', () => {
     });
     const db = await getDb();
     const [space] = await db.select().from(schema.spaces).where(eq(schema.spaces.id, 'space_main')).limit(1);
+    await db.update(schema.spaceMembers).set({ role: 'editor' }).where(eq(schema.spaceMembers.userId, member.user.id));
     await updatePageAccess(db, owner.principal, space!, 'owner', {
       id: parent.docId, spaceId: 'space_main', accessMode: 'inherit', path: parent.path,
     }, { accessMode: 'restricted', grants: [] });

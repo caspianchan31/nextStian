@@ -48,6 +48,7 @@ export const PLATFORM_MIGRATIONS = [
   '0015_api_key_recovery',
   '0016_governance',
   '0017_block_editor',
+  '0018_invitation_space_role',
 ] as const;
 
 export function platformContractPayload(origin: string) {

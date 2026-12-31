@@ -15,11 +15,14 @@ import {
 
 export type InvitationStatus = 'pending' | 'accepted' | 'revoked' | 'expired';
 export type InvitableRole = 'admin' | 'member';
+export type InvitableSpaceRole = 'viewer' | 'editor';
+export type InvitedMainRole = InvitableSpaceRole | 'admin';
 
 export interface PublicInvitation {
   id: string;
   email: string | null;
   role: UserRole;
+  spaceRole: InvitedMainRole;
   createdBy: string;
   createdByName?: string;
   expiresAt: string;
@@ -35,6 +38,7 @@ export interface InvitationInspection {
   reason?: 'not_found' | 'revoked' | 'expired' | 'accepted';
   email?: string | null;
   role?: UserRole;
+  spaceRole?: InvitedMainRole;
   expiresAt?: string;
 }
 
@@ -81,11 +85,17 @@ function invitationStatus(row: InvitationRow, now = Date.now()): InvitationStatu
   return 'pending';
 }
 
+/** Member invitations issued before `space_role` existed carry null and keep their editor grant. */
+function invitedMainRole(invitation: Pick<InvitationRow, 'role' | 'spaceRole'>): InvitedMainRole {
+  return invitation.role === 'admin' ? 'admin' : (invitation.spaceRole ?? 'editor');
+}
+
 function toPublicInvitation(row: InvitationRow, createdByName?: string): PublicInvitation {
   return {
     id: row.id,
     email: row.email,
     role: row.role,
+    spaceRole: invitedMainRole(row),
     createdBy: row.createdBy,
     createdByName,
     expiresAt: row.expiresAt.toISOString(),
@@ -106,6 +116,7 @@ function assertCanManageInvitations(actor: UserPrincipal): void {
 export interface CreateInvitationInput {
   email?: string | null;
   role?: string;
+  spaceRole?: string;
   expiresInDays?: number;
 }
 
@@ -126,6 +137,15 @@ export async function createInvitation(
     throw new DocsError('forbidden', 'Only the site owner can issue admin invitations');
   }
   const role: InvitableRole = requestedRole;
+
+  if (input.spaceRole !== undefined && role === 'admin') {
+    throw new DocsError('bad_request', '"spaceRole" only applies to member invitations');
+  }
+  const requestedSpaceRole = input.spaceRole ?? 'viewer';
+  if (requestedSpaceRole !== 'viewer' && requestedSpaceRole !== 'editor') {
+    throw new DocsError('bad_request', 'Invitation spaceRole must be "viewer" or "editor"');
+  }
+  const spaceRole: InvitableSpaceRole | null = role === 'admin' ? null : requestedSpaceRole;
 
   let email: string | null = null;
   if (typeof input.email === 'string') {
@@ -155,6 +175,7 @@ export async function createInvitation(
       id,
       email,
       role,
+      spaceRole,
       tokenHash: hash,
       createdBy: actor.userId,
       expiresAt,
@@ -252,6 +273,7 @@ export async function inspectInvitation(token: string): Promise<InvitationInspec
     valid: true,
     email: inv.email,
     role: inv.role,
+    spaceRole: invitedMainRole(inv),
     expiresAt: inv.expiresAt.toISOString(),
   };
 }
@@ -374,13 +396,12 @@ export async function acceptInvitation(input: AcceptInvitationInput): Promise<Us
     }
 
     // Automatically grant access to the default `main` space only; never auto-join private spaces.
-    const mainSpaceRole = assignedRole === 'admin' ? 'admin' : 'editor';
     await tx
       .insert(schema.spaceMemberGrants)
       .values({
         spaceId: DEFAULT_SPACE_ID,
         userId,
-        role: mainSpaceRole,
+        role: invitedMainRole(inv),
         createdAt: now,
         updatedAt: now,
       })

@@ -36,7 +36,16 @@ export async function POST(request: Request) {
               throw new DocsError('bad_request', '"expiresInDays" must be a number');
             })();
 
-    return createInvitation(user, { email, role, expiresInDays });
+    const spaceRole =
+      body.spaceRole === undefined
+        ? undefined
+        : typeof body.spaceRole === 'string'
+          ? assertNoNul(body.spaceRole, 'spaceRole')
+          : (() => {
+              throw new DocsError('bad_request', '"spaceRole" must be a string');
+            })();
+
+    return createInvitation(user, { email, role, spaceRole, expiresInDays });
   });
 }
 

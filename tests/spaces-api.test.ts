@@ -235,7 +235,7 @@ describe('v0.3 Wave 2A: setup & invite main space auto-membership', () => {
       role: 'member',
     });
 
-    // Verify space_main memberships: admin -> admin, member -> editor
+    // Verify space_main memberships: admin -> admin, member -> viewer
     const adminMain = await db
       .select()
       .from(schema.spaceMembers)
@@ -258,7 +258,7 @@ describe('v0.3 Wave 2A: setup & invite main space auto-membership', () => {
         ),
       );
     expect(memberMain).toHaveLength(1);
-    expect(memberMain[0].role).toBe('editor');
+    expect(memberMain[0].role).toBe('viewer');
 
     // Verify neither admin nor member was auto-added to the private space
     const privMembers = await db
