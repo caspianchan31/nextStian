@@ -111,6 +111,8 @@ API Key 的校验使用 SHA-256 哈希。服务端另外保存一份加密副本
 
 HTTP 客户端可以调用 `PUT /api/admin/keys`，请求体需要包含 `id`、`name`、`scopes`、`pathPrefixes` 和 `spaceIds`，`writeMode` 可选为 `direct` 或 `propose`。服务端仍会执行成员角色、空间管理权和路径范围校验。
 
+签发和编辑时，每个授权空间都要有能匹配到它的路径前缀，否则返回 400，`spacesWithoutPaths` 列出缺路径的空间。填 `*` 放行所选空间的全部路径，或按空间填写，例如 `main/*, team/docs/*`。只选一个空间时可以省略空间 slug。早先保存的 Key 只要空间和路径不变，仍可改名和修改 scope。
+
 ## 当前权限交集
 
 API Key 的有效权限在每个请求边界重新计算，结果同时受以下条件限制：空间可见性、`spaceIds`、`pathPrefixes`、创建人的当前空间角色、页面 ACL、Key 自身 scope、`allow_mcp_write` 和 `writeMode`。Key 的 `admin` scope 只表示能力上限，不能绕过空间、页面或路径边界。
