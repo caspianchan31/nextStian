@@ -123,6 +123,26 @@ async function toolText(client: Client, name: string, args: Record<string, unkno
 }
 
 describe('three-level page breadcrumbs', () => {
+  it('opens a directory home page from its sidebar title, with the page menu', async () => {
+    await docs.createDoc(owner, { space: 'team', path: 'manual/index.mdx', title: 'Manual home', content: 'a' });
+    await docs.createDoc(owner, { space: 'team', path: 'manual/intro.mdx', title: 'Manual intro', content: 'b' });
+    await docs.createDoc(owner, { space: 'team', path: 'solo/index.mdx', title: 'Solo home', content: 'c' });
+
+    const html = await sidebar(member, '/docs/team/manual');
+    for (const [url, title] of [
+      ['/docs/team/manual', 'Manual home'],
+      ['/docs/team/solo', 'Solo home'],
+    ]) {
+      expect(html).toMatch(new RegExp(`<a[^>]*href="${url}"`));
+      expect(html).toContain(`aria-label="页面操作：${title}"`);
+    }
+    expect(html).toContain('Manual intro');
+
+    const tree = (await shellProps(member)).treesBySpace!.team;
+    expect(findPageBreadcrumbs(tree, '/docs/team/manual')).toEqual(['Manual home']);
+    expect(findPageBreadcrumbs(tree, '/docs/team/manual/intro')).toEqual(['Manual home', 'Manual intro']);
+  });
+
   it('lists every ancestor in order, in the service, the sidebar and the page header', async () => {
     const top = await docs.createDoc(owner, { space: 'main', path: 'handbook.mdx', title: 'Handbook top', content: 'a' });
     const middle = await docs.createDoc(owner, {

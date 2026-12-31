@@ -218,6 +218,24 @@ function bindPathPrefixes(
   return bound;
 }
 
+const sameEntries = (left: readonly string[], right: readonly string[]) =>
+  JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
+
+/** A selected space without a bound prefix would be a key that reads nothing there. */
+function assertEverySpaceHasPath(boundPrefixes: readonly string[], spaces: readonly SpaceMeta[]): void {
+  const uncovered = spaces
+    .filter((space) => !boundPrefixes.some((entry) => entry.startsWith(`space:${space.id}:`)))
+    .map((space) => space.slug);
+  if (uncovered.length === 0) return;
+  const named = uncovered.map((slug) => `"${slug}"`).join(', ');
+  const examples = uncovered.map((slug) => `"${slug}/*"`).join(', ');
+  throw new DocsError(
+    'bad_request',
+    `No path prefix covers space ${named}, so the key could not read any page there. Add ${examples}, use "*" for all paths of every selected space, or unselect the space.`,
+    { spacesWithoutPaths: uncovered },
+  );
+}
+
 async function resolveSpaceMetaMap(
   db: AppDbOrTx,
   spaceIds: readonly string[],
@@ -361,7 +379,7 @@ interface PreparedKeyGrant {
 async function prepareKeyGrant(
   actor: UserPrincipal,
   input: IssueInput,
-  options: { requireManageableSpaces?: boolean } = {},
+  options: { requireManageableSpaces?: boolean; current?: ApiKeyRow } = {},
 ): Promise<PreparedKeyGrant> {
   if (typeof input.name !== 'string' || input.name.includes('\0')) {
     throw new DocsError('bad_request', 'Key name must be 1 to 60 printable characters');
@@ -438,12 +456,19 @@ async function prepareKeyGrant(
     spaceSlugById.set(space.id, space.slug);
     orderedTargetSpaces.push(space);
   }
+  const boundPathPrefixes = bindPathPrefixes(input.pathPrefixes, orderedTargetSpaces);
+  // Keys saved before this check must stay renameable while their reach is left as it is.
+  const reachUnchanged =
+    options.current !== undefined &&
+    sameEntries(extractSpaceIds(options.current), spaceIds) &&
+    sameEntries(options.current.pathPrefixes, boundPathPrefixes);
+  if (!reachUnchanged) assertEverySpaceHasPath(boundPathPrefixes, orderedTargetSpaces);
   return {
     name,
     scopes,
     writeMode,
     spaceIds,
-    boundPathPrefixes: bindPathPrefixes(input.pathPrefixes, orderedTargetSpaces),
+    boundPathPrefixes,
     spaceSlugById,
   };
 }
@@ -541,6 +566,7 @@ export async function updateKey(actor: UserPrincipal, input: UpdateKeyInput): Pr
 
   const grant = await prepareKeyGrant(actor, input, {
     requireManageableSpaces: found.key.userId !== actor.userId,
+    current: found.key,
   });
   const [updated] = await db
     .update(schema.apiKeys)
