@@ -62,7 +62,7 @@ function keepDraft(baseVersion: number) {
   );
 }
 
-const render = () => root.render(createElement(Editor, { initialUrl: '/docs/main', canRollback: true }));
+const render = () => root.render(createElement(Editor, { initialUrl: '/docs/main', canRollback: true, renderPreview: vi.fn() }));
 
 const button = (label: string) =>
   [...container.querySelectorAll('button')].find((item) => item.textContent?.trim() === label);

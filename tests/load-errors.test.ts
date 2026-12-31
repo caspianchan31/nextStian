@@ -128,7 +128,7 @@ describe('the editor', () => {
     return { body: { docs: [{ path: 'page.mdx', url: '/docs/main', title: '页面', version: 2 }], deleted: [] } };
   };
   const open = (startCreate = false) =>
-    render(createElement(Editor, { initialUrl: '/docs/main', canRollback: true, startCreate }));
+    render(createElement(Editor, { initialUrl: '/docs/main', canRollback: true, startCreate, renderPreview: vi.fn() }));
 
   it.each([
     ['the page list', (url: URL) => url.pathname === '/api/admin/doc' && !url.searchParams.has('path'), false],
