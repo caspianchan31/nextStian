@@ -181,6 +181,8 @@ export async function PATCH(request: Request) {
       to: body.to === undefined ? undefined : str(body, 'to'),
       slug: body.slug === undefined ? undefined : str(body, 'slug'),
       parentId: optionalParentField(body),
+      beforeId: body.beforeId === undefined ? undefined : str(body, 'beforeId'),
+      afterId: body.afterId === undefined ? undefined : str(body, 'afterId'),
       space: optionalSpaceField(body),
       expectedVersion,
       confirmWiderAccess: body.confirmWiderAccess === true,

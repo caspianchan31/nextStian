@@ -760,6 +760,155 @@ async function removeFromFolderMetaTx(
   if (updated) locked.set(key, updated);
 }
 
+/** Where a page appears in the tree: `dir/x.mdx` is `x` in `dir`, `dir/index.mdx` is `dir`'s name in its parent. */
+function listedLocation(docPath: string): { folder: string; name: string } | null {
+  const directory = isIndexPage(docPath) ? pageDirectory(docPath) : pageStem(docPath);
+  if (!directory) return null;
+  const rawFolder = path.posix.dirname(directory);
+  return { folder: rawFolder === '.' ? '' : rawFolder, name: path.posix.basename(directory) };
+}
+
+const isRestMarker = (entry: string) => entry === '...' || entry === 'z...a';
+
+/**
+ * The `pages` list of `folder` with every rest marker expanded into explicit names, in the order
+ * Fumadocs shows them, so one entry can be placed relative to another. A marker is kept after
+ * its expansion so pages added later still appear. A list without a marker stays without one.
+ */
+export function materializeFolderPages(
+  pages: readonly string[] | undefined,
+  folder: string,
+  docPaths: Iterable<string>,
+  metaFolders: ReadonlySet<string>,
+): string[] {
+  const prefix = folder ? `${folder}/` : '';
+  const files = new Map<string, string>();
+  const directories = new Map<string, { path: string; onlyIndex: boolean }>();
+  for (const docPath of docPaths) {
+    if (prefix && !docPath.startsWith(prefix)) continue;
+    const rest = docPath.slice(prefix.length);
+    const slash = rest.indexOf('/');
+    if (slash === -1) {
+      const name = pageStem(rest);
+      if (name && name.toLowerCase() !== 'index') files.set(name, docPath);
+      continue;
+    }
+    const name = rest.slice(0, slash);
+    const directory = directories.get(name) ?? { path: `${prefix}${name}`, onlyIndex: true };
+    if (!isIndexPage(rest.slice(slash + 1)) || rest.slice(slash + 1).includes('/')) directory.onlyIndex = false;
+    directories.set(name, directory);
+  }
+  const entries = new Map<string, { key: string; folder: boolean }>();
+  for (const [name, directory] of directories) {
+    entries.set(name, {
+      key: directory.path,
+      folder: !(directory.onlyIndex && !metaFolders.has(directory.path)),
+    });
+  }
+  for (const [name, filePath] of files) {
+    if (!entries.has(name)) entries.set(name, { key: filePath, folder: false });
+  }
+
+  const base = pages ?? ['...'];
+  const listed = new Set<string>();
+  for (const entry of base) {
+    if (isRestMarker(entry)) continue;
+    listed.add(entry.startsWith('!') ? entry.slice(1) : entry);
+  }
+  const result: string[] = [];
+  const expanded = new Set<string>();
+  for (const entry of base) {
+    if (!isRestMarker(entry)) {
+      result.push(entry);
+      continue;
+    }
+    const factor = entry === 'z...a' ? -1 : 1;
+    const remaining = [...entries]
+      .filter(([name]) => !listed.has(name) && !expanded.has(name))
+      .sort(
+        ([, a], [, b]) => factor * (Number(a.folder) - Number(b.folder) || a.key.localeCompare(b.key)),
+      )
+      .map(([name]) => name);
+    for (const name of remaining) expanded.add(name);
+    result.push(...remaining, entry);
+  }
+  return result;
+}
+
+/**
+ * Places `name` right before or after `anchor` in the `pages` of `folder`, inside the caller's
+ * transaction. `docPaths` are the live page paths after any move in the same transaction.
+ */
+async function placeInFolderMetaTx(
+  tx: AppTx,
+  spaceId: string,
+  input: {
+    folder: string;
+    name: string;
+    anchor: string;
+    side: 'before' | 'after';
+    docPaths: readonly string[];
+  },
+  now: Date,
+): Promise<void> {
+  const metaRows = await tx
+    .select()
+    .from(schema.folderMeta)
+    .where(eq(schema.folderMeta.spaceId, spaceId));
+  const metaFolders = new Set(metaRows.map((row) => row.folder));
+  const [existing] = await tx
+    .select()
+    .from(schema.folderMeta)
+    .where(and(eq(schema.folderMeta.spaceId, spaceId), eq(schema.folderMeta.folder, input.folder)))
+    .for('update')
+    .limit(1);
+  const baseMeta = existing ? sanitizeFolderMeta(existing.meta) : {};
+  const pages = materializeFolderPages(
+    Array.isArray(baseMeta.pages) ? baseMeta.pages : undefined,
+    input.folder,
+    input.docPaths,
+    metaFolders,
+  ).filter((entry) => entry !== input.name);
+  const anchorIndex = pages.indexOf(input.anchor);
+  if (anchorIndex === -1) {
+    throw new DocsError('bad_request', 'The position page is not listed in this folder');
+  }
+  pages.splice(input.side === 'before' ? anchorIndex : anchorIndex + 1, 0, input.name);
+  const nextMeta = validateFolderMeta({ ...baseMeta, pages });
+
+  if (existing) {
+    const updated = await tx
+      .update(schema.folderMeta)
+      .set({ meta: nextMeta, version: existing.version + 1, updatedAt: now })
+      .where(
+        and(
+          eq(schema.folderMeta.spaceId, spaceId),
+          eq(schema.folderMeta.folder, input.folder),
+          eq(schema.folderMeta.version, existing.version),
+        ),
+      )
+      .returning({ version: schema.folderMeta.version });
+    if (updated.length === 0) {
+      throw new DocsError('version_conflict', 'Concurrent modification conflict; please retry');
+    }
+    return;
+  }
+  try {
+    await tx.insert(schema.folderMeta).values({
+      spaceId,
+      folder: input.folder,
+      meta: nextMeta,
+      version: 1,
+      updatedAt: now,
+    });
+  } catch (error) {
+    if (isUniqueViolation(error)) {
+      throw new DocsError('version_conflict', 'Concurrent modification conflict; please retry');
+    }
+    throw error;
+  }
+}
+
 export interface WriteResult {
   path: string;
   url: string;
@@ -2103,6 +2252,10 @@ export interface MoveInput {
   parentId?: string | null;
   /** New last URL segment. The page stays where it is in the hierarchy. */
   slug?: string;
+  /** Page ID of a sibling in the destination. The moved page is listed right before it. */
+  beforeId?: string;
+  /** Page ID of a sibling in the destination. The moved page is listed right after it. */
+  afterId?: string;
   space?: string;
   expectedVersion?: number;
   viaMcp?: boolean;
@@ -2237,6 +2390,25 @@ async function runMove(
   if (linkSlug !== undefined && requestedParentId !== undefined) {
     throw new DocsError('bad_request', 'Pass either "slug" or "parentId", not both');
   }
+  assertNoNul(input.beforeId, 'Position page ID');
+  assertNoNul(input.afterId, 'Position page ID');
+  if (input.beforeId !== undefined && input.afterId !== undefined) {
+    throw new DocsError('bad_request', 'Pass either "beforeId" or "afterId", not both');
+  }
+  const placementId = input.beforeId ?? input.afterId;
+  const placement =
+    placementId === undefined
+      ? undefined
+      : { id: placementId.trim(), side: input.beforeId !== undefined ? ('before' as const) : ('after' as const) };
+  if (placement) {
+    if (!placement.id) throw new DocsError('bad_request', 'Missing position page ID');
+    if (linkSlug !== undefined) {
+      throw new DocsError('bad_request', 'Pass either "slug" or a position, not both');
+    }
+    if (input.syncTitle !== undefined) {
+      throw new DocsError('bad_request', 'Pass either "syncTitle" or a position, not both');
+    }
+  }
 
   let legacyTargetPath = '';
   if (requestedParentId === undefined && linkSlug === undefined) {
@@ -2344,12 +2516,12 @@ async function runMove(
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const relocates = row.path.toLowerCase() !== targetPath.toLowerCase();
-    if (!relocates) {
-      if (requestedParentId === undefined || requestedParentId === row.parentId) {
-        throw new DocsError('already_exists', `A document already exists at ${targetPath}`);
-      }
-      targetPath = row.path;
+    const reorderOnly =
+      !relocates && (requestedParentId === undefined || requestedParentId === row.parentId);
+    if (reorderOnly && !placement) {
+      throw new DocsError('already_exists', `A document already exists at ${targetPath}`);
     }
+    if (!relocates) targetPath = row.path;
 
     // Legacy from/to moves carry the pages under the file stem. Parent-picker moves and link
     // changes treat `dir/index` as the whole directory; parent-picker moves also carry
@@ -2405,6 +2577,47 @@ async function runMove(
     }
 
     const movingIds = new Set(movedRows.map((entry) => entry.row.id));
+
+    let placementTarget: { folder: string; name: string; anchor: string } | null = null;
+    if (placement) {
+      const sibling = documentsById.get(placement.id);
+      if (
+        !sibling ||
+        !isPathAllowedInSpace(principal, space.id, sibling.path) ||
+        !canReadPageChain(principal, space, memberRole, liveChains.get(sibling.id)!, grants, liveChains, sibling.path)
+      ) {
+        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      }
+      if (movingIds.has(sibling.id)) {
+        throw new DocsError('bad_request', 'The position page cannot be the moved page or one of its subpages');
+      }
+      const destination = listedLocation(targetPath);
+      const anchor = listedLocation(sibling.path);
+      if (!destination || !anchor) {
+        throw new DocsError('bad_request', 'The space home page has no position among other pages');
+      }
+      if (anchor.folder.toLowerCase() !== destination.folder.toLowerCase()) {
+        throw new DocsError('bad_request', 'The position page must be in the same place as the moved page');
+      }
+      const owners = new Map<string, DocumentRow>();
+      const parentOwner =
+        requestedParentId !== undefined ? targetParent : row.parentId ? documentsById.get(row.parentId) : undefined;
+      if (parentOwner) owners.set(parentOwner.id, parentOwner);
+      if (destination.folder) {
+        const folderHome = allRows.find(
+          (entry) =>
+            !movingIds.has(entry.id) &&
+            isIndexPage(entry.path) &&
+            pageDirectory(entry.path).toLowerCase() === destination.folder.toLowerCase(),
+        );
+        if (folderHome) owners.set(folderHome.id, folderHome);
+      }
+      for (const owner of owners.values()) {
+        await assertPageAccess(tx, principal, space, memberRole, owner, 'edit', owner.path);
+      }
+      placementTarget = { folder: destination.folder, name: destination.name, anchor: anchor.name };
+    }
+
     for (const movedRow of movedRows) {
       if (allRows.some((entry) => !movingIds.has(entry.id) && entry.path.toLowerCase() === movedRow.nextPath.toLowerCase())) {
         throw new DocsError('already_exists', `A document already exists at ${movedRow.nextPath}`);
@@ -2459,7 +2672,7 @@ async function runMove(
     const nextVersion = row.version + 1;
 
     try {
-      for (const movedRow of movedRows) {
+      for (const movedRow of reorderOnly ? [] : movedRows) {
         const nextVersionForRow = movedRow.row.version + 1;
         await tx
           .update(schema.documents)
@@ -2612,7 +2825,24 @@ async function runMove(
       }
     }
 
-    let resultVersion = nextVersion;
+    if (placementTarget) {
+      const pathsAfterMove = new Map(allRows.map((entry) => [entry.id, entry.path]));
+      for (const movedRow of movedRows) pathsAfterMove.set(movedRow.row.id, movedRow.nextPath);
+      await placeInFolderMetaTx(
+        tx,
+        space.id,
+        {
+          folder: placementTarget.folder,
+          name: placementTarget.name,
+          anchor: placementTarget.anchor,
+          side: placement!.side,
+          docPaths: [...pathsAfterMove.values()],
+        },
+        now,
+      );
+    }
+
+    let resultVersion = reorderOnly ? row.version : nextVersion;
     if (synchronizedTitle) {
       const { yaml, body } = splitFrontmatter(row.content);
       const document = parseDocument(yaml);
@@ -2675,18 +2905,20 @@ async function runMove(
     }
     await bumpSpaceStatsTx(tx, space.id, now);
 
-    queued = await enqueueWebhookEventsTx(tx, [{
-      spaceId: space.id,
-      spaceSlug: space.slug,
-      event: 'doc.updated',
-      actor: principal.actor,
-      data: {
-        path: targetPath,
-        fromPath: row.path,
-        title: synchronizedTitle || row.title,
-        version: resultVersion,
-      },
-    }]);
+    if (!reorderOnly) {
+      queued = await enqueueWebhookEventsTx(tx, [{
+        spaceId: space.id,
+        spaceSlug: space.slug,
+        event: 'doc.updated',
+        actor: principal.actor,
+        data: {
+          path: targetPath,
+          fromPath: row.path,
+          title: synchronizedTitle || row.title,
+          version: resultVersion,
+        },
+      }]);
+    }
 
     return {
       result: {

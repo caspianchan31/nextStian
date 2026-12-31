@@ -6,12 +6,13 @@ import { flattenTree } from 'fumadocs-core/page-tree';
 import { PageCollaboration } from '@/components/collab/page-collaboration';
 import { DocActions } from '@/components/doc-actions';
 import { EmbeddedToc } from '@/components/embedded-toc';
+import { FolderOverview } from '@/components/folder-overview';
 import { HighlightTerms } from '@/components/highlight-terms';
 import { PageIcon } from '@/components/page-icon';
 import { PageIconPicker } from '@/components/page-icon-picker';
 import { resolvePrincipal } from '@/lib/auth/principal';
 import { canWriteSpaceWithRole, type Principal } from '@/lib/auth/types';
-import { findPageCrumbs } from '@/lib/client/page-tree';
+import { findFolderNode, findPageCrumbs } from '@/lib/client/page-tree';
 import { ensureDbReady } from '@/lib/db';
 import { buildNavTree } from '@/lib/docs/nav-tree';
 import { parseDocsRouteSlug } from '@/lib/docs/paths';
@@ -61,6 +62,35 @@ async function redirectOrNotFound({ principal, parsed }: Awaited<ReturnType<type
   const moved = await resolvePageRedirect(principal, parsed.spaceSlug, parsed.docSlug);
   if (moved) redirect(moved.url);
   notFound();
+}
+
+/** A directory without a home page that this reader can see at least one page of. */
+function folderWithoutHome({ parsed, source }: Awaited<ReturnType<typeof loadPageForRoute>>) {
+  if (!parsed.hasExplicitSpace || parsed.docSlug.length === 0) return null;
+  const folder = findFolderNode(buildNavTree(source), parsed.docSlug.join('/'));
+  return folder && !folder.index && folder.path ? { ...folder, path: folder.path } : null;
+}
+
+async function folderPage(
+  route: Awaited<ReturnType<typeof loadPageForRoute>>,
+  folder: NonNullable<ReturnType<typeof folderWithoutHome>>,
+) {
+  const { principal, parsed, source } = route;
+  const { space, memberRole } = await resolveAuthorizedSpaceWithRole(
+    await ensureDbReady(),
+    principal,
+    parsed.spaceSlug,
+    'read',
+  );
+  const canWrite = principal.kind === 'user' && canWriteSpaceWithRole(principal, space, 'write', memberRole);
+  return (
+    <FolderOverview
+      space={space.slug}
+      spaceName={getSourceMeta(source)?.spaceName || space.slug}
+      folder={folder}
+      canWrite={canWrite}
+    />
+  );
 }
 
 /** Shown at the root of a readable space that has no page this reader can open. */
@@ -113,7 +143,14 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
 
   const page = source.getPage(parsed.docSlug);
   if (!page) {
-    if (parsed.docSlug.length > 0) return redirectOrNotFound(route);
+    if (parsed.docSlug.length > 0) {
+      // Old links keep working even when a directory now sits at the same address.
+      const moved = await resolvePageRedirect(principal, parsed.spaceSlug, parsed.docSlug);
+      if (moved) redirect(moved.url);
+      const folder = folderWithoutHome(route);
+      if (folder) return folderPage(route, folder);
+      notFound();
+    }
     const moved = await resolvePageRedirect(principal, parsed.spaceSlug, parsed.docSlug);
     if (moved) redirect(moved.url);
     // meta.json can put external links in the tree, so only follow entries that are pages.
@@ -251,6 +288,11 @@ export async function generateMetadata(props: PageProps<'/docs/[[...slug]]'>): P
   const page = route.source.getPage(route.parsed.docSlug);
   if (!page) {
     if (route.parsed.docSlug.length === 0) return { title: route.parsed.spaceSlug };
+    const folder = folderWithoutHome(route);
+    if (folder) {
+      const moved = await resolvePageRedirect(route.principal, route.parsed.spaceSlug, route.parsed.docSlug);
+      if (!moved) return { title: folder.name };
+    }
     return redirectOrNotFound(route);
   }
   return { title: page.data.title, description: page.data.description };
