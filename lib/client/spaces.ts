@@ -208,6 +208,9 @@ export function buildSpaceSwitchUrl(pathname: string, targetSlug: string): strin
   if (pathname === '/keys') {
     return targetSlug === DEFAULT_SPACE_SLUG ? '/keys' : `/keys?space=${encoded}`;
   }
+  if (pathname === '/proposals') {
+    return `/proposals?space=${encoded}`;
+  }
   return `/docs/${encoded}`;
 }
 

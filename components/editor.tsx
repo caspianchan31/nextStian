@@ -20,7 +20,9 @@ import { api, ApiError, copyText, formatTime, loadErrorMessage } from '@/lib/cli
 import {
   registerAssetInsertHandler,
   setAssetDrawerDocumentId,
+  uploadAssetFile,
 } from '@/lib/client/assets';
+import { sourceImageFiles, uploadIntoSource } from '@/lib/client/image-upload';
 import {
   editorDraftKey,
   readEditorDraft,
@@ -32,7 +34,7 @@ import { describeSaveFailure } from '@/lib/client/editor-save-error';
 import { pageLink } from '@/lib/client/page-tree';
 import { DEFAULT_SPACE_SLUG, extractSpaceFromPathname, fetchSpace } from '@/lib/client/spaces';
 import { refreshStats, useStats } from '@/lib/client/stats';
-import { useUnsavedGuard } from '@/lib/client/unsaved-guard';
+import { leavesPage, useUnsavedGuard } from '@/lib/client/unsaved-guard';
 import type { BlockEditorHandle } from './block-editor';
 import { mayLeaveBlocks, removedQuestion } from '@/lib/editor/leave';
 import { isSaveShortcut } from '@/lib/editor/shortcuts';
@@ -87,6 +89,37 @@ type ViewMode = 'edit' | 'blocks' | 'split' | 'preview';
 
 /* One id, so a later success can take the refusal away. */
 const SAVE_REFUSED_TOAST = 'editor-save-refused';
+/** Pause in typing after which the draft is written to the page. */
+export const AUTOSAVE_DELAY_MS = 1500;
+/* Browsers refuse `keepalive` bodies above 64 KiB. */
+const KEEPALIVE_LIMIT = 60_000;
+
+/**
+ * Why autosave stopped. `content` is what could not be saved: only a new edit tries again,
+ * except after a lost answer or a server error, which are retried (`retry` counts the attempts).
+ */
+type SaveIssue =
+  | { kind: 'conflict'; missing: boolean; currentVersion?: number }
+  | { kind: 'confirm'; content: string }
+  | { kind: 'error'; message: string; content: string; retry: number | null };
+
+export type SaveState = 'saved' | 'pending' | 'saving' | 'error' | 'conflict';
+
+const SAVE_STATE_LABELS: Record<SaveState, string> = {
+  saved: '已保存',
+  pending: '有改动',
+  saving: '保存中…',
+  error: '保存失败',
+  conflict: '有冲突，未保存',
+};
+
+/** What a save sent, so its answer can be applied to whatever was typed meanwhile. */
+interface SentDraft {
+  draft: string;
+  title: string;
+  description: string;
+  metadata: boolean;
+}
 
 /** End of a top-level key: folded and block values continue on indented or blank lines. */
 function frontmatterKeyEnd(lines: readonly string[], start: number): number {
@@ -386,6 +419,16 @@ export function Editor({
     refusedAsMissing?: boolean;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
+  /* Set before the first await, so a second save cannot start in the same tick. */
+  const savingRef = useRef(false);
+  /* What the save in flight writes; leaving the page does not stop it. */
+  const inFlight = useRef<string | null>(null);
+  const [saveIssue, setSaveIssue] = useState<SaveIssue | null>(null);
+  /* Content whose removed read only blocks the writer agreed to; autosave may write it. */
+  const confirmedRemoval = useRef<string | null>(null);
+  /* The last body sent on the way out, so leaving twice does not write twice. */
+  const flushedBody = useRef<string | null>(null);
   /* The server's page next to the writer's draft. `stored`: the draft is only in storage so far. */
   const [compare, setCompare] = useState<{ latest: Doc; mine: EditorDraft; stored: boolean } | null>(null);
   const [refusal, setRefusal] = useState<{ message: string; uncertain?: boolean } | null>(null);
@@ -546,6 +589,30 @@ export function Editor({
     return registerAssetInsertHandler(insertAtCursor);
   }, [compare, createOpen, doc, insertAtCursor]);
 
+  const uploadImage = useCallback(
+    (file: File) => uploadAssetFile(spaceSlug, file, undefined, doc?.docId).then((result) => result.markdownRef),
+    [doc?.docId, spaceSlug],
+  );
+
+  /** Pasted or dropped images upload and go in at the caret, as the block editor does. */
+  const draftNow = useRef(draft);
+  draftNow.current = draft;
+  const uploadToSource = (data: DataTransfer | null, paste: boolean, event: { preventDefault: () => void }) => {
+    const files = sourceImageFiles(data, paste);
+    const textarea = textareaRef.current;
+    if (!files.length || !textarea || textarea.readOnly) return;
+    event.preventDefault();
+    handEdited.current = true;
+    void uploadIntoSource(
+      files,
+      textarea.selectionStart ?? textarea.value.length,
+      () => draftNow.current,
+      setDraft,
+      uploadImage,
+      (source, markdown, at) => insertEditorMarkdown(source, markdown, at, at),
+    );
+  };
+
   useEffect(() => {
     setAssetDrawerDocumentId(doc?.docId);
     return () => setAssetDrawerDocumentId(null);
@@ -643,6 +710,8 @@ export function Editor({
       setConfirmVersion(null);
       setCompare(null);
       setRefusal(null);
+      setSaveIssue(null);
+      confirmedRemoval.current = null;
 
       const key = editorDraftKey(spaceSlug, next);
       const kept = readEditorDraft(key);
@@ -743,10 +812,12 @@ export function Editor({
     };
   }, [openDraftKey]);
 
+  /* While autosave works, leaving sends what is pending; the guard is for drafts it cannot write. */
+  const unsaved = dirty && (saveIssue !== null || viewOnly || compare !== null);
   useUnsavedGuard(
-    dirty || (createOpen && createContent.trim() !== ''),
-    dirty
-      ? '有未保存的修改。离开后草稿只暂存在当前标签页，确定离开？'
+    unsaved || (createOpen && createContent.trim() !== ''),
+    unsaved
+      ? '修改没能自动保存。离开后草稿只暂存在当前标签页，确定离开？'
       : '新页面还没有创建，离开后填写的内容会丢失。确定离开？',
   );
 
@@ -871,6 +942,7 @@ export function Editor({
     blockOutput.current = null;
     setCompare(null);
     setRefusal(null);
+    setSaveIssue(null);
     api<{ revisions: Revision[] }>(`/api/admin/revisions?${buildEditorDocQuery(spaceSlug, latest.path)}`).then(
       (history) => setRevisions(history.revisions),
       fail,
@@ -890,56 +962,271 @@ export function Editor({
     open(latest.path).catch(reportRefusal);
   }
 
-  async function save() {
-    if (!doc || busy || !dirty || compare || viewOnly) return;
-    let content = contentForSave;
-    if (blockHandle.current) {
-      const source = checkedBlocks(blockHandle.current);
-      if (source === null) return;
-      content = metadataDirty ? updateEditorFrontmatter(source, pageTitle, pageDescription) : source;
+  /**
+   * What a save would write, or `null` when it must wait. Autosave never asks: content the block
+   * editor cannot write, or read only blocks removed without consent, stop it until the writer acts.
+   */
+  function contentToSave(auto: boolean): { content: string; fromBlocks: boolean } | null {
+    const handle = blockHandle.current;
+    if (!handle) {
+      /* The block editor is still loading; saving its draft as source would skip its checks. */
+      if (auto && blocks) return null;
+      return { content: contentForSave, fromBlocks: draft === blockOutput.current };
     }
-    const fromBlocks = blockHandle.current !== null || draft === blockOutput.current;
-    setBusy(true);
-    try {
-      const relPath = normalizeEditorDocPath(doc.path);
-      const result = await api<{ version: number }>('/api/admin/doc', 'PUT', {
-        space: spaceSlug,
-        path: relPath,
-        content,
-        expectedVersion: doc.version,
-        ...(fromBlocks ? { editor: 'blocks' } : {}),
+    if (!auto) {
+      const source = checkedBlocks(handle);
+      if (source === null) return null;
+      confirmedRemoval.current = contentForSave;
+      return { content: metadataDirty ? updateEditorFrontmatter(source, pageTitle, pageDescription) : source, fromBlocks: true };
+    }
+    const result = handle.check();
+    if (!result.ok) {
+      blockOutput.current = null;
+      setSaveIssue({ kind: 'error', message: result.reason, content: contentForSave, retry: null });
+      return null;
+    }
+    if (result.removed.length > 0 && confirmedRemoval.current !== contentForSave) {
+      setSaveIssue({ kind: 'confirm', content: contentForSave });
+      return null;
+    }
+    return {
+      content: metadataDirty ? updateEditorFrontmatter(result.source, pageTitle, pageDescription) : result.source,
+      fromBlocks: true,
+    };
+  }
+
+  function saveBody(base: Doc, content: string, fromBlocks: boolean, auto = true) {
+    return {
+      space: spaceSlug,
+      path: normalizeEditorDocPath(base.path),
+      content,
+      expectedVersion: base.version,
+      ...(auto ? { autosave: true } : {}),
+      ...(fromBlocks ? { editor: 'blocks' } : {}),
+    };
+  }
+
+  /** The page now holds `content` at `version`. What was typed during the save stays a draft. */
+  function adoptSave(base: Doc, content: string, version: number, sent: SentDraft) {
+    const parsed = parseEditorFrontmatter(content);
+    setDoc((current) =>
+      current && current.path === base.path && current.version === base.version
+        ? {
+            ...current,
+            content,
+            version,
+            title: parsed.title || current.title,
+            description: parsed.description === undefined ? '' : (parsed.description ?? current.description),
+          }
+        : current,
+    );
+    setDraft((current) =>
+      current === sent.draft
+        ? content
+        : sent.metadata
+          ? updateEditorFrontmatter(current, sent.title, sent.description)
+          : current,
+    );
+    setSaveIssue(null);
+    setRefusal(null);
+    toast.dismiss(SAVE_REFUSED_TOAST);
+    toast.dismiss(editorDraftKey(spaceSlug, base));
+    api<{ revisions: Revision[] }>(`/api/admin/revisions?${buildEditorDocQuery(spaceSlug, base.path)}`).then(
+      (history) => setRevisions(history.revisions),
+      () => undefined,
+    );
+    void refreshStats(spaceSlug).catch(() => undefined);
+    if (sent.metadata) {
+      void loadList().catch(() => undefined);
+      router.refresh();
+    }
+  }
+
+  async function saveFailed(error: unknown, base: Doc, content: string, sent: SentDraft, auto: boolean) {
+    void recheckAccess(error);
+    const code = error instanceof ApiError ? error.body.error : undefined;
+    if (code === 'invalid_content') blockOutput.current = null;
+    if (code === 'version_conflict') {
+      /* A save whose answer was lost may have landed: then the page already holds this content. */
+      try {
+        const latest = await api<Doc>(`/api/admin/doc?${buildEditorDocQuery(spaceSlug, base.path)}`);
+        if (latest.content === content) return adoptSave(base, content, latest.version, sent);
+      } catch {}
+    }
+    // A moved or deleted page answers `not_found` to a save by path.
+    if (base.docId && (code === 'version_conflict' || code === 'not_found')) {
+      const currentVersion = (error as ApiError).body.currentVersion;
+      setSaveIssue({
+        kind: 'conflict',
+        missing: code === 'not_found',
+        ...(typeof currentVersion === 'number' ? { currentVersion } : {}),
       });
-      toast.dismiss(SAVE_REFUSED_TOAST);
-      discardDraft();
-      await afterWrite(relPath);
-      toast.success('保存成功', { description: `${spaceSlug}/${relPath} 已写入 v${result.version}` });
-    } catch (error) {
-      void recheckAccess(error);
-      // A moved or deleted page answers `not_found` to a save by path.
-      if (error instanceof ApiError && error.body.error === 'invalid_content') blockOutput.current = null;
-      if (doc.docId && error instanceof ApiError && ['version_conflict', 'not_found'].includes(error.body.error ?? '')) {
+      void refreshStats(spaceSlug).catch(() => undefined);
+      if (!auto) {
         setConflict({
           operation: 'save',
-          documentId: doc.docId,
-          baseVersion: doc.version,
-          refusedAsMissing: error.body.error === 'not_found',
+          documentId: base.docId,
+          baseVersion: base.version,
+          refusedAsMissing: code === 'not_found',
         });
-      } else if (describeSaveFailure(error).kind === 'blocks_disabled') {
-        blockOutput.current = null;
-        setBlockSpace(false);
-        setMode('edit');
-        toast.error('该空间已关闭块编辑', {
-          description: '草稿仍在源码编辑框中，再次保存会按源码写入。',
-          duration: 10000,
-        });
-      } else reportRefusal(error);
-    } finally {
-      setBusy(false);
+      }
+      return;
     }
+    const failure = describeSaveFailure(error);
+    if (failure.kind === 'blocks_disabled') {
+      blockOutput.current = null;
+      setBlockSpace(false);
+      setMode('edit');
+      toast.error('该空间已关闭块编辑', {
+        description: '草稿仍在源码编辑框中，之后会按源码自动保存。',
+        duration: 10000,
+      });
+      return;
+    }
+    /* No answer, or a server error: tried again later. A refusal waits for the next edit. */
+    const transient =
+      (failure.kind === 'blocked' && failure.uncertain === true) ||
+      (error instanceof ApiError && error.status >= 500);
+    const attempts = saveIssue?.kind === 'error' && saveIssue.retry !== null ? saveIssue.retry + 1 : 0;
+    setSaveIssue({
+      kind: 'error',
+      message: 'message' in failure ? failure.message : String((error as Error).message),
+      content: sent.metadata ? updateEditorFrontmatter(sent.draft, sent.title, sent.description) : sent.draft,
+      retry: transient ? attempts : null,
+    });
+    if (!auto) reportRefusal(error);
+    else if (failure.kind === 'blocked' && !transient) setRefusal(failure);
+  }
+
+  async function save(auto = false) {
+    if (!doc || savingRef.current || !dirty || compare || viewOnly) return;
+    const prepared = contentToSave(auto);
+    if (!prepared) return;
+    const base = doc;
+    const sent: SentDraft = { draft, title: pageTitle, description: pageDescription, metadata: metadataDirty };
+    savingRef.current = true;
+    inFlight.current = contentForSave;
+    setSaving(true);
+    try {
+      const result = await api<{ version: number }>('/api/admin/doc', 'PUT', saveBody(base, prepared.content, prepared.fromBlocks, auto));
+      adoptSave(base, prepared.content, result.version, sent);
+      if (!auto) {
+        toast.success('已保存', { description: `${spaceSlug}/${normalizeEditorDocPath(base.path)} 已写入 v${result.version}` });
+      }
+    } catch (error) {
+      await saveFailed(error, base, prepared.content, sent, auto);
+    } finally {
+      savingRef.current = false;
+      inFlight.current = null;
+      setSaving(false);
+    }
+  }
+
+  /**
+   * Sends what is pending without waiting for the answer: the page is being left. `safe` is false
+   * when something typed could not be sent; `unload` says whether the request outlives the tab.
+   */
+  function flushPending(): { safe: boolean; unload: boolean } {
+    if (!doc || !dirty) return { safe: true, unload: true };
+    const kept = { safe: false, unload: false };
+    if (savingRef.current && inFlight.current === contentForSave) return { safe: true, unload: false };
+    if (savingRef.current || compare || viewOnly || saveIssue) return kept;
+    const handle = blockHandle.current;
+    let prepared: { content: string; fromBlocks: boolean };
+    if (handle) {
+      const result = handle.check();
+      if (!result.ok || (result.removed.length > 0 && confirmedRemoval.current !== contentForSave)) return kept;
+      const content = metadataDirty ? updateEditorFrontmatter(result.source, pageTitle, pageDescription) : result.source;
+      prepared = { content, fromBlocks: true };
+    } else if (blocks) {
+      return kept;
+    } else {
+      prepared = { content: contentForSave, fromBlocks: draft === blockOutput.current };
+    }
+    const body = JSON.stringify(saveBody(doc, prepared.content, prepared.fromBlocks));
+    const keepalive = new TextEncoder().encode(body).length < KEEPALIVE_LIMIT;
+    if (flushedBody.current === body) return { safe: true, unload: keepalive };
+    flushedBody.current = body;
+    const key = editorDraftKey(spaceSlug, doc);
+    const sentDraft = draft;
+    void fetch('/api/admin/doc', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      cache: 'no-store',
+      keepalive,
+    }).then(
+      (response) => {
+        /* The tab's copy is only for a save that did not arrive. */
+        if (response.ok && readEditorDraft(key)?.content === sentDraft) removeEditorDraft(key);
+      },
+      () => undefined,
+    );
+    return { safe: true, unload: keepalive };
   }
 
   const saveRef = useRef(save);
   saveRef.current = save;
+  const flushRef = useRef(flushPending);
+  flushRef.current = flushPending;
+
+  /* A save that was refused for this exact content is not repeated until the writer changes it. */
+  const issueActive =
+    saveIssue !== null && (saveIssue.kind === 'conflict' || saveIssue.content === contentForSave);
+  const saveState: SaveState | 'confirm' = saving
+    ? 'saving'
+    : saveIssue?.kind === 'conflict'
+      ? 'conflict'
+      : issueActive
+        ? saveIssue?.kind === 'confirm'
+          ? 'confirm'
+          : 'error'
+        : dirty
+          ? 'pending'
+          : 'saved';
+  const retryIn =
+    issueActive && saveIssue?.kind === 'error' && saveIssue.retry !== null
+      ? Math.min(30_000, 2_000 * 2 ** saveIssue.retry)
+      : null;
+
+  useEffect(() => {
+    if (!dirty || saving || busy || compare || viewOnly || createOpen) return;
+    if (issueActive && retryIn === null) return;
+    const timer = setTimeout(() => void saveRef.current(true), retryIn ?? AUTOSAVE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [busy, compare, contentForSave, createOpen, dirty, issueActive, retryIn, saving, viewOnly]);
+
+  useEffect(() => {
+    const online = () => void saveRef.current(true);
+    window.addEventListener('online', online);
+    return () => window.removeEventListener('online', online);
+  }, []);
+
+  /* Leaving while autosave works: what is pending is sent on the way out, without asking. */
+  useEffect(() => {
+    if (!dirty || unsaved) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      if (!flushRef.current().unload) event.preventDefault();
+    };
+    const intercept = (event: MouseEvent) => {
+      const anchor = (event.target as Element | null)?.closest?.('a[href]');
+      if (!(anchor instanceof HTMLAnchorElement)) return;
+      const link = { href: anchor.href, target: anchor.target, download: anchor.hasAttribute('download') };
+      if (!leavesPage(event, link, window.location.href) || flushRef.current().safe) return;
+      if (window.confirm('还有修改没能保存。离开后草稿只暂存在当前标签页，确定离开？')) return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    window.addEventListener('beforeunload', warn);
+    window.addEventListener('click', intercept, true);
+    return () => {
+      window.removeEventListener('beforeunload', warn);
+      window.removeEventListener('click', intercept, true);
+    };
+  }, [dirty, unsaved]);
+
+  useEffect(() => () => void flushRef.current(), []);
+
   useEffect(() => {
     if (createOpen) return;
     const onKey = (event: KeyboardEvent) => {
@@ -1222,9 +1509,12 @@ export function Editor({
             onChange={(event) => {
               const next = docs.find((item) => item.path === event.target.value);
               if (!next) return;
-              if (dirty && !window.confirm('放弃未保存的修改？')) return;
-              /* A draft still waiting for a decision stays for the next visit. */
-              if (!compare?.stored) discardDraft();
+              /* What autosave can still write is sent; the rest is only dropped when the writer says so. */
+              if (dirty && !flushPending().safe) {
+                if (!window.confirm('放弃未保存的修改？')) return;
+                /* A draft still waiting for a decision stays for the next visit. */
+                if (!compare?.stored) discardDraft();
+              }
               if (comparableDocumentUrl(next.url) === comparableDocumentUrl(initialUrl)) {
                 open(next.path).catch(fail);
               } else {
@@ -1254,7 +1544,10 @@ export function Editor({
               />
               <span className="lg-mono">v{doc.version}</span>
               <span>·</span>
-              <span>{stale ? '远端已更新' : dirty ? '未保存' : '已同步'}</span>
+              <span role="status" aria-label="保存状态" data-state={saveState}>
+                {saveState === 'confirm' ? '待确认' : SAVE_STATE_LABELS[saveState]}
+              </span>
+              {stale && <span>· 远端已更新</span>}
             </span>
           </GlassTooltip>
         </div>
@@ -1284,12 +1577,12 @@ export function Editor({
           />
 
           <PrimaryActionButton
-            loading={busy}
-            disabled={!dirty || viewOnly || compare !== null}
-            onClick={save}
+            loading={saving}
+            disabled={!dirty || busy || viewOnly || compare !== null}
+            onClick={() => void save()}
             className="!h-[32px] max-sm:flex-1"
           >
-            <span>保存快照</span>
+            <span>立即保存</span>
           </PrimaryActionButton>
         </div>
       </div>
@@ -1346,7 +1639,74 @@ export function Editor({
         </div>
       )}
 
-      {stale && !compare && (
+      {!refusal && issueActive && saveIssue?.kind !== 'conflict' && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-3 border-b border-[var(--lg-hairline)] bg-[var(--lg-amber-soft)] px-5 py-2.5 text-[12.5px] text-[var(--lg-amber)]"
+        >
+          <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={2} />
+          <span className="min-w-0 flex-1">
+            {saveIssue?.kind === 'confirm'
+              ? '块编辑里删除或改动了只读内容，自动保存已暂停。确认后点“立即保存”。'
+              : `自动保存失败：${saveIssue?.message}。${retryIn === null ? '修改后会再试' : '稍后会自动重试'}，草稿暂存在本标签页。`}
+          </span>
+          {saveIssue?.kind === 'confirm' && (
+            <button type="button" className="lg-btn lg-btn-sm shrink-0" onClick={() => void save()}>
+              立即保存
+            </button>
+          )}
+        </div>
+      )}
+
+      {saveIssue?.kind === 'conflict' && !compare && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-3 border-b border-[var(--lg-hairline)] bg-[var(--lg-amber-soft)] px-5 py-2.5 text-[12.5px] text-[var(--lg-amber)]"
+        >
+          <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={2} />
+          <span className="min-w-0 flex-1">
+            {saveIssue.missing
+              ? '页面已移动或删除，自动保存已暂停。你的修改还在本标签页。'
+              : `页面已被别人改到${saveIssue.currentVersion ? ` v${saveIssue.currentVersion}` : '新版本'}，自动保存已暂停，没有覆盖对方的内容。你的修改还在本标签页。`}
+          </span>
+          {!saveIssue.missing && (
+            <button
+              type="button"
+              className="lg-btn lg-btn-sm shrink-0"
+              onClick={() => {
+                if (!leaveBlocks()) return;
+                void openCompare({
+                  baseVersion: doc.version,
+                  content: draft,
+                  ...(mode === 'blocks' ? { blocks: true } : {}),
+                  title: pageTitle,
+                  description: pageDescription,
+                });
+              }}
+            >
+              对比改动
+            </button>
+          )}
+          {doc.docId && (
+            <button
+              type="button"
+              className="lg-btn lg-btn-sm shrink-0"
+              onClick={() =>
+                setConflict({
+                  operation: 'save',
+                  documentId: doc.docId!,
+                  baseVersion: doc.version,
+                  refusedAsMissing: saveIssue.missing,
+                })
+              }
+            >
+              查看详情
+            </button>
+          )}
+        </div>
+      )}
+
+      {stale && !compare && saveIssue?.kind !== 'conflict' && (
         <div className="flex flex-wrap items-center gap-3 border-b border-[var(--lg-hairline)] bg-[var(--lg-amber-soft)] px-5 py-2.5 text-[12.5px] text-[var(--lg-amber)]">
           <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={2} />
           <span className="min-w-0 flex-1">
@@ -1393,7 +1753,7 @@ export function Editor({
           onResume={() => {
             if (
               window.confirm(
-                `之后保存会用草稿整篇替换 v${compare.latest.version}，对方的改动需要你手动合并进草稿。继续？`,
+                `继续后草稿会自动保存，整篇替换 v${compare.latest.version}，对方的改动需要你手动合并进草稿。继续？`,
               )
             ) {
               resumeDraft();
@@ -1416,7 +1776,7 @@ export function Editor({
             <div className="flex min-w-0 flex-col lg:min-h-0 lg:overflow-y-auto">
               <div className="flex items-center justify-between border-b border-[var(--lg-hairline)] px-5 py-2.5 text-[12px] max-sm:sr-only">
                 <label htmlFor={blocks ? undefined : 'doc-source'} className="font-medium text-[var(--lg-text)]">
-                  {blocks ? '块编辑' : 'Markdown / MDX 源码'} · ⌘S 保存
+                  {blocks ? '块编辑' : 'Markdown / MDX 源码'} · 自动保存
                 </label>
                 <span className="lg-mono text-[11px] text-[var(--lg-text-3)]">
                   {lines.length} 行 · {draft.length} 字
@@ -1442,6 +1802,7 @@ export function Editor({
                     }}
                     onExit={() => setMode('edit')}
                     handleRef={blockHandle}
+                    uploadImage={uploadImage}
                   />
                 ) : (
                   <>
@@ -1461,6 +1822,8 @@ export function Editor({
                       spellCheck={false}
                       value={draft}
                       readOnly={busy || viewOnly}
+                      onPaste={(event) => uploadToSource(event.clipboardData, true, event)}
+                      onDrop={(event) => uploadToSource(event.dataTransfer, false, event)}
                       onScroll={(event) => {
                         if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
                       }}

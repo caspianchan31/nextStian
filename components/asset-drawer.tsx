@@ -19,6 +19,7 @@ import { copyText } from '@/lib/client/api';
 import {
   ASSET_ACCEPT_ATTR,
   ASSET_FORMAT_HINT,
+  ASSET_TRASH_DAYS,
   MIME_SHORT_LABELS,
   buildAssetMarkdownRef,
   deleteAssetItem,
@@ -156,7 +157,9 @@ export function AssetDrawer({
     try {
       await deleteAssetItem(spaceSlug, asset.id);
       setAssets((prev) => prev.filter((item) => item.id !== asset.id));
-      toast.success('附件已删除', { description: asset.filename });
+      toast.success('附件已删除', {
+        description: `${asset.filename}，${ASSET_TRASH_DAYS} 天内可在空间设置里恢复`,
+      });
       setPendingDelete(null);
     } catch (error) {
       toast.error('删除附件失败', { description: (error as Error).message });

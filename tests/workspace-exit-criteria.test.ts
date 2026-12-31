@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { DELETE as docDelete } from '@/app/api/admin/doc/route';
+import { DELETE as docDelete, PATCH as docPatch } from '@/app/api/admin/doc/route';
 import { POST as revisionPost } from '@/app/api/admin/revisions/route';
 import { DELETE as v1Delete, GET as v1Get } from '@/app/api/v1/pages/[id]/route';
 import { GET as v1List } from '@/app/api/v1/pages/route';
@@ -170,15 +170,95 @@ describe('three-level page breadcrumbs', () => {
     const props = await shellProps(owner);
     expect(findPageBreadcrumbs(props.treesBySpace!.main, url)).toEqual(titles);
 
-    const trail = /aria-label="面包屑">(.*?)<ul/.exec(await sidebar(owner, url))![1];
-    expect(trail.replace(/<[^>]+>/g, '|').split('|').filter(Boolean)).toEqual(titles);
+    const html = await sidebar(owner, url);
+    expect(html).not.toContain('aria-label="面包屑"');
+    expect(html).toMatch(/data-page-drop-root[^>]*>.*?title="Main"[^>]*>页面</);
 
-    const header = (await readingPage(owner, 'main', 'handbook', 'release', 'rollback')).split('<h1')[0];
-    expect([...header.matchAll(/overflow-wrap:anywhere\]">([^<]+)</g)].map((match) => match[1])).toEqual([
-      'handbook',
-      'release',
-      'rollback.mdx',
-    ]);
+    const header = /data-sky="article-crumbs"[^>]*>(.*?)<\/div>/.exec(
+      await readingPage(owner, 'main', 'handbook', 'release', 'rollback'),
+    )![1];
+    expect(header.replace(/<[^>]+>/g, '|').split('|').filter(Boolean)).toEqual(['Main', ...titles, 'v1']);
+    expect(header).toContain('href="/docs/main/handbook"');
+    expect(header).toContain('href="/docs/main/handbook/release"');
+    expect(header).not.toContain('href="/docs/main/handbook/release/rollback"');
+  });
+});
+
+describe('page icons', () => {
+  const iconRequest = (body: unknown) =>
+    new Request('http://127.0.0.1:3000/api/admin/doc', {
+      method: 'PATCH',
+      headers: { origin: 'http://127.0.0.1:3000', host: '127.0.0.1:3000', 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+  it('shows the frontmatter and meta.json icons in the tree, sidebar and page header', async () => {
+    await docs.createDoc(owner, {
+      space: 'main',
+      path: 'iconed/index.mdx',
+      content: '---\ntitle: Iconed home\nicon: 🚀\n---\n\nhome',
+    });
+    await docs.createDoc(owner, { space: 'main', path: 'iconed/plain.mdx', title: 'Iconed plain', content: 'p' });
+    await docs.createDoc(owner, { space: 'main', path: 'meta-iconed/a.mdx', title: 'Meta child', content: 'm' });
+    await (await ensureDbReady())
+      .insert(schema.folderMeta)
+      .values({ spaceId: DEFAULT_SPACE_ID, folder: 'meta-iconed', meta: { title: 'Meta folder', icon: 'BookOpen' } });
+
+    const tree = (await shellProps(owner)).treesBySpace!.main;
+    expect(tree).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'folder', icon: '🚀', index: expect.objectContaining({ icon: '🚀' }) }),
+        expect.objectContaining({ type: 'folder', name: 'Meta folder', icon: 'BookOpen' }),
+      ]),
+    );
+
+    const html = await sidebar(owner, '/docs/main/iconed/plain');
+    expect(html).toMatch(/data-folder-home[^>]*>.*?data-page-icon="emoji"[^>]*>🚀</);
+    expect(html).toMatch(/data-page-icon="line"/);
+
+    const header = /data-sky="article-crumbs"[^>]*>(.*?)<\/div>/.exec(await readingPage(owner, 'main', 'iconed', 'plain'))![1];
+    expect(header).toMatch(/data-page-icon="emoji"[^>]*>🚀<.*Iconed home.*Iconed plain/);
+  });
+
+  it('sets, keeps and removes a page icon through the page API, and refuses invalid values', async () => {
+    const created = await docs.createDoc(owner, { space: 'main', path: 'icon-api.mdx', title: 'Icon API', content: 'body' });
+    signIn(owner);
+
+    const set = await docPatch(iconRequest({ space: 'main', path: 'icon-api.mdx', icon: 'Rocket', expectedVersion: created.version }));
+    expect(set.status).toBe(200);
+    const afterSet = await docs.readDoc(owner, 'icon-api.mdx', 'main');
+    expect(afterSet.content).toMatch(/^---\n[\s\S]*icon: Rocket[\s\S]*---\n/);
+    expect(afterSet.content).toContain('body');
+    expect(afterSet.title).toBe('Icon API');
+
+    for (const icon of ['a\u0007b', 'x'.repeat(101)]) {
+      const refused = await docPatch(iconRequest({ space: 'main', path: 'icon-api.mdx', icon }));
+      expect(refused.status).toBeGreaterThanOrEqual(400);
+      expect(refused.status).toBeLessThan(500);
+    }
+    await expect(
+      docs.replaceDoc(owner, {
+        space: 'main',
+        path: 'icon-api.mdx',
+        expectedVersion: afterSet.version,
+        content: `---\ntitle: Icon API\nicon: "${'x'.repeat(101)}"\n---\nbody`,
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_content' });
+
+    const removed = await docPatch(iconRequest({ space: 'main', path: 'icon-api.mdx', icon: null }));
+    expect(removed.status).toBe(200);
+    expect((await docs.readDoc(owner, 'icon-api.mdx', 'main')).content).not.toContain('icon:');
+
+    const restored = await revisionPost(
+      new Request('http://127.0.0.1:3000/api/admin/revisions', {
+        method: 'POST',
+        headers: { origin: 'http://127.0.0.1:3000', host: '127.0.0.1:3000', 'content-type': 'application/json' },
+        body: JSON.stringify({ space: 'main', path: 'icon-api.mdx', version: afterSet.version }),
+      }),
+    );
+    expect(restored.status, await restored.clone().text()).toBe(200);
+    const tree = (await shellProps(owner)).treesBySpace!.main;
+    expect(tree).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'Icon API', icon: 'Rocket' })]));
   });
 });
 

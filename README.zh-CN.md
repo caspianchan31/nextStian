@@ -305,6 +305,18 @@ docker compose exec -T postgres pg_dump -U "${POSTGRES_USER:-nextstian}" -d "${P
 docker compose exec -T postgres psql -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" < nextstian-backup.sql
 ```
 
+### 5. 附件存储
+
+- **删除的图片保留 30 天**：删除只做标记，空间管理者可以在空间设置的“已删除的图片”里恢复，30 天后由后台任务删除文件。删除整个空间时，附件文件同样保留 30 天，用数据库备份还原时图片还在。已删除的图片不计入空间的图片总量。
+- **S3 读缓存**：使用 S3 时，最近读过的图片缓存在本机磁盘，按最近使用淘汰。上限用 `NEXTSTIAN_ASSET_CACHE_MAX_MB` 设置（默认 `5120`，设为 `0` 关闭），目录用 `NEXTSTIAN_ASSET_CACHE_DIR`（默认 `<数据目录>/asset-cache`），每个实例用自己的目录。读缓存之前先做权限检查。
+- **存储不可用时**：上传返回 `503 storage_unavailable`，不会保存任何内容。`/api/health/ready` 的 `storage` 字段报告 `ok`、`unavailable` 或 `timeout`（2 秒超时），是否就绪只看数据库。
+- **本机和 S3 之间迁移**：两边都配好后执行复制命令。命令逐个读回副本核对 SHA-256，不删除源文件。全部通过后再改存储配置；可以重复执行。
+
+```bash
+npm run assets:migrate -- --to s3 --dry-run
+npm run assets:migrate -- --to s3          # 或 --to local；有任何一个没核对通过就以退出码 1 结束
+```
+
 ---
 
 ## 接入 Claude Code 与 Cursor

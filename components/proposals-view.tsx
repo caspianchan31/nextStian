@@ -221,22 +221,6 @@ export function ProposalsView({
     };
   }, []);
 
-  const selectableSpaces = useMemo(() => {
-    if (spaces.length > 0) return spaces;
-    return [
-      {
-        id: 'space_main',
-        slug: DEFAULT_SPACE_SLUG,
-        name: 'Main',
-        description: '',
-        visibility: 'public' as const,
-        allowMcpWrite: true,
-        myRole: null,
-        canManage: false,
-      },
-    ];
-  }, [spaces]);
-
   const activeSpaceInfo = useMemo(
     () => spaces.find((item) => item.slug === spaceSlug) ?? null,
     [spaces, spaceSlug],
@@ -474,24 +458,8 @@ export function ProposalsView({
             </button>
           </div>
 
-          {/* Space Selector when user can access multiple spaces */}
+          {/* The space comes from the sidebar switcher, which keeps `?space=` in the address. */}
           <div className="flex items-center gap-2">
-            <select
-              aria-label="筛选知识空间"
-              className="lg-input lg-mono !h-8 min-w-0 !rounded-[9px] !py-1 !text-[12px]"
-              value={spaceSlug}
-              onChange={(event) => {
-                const next = event.target.value;
-                setSpaceSlug(next);
-                setRememberedSpace(next);
-              }}
-            >
-              {selectableSpaces.map((item) => (
-                <option key={item.id} value={item.slug}>
-                  {item.slug}
-                </option>
-              ))}
-            </select>
             <BulkApprove
               spaceSlug={spaceSlug}
               pendingCount={canReviewActiveSpace ? counts.pending : 0}

@@ -36,6 +36,7 @@ import {
 import { parseSearchQuery } from '../search/tokenize';
 import { registerStarterDocsBootstrap } from './bootstrap';
 import { sanitizeFolderMeta } from './meta-schema';
+import { pageIconOf } from './page-icon';
 import { isWithinPrefixes, parseDocsRouteSlug, spaceDocUrl } from './paths';
 
 registerStarterDocsBootstrap();
@@ -246,6 +247,7 @@ export async function buildSource(
       data: {
         title: summary.title,
         description: summary.description,
+        icon: pageIconOf(doc.frontmatter?.icon),
         full,
         body,
         format: doc.path.endsWith('.md') ? 'md' : 'mdx',

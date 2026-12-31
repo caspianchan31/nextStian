@@ -1,12 +1,18 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DocsError } from '../errors';
+import { AssetReadCache, assetCacheMaxBytes, CachingAssetStorageDriver } from './cache';
 
 export interface AssetStorageDriver {
   put(key: string, bytes: Uint8Array, mimeType: string): Promise<void>;
   get(key: string): Promise<Uint8Array | null>;
   delete(key: string): Promise<void>;
+  /** Drops any locally cached copy without touching the stored object. */
+  evict?(key: string): Promise<void>;
+  /** Throws when the store cannot be reached. Must stop when `signal` aborts. */
+  probe?(signal: AbortSignal): Promise<void>;
 }
 
 export interface S3StorageConfig {
@@ -22,6 +28,7 @@ export interface S3StorageConfig {
 const SAFE_KEY_SEGMENT = /^[a-zA-Z0-9._-]+$/;
 const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 const S3_REQUEST_TIMEOUT_MS = 30_000;
+const PROBE_KEY = 'nextstian-health/probe';
 
 /**
  * Validates an asset storage key to prevent path traversal, NUL injection, or illegal characters.
@@ -127,6 +134,11 @@ export class LocalAssetStorageDriver implements AssetStorageDriver {
   async delete(key: string): Promise<void> {
     const fullPath = resolveSafeLocalPath(this.rootDir, key);
     await rm(fullPath, { force: true });
+  }
+
+  async probe(): Promise<void> {
+    await mkdir(this.rootDir, { recursive: true });
+    await access(this.rootDir, constants.R_OK | constants.W_OK);
   }
 }
 
@@ -322,6 +334,20 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
     }
     throw new Error(`S3 DELETE failed with HTTP ${res.status}`);
   }
+
+  /** Signed GET for a key that normally does not exist. Any answer except an error status means reachable. */
+  async probe(signal: AbortSignal): Promise<void> {
+    const { url, headers } = this.buildSignedRequest('GET', PROBE_KEY, { payloadHash: EMPTY_SHA256 });
+    const res = await this.fetchImpl(url, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(S3_REQUEST_TIMEOUT_MS)]),
+    });
+    const body = await res.text().catch(() => '');
+    if (res.ok || res.status === 404) return;
+    if (res.status === 403 && /\bNoSuchKey\b/.test(body)) return;
+    throw new Error(`S3 probe failed with HTTP ${res.status}`);
+  }
 }
 
 export function createLocalAssetStorageDriver(rootDir?: string): LocalAssetStorageDriver {
@@ -353,20 +379,53 @@ export function readS3ConfigFromEnv(): S3StorageConfig | null {
 }
 
 let testDriverOverride: AssetStorageDriver | null = null;
+let sharedReadCache: AssetReadCache | null = null;
 
 export function setAssetStorageDriverForTests(driver: AssetStorageDriver | null): void {
   testDriverOverride = driver;
 }
 
 /**
+ * Local read cache directory: `NEXTSTIAN_ASSET_CACHE_DIR` else `<NEXTSTIAN_DATA_DIR || <cwd>/.nextstian>/asset-cache`.
+ * Give every running instance its own directory.
+ */
+export function resolveAssetCacheDir(): string {
+  const explicit = process.env.NEXTSTIAN_ASSET_CACHE_DIR?.trim();
+  if (explicit) return path.resolve(explicit);
+  const baseDataDir = process.env.NEXTSTIAN_DATA_DIR?.trim()
+    ? path.resolve(process.env.NEXTSTIAN_DATA_DIR.trim())
+    : path.join(process.cwd(), '.nextstian');
+  return path.join(baseDataDir, 'asset-cache');
+}
+
+function readCacheFor(rootDir: string, maxBytes: number): AssetReadCache {
+  if (sharedReadCache?.rootDir !== rootDir || sharedReadCache.maxBytes !== maxBytes) {
+    sharedReadCache = new AssetReadCache(rootDir, maxBytes, new LocalAssetStorageDriver(rootDir));
+  }
+  return sharedReadCache;
+}
+
+/** The configured store without the read cache. Used by the migration command. */
+export function getUncachedAssetStorageDriver(): AssetStorageDriver {
+  const s3Config = readS3ConfigFromEnv();
+  if (s3Config) return new S3AssetStorageDriver(s3Config);
+  return new LocalAssetStorageDriver(resolveAssetsDir());
+}
+
+/**
  * Returns the active asset storage driver:
  * S3/R2 SigV4 driver when `NEXTSTIAN_S3_BUCKET` is configured, else local disk driver.
+ * The S3 driver sits behind a local least-recently-used read cache unless
+ * `NEXTSTIAN_ASSET_CACHE_MAX_MB=0`.
  */
 export function getAssetStorageDriver(): AssetStorageDriver {
   if (testDriverOverride) return testDriverOverride;
   const s3Config = readS3ConfigFromEnv();
   if (s3Config) {
-    return new S3AssetStorageDriver(s3Config);
+    const remote = new S3AssetStorageDriver(s3Config);
+    const maxBytes = assetCacheMaxBytes();
+    if (maxBytes === 0) return remote;
+    return new CachingAssetStorageDriver(remote, readCacheFor(resolveAssetCacheDir(), maxBytes));
   }
   return new LocalAssetStorageDriver(resolveAssetsDir());
 }

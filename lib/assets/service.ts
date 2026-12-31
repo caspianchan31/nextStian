@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, isNotNull, isNull, sql } from 'drizzle-orm';
+import { sanitizeErrorForLog } from '@/lib/auth/guard';
 import {
   canReadSpaceWithRole,
   canWriteSpaceWithRole,
@@ -27,14 +28,17 @@ import {
   MAX_ASSET_BYTES,
   payloadTooLargeError,
   sanitizeAssetFilename,
+  storageUnavailableError,
   tokenGoneError,
   type AllowedAssetMimeType,
 } from './magic';
-import { getAssetStorageDriver } from './storage';
+import { getAssetStorageDriver, type AssetStorageDriver } from './storage';
 
 export { ALLOWED_ASSET_MIME_TYPES, MAX_ASSET_BYTES, type AllowedAssetMimeType };
 
 export const ASSET_NOT_FOUND_MESSAGE = 'Document or space not found';
+/** Days a deleted asset stays restorable before the purge job removes the stored object. */
+export const ASSET_TRASH_DAYS = 30;
 const DEFAULT_UPLOAD_TOKEN_TTL_SECONDS = 300;
 const MIN_UPLOAD_TOKEN_TTL_SECONDS = 60;
 const MAX_UPLOAD_TOKEN_TTL_SECONDS = 600;
@@ -56,6 +60,13 @@ export interface AssetItem {
   createdAt: string;
 }
 
+export interface DeletedAssetItem extends AssetItem {
+  deletedAt: string;
+  deletedByName: string | null;
+  /** Earliest time the purge job may remove the stored object. */
+  purgeAfter: string;
+}
+
 export interface IssuedUploadToken {
   uploadToken: string;
   uploadUrl: string;
@@ -75,6 +86,21 @@ export interface PrecheckedUploadToken {
 
 function notFoundError(): DocsError {
   return new DocsError('not_found', ASSET_NOT_FOUND_MESSAGE);
+}
+
+async function putToStorage(
+  driver: AssetStorageDriver,
+  storageKey: string,
+  bytes: Uint8Array,
+  mimeType: string,
+): Promise<void> {
+  try {
+    await driver.put(storageKey, bytes, mimeType);
+  } catch (error) {
+    if (error instanceof DocsError) throw error;
+    console.error('[assets] storage_put_failed', sanitizeErrorForLog(error));
+    throw storageUnavailableError('upload');
+  }
 }
 
 async function assertAssetPageAccess(
@@ -263,11 +289,12 @@ export async function listAssetsWithMeta(
     .where(options?.documentId
       ? and(
           eq(schema.assets.spaceId, space.id),
+          isNull(schema.assets.deletedAt),
           // Keep historical space-level assets visible from page-scoped drawers.
           // They predate document binding and still inherit the space ACL.
           sql`(${schema.assets.documentId} = ${options.documentId} OR ${schema.assets.documentId} IS NULL)`,
         )
-      : eq(schema.assets.spaceId, space.id))
+      : and(eq(schema.assets.spaceId, space.id), isNull(schema.assets.deletedAt)))
     .orderBy(desc(schema.assets.createdAt), desc(schema.assets.id));
 
   const visibleRows = (
@@ -325,7 +352,7 @@ export async function uploadAsset(
   const storageKey = `${space.id}/${assetId}.${magic.ext}`;
 
   const driver = getAssetStorageDriver();
-  await driver.put(storageKey, input.bytes, magic.mimeType);
+  await putToStorage(driver, storageKey, input.bytes, magic.mimeType);
 
   let inserted: AssetRow;
   try {
@@ -389,7 +416,7 @@ export async function getAssetContent(
   const [row] = await db
     .select()
     .from(schema.assets)
-    .where(and(eq(schema.assets.spaceId, space.id), eq(schema.assets.id, assetId)))
+    .where(and(eq(schema.assets.spaceId, space.id), eq(schema.assets.id, assetId), isNull(schema.assets.deletedAt)))
     .limit(1);
 
   if (!row) {
@@ -397,8 +424,16 @@ export async function getAssetContent(
   }
   await assertAssetPageAccess(db, principal, space, memberRole, row.documentId, 'read');
 
+  // Authorization is complete; only now may the read cache or the store be consulted.
   const driver = getAssetStorageDriver();
-  const bytes = await driver.get(row.storageKey);
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await driver.get(row.storageKey);
+  } catch (error) {
+    if (error instanceof DocsError) throw error;
+    console.error('[assets] storage_get_failed', sanitizeErrorForLog(error));
+    throw storageUnavailableError('read');
+  }
   if (!bytes) {
     throw notFoundError();
   }
@@ -410,8 +445,8 @@ export async function getAssetContent(
   };
 }
 
-/** Everything a caller must be allowed to do before removing an asset, or seeing what uses it. */
-export async function authorizeAssetDelete(principal: Principal, spaceSlug: string, assetId: string) {
+/** Space-level checks shared by delete, restore and the deleted-assets list. */
+async function authorizeAssetRemoval(principal: Principal, spaceSlug: string) {
   const db = await ensureDbReady();
   const { space, memberRole } = await loadReadableSpace(db, principal, spaceSlug);
 
@@ -422,21 +457,34 @@ export async function authorizeAssetDelete(principal: Principal, spaceSlug: stri
   if (!canWriteSpaceWithRole(principal, space, 'delete', memberRole)) {
     throw new DocsError('forbidden', 'Delete permission required to remove assets');
   }
+  return { db, space, memberRole };
+}
 
+function assertAssetIdShape(assetId: string): void {
   if (typeof assetId !== 'string' || !assetId || assetId.includes('\0') || assetId.length > 128) {
     throw notFoundError();
   }
+}
+
+/** Everything a caller must be allowed to do before removing an asset, or seeing what uses it. */
+export async function authorizeAssetDelete(principal: Principal, spaceSlug: string, assetId: string) {
+  const { db, space, memberRole } = await authorizeAssetRemoval(principal, spaceSlug);
+  assertAssetIdShape(assetId);
 
   const [existingAsset] = await db
     .select({ documentId: schema.assets.documentId })
     .from(schema.assets)
-    .where(and(eq(schema.assets.spaceId, space.id), eq(schema.assets.id, assetId)))
+    .where(and(eq(schema.assets.spaceId, space.id), eq(schema.assets.id, assetId), isNull(schema.assets.deletedAt)))
     .limit(1);
   if (!existingAsset) throw notFoundError();
   await assertAssetPageAccess(db, principal, space, memberRole, existingAsset.documentId, 'manage');
   return { db, space };
 }
 
+/**
+ * Marks the asset deleted. The stored object stays for {@link ASSET_TRASH_DAYS} days so the
+ * asset can be restored; the purge job removes it afterwards.
+ */
 export async function deleteAsset(
   principal: Principal,
   spaceSlug: string,
@@ -461,8 +509,15 @@ export async function deleteAsset(
     }
 
     const [deleted] = await tx
-      .delete(schema.assets)
-      .where(and(eq(schema.assets.spaceId, lockedSpace.id), eq(schema.assets.id, assetId)))
+      .update(schema.assets)
+      .set({ deletedAt: sql`NOW()`, deletedByName: principal.actor.name })
+      .where(
+        and(
+          eq(schema.assets.spaceId, lockedSpace.id),
+          eq(schema.assets.id, assetId),
+          isNull(schema.assets.deletedAt),
+        ),
+      )
       .returning();
 
     if (!deleted) {
@@ -472,10 +527,87 @@ export async function deleteAsset(
     return deleted;
   });
 
-  const driver = getAssetStorageDriver();
-  await driver.delete(deletedRow.storageKey).catch(() => undefined);
+  await getAssetStorageDriver().evict?.(deletedRow.storageKey).catch(() => undefined);
 
   return { deleted: true, id: deletedRow.id };
+}
+
+function toDeletedAssetItem(row: AssetRow, spaceSlug: string): DeletedAssetItem {
+  const deletedAt = row.deletedAt ?? new Date();
+  return {
+    ...toAssetItem(row, spaceSlug),
+    deletedAt: deletedAt.toISOString(),
+    deletedByName: row.deletedByName ?? null,
+    purgeAfter: new Date(deletedAt.getTime() + ASSET_TRASH_DAYS * 24 * 60 * 60 * 1000).toISOString(),
+  };
+}
+
+/** Deleted assets that are still restorable and that the caller could have deleted. */
+export async function listDeletedAssets(principal: Principal, spaceSlug: string): Promise<DeletedAssetItem[]> {
+  const { db, space, memberRole } = await authorizeAssetRemoval(principal, spaceSlug);
+  const rows = await db
+    .select()
+    .from(schema.assets)
+    .where(and(eq(schema.assets.spaceId, space.id), isNotNull(schema.assets.deletedAt)))
+    .orderBy(desc(schema.assets.deletedAt), desc(schema.assets.id));
+
+  const visible: AssetRow[] = [];
+  for (const row of rows) {
+    try {
+      await assertAssetPageAccess(db, principal, space, memberRole, row.documentId, 'manage');
+      visible.push(row);
+    } catch (error) {
+      if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) continue;
+      throw error;
+    }
+  }
+  return visible.map((row) => toDeletedAssetItem(row, space.slug));
+}
+
+/** Undoes {@link deleteAsset} while the purge job has not removed the asset yet. */
+export async function restoreAsset(
+  principal: Principal,
+  spaceSlug: string,
+  assetId: string,
+): Promise<{ asset: AssetItem }> {
+  const { db, space, memberRole } = await authorizeAssetRemoval(principal, spaceSlug);
+  assertAssetIdShape(assetId);
+
+  const [existing] = await db
+    .select({ documentId: schema.assets.documentId })
+    .from(schema.assets)
+    .where(and(eq(schema.assets.spaceId, space.id), eq(schema.assets.id, assetId), isNotNull(schema.assets.deletedAt)))
+    .limit(1);
+  if (!existing) throw notFoundError();
+  await assertAssetPageAccess(db, principal, space, memberRole, existing.documentId, 'manage');
+
+  const restored = await db.transaction(async (tx) => {
+    const [lockedSpace] = await tx
+      .select()
+      .from(schema.spaces)
+      .where(eq(schema.spaces.id, space.id))
+      .for('no key update')
+      .limit(1);
+    if (!lockedSpace) throw notFoundError();
+    if (principal.kind === 'api_key' && !lockedSpace.allowMcpWrite) {
+      throw new DocsError('forbidden', 'MCP/API key writes are disabled for this space');
+    }
+    const [row] = await tx
+      .update(schema.assets)
+      .set({ deletedAt: null, deletedByName: null })
+      .where(
+        and(
+          eq(schema.assets.spaceId, lockedSpace.id),
+          eq(schema.assets.id, assetId),
+          isNotNull(schema.assets.deletedAt),
+        ),
+      )
+      .returning();
+    if (!row) throw notFoundError();
+    return row;
+  });
+
+  return { asset: toAssetItem(restored, space.slug) };
 }
 
 export async function issueAssetUploadToken(
@@ -797,7 +929,7 @@ export async function consumeAssetUploadToken(
   const storageKey = `${space.id}/${token.assetId}.${magic.ext}`;
 
   const driver = getAssetStorageDriver();
-  await driver.put(storageKey, bytes, magic.mimeType);
+  await putToStorage(driver, storageKey, bytes, magic.mimeType);
 
   let inserted: AssetRow;
   try {

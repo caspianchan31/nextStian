@@ -101,6 +101,9 @@ export async function PUT(request: Request) {
     if (body.editor !== undefined && body.editor !== 'blocks') {
       throw new DocsError('bad_request', '"editor" must be "blocks" when provided');
     }
+    if (body.autosave !== undefined && typeof body.autosave !== 'boolean') {
+      throw new DocsError('bad_request', '"autosave" must be a boolean when provided');
+    }
     const summary =
       typeof body.summary === 'string' && body.summary.trim()
         ? body.summary
@@ -114,6 +117,7 @@ export async function PUT(request: Request) {
       expectedVersion: int(body, 'expectedVersion'),
       summary,
       editor: body.editor === 'blocks' ? 'blocks' : undefined,
+      autosave: body.autosave === true,
     });
     return Response.json(result, {
       headers: {
@@ -140,14 +144,25 @@ export async function PATCH(request: Request) {
       Vary: 'Authorization, Cookie',
     };
     const expectedVersion = body.expectedVersion === undefined ? undefined : int(body, 'expectedVersion');
-    // Title-only rename: { path, title }. The path, and with it the link, stays as it is.
+    // Title or icon change: { path, title?, icon? }. The path, and with it the link, stays as it is.
+    // `icon: null` or an empty string removes the icon.
     if (body.from === undefined && body.to === undefined && body.path !== undefined) {
-      const title = str(body, 'title').trim();
-      if (!title) throw new DocsError('bad_request', 'Missing "title"');
+      const set: Record<string, string | null> = {};
+      if (body.icon !== undefined) {
+        if (body.icon !== null && typeof body.icon !== 'string') {
+          throw new DocsError('bad_request', '"icon" must be a string or null');
+        }
+        set.icon = body.icon?.trim() || null;
+      }
+      if (body.title !== undefined || body.icon === undefined) {
+        const title = str(body, 'title').trim();
+        if (!title) throw new DocsError('bad_request', 'Missing "title"');
+        set.title = title;
+      }
       const renamed = await updateFrontmatter(principal, {
         path: str(body, 'path'),
         space: optionalSpaceField(body),
-        set: { title },
+        set,
         expectedVersion,
       });
       return Response.json(renamed, { headers });

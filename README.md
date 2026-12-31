@@ -313,6 +313,18 @@ npm run pglite:backup -- ./nextstian-pglite.tar.gz
 npm run pglite:restore -- ./nextstian-pglite.tar.gz --confirm   # keeps the old data directory under a new name
 ```
 
+### 5. Attachment Storage
+
+- **Deleted images stay for 30 days.** Deleting an image only marks it. Space managers can restore it under "已删除的图片" in the space settings. A background job removes the stored file after 30 days. Files of a deleted space are kept for 30 days the same way, so a database backup can still be restored with its images. Deleted images do not count toward the space's image total.
+- **Read cache for S3.** With S3 storage, recently read images are kept on local disk, least recently used first out. Size: `NEXTSTIAN_ASSET_CACHE_MAX_MB` (default `5120`, `0` turns it off). Location: `NEXTSTIAN_ASSET_CACHE_DIR` (default `<data dir>/asset-cache`); give every instance its own directory. Permission checks run before the cache is read.
+- **When storage is down.** Uploads answer `503 storage_unavailable` and nothing is saved. `/api/health/ready` reports `storage` as `ok`, `unavailable` or `timeout` with a 2 second limit, and only the database decides readiness.
+- **Moving between local disk and S3.** Configure both stores, then run the copy. It reads every copy back and compares SHA-256 checksums, and it never deletes source files. Switch the storage settings only after a run reports no failures; it is safe to run again.
+
+```bash
+npm run assets:migrate -- --to s3 --dry-run
+npm run assets:migrate -- --to s3          # or --to local; exits 1 unless every asset is verified
+```
+
 ---
 
 ## Connect Claude Code & Cursor

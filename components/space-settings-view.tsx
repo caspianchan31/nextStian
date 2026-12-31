@@ -59,6 +59,7 @@ import { WebhooksPanel } from './webhooks-panel';
 import { AuditPanel } from './audit-panel';
 import { SearchIndexPanel } from './search-index-panel';
 import { CollaborationSettingsPanel } from './collab/collaboration-settings-panel';
+import { DeletedAssetsPanel } from './deleted-assets-panel';
 
 const MODAL_SPRING = { type: 'spring' as const, stiffness: 420, damping: 32 };
 
@@ -1469,6 +1470,7 @@ export function SpaceSettingsView({
           <AccessReviewPanel spaceSlug={space.slug} onApproved={reloadMembers} />
           <AuditPanel spaceSlug={space.slug} />
           <CollaborationSettingsPanel spaceSlug={space.slug} />
+          <DeletedAssetsPanel spaceSlug={space.slug} />
         </>
       ) : (
         <section className="flex items-start gap-3.5 rounded-[16px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] p-5">

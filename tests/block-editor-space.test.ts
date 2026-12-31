@@ -144,7 +144,7 @@ describe('per-space switch', () => {
 
   it('is turned on for existing spaces on upgrade, except where a manager turned it off', async () => {
     const db = await ensureDbReady();
-    const migration = readFileSync(path.join(process.cwd(), 'drizzle', '0019_block_editor_default.sql'), 'utf8');
+    const migration = readFileSync(path.join(process.cwd(), 'drizzle', '0020_block_editor_default.sql'), 'utf8');
     const upgrade = () =>
       migration
         .split('--> statement-breakpoint')
