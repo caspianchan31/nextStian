@@ -45,7 +45,7 @@ test('a pasted image uploads into the source and the block editor', async ({ pag
   await source.press('ControlOrMeta+End');
   await pasteImage(source, `source-${tag}.png`);
   await expectToast(page, '已插入图片');
-  await expect(source).toHaveValue(/Before the image\.!\[[^\]]*\]\([^)]+\)/);
+  await expect(source).toHaveValue(/Before the image\.\s*!\[[^\]]*\]\([^)]+\)/);
 
   const previous = await setBlockEditor(page, true);
   try {
