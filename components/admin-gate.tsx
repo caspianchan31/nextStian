@@ -91,8 +91,8 @@ export function AdminGate({
           <div>
             <h2 className="text-[16px] font-semibold text-[var(--lg-text)]">需要管理员权限</h2>
             <p className="mt-1 text-[13px] leading-relaxed text-[var(--lg-text-2)]">
-              当前账号 <span className="font-medium text-[var(--lg-text)]">{session.user.email}</span> 为{' '}
-              <code className="lg-mono">member</code> 角色，无权访问此管理区域。
+              当前账号 <span className="font-medium text-[var(--lg-text)]">{session.user.email}</span>{' '}
+              是成员，只有管理员和站点所有者能打开这里。
             </p>
           </div>
           <button type="button" className="lg-btn lg-btn-sm" onClick={() => void handleSignOut()}>

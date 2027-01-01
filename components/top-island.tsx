@@ -33,15 +33,17 @@ import {
   Search,
   ShieldCheck,
   Sun,
+  Users,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import type { UserRole } from '@/lib/auth/types';
+import { isAdminRole, type UserRole } from '@/lib/auth/types';
 import { loginHref } from '@/lib/auth/return-to';
 import { useCurrentPath } from '@/lib/client/current-path';
 import { PASSWORD_PANEL_HREF } from '@/lib/client/password-change';
 import { signOut, useSessionState, type SessionUser } from '@/lib/client/session';
 import { DEFAULT_SPACE_SLUG, docReadingHref } from '@/lib/client/spaces';
 import { useStats } from '@/lib/client/stats';
+import { TEAM_HREF } from '@/lib/client/team-links';
 import { SKY_THEME } from '@/lib/client/theme';
 import { APPLE_SPRING } from './ui/liquid-primitives';
 import { NotificationBell } from './collab/notification-bell';
@@ -78,6 +80,8 @@ export function UserAccountMenu({
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const listRef = useRef<Array<HTMLElement | null>>([]);
   const sky = resolvedTheme === SKY_THEME;
+  const canManageTeam = isAdminRole(user.role);
+  const after = canManageTeam ? 1 : 0;
 
   const { refs, floatingStyles, context } = useFloating({
     open,
@@ -209,12 +213,23 @@ export function UserAccountMenu({
                       className={MENU_ITEM_CLASS}
                     >
                       <KeyRound className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-                      <span>API Key 与成员管理</span>
+                      <span>API Key 与接入</span>
                     </Link>
+
+                    {canManageTeam && (
+                      <Link
+                        href={TEAM_HREF}
+                        {...itemProps(3, () => setOpen(false))}
+                        className={MENU_ITEM_CLASS}
+                      >
+                        <Users className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                        <span>团队成员</span>
+                      </Link>
+                    )}
 
                     <Link
                       href="/account"
-                      {...itemProps(3, () => setOpen(false))}
+                      {...itemProps(3 + after, () => setOpen(false))}
                       className={MENU_ITEM_CLASS}
                     >
                       <ShieldCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
@@ -223,7 +238,7 @@ export function UserAccountMenu({
 
                     <Link
                       href={PASSWORD_PANEL_HREF}
-                      {...itemProps(4, () => setOpen(false))}
+                      {...itemProps(4 + after, () => setOpen(false))}
                       className={MENU_ITEM_CLASS}
                     >
                       <LockKeyhole className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
@@ -232,7 +247,7 @@ export function UserAccountMenu({
 
                     <button
                       type="button"
-                      {...itemProps(5, () => {
+                      {...itemProps(5 + after, () => {
                         setOpen(false);
                         setTheme(sky ? 'light' : SKY_THEME);
                       })}
@@ -244,7 +259,7 @@ export function UserAccountMenu({
 
                     <button
                       type="button"
-                      {...itemProps(6, () => {
+                      {...itemProps(6 + after, () => {
                         setOpen(false);
                         void onSignOut();
                       })}

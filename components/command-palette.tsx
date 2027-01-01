@@ -17,8 +17,10 @@ import {
   ShieldCheck,
   Sun,
   TerminalSquare,
+  Users,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { isAdminRole } from '@/lib/auth/types';
 import { copyText } from '@/lib/client/api';
 import { usePageIcons } from '@/lib/client/page-icons';
 import { pageIconFor } from '@/lib/client/page-tree';
@@ -37,6 +39,7 @@ import {
 import { useSessionState } from '@/lib/client/session';
 import { buildSpaceSwitchUrl, DEFAULT_SPACE_SLUG } from '@/lib/client/spaces';
 import { useStats } from '@/lib/client/stats';
+import { TEAM_HREF } from '@/lib/client/team-links';
 import { SKY_THEME } from '@/lib/client/theme';
 import { PageIcon } from './page-icon';
 import { useCurrentSpace } from './use-current-space';
@@ -127,7 +130,9 @@ export function CommandPalette({
 }) {
   const router = useRouter();
   const space = useCurrentSpace(open);
-  const signedIn = Boolean(useSessionState()?.user);
+  const sessionUser = useSessionState()?.user;
+  const signedIn = Boolean(sessionUser);
+  const canManageTeam = sessionUser ? isAdminRole(sessionUser.role) : false;
   const stats = useStats(space.slug);
   const pageIcons = usePageIcons();
   const { resolvedTheme, setTheme } = useTheme();
@@ -191,7 +196,14 @@ export function CommandPalette({
     { label: 'MCP 演练台', hint: 'mcp', Icon: TerminalSquare, run: () => goTo('/playground') },
     ...(signedIn
       ? [
-          { label: 'API Key 与成员管理', hint: 'keys', Icon: KeyRound, run: () => goTo('/keys') },
+          { label: 'API Key 与接入', hint: 'keys', Icon: KeyRound, run: () => goTo('/keys') },
+        ]
+      : []),
+    ...(canManageTeam
+      ? [{ label: '团队成员', hint: 'team', Icon: Users, run: () => router.push(TEAM_HREF) }]
+      : []),
+    ...(signedIn
+      ? [
           { label: '用户中心', hint: 'account', Icon: ShieldCheck, run: () => router.push('/account') },
         ]
       : []),
