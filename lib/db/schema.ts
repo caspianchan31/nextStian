@@ -674,6 +674,50 @@ export const documentSearchIndex = pgTable(
   ],
 );
 
+/** When a page's links were last read, and the heading anchors other pages may link to. */
+export const documentLinkSources = pgTable(
+  'document_link_sources',
+  {
+    documentId: text('document_id')
+      .primaryKey()
+      .references(() => documents.id, { onDelete: 'cascade' }),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    sourceHash: text('source_hash').notNull(),
+    anchors: jsonb('anchors').$type<string[]>().notNull().default([]),
+    truncated: boolean('truncated').notNull().default(false),
+    indexedAt: timestamp('indexed_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('document_link_sources_space_idx').on(table.spaceId)],
+);
+
+/** Internal links of a page as written, resolved against the reader's view only when asked. */
+export const documentLinks = pgTable(
+  'document_links',
+  {
+    sourceDocumentId: text('source_document_id')
+      .notNull()
+      .references(() => documentLinkSources.documentId, { onDelete: 'cascade' }),
+    position: integer('position').notNull(),
+    kind: text('kind').$type<'page' | 'asset'>().notNull(),
+    href: text('href').notNull(),
+    label: text('label').notNull().default(''),
+    line: integer('line'),
+    /** Path after `/docs/`, still URL-encoded. Null when the address cannot name a page. */
+    targetRoute: text('target_route'),
+    /** `targetRoute` decoded and lowercased, to find the links that may point at a page. */
+    targetKey: text('target_key'),
+    anchor: text('anchor'),
+    assetSpace: text('asset_space'),
+    assetId: text('asset_id'),
+  },
+  (table) => [
+    primaryKey({ columns: [table.sourceDocumentId, table.position] }),
+    index('document_links_target_key_idx').on(table.targetKey),
+  ],
+);
+
 /** Structured, space-scoped operational and security events. */
 export const auditEvents = pgTable(
   'audit_events',
@@ -931,6 +975,8 @@ export const schema = {
   documentPermissionGrants,
   documentRedirects,
   documentSearchIndex,
+  documentLinkSources,
+  documentLinks,
   revisions,
   folderMeta,
   apiKeys,

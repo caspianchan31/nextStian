@@ -181,7 +181,7 @@ export const resetSearchFreshness = () => freshSpaces.clear();
  * Changes whenever a page of the space is written: writes bump the space version or the page's
  * `updated_at`. Both are index lookups, unlike comparing every row with its page.
  */
-async function writeMarkers(db: AppDb, spaceIds: readonly string[]): Promise<Map<string, string>> {
+export async function writeMarkers(db: AppDb, spaceIds: readonly string[]): Promise<Map<string, string>> {
   const result = await db.execute(sql`
     SELECT ${schema.spaces.id} AS id, concat_ws('|', ${schema.spaces.version}, (
       SELECT max(${schema.documents.updatedAt}) FROM ${schema.documents}

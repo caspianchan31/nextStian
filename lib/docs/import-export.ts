@@ -1,8 +1,17 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { lstat, mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { and, asc, eq, isNull, sql } from 'drizzle-orm';
-import { strToU8, unzipSync, zipSync, type UnzipFileInfo, type Zippable } from 'fflate';
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { inflateSync, strToU8, Zip, ZipDeflate, ZipPassThrough, zipSync, type Zippable } from 'fflate';
+import {
+  AssetStatusError,
+  isAllowedAssetMimeType,
+  MAX_ASSET_BYTES,
+  storageUnavailableError,
+} from '../assets/magic';
+import { getAssetStorageDriver } from '../assets/storage';
+import { sanitizeErrorForLog } from '../auth/guard';
 import {
   canReadSpaceWithRole,
   canWriteSpaceWithRole,
@@ -30,6 +39,24 @@ import {
   normalizeSpaceSlug,
 } from './paths';
 import { canReadPageChain, listPagePermissionsForSpace } from './page-permissions';
+import {
+  assetKeyFor,
+  buildExportManifest,
+  BUNDLE_ASSETS_DIR,
+  isBundleAssetEntryName,
+  isManifestEntryName,
+  MANIFEST_FILE,
+  MAX_BUNDLE_ASSET_BYTES,
+  MAX_BUNDLE_ASSETS,
+  parseExportManifest,
+  planBundleAssets,
+  referencedAssetIds,
+  rewriteLinksForExport,
+  type BundleAssetPlan,
+  type BundleInput,
+  type ExportAsset,
+} from './bundle-assets';
+import { sha256Hex } from '../backup/bundle';
 
 const NOT_FOUND_MESSAGE = 'Document or space not found';
 
@@ -73,6 +100,8 @@ import { validateDocument, type Frontmatter } from './validate';
 import { ParseBudgetError } from './parse-budget';
 
 export const MAX_ZIP_COMPRESSED_BYTES = 50 * 1024 * 1024; // 50 MiB
+/** Largest archive import reads: the document part plus the images of an export with images. */
+export const MAX_IMPORT_ARCHIVE_BYTES = MAX_ZIP_COMPRESSED_BYTES + MAX_BUNDLE_ASSET_BYTES;
 export const MAX_IMPORT_TOTAL_BYTES = 50 * 1024 * 1024; // 50 MiB uncompressed total
 export const MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB per file
 export const MAX_IMPORT_FILES = 2000;
@@ -103,6 +132,8 @@ export interface ImportResult {
   importedDocs: number;
   skippedDocs: number;
   importedMeta: number;
+  /** Present only for an export with images: images the imported pages now link to. */
+  importedAssets?: number;
   errors: Array<{ path: string; message: string }>;
 }
 
@@ -251,7 +282,7 @@ function isIgnoredArchivePath(rawName: string): boolean {
  * Windows backslash separators, absolute paths, drive letters, NUL bytes,
  * control characters, and Unix symlink file modes.
  */
-function assertSafeZipEntry(file: UnzipFileInfo): void {
+function assertSafeZipEntry(file: Pick<ZipEntryInfo, 'name' | 'attrs'>): void {
   const name = file.name;
   const fail = (reason: string): never => {
     throw new DocsError('bad_request', `Unsafe ZIP entry "${name}": ${reason}`, {
@@ -493,6 +524,7 @@ function validateEntries(rawEntries: RawEntry[]): {
 async function applyImport(
   rawEntries: RawEntry[],
   options: ImportOptions = {},
+  bundle?: BundleInput,
 ): Promise<ImportResult> {
   const spaceSlug = normalizeSpaceSlug(options.spaceSlug ?? DEFAULT_SPACE_SLUG);
   const mode = validateImportMode(options.mode);
@@ -529,7 +561,16 @@ async function applyImport(
     }
   }
 
-  const { docs, metas, errors } = validateEntries(rawEntries);
+  const plan: BundleAssetPlan | null = bundle ? await planBundleAssets(db, space, bundle) : null;
+  const entries = plan
+    ? rawEntries.map((entry) =>
+        isDocFileName(entry.relPath.split('/').pop() ?? '')
+          ? { ...entry, content: plan.rewrite(entry.relPath, entry.content) }
+          : entry,
+      )
+    : rawEntries;
+
+  const { docs, metas, errors } = validateEntries(entries);
   if (errors.length > 0) {
     return {
       spaceSlug,
@@ -549,6 +590,7 @@ async function applyImport(
   let importedMeta = 0;
 
   try {
+    await plan?.upload();
     await db.transaction(async (tx) => {
       const now = new Date();
       let mutated = false;
@@ -927,6 +969,10 @@ async function applyImport(
         }
       }
 
+      if (plan && (await plan.insert(tx, actor))) {
+        mutated = true;
+      }
+
       if (mutated || options.markSeeded) {
         const spaceUpdate: {
           version: ReturnType<typeof sql>;
@@ -991,6 +1037,7 @@ async function applyImport(
       }
     });
   } catch (error) {
+    await plan?.rollback();
     if (error instanceof DocsError) throw error;
     const pgCode = getPgErrorCode(error);
     if (pgCode === '23505') {
@@ -1016,6 +1063,7 @@ async function applyImport(
     importedDocs,
     skippedDocs,
     importedMeta,
+    ...(plan ? { importedAssets: plan.count } : {}),
     errors: [],
   };
 }
@@ -1121,6 +1169,57 @@ function readUint64Safe(view: DataView, offset: number): number {
   return combined;
 }
 
+/** Random access to ZIP bytes, held in memory or spooled to a file on disk. */
+interface ZipSource {
+  readonly size: number;
+  read(offset: number, length: number): Uint8Array;
+}
+
+function memoryZipSource(bytes: Uint8Array): ZipSource {
+  return { size: bytes.byteLength, read: (offset, length) => bytes.subarray(offset, offset + length) };
+}
+
+function fileZipSource(fd: number, size: number): ZipSource {
+  return {
+    size,
+    read(offset, length) {
+      const out = new Uint8Array(length);
+      let done = 0;
+      while (done < length) {
+        const count = readSync(fd, out, done, length - done, offset + done);
+        if (count === 0) throw new DocsError('bad_request', 'Invalid ZIP archive: unexpected end of file');
+        done += count;
+      }
+      return out;
+    },
+  };
+}
+
+function viewOf(bytes: Uint8Array): DataView {
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/** A central directory entry, checked against its local header by the pre-scan. */
+interface ZipEntryInfo {
+  name: string;
+  flags: number;
+  compression: number;
+  /** Compressed size. */
+  size: number;
+  originalSize: number;
+  /** External file attributes; the Unix mode sits in the high 16 bits. */
+  attrs: number;
+  dataStart: number;
+}
+
+/** 4000 entries with generous names fit well inside this. */
+const MAX_CENTRAL_DIRECTORY_BYTES = 16 * 1024 * 1024;
+
+function imagesTooLargeError(name: string): DocsError {
+  const message = `Images in the ZIP exceed the ${MAX_BUNDLE_ASSET_BYTES / (1024 * 1024)} MiB limit (${MAX_ASSET_BYTES / (1024 * 1024)} MiB per image)`;
+  return new DocsError('bad_request', message, { errors: [{ path: name, message }] });
+}
+
 /**
  * Pure TypeScript pre-scan of a ZIP archive's EOCD, Central Directory (`0x02014b50`),
  * and Local File Headers (`0x04034b50`) executed BEFORE any decompression or memory
@@ -1134,19 +1233,23 @@ function readUint64Safe(view: DataView, offset: number): number {
  *   cumulative limits
  */
 export function prescanZipArchive(zipBytes: Uint8Array): void {
-  const len = zipBytes.byteLength;
+  scanZipArchive(memoryZipSource(zipBytes));
+}
+
+function scanZipArchive(source: ZipSource): ZipEntryInfo[] {
+  const len = source.size;
   if (len < 22) {
     throw new DocsError('bad_request', 'Invalid ZIP archive: archive is too small');
   }
 
-  const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, len);
-
   // Locate End of Central Directory (EOCD) signature 0x06054b50.
   const minEocdOffset = Math.max(0, len - 22 - 65535);
+  const tailView = viewOf(source.read(minEocdOffset, len - minEocdOffset));
+  const tailAt = (offset: number) => offset - minEocdOffset;
   let eocdOffset = -1;
   for (let i = len - 22; i >= minEocdOffset; i -= 1) {
-    if (view.getUint32(i, true) === 0x06054b50) {
-      const commentLen = view.getUint16(i + 20, true);
+    if (tailView.getUint32(tailAt(i), true) === 0x06054b50) {
+      const commentLen = tailView.getUint16(tailAt(i) + 20, true);
       if (i + 22 + commentLen === len) {
         eocdOffset = i;
         break;
@@ -1157,32 +1260,32 @@ export function prescanZipArchive(zipBytes: Uint8Array): void {
     throw new DocsError('bad_request', 'Invalid ZIP archive: End of Central Directory not found');
   }
 
-  const diskNumber = view.getUint16(eocdOffset + 4, true);
-  const cdStartDisk = view.getUint16(eocdOffset + 6, true);
+  const eocd = tailAt(eocdOffset);
+  const diskNumber = tailView.getUint16(eocd + 4, true);
+  const cdStartDisk = tailView.getUint16(eocd + 6, true);
   if (diskNumber !== 0 || cdStartDisk !== 0) {
     throw new DocsError('bad_request', 'Multi-disk ZIP archives are not supported');
   }
 
-  let totalEntries = view.getUint16(eocdOffset + 10, true);
-  let cdSize = view.getUint32(eocdOffset + 12, true);
-  let cdOffset = view.getUint32(eocdOffset + 16, true);
+  let totalEntries = tailView.getUint16(eocd + 10, true);
+  let cdSize = tailView.getUint32(eocd + 12, true);
+  let cdOffset = tailView.getUint32(eocd + 16, true);
 
   // Support ZIP64 EOCD if sentinel values are present.
   if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
     const locatorOffset = eocdOffset - 20;
-    if (locatorOffset < 0 || view.getUint32(locatorOffset, true) !== 0x07064b50) {
+    const locator = locatorOffset < 0 ? null : viewOf(source.read(locatorOffset, 20));
+    if (!locator || locator.getUint32(0, true) !== 0x07064b50) {
       throw new DocsError('bad_request', 'Invalid ZIP64 archive: missing EOCD locator');
     }
-    const zip64EocdOffset = readUint64Safe(view, locatorOffset + 8);
-    if (
-      zip64EocdOffset + 56 > locatorOffset ||
-      view.getUint32(zip64EocdOffset, true) !== 0x06064b50
-    ) {
+    const zip64EocdOffset = readUint64Safe(locator, 8);
+    const zip64Eocd = zip64EocdOffset + 56 > locatorOffset ? null : viewOf(source.read(zip64EocdOffset, 56));
+    if (!zip64Eocd || zip64Eocd.getUint32(0, true) !== 0x06064b50) {
       throw new DocsError('bad_request', 'Invalid ZIP64 archive: corrupted EOCD record');
     }
-    totalEntries = readUint64Safe(view, zip64EocdOffset + 32);
-    cdSize = readUint64Safe(view, zip64EocdOffset + 40);
-    cdOffset = readUint64Safe(view, zip64EocdOffset + 48);
+    totalEntries = readUint64Safe(zip64Eocd, 32);
+    cdSize = readUint64Safe(zip64Eocd, 40);
+    cdOffset = readUint64Safe(zip64Eocd, 48);
   }
 
   if (totalEntries > MAX_ZIP_ENTRIES) {
@@ -1194,13 +1297,21 @@ export function prescanZipArchive(zipBytes: Uint8Array): void {
   if (cdOffset > eocdOffset || cdSize > eocdOffset - cdOffset) {
     throw new DocsError('bad_request', 'Invalid ZIP archive: central directory out of bounds');
   }
+  if (cdSize > MAX_CENTRAL_DIRECTORY_BYTES) {
+    throw new DocsError('bad_request', 'Invalid ZIP archive: central directory is too large');
+  }
 
-  const cdEnd = cdOffset + cdSize;
-  let pos = cdOffset;
+  // Central directory positions below are relative to `cdOffset`.
+  const cdBytes = source.read(cdOffset, cdSize);
+  const view = viewOf(cdBytes);
+  const cdEnd = cdSize;
+  let pos = 0;
   let entryCount = 0;
   let totalEffectiveBytes = 0;
+  let totalAssetBytes = 0;
   const seenLocalOffsets = new Set<number>();
   const ranges: Array<{ start: number; end: number; name: string }> = [];
+  const entries: ZipEntryInfo[] = [];
 
   while (pos < cdEnd) {
     entryCount += 1;
@@ -1221,6 +1332,7 @@ export function prescanZipArchive(zipBytes: Uint8Array): void {
     const fileNameLen = view.getUint16(pos + 28, true);
     const extraLen = view.getUint16(pos + 30, true);
     const commentLen = view.getUint16(pos + 32, true);
+    const externalAttrs = view.getUint32(pos + 38, true);
     let localHeaderOffset = view.getUint32(pos + 42, true);
 
     const nextPos = pos + 46 + fileNameLen + extraLen + commentLen;
@@ -1228,7 +1340,7 @@ export function prescanZipArchive(zipBytes: Uint8Array): void {
       throw new DocsError('bad_request', 'Invalid ZIP archive: truncated central directory entry');
     }
 
-    const nameBytes = zipBytes.subarray(pos + 46, pos + 46 + fileNameLen);
+    const nameBytes = cdBytes.subarray(pos + 46, pos + 46 + fileNameLen);
     const name = (flags & 0x0800) !== 0
       ? utf8LenientDecoder.decode(nameBytes)
       : latin1Decoder.decode(nameBytes);
@@ -1303,19 +1415,20 @@ export function prescanZipArchive(zipBytes: Uint8Array): void {
     }
     seenLocalOffsets.add(localHeaderOffset);
 
-    if (localHeaderOffset + 30 > cdOffset || view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
+    const lfh = localHeaderOffset + 30 > cdOffset ? null : viewOf(source.read(localHeaderOffset, 30));
+    if (!lfh || lfh.getUint32(0, true) !== 0x04034b50) {
       throw new DocsError(
         'bad_request',
         `Invalid ZIP archive: corrupted local file header for "${name}"`,
       );
     }
 
-    const lfhFlags = view.getUint16(localHeaderOffset + 6, true);
-    const lfhMethod = view.getUint16(localHeaderOffset + 8, true);
-    const lfhCompSize = view.getUint32(localHeaderOffset + 18, true);
-    const lfhUncompSize = view.getUint32(localHeaderOffset + 22, true);
-    const lfhNameLen = view.getUint16(localHeaderOffset + 26, true);
-    const lfhExtraLen = view.getUint16(localHeaderOffset + 28, true);
+    const lfhFlags = lfh.getUint16(6, true);
+    const lfhMethod = lfh.getUint16(8, true);
+    const lfhCompSize = lfh.getUint32(18, true);
+    const lfhUncompSize = lfh.getUint32(22, true);
+    const lfhNameLen = lfh.getUint16(26, true);
+    const lfhExtraLen = lfh.getUint16(28, true);
 
     if (lfhMethod !== compressionMethod) {
       throw new DocsError(
@@ -1357,8 +1470,12 @@ export function prescanZipArchive(zipBytes: Uint8Array): void {
     ranges.push({ start: localHeaderOffset, end: dataEnd, name });
 
     const effectiveSize = Math.max(compressedSize, uncompressedSize);
-    totalEffectiveBytes += effectiveSize;
-    if (totalEffectiveBytes > MAX_IMPORT_TOTAL_BYTES) {
+    if (isBundleAssetEntryName(name)) {
+      totalAssetBytes += effectiveSize;
+      if (effectiveSize > MAX_ASSET_BYTES || totalAssetBytes > MAX_BUNDLE_ASSET_BYTES) {
+        throw imagesTooLargeError(name);
+      }
+    } else if ((totalEffectiveBytes += effectiveSize) > MAX_IMPORT_TOTAL_BYTES) {
       throw new DocsError(
         'bad_request',
         `ZIP archive exceeds maximum uncompressed size (${MAX_IMPORT_TOTAL_BYTES / (1024 * 1024)} MiB)`,
@@ -1377,7 +1494,7 @@ export function prescanZipArchive(zipBytes: Uint8Array): void {
     if (
       !name.endsWith('/') &&
       !isIgnoredArchivePath(name) &&
-      (isDocFileName(baseName) || isMetaFileName(baseName)) &&
+      (isDocFileName(baseName) || isMetaFileName(baseName) || isManifestEntryName(name)) &&
       effectiveSize > MAX_IMPORT_FILE_BYTES
     ) {
       throw new DocsError(
@@ -1394,6 +1511,15 @@ export function prescanZipArchive(zipBytes: Uint8Array): void {
       );
     }
 
+    entries.push({
+      name,
+      flags,
+      compression: compressionMethod,
+      size: compressedSize,
+      originalSize: uncompressedSize,
+      attrs: externalAttrs,
+      dataStart,
+    });
     pos = nextPos;
   }
 
@@ -1415,11 +1541,33 @@ export function prescanZipArchive(zipBytes: Uint8Array): void {
       );
     }
   }
+  return entries;
+}
+
+/** Inflates one entry the pre-scan accepted. Output never grows past the declared size. */
+function readZipEntry(source: ZipSource, entry: ZipEntryInfo): Uint8Array {
+  if ((entry.flags & 0x0001) !== 0) {
+    throw new DocsError('bad_request', `ZIP entry "${entry.name}" is encrypted`);
+  }
+  const raw = source.read(entry.dataStart, entry.size);
+  if (entry.compression === 0) return raw;
+  if (entry.compression !== 8) {
+    throw new DocsError('bad_request', `Invalid ZIP archive: unknown compression type ${entry.compression}`);
+  }
+  if (entry.originalSize > entry.size * 1032) {
+    throw new DocsError('bad_request', 'Invalid ZIP archive: invalid zip data');
+  }
+  try {
+    return inflateSync(raw, { out: new Uint8Array(entry.originalSize) });
+  } catch (error) {
+    throw new DocsError('bad_request', `Invalid ZIP archive: ${(error as Error).message}`);
+  }
 }
 
 /**
  * Safely unpacks a ZIP archive in memory (with strict Zip-Slip and Zip Bomb defenses)
  * and imports all `*.mdx`, `*.md`, and `meta.json` entries into the target space.
+ * An export with images (`manifest.json` plus `assets/`) also brings its images back.
  */
 export async function importFromZip(
   zipBytes: Uint8Array,
@@ -1428,131 +1576,163 @@ export async function importFromZip(
   if (!(zipBytes instanceof Uint8Array) || zipBytes.byteLength === 0) {
     throw new DocsError('bad_request', 'ZIP archive is empty');
   }
-  if (zipBytes.byteLength > MAX_ZIP_COMPRESSED_BYTES) {
+  return importFromZipSource(memoryZipSource(zipBytes), options);
+}
+
+/** Same as `importFromZip` for a ZIP on disk. Entries are read one at a time, never the whole file. */
+export async function importFromZipFile(
+  filePath: string,
+  options?: ImportOptions,
+): Promise<ImportResult> {
+  const fd = openSync(filePath, 'r');
+  try {
+    return await importFromZipSource(fileZipSource(fd, fstatSync(fd).size), options);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function importFromZipSource(source: ZipSource, options?: ImportOptions): Promise<ImportResult> {
+  if (source.size === 0) {
+    throw new DocsError('bad_request', 'ZIP archive is empty');
+  }
+  if (source.size > MAX_IMPORT_ARCHIVE_BYTES) {
     throw new DocsError(
       'bad_request',
-      `ZIP archive exceeds maximum compressed size (${MAX_ZIP_COMPRESSED_BYTES / (1024 * 1024)} MiB)`,
+      `ZIP archive exceeds maximum compressed size (${MAX_IMPORT_ARCHIVE_BYTES / (1024 * 1024)} MiB)`,
     );
   }
 
   // Pre-scan EOCD, Central Directory, and Local File Headers before allocating or inflating anything.
-  prescanZipArchive(zipBytes);
+  const scanned = scanZipArchive(source);
 
   let totalZipEntries = 0;
   let totalFilterBytes = 0;
+  let totalAssetBytes = 0;
   let fileCount = 0;
   let declaredTotalBytes = 0;
-  let unzipped: Record<string, Uint8Array>;
+  const selected = new Map<string, ZipEntryInfo>();
+  const manifests = new Map<string, ZipEntryInfo>();
+  const assetEntries = new Map<string, ZipEntryInfo>();
 
-  try {
-    unzipped = unzipSync(zipBytes, {
-      filter(file) {
-        totalZipEntries += 1;
-        if (totalZipEntries > MAX_ZIP_ENTRIES) {
-          throw new DocsError(
-            'bad_request',
-            `ZIP archive exceeds maximum entry count (${MAX_ZIP_ENTRIES})`,
-            { errors: [{ path: file.name, message: `Archive exceeds ${MAX_ZIP_ENTRIES} entries limit` }] },
-          );
-        }
+  for (const file of scanned) {
+    totalZipEntries += 1;
+    if (totalZipEntries > MAX_ZIP_ENTRIES) {
+      throw new DocsError(
+        'bad_request',
+        `ZIP archive exceeds maximum entry count (${MAX_ZIP_ENTRIES})`,
+        { errors: [{ path: file.name, message: `Archive exceeds ${MAX_ZIP_ENTRIES} entries limit` }] },
+      );
+    }
 
-        // Security check MUST run on every archive entry before ignoring or decompressing.
-        assertSafeZipEntry(file);
+    // Security check MUST run on every archive entry before ignoring or decompressing.
+    assertSafeZipEntry(file);
 
-        // Stored (uncompressed) entries must have identical compressed and uncompressed sizes.
-        if (file.compression === 0 && file.size !== file.originalSize) {
-          throw new DocsError(
-            'bad_request',
-            `ZIP entry "${file.name}" has mismatched stored sizes (size=${file.size}, originalSize=${file.originalSize})`,
+    // Stored (uncompressed) entries must have identical compressed and uncompressed sizes.
+    if (file.compression === 0 && file.size !== file.originalSize) {
+      throw new DocsError(
+        'bad_request',
+        `ZIP entry "${file.name}" has mismatched stored sizes (size=${file.size}, originalSize=${file.originalSize})`,
+        {
+          errors: [
             {
-              errors: [
-                {
-                  path: file.name,
-                  message: 'Stored ZIP entry has mismatched compressed and uncompressed sizes',
-                },
-              ],
+              path: file.name,
+              message: 'Stored ZIP entry has mismatched compressed and uncompressed sizes',
             },
-          );
-        }
+          ],
+        },
+      );
+    }
 
-        const effectiveSize = Math.max(file.size, file.originalSize);
-        totalFilterBytes += effectiveSize;
-        if (totalFilterBytes > MAX_IMPORT_TOTAL_BYTES) {
-          throw new DocsError(
-            'bad_request',
-            `ZIP archive exceeds maximum uncompressed size (${MAX_IMPORT_TOTAL_BYTES / (1024 * 1024)} MiB)`,
+    const effectiveSize = Math.max(file.size, file.originalSize);
+    const isAsset = isBundleAssetEntryName(file.name);
+    if (isAsset) {
+      totalAssetBytes += effectiveSize;
+      if (effectiveSize > MAX_ASSET_BYTES || totalAssetBytes > MAX_BUNDLE_ASSET_BYTES) {
+        throw imagesTooLargeError(file.name);
+      }
+    } else if ((totalFilterBytes += effectiveSize) > MAX_IMPORT_TOTAL_BYTES) {
+      throw new DocsError(
+        'bad_request',
+        `ZIP archive exceeds maximum uncompressed size (${MAX_IMPORT_TOTAL_BYTES / (1024 * 1024)} MiB)`,
+        {
+          errors: [
             {
-              errors: [
-                {
-                  path: file.name,
-                  message: `Total uncompressed size exceeds ${MAX_IMPORT_TOTAL_BYTES / (1024 * 1024)} MiB limit`,
-                },
-              ],
+              path: file.name,
+              message: `Total uncompressed size exceeds ${MAX_IMPORT_TOTAL_BYTES / (1024 * 1024)} MiB limit`,
             },
-          );
-        }
+          ],
+        },
+      );
+    }
 
-        // Skip directory entries.
-        if (file.name.endsWith('/')) return false;
+    // Skip directory entries.
+    if (file.name.endsWith('/')) continue;
 
-        // Skip macOS archive metadata and VCS folders after verifying they are not traversal paths.
-        if (isIgnoredArchivePath(file.name)) return false;
+    // Skip macOS archive metadata and VCS folders after verifying they are not traversal paths.
+    if (isIgnoredArchivePath(file.name)) continue;
 
-        const baseName = file.name.split('/').pop() ?? '';
-        if (!isDocFileName(baseName) && !isMetaFileName(baseName)) return false;
+    // Images are read later, one at a time, and only when a valid manifest lists them.
+    if (isAsset) {
+      assetEntries.set(file.name, file);
+      continue;
+    }
+    if (isManifestEntryName(file.name)) {
+      manifests.set(file.name, file);
+      continue;
+    }
 
-        fileCount += 1;
-        if (fileCount > MAX_IMPORT_FILES) {
-          throw new DocsError(
-            'bad_request',
-            `ZIP archive exceeds maximum file count (${MAX_IMPORT_FILES})`,
-            { errors: [{ path: file.name, message: `Archive exceeds ${MAX_IMPORT_FILES} files limit` }] },
-          );
-        }
+    const baseName = file.name.split('/').pop() ?? '';
+    if (!isDocFileName(baseName) && !isMetaFileName(baseName)) continue;
 
-        if (effectiveSize > MAX_IMPORT_FILE_BYTES) {
-          throw new DocsError(
-            'bad_request',
-            `ZIP entry "${file.name}" exceeds maximum file size (${MAX_IMPORT_FILE_BYTES / (1024 * 1024)} MiB)`,
+    fileCount += 1;
+    if (fileCount > MAX_IMPORT_FILES) {
+      throw new DocsError(
+        'bad_request',
+        `ZIP archive exceeds maximum file count (${MAX_IMPORT_FILES})`,
+        { errors: [{ path: file.name, message: `Archive exceeds ${MAX_IMPORT_FILES} files limit` }] },
+      );
+    }
+
+    if (effectiveSize > MAX_IMPORT_FILE_BYTES) {
+      throw new DocsError(
+        'bad_request',
+        `ZIP entry "${file.name}" exceeds maximum file size (${MAX_IMPORT_FILE_BYTES / (1024 * 1024)} MiB)`,
+        {
+          errors: [
             {
-              errors: [
-                {
-                  path: file.name,
-                  message: `File exceeds ${MAX_IMPORT_FILE_BYTES / (1024 * 1024)} MiB limit`,
-                },
-              ],
+              path: file.name,
+              message: `File exceeds ${MAX_IMPORT_FILE_BYTES / (1024 * 1024)} MiB limit`,
             },
-          );
-        }
+          ],
+        },
+      );
+    }
 
-        declaredTotalBytes += effectiveSize;
-        if (declaredTotalBytes > MAX_IMPORT_TOTAL_BYTES) {
-          throw new DocsError(
-            'bad_request',
-            `ZIP archive exceeds maximum uncompressed size (${MAX_IMPORT_TOTAL_BYTES / (1024 * 1024)} MiB)`,
+    declaredTotalBytes += effectiveSize;
+    if (declaredTotalBytes > MAX_IMPORT_TOTAL_BYTES) {
+      throw new DocsError(
+        'bad_request',
+        `ZIP archive exceeds maximum uncompressed size (${MAX_IMPORT_TOTAL_BYTES / (1024 * 1024)} MiB)`,
+        {
+          errors: [
             {
-              errors: [
-                {
-                  path: file.name,
-                  message: `Total uncompressed size exceeds ${MAX_IMPORT_TOTAL_BYTES / (1024 * 1024)} MiB limit`,
-                },
-              ],
+              path: file.name,
+              message: `Total uncompressed size exceeds ${MAX_IMPORT_TOTAL_BYTES / (1024 * 1024)} MiB limit`,
             },
-          );
-        }
+          ],
+        },
+      );
+    }
 
-        return true;
-      },
-    });
-  } catch (error) {
-    if (error instanceof DocsError) throw error;
-    throw new DocsError('bad_request', `Invalid ZIP archive: ${(error as Error).message}`);
+    selected.set(file.name, file);
   }
 
   let actualTotalBytes = 0;
   const rawEntries: RawEntry[] = [];
 
-  for (const [entryName, bytes] of Object.entries(unzipped)) {
+  for (const [entryName, entry] of selected) {
+    const bytes = readZipEntry(source, entry);
     // Re-check actual inflated sizes in case the ZIP header lied about originalSize.
     if (bytes.byteLength > MAX_IMPORT_FILE_BYTES) {
       throw new DocsError(
@@ -1598,8 +1778,50 @@ export async function importFromZip(
     rawEntries.push({ relPath: cleanedPath, content });
   }
 
+  const bundle = findExportBundle(source, manifests, assetEntries, rawEntries);
+  if (bundle) return applyImport(bundle.entries, options, bundle.input);
+
   const normalizedEntries = unwrapZipRootPrefix(rawEntries);
   return applyImport(normalizedEntries, options);
+}
+
+/**
+ * Finds an export manifest at the archive root, or inside the one folder that holds everything
+ * (a re-zipped download). Any other `manifest.json` is ignored, as before.
+ */
+function findExportBundle(
+  source: ZipSource,
+  manifests: ReadonlyMap<string, ZipEntryInfo>,
+  assetEntries: ReadonlyMap<string, ZipEntryInfo>,
+  rawEntries: RawEntry[],
+): { entries: RawEntry[]; input: BundleInput } | null {
+  const candidates = [...manifests.keys()].sort((a, b) => a.length - b.length);
+  for (const name of candidates) {
+    const prefix = name.slice(0, -MANIFEST_FILE.length);
+    if (prefix && !rawEntries.every((entry) => entry.relPath.startsWith(prefix))) continue;
+    const entry = manifests.get(name)!;
+    if (Math.max(entry.size, entry.originalSize) > MAX_IMPORT_FILE_BYTES) continue;
+    let text: string;
+    try {
+      text = utf8Decoder.decode(readZipEntry(source, entry));
+    } catch {
+      continue;
+    }
+    const manifest = parseExportManifest(text);
+    if (!manifest) continue;
+    const lookup = (relPath: string) => assetEntries.get(`${prefix}${relPath}`);
+    return {
+      entries: rawEntries.map((raw) => ({ ...raw, relPath: raw.relPath.slice(prefix.length) })),
+      input: {
+        manifest,
+        files: {
+          size: (relPath) => lookup(relPath)?.originalSize,
+          read: (relPath) => readZipEntry(source, lookup(relPath)!),
+        },
+      },
+    };
+  }
+  return null;
 }
 
 async function collectSpaceExportFiles(
@@ -1607,7 +1829,10 @@ async function collectSpaceExportFiles(
   spaceSlugInput?: string,
 ): Promise<{
   spaceSlug: string;
+  spaceId: string;
   files: Array<{ relPath: string; content: string; kind: 'doc' | 'meta' }>;
+  /** Exported page path to page ID, for the pages this principal can read. */
+  docIdByPath: Map<string, string>;
   exportedDocs: number;
   exportedMeta: number;
 }> {
@@ -1693,12 +1918,14 @@ async function collectSpaceExportFiles(
   const visiblePaths = visibleDocs.map((doc) => normalizeDocPath(doc.path));
 
   const files: Array<{ relPath: string; content: string; kind: 'doc' | 'meta' }> = [];
+  const docIdByPath = new Map<string, string>();
   let exportedDocs = 0;
   let exportedMeta = 0;
 
   for (const doc of visibleDocs) {
     const safePath = normalizeDocPath(doc.path);
     files.push({ relPath: safePath, content: doc.content, kind: 'doc' });
+    docIdByPath.set(safePath, doc.id);
     exportedDocs += 1;
   }
 
@@ -1720,7 +1947,7 @@ async function collectSpaceExportFiles(
 
   files.sort((a, b) => a.relPath.localeCompare(b.relPath));
 
-  return { spaceSlug: space.slug, files, exportedDocs, exportedMeta };
+  return { spaceSlug: space.slug, spaceId: space.id, files, docIdByPath, exportedDocs, exportedMeta };
 }
 
 /** The page or directory a `pages` entry names, relative to its folder. `null` for markers, separators and links. */
@@ -1809,4 +2036,158 @@ export async function exportToZip(principal: Principal, spaceSlug?: string): Pro
   }
 
   return zipSync(zippable, { level: 6 });
+}
+
+function exportTooLargeError(assetBytes: number, assetCount: number): AssetStatusError {
+  const mib = (bytes: number) => Math.ceil(bytes / (1024 * 1024));
+  return new AssetStatusError(
+    413,
+    'payload_too_large',
+    'bad_request',
+    `Images linked from the exported pages total ${mib(assetBytes)} MiB in ${assetCount} files, over the limit of ${mib(MAX_BUNDLE_ASSET_BYTES)} MiB and ${MAX_BUNDLE_ASSETS} files. Export without images instead.`,
+    { maxBytes: MAX_BUNDLE_ASSET_BYTES, maxAssets: MAX_BUNDLE_ASSETS, assetBytes, assetCount },
+  );
+}
+
+/**
+ * Exports the pages a principal can read together with the images they link to, as a ZIP stream.
+ * Only images of this space that are live and whose page (if any) is also exported are included.
+ * Page links become relative paths into `assets/`, so they work after unzipping, and
+ * `manifest.json` lists every image with its checksum so import can bring them back.
+ * Images are fetched one at a time while the response is sent; the archive is never held whole.
+ */
+export async function exportToZipStreamWithAssets(
+  principal: Principal,
+  spaceSlug?: string,
+): Promise<ReadableStream<Uint8Array>> {
+  const collected = await collectSpaceExportFiles(principal, spaceSlug);
+  const db = await ensureDbReady();
+  const pathByDocId = new Map([...collected.docIdByPath].map(([docPath, id]) => [id, docPath]));
+
+  const referenced = new Set<string>();
+  for (const file of collected.files) {
+    if (file.kind !== 'doc') continue;
+    for (const id of referencedAssetIds(file.content, collected.spaceSlug)) referenced.add(id);
+  }
+  const ids = [...referenced];
+  const rows: Array<{ id: string; documentId: string | null; filename: string; mimeType: string; sizeBytes: number; storageKey: string }> = [];
+  for (let index = 0; index < ids.length; index += 500) {
+    rows.push(
+      ...(await db
+        .select({
+          id: schema.assets.id,
+          documentId: schema.assets.documentId,
+          filename: schema.assets.filename,
+          mimeType: schema.assets.mimeType,
+          sizeBytes: schema.assets.sizeBytes,
+          storageKey: schema.assets.storageKey,
+        })
+        .from(schema.assets)
+        .where(
+          and(
+            eq(schema.assets.spaceId, collected.spaceId),
+            isNull(schema.assets.deletedAt),
+            inArray(schema.assets.id, ids.slice(index, index + 500)),
+          ),
+        )),
+    );
+  }
+  const readable = rows
+    .filter((row) => isAllowedAssetMimeType(row.mimeType) && (!row.documentId || pathByDocId.has(row.documentId)))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const assetBytes = readable.reduce((sum, row) => sum + row.sizeBytes, 0);
+  if (assetBytes > MAX_BUNDLE_ASSET_BYTES || readable.length > MAX_BUNDLE_ASSETS) {
+    throw exportTooLargeError(assetBytes, readable.length);
+  }
+
+  const driver = getAssetStorageDriver();
+  const load = async (storageKey: string): Promise<Uint8Array | null> => {
+    try {
+      return await driver.get(storageKey);
+    } catch (error) {
+      if (error instanceof DocsError) throw error;
+      console.error('[export] storage_get_failed', sanitizeErrorForLog(error));
+      throw storageUnavailableError('read');
+    }
+  };
+  // Read the first image before the response starts, so an unreachable store fails with a clear error.
+  const firstBytes = readable.length > 0 ? await load(readable[0].storageKey) : null;
+
+  const chunks: Uint8Array[] = [];
+  let zipError: Error | null = null;
+  const zip = new Zip((error, chunk) => {
+    if (error) zipError = error;
+    else chunks.push(chunk);
+  });
+  const addFile = (name: string, data: Uint8Array, compress: boolean) => {
+    const entry = compress ? new ZipDeflate(name, { level: 6 }) : new ZipPassThrough(name);
+    zip.add(entry);
+    entry.push(data, true);
+  };
+
+  async function* produce(): AsyncGenerator<void, void, void> {
+    const keyById = new Map<string, string>();
+    const listed: ExportAsset[] = [];
+    const missing: string[] = [];
+    for (const [index, row] of readable.entries()) {
+      const bytes = index === 0 ? firstBytes : await load(row.storageKey);
+      if (!bytes || !isAllowedAssetMimeType(row.mimeType)) {
+        missing.push(row.id);
+        continue;
+      }
+      const key = assetKeyFor(row.id, row.mimeType);
+      addFile(`${BUNDLE_ASSETS_DIR}/${key}`, bytes, false);
+      keyById.set(row.id, key);
+      listed.push({
+        key,
+        id: row.id,
+        filename: row.filename,
+        mimeType: row.mimeType,
+        bytes: bytes.byteLength,
+        sha256: sha256Hex(bytes),
+        page: row.documentId ? (pathByDocId.get(row.documentId) ?? null) : null,
+      });
+      yield;
+    }
+    for (const file of collected.files) {
+      const content =
+        file.kind === 'doc'
+          ? rewriteLinksForExport(file.content, file.relPath, collected.spaceSlug, keyById)
+          : file.content;
+      addFile(file.relPath, strToU8(content), true);
+      yield;
+    }
+    const manifest = buildExportManifest({
+      space: collected.spaceSlug,
+      docs: collected.exportedDocs,
+      files: listed,
+      missing,
+    });
+    addFile(MANIFEST_FILE, strToU8(`${JSON.stringify(manifest, null, 2)}\n`), true);
+  }
+
+  const steps = produce();
+  let finished = false;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        while (chunks.length === 0 && !finished) {
+          const step = await steps.next();
+          if (step.done) {
+            zip.end();
+            finished = true;
+          }
+          if (zipError) throw zipError;
+        }
+        for (const chunk of chunks.splice(0)) controller.enqueue(chunk);
+        if (finished) controller.close();
+      } catch (error) {
+        console.error('[export] zip_stream_failed', sanitizeErrorForLog(error));
+        controller.error(error);
+      }
+    },
+    async cancel() {
+      await steps.return();
+    },
+  });
 }

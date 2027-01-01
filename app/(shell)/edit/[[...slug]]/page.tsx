@@ -7,7 +7,9 @@ import { Editor } from '@/components/editor';
 import { ViewPage } from '@/components/view-page';
 import { resolvePrincipal } from '@/lib/auth/principal';
 import { canWriteSpaceWithRole } from '@/lib/auth/types';
+import { collectPageNodes } from '@/lib/client/page-tree';
 import { ensureDbReady } from '@/lib/db';
+import { buildNavTree } from '@/lib/docs/nav-tree';
 import { DEFAULT_SPACE_SLUG, parseDocsRouteSlug } from '@/lib/docs/paths';
 import { renderDraftPreview } from '@/lib/docs/preview-action';
 import {
@@ -19,7 +21,13 @@ import {
 import { getSource } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
 
-export const metadata: Metadata = { title: '在线编辑与回滚' };
+export const metadata: Metadata = { title: '编辑页面' };
+
+/** Only a page of this site: cancelling a new page goes back there. */
+function returnPath(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !/^\/(?:docs|edit)(?:[/?#]|$)/.test(value)) return undefined;
+  return value.includes('//') || value.includes('\\') ? undefined : value;
+}
 
 export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
   const { slug } = await props.params;
@@ -28,6 +36,7 @@ export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
   const parentId = typeof searchParams.parentId === 'string' ? searchParams.parentId.trim() : '';
   const folder =
     typeof searchParams.folder === 'string' ? searchParams.folder.trim().replace(/^\/+|\/+$/g, '') : '';
+  const returnTo = startCreate ? returnPath(searchParams.from) : undefined;
   const principal = await resolvePrincipal();
   const db = await ensureDbReady();
   const visibleSpaces = await listVisibleSpaceSlugs(principal, db);
@@ -100,6 +109,16 @@ export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
     principal.kind !== 'user' ||
     canWriteSpaceWithRole(principal, authSpace.space, 'admin', authSpace.memberRole);
 
+  let pageOrder: string[] | undefined;
+  if (canEdit) {
+    try {
+      const pages = collectPageNodes(buildNavTree(await getSource(principal, parsed.spaceSlug)));
+      pageOrder = pages.flatMap((page) => (page.id ? [page.id] : []));
+    } catch (error) {
+      unstable_rethrow(error);
+    }
+  }
+
   return (
     <ViewPage compact>
       <AdminGate>
@@ -109,6 +128,8 @@ export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
             startCreate={startCreate}
             parentId={parentId || undefined}
             folder={folder || undefined}
+            returnTo={returnTo}
+            pageOrder={pageOrder}
             canRollback={canRollback}
             renderPreview={renderDraftPreview}
           />

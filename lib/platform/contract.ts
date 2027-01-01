@@ -1,5 +1,5 @@
 export const PLATFORM_API_VERSION = '1';
-export const PLATFORM_RELEASE = '2.3.0';
+export const PLATFORM_RELEASE = '2.3.1';
 
 /**
  * Stable capability names exposed to clients that want to adapt to a self-hosted
@@ -52,6 +52,7 @@ export const PLATFORM_MIGRATIONS = [
   '0019_asset_safety',
   '0020_block_editor_default',
   '0021_oauth_grants',
+  '0022_document_links',
 ] as const;
 
 export function platformContractPayload(origin: string) {

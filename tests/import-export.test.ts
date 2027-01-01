@@ -1491,9 +1491,10 @@ describe('Wave R1B hardening — /api/admin/import early auth before body read &
       expect((await ownerMultipartRes.json()).error).toBe('payload_too_large');
       expect(ownerMultipartStream.getChunksPulled()).toBeLessThan(40);
 
-      // (b2) Owner sends chunked raw application/zip (NO Content-Length header) exceeding 25 MiB:
-      // MUST abort mid-stream with 413 payload_too_large without consuming all 40 MiB.
-      const ownerRawZipStream = makeOversizedChunkedStream(40, 1024 * 1024);
+      // (b2) Owner sends chunked raw application/zip (NO Content-Length header) exceeding the
+      // 125 MiB raw limit (25 MiB of pages plus 100 MiB of images, spooled to a temporary file):
+      // MUST abort mid-stream with 413 payload_too_large without consuming all 140 MiB.
+      const ownerRawZipStream = makeOversizedChunkedStream(140, 1024 * 1024);
       const ownerRawZipReq = new Request('http://127.0.0.1:3000/api/admin/import?space=main', {
         method: 'POST',
         headers: {
@@ -1508,7 +1509,7 @@ describe('Wave R1B hardening — /api/admin/import early auth before body read &
       const ownerRawZipRes = await adminImportPost(ownerRawZipReq);
       expect(ownerRawZipRes.status).toBe(413);
       expect((await ownerRawZipRes.json()).error).toBe('payload_too_large');
-      expect(ownerRawZipStream.getChunksPulled()).toBeLessThan(40);
+      expect(ownerRawZipStream.getChunksPulled()).toBeLessThan(140);
     } finally {
       userSpy.mockRestore();
     }

@@ -20,8 +20,8 @@ docker compose exec -T postgres pg_restore -f /dev/null <"$input" || refuse "备
 grep -q ' TABLE public documents ' <<<"$listing" || refuse "备份里没有 documents 表"
 
 echo "即将把 $input 恢复到当前 Compose PostgreSQL"
-# 搜索索引是可重建的派生数据。它引用 documents，早于 0013 的备份不认识它，会导致 --clean 删不掉旧表。
-tables="document_search_index"
+# 搜索索引和链接索引是可重建的派生数据。它们引用 documents，更早的备份不认识它们，会导致 --clean 删不掉旧表。
+tables="document_search_index, document_links, document_link_sources"
 # 早于 0014 的备份不认识协作与评审表，同样要先删，其中的记录会丢失。较新的备份由 --clean 自己处理。
 if ! grep -q ' TABLE public comment_threads ' <<<"$listing"; then
   echo "这份备份早于协作与评审功能，现有的评论、评审和通知会被删除。"

@@ -16,10 +16,10 @@ test('creates a page from the sidebar, then a child page from its menu', async (
   await page.goto('/docs/main');
   await expectTheme(page, theme);
   await sidebar(page).getByRole('button', { name: '新建页面', exact: true }).click();
-  await expect(page).toHaveURL(/\/edit\/main\?new=1$/);
+  await expect(page).toHaveURL(/\/edit\/main\?new=1&from=/);
   await page.getByLabel('页面名称').fill(parent);
   await page.getByRole('button', { name: '创建并编辑' }).click();
-  await expectToast(page, '文档创建成功');
+  await expectToast(page, '页面已创建');
   await expect(treeLink(page, parent)).toBeVisible();
 
   const menu = await openPageMenu(page, parent);
@@ -31,8 +31,11 @@ test('creates a page from the sidebar, then a child page from its menu', async (
 
   await expect(sidebar(page).getByRole('button', { name: `收起子页面：${parent}` })).toBeVisible();
   await treeLink(page, child).click();
-  await expect(page).toHaveURL(/\/docs\/main\//);
-  await expect(page.getByRole('heading', { level: 1, name: child })).toBeVisible();
+  await expect(page).toHaveURL(/\/edit\/main\//);
+  await expect(page.getByLabel('页面标题')).toHaveValue(child);
+  await treeLink(page, parent).click();
+  await expect(page).toHaveURL(/\/edit\/main\//);
+  await expect(page.getByLabel('页面标题')).toHaveValue(parent);
 });
 
 test('a directory title in the sidebar opens its home page', async ({ page, tag }) => {

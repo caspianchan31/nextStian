@@ -33,6 +33,7 @@ export interface ImportApiResult {
   importedDocs: number;
   skippedDocs: number;
   importedMeta: number;
+  importedAssets?: number;
   errors: Array<{ path: string; message: string }>;
   message?: string;
 }
@@ -46,7 +47,9 @@ export interface ImportExportPanelProps {
   onImported?: (result: ImportApiResult) => void;
 }
 
-const MAX_CLIENT_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MiB
+/** Matches the raw ZIP limit of /api/admin/import: 25 MiB of pages plus 100 MiB of images. */
+const MAX_CLIENT_UPLOAD_BYTES = 125 * 1024 * 1024;
+const MAX_EXPORT_IMAGE_MIB = 100;
 
 const MODE_DESCRIPTIONS: Record<ImportMode, string> = {
   merge: '已存在路径递增新版本，不存在则新建文档。',
@@ -71,6 +74,15 @@ function parseFilenameFromDisposition(header: string | null, fallback: string): 
   }
 }
 
+function exportErrorMessage(status: number, body: Record<string, unknown> | null): string {
+  if (status === 413 && body?.error === 'payload_too_large' && typeof body.assetBytes === 'number') {
+    const mib = Math.ceil(body.assetBytes / (1024 * 1024));
+    const count = typeof body.assetCount === 'number' ? body.assetCount : 0;
+    return `页面引用的图片合计 ${mib} MiB（${count} 张），超过带图导出的上限 ${MAX_EXPORT_IMAGE_MIB} MiB / 2000 张。可以取消勾选“包含图片”后再导出。`;
+  }
+  return new ApiError(status, body ?? {}).message;
+}
+
 export function ImportExportPanel({
   defaultSpaceSlug,
   spaces: initialSpaces,
@@ -88,6 +100,7 @@ export function ImportExportPanel({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragging, setDragging] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [includeImages, setIncludeImages] = useState(true);
   const [importing, setImporting] = useState(false);
   const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false);
   const [spaceDocCount, setSpaceDocCount] = useState<number | null>(null);
@@ -179,7 +192,7 @@ export function ImportExportPanel({
       return;
     }
     if (file.size > MAX_CLIENT_UPLOAD_BYTES) {
-      toast.error('ZIP 文件超过 25 MiB 上限');
+      toast.error('ZIP 文件超过 125 MiB 上限');
       return;
     }
     setSelectedFile(file);
@@ -201,7 +214,7 @@ export function ImportExportPanel({
     setExporting(true);
     try {
       const response = await fetch(
-        `/api/admin/export?space=${encodeURIComponent(spaceSlug)}`,
+        `/api/admin/export?space=${encodeURIComponent(spaceSlug)}${includeImages ? '&assets=1' : ''}`,
         {
           method: 'GET',
           credentials: 'same-origin',
@@ -211,11 +224,11 @@ export function ImportExportPanel({
 
       if (!response.ok) {
         const body = await response.json().catch(() => null);
-        throw new ApiError(response.status, body ?? {});
+        throw new Error(exportErrorMessage(response.status, body));
       }
 
       const blob = await response.blob();
-      const fallbackName = `nextstian-${spaceSlug}-${new Date().toISOString().slice(0, 10)}.zip`;
+      const fallbackName = `nextstian-${spaceSlug}-${new Date().toISOString().slice(0, 10)}${includeImages ? '-with-images' : ''}.zip`;
       const filename = parseFilenameFromDisposition(
         response.headers.get('content-disposition'),
         fallbackName,
@@ -236,7 +249,7 @@ export function ImportExportPanel({
     } finally {
       setExporting(false);
     }
-  }, [spaceSlug]);
+  }, [includeImages, spaceSlug]);
 
   const executeImport = useCallback(
     async (confirmReplace: boolean) => {
@@ -246,22 +259,18 @@ export function ImportExportPanel({
       setResult(null);
 
       try {
-        const formData = new FormData();
-        formData.append('file', selectedFile);
-        formData.append('space', spaceSlug);
-        formData.append('mode', mode);
+        // Raw ZIP body: the server spools it to a temporary file, so exports with images fit.
+        const params = new URLSearchParams({ space: spaceSlug, mode });
         if (mode === 'replace' && confirmReplace) {
-          formData.append('confirmReplace', 'true');
+          params.set('confirmReplace', 'true');
         }
 
-        const response = await fetch(
-          `/api/admin/import?space=${encodeURIComponent(spaceSlug)}`,
-          {
-            method: 'POST',
-            credentials: 'same-origin',
-            body: formData,
-          },
-        );
+        const response = await fetch(`/api/admin/import?${params.toString()}`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/zip' },
+          body: selectedFile,
+        });
 
         const data = (await response.json().catch(() => null)) as
           | (ImportApiResult & { error?: string; message?: string })
@@ -289,6 +298,7 @@ export function ImportExportPanel({
           importedDocs: data?.importedDocs ?? 0,
           skippedDocs: data?.skippedDocs ?? 0,
           importedMeta: data?.importedMeta ?? 0,
+          importedAssets: data?.importedAssets,
           errors: Array.isArray(data?.errors) ? data.errors : [],
         };
         setResult(okResult);
@@ -298,7 +308,9 @@ export function ImportExportPanel({
         await refreshStats(spaceSlug).catch(() => undefined);
         onImported?.(okResult);
         toast.success(`ZIP 已导入空间 ${okResult.spaceSlug}`, {
-          description: `导入 ${okResult.importedDocs} 篇文档，跳过 ${okResult.skippedDocs} 篇，更新 ${okResult.importedMeta} 个目录配置`,
+          description: `导入 ${okResult.importedDocs} 篇文档，跳过 ${okResult.skippedDocs} 篇，更新 ${okResult.importedMeta} 个目录配置${
+            okResult.importedAssets !== undefined ? `，图片 ${okResult.importedAssets} 张` : ''
+          }`,
         });
       } catch (error) {
         toast.error((error as Error).message || '导入请求失败');
@@ -383,17 +395,36 @@ export function ImportExportPanel({
               <span className="text-[13.5px] font-semibold text-[var(--lg-text)]">
                 单向导出空间 ZIP
               </span>
-              <span className="lg-chip">MDX + meta.json</span>
+              <span className="lg-chip">{includeImages ? 'MDX + 图片' : 'MDX + meta.json'}</span>
             </div>
             <p className="text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
               将空间 <code className="lg-mono text-[var(--lg-text)]">{spaceSlug}</code>
               {activeSpaceMeta.name && activeSpaceMeta.name !== spaceSlug
                 ? `（${activeSpaceMeta.name}）`
                 : ''}
-              内未删除页面的 MDX / Markdown 源文件和目录排序配置打包为 ZIP，可导入其他实例。
+              内你能读到的页面的 MDX / Markdown 源文件和目录排序配置打包为 ZIP，可导入其他实例。
+              {includeImages ? '页面引用的图片放在 assets/ 目录，解压后链接可直接打开，导回时图片一并恢复。' : ''}
             </p>
+            <label className="flex cursor-pointer items-start gap-2 text-[12.5px] text-[var(--lg-text)]">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-3.5 w-3.5 accent-[var(--lg-ink)]"
+                checked={includeImages}
+                disabled={exporting}
+                onChange={(event) => setIncludeImages(event.target.checked)}
+              />
+              <span>
+                包含图片
+                <span className="ms-1 text-[var(--lg-text-3)]">
+                  只带读得到的页面引用的图片，合计上限 {MAX_EXPORT_IMAGE_MIB} MiB
+                </span>
+              </span>
+            </label>
             <p className="rounded-[10px] bg-[var(--lg-amber-soft)] px-3 py-2 text-[12px] leading-relaxed text-[var(--lg-text)]">
-              <strong>不能当作备份。</strong>ZIP 不含图片和附件、版本历史、页面权限。
+              <strong>不能当作备份。</strong>
+              {includeImages
+                ? 'ZIP 不含版本历史、页面权限和没有被页面引用的图片。'
+                : 'ZIP 不含图片和附件、版本历史、页面权限。'}
             </p>
             <div className="flex flex-col gap-1.5 rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] px-3.5 py-3 text-[12px] text-[var(--lg-text-2)]">
               <div className="flex items-center justify-between gap-2">
@@ -530,7 +561,7 @@ export function ImportExportPanel({
                   拖拽 ZIP 到此处，或点击选择文件
                 </div>
                 <div className="text-[11.5px] text-[var(--lg-text-3)]">
-                  目标空间 <code className="lg-mono">{spaceSlug}</code> · 单包上限 25 MiB
+                  目标空间 <code className="lg-mono">{spaceSlug}</code> · 单包上限 125 MiB · 带图 ZIP 会恢复图片
                 </div>
               </>
             )}
@@ -686,6 +717,9 @@ export function ImportExportPanel({
                 </span>
                 <span className="lg-chip">跳过 {result.skippedDocs} 篇</span>
                 <span className="lg-chip">meta.json {result.importedMeta} 个</span>
+                {result.importedAssets !== undefined && (
+                  <span className="lg-chip">图片 {result.importedAssets} 张</span>
+                )}
               </div>
             </div>
 

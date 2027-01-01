@@ -1,9 +1,14 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { diffLines, type Change } from 'diff';
+import { structuredPatch } from 'diff';
 
 export type DiffViewMode = 'split' | 'unified';
+
+/** Unchanged lines kept around each change; longer unchanged runs fold away. */
+const CONTEXT_LINES = 3;
+/** Shorter unchanged runs are shown, since a fold row would take as much room. */
+const MIN_FOLD_LINES = 4;
 
 interface SplitRow {
   leftNum: number | null;
@@ -21,121 +26,145 @@ interface UnifiedRow {
   text: string;
 }
 
-function splitChangeLines(value: string): string[] {
+/** Unchanged lines hidden between two changes, shown again on request. */
+interface Fold {
+  kind: 'fold';
+  id: number;
+  oldStart: number;
+  newStart: number;
+  lines: string[];
+}
+
+type Item<Row> = Row | Fold;
+
+interface DiffModel {
+  splitItems: Item<SplitRow>[];
+  unifiedItems: Item<UnifiedRow>[];
+  addedCount: number;
+  removedCount: number;
+}
+
+function isFold<Row>(item: Item<Row>): item is Fold {
+  return (item as Fold).kind === 'fold';
+}
+
+function splitLines(value: string): string[] {
   if (!value) return [];
-  const normalized = value.replace(/\r\n/g, '\n');
-  const lines = normalized.split('\n');
+  const lines = value.split('\n');
   if (lines.length > 0 && lines[lines.length - 1] === '') {
     lines.pop();
   }
   return lines;
 }
 
-function buildDiffModel(original: string, proposed: string): {
-  splitRows: SplitRow[];
-  unifiedRows: UnifiedRow[];
-  addedCount: number;
-  removedCount: number;
-} {
-  const changes: Change[] = diffLines(original, proposed);
-  const splitRows: SplitRow[] = [];
-  const unifiedRows: UnifiedRow[] = [];
+function contextSplitRow(oldNum: number, newNum: number, text: string): SplitRow {
+  return { leftNum: oldNum, leftText: text, leftType: 'context', rightNum: newNum, rightText: text, rightType: 'context' };
+}
 
-  let oldLine = 1;
-  let newLine = 1;
+function contextUnifiedRow(oldNum: number, newNum: number, text: string): UnifiedRow {
+  return { oldNum, newNum, type: 'context', text };
+}
+
+/** The hidden lines of a fold, as the rows they stand for. */
+function unfold<Row>(fold: Fold, row: (oldNum: number, newNum: number, text: string) => Row): Row[] {
+  return fold.lines.map((text, index) => row(fold.oldStart + index, fold.newStart + index, text));
+}
+
+/**
+ * Hunks from `structuredPatch` with a few lines of context. The unchanged lines between them
+ * become folds; a removed run followed by an added run pairs up line by line in the split view.
+ */
+export function buildDiffModel(original: string, proposed: string): DiffModel {
+  const before = original.replace(/\r\n/g, '\n');
+  const after = proposed.replace(/\r\n/g, '\n');
+  const oldLines = splitLines(before);
+  const { hunks } = structuredPatch('', '', before, after, '', '', { context: CONTEXT_LINES });
+  const splitItems: Item<SplitRow>[] = [];
+  const unifiedItems: Item<UnifiedRow>[] = [];
   let addedCount = 0;
   let removedCount = 0;
+  let oldLine = 1;
+  let newLine = 1;
 
-  for (let i = 0; i < changes.length; i += 1) {
-    const part = changes[i];
-    const lines = splitChangeLines(part.value);
+  const gap = (count: number) => {
+    if (count <= 0) return;
+    const fold: Fold = { kind: 'fold', id: oldLine, oldStart: oldLine, newStart: newLine, lines: oldLines.slice(oldLine - 1, oldLine - 1 + count) };
+    if (count < MIN_FOLD_LINES) {
+      splitItems.push(...unfold(fold, contextSplitRow));
+      unifiedItems.push(...unfold(fold, contextUnifiedRow));
+    } else {
+      splitItems.push(fold);
+      unifiedItems.push(fold);
+    }
+    oldLine += count;
+    newLine += count;
+  };
 
-    if (part.removed) {
-      const next = changes[i + 1];
-      if (next && next.added) {
-        const addedLines = splitChangeLines(next.value);
-        const maxLen = Math.max(lines.length, addedLines.length);
+  let removed: Array<{ num: number; text: string }> = [];
+  let added: Array<{ num: number; text: string }> = [];
+  const pair = () => {
+    for (let index = 0; index < Math.max(removed.length, added.length); index += 1) {
+      const left = removed[index];
+      const right = added[index];
+      splitItems.push({
+        leftNum: left?.num ?? null,
+        leftText: left?.text ?? null,
+        leftType: left ? 'removed' : 'empty',
+        rightNum: right?.num ?? null,
+        rightText: right?.text ?? null,
+        rightType: right ? 'added' : 'empty',
+      });
+    }
+    removed = [];
+    added = [];
+  };
 
-        for (const text of lines) {
-          unifiedRows.push({ oldNum: oldLine, newNum: null, type: 'removed', text });
-          oldLine += 1;
-          removedCount += 1;
-        }
-        for (const text of addedLines) {
-          unifiedRows.push({ oldNum: null, newNum: newLine, type: 'added', text });
-          newLine += 1;
-          addedCount += 1;
-        }
-
-        // Rewind counters for split pairing
-        let pairOld = oldLine - lines.length;
-        let pairNew = newLine - addedLines.length;
-        for (let k = 0; k < maxLen; k += 1) {
-          const hasLeft = k < lines.length;
-          const hasRight = k < addedLines.length;
-          splitRows.push({
-            leftNum: hasLeft ? pairOld++ : null,
-            leftText: hasLeft ? lines[k] : null,
-            leftType: hasLeft ? 'removed' : 'empty',
-            rightNum: hasRight ? pairNew++ : null,
-            rightText: hasRight ? addedLines[k] : null,
-            rightType: hasRight ? 'added' : 'empty',
-          });
-        }
-        i += 1;
-        continue;
-      }
-
-      for (const text of lines) {
-        splitRows.push({
-          leftNum: oldLine,
-          leftText: text,
-          leftType: 'removed',
-          rightNum: null,
-          rightText: null,
-          rightType: 'empty',
-        });
-        unifiedRows.push({ oldNum: oldLine, newNum: null, type: 'removed', text });
+  for (const hunk of hunks) {
+    /* An empty side names the line before the change. */
+    gap((hunk.oldLines === 0 ? hunk.oldStart + 1 : hunk.oldStart) - oldLine);
+    for (const line of hunk.lines) {
+      const marker = line[0];
+      const text = line.slice(1);
+      if (marker === '-') {
+        if (added.length > 0) pair();
+        removed.push({ num: oldLine, text });
+        unifiedItems.push({ oldNum: oldLine, newNum: null, type: 'removed', text });
         oldLine += 1;
         removedCount += 1;
-      }
-      continue;
-    }
-
-    if (part.added) {
-      for (const text of lines) {
-        splitRows.push({
-          leftNum: null,
-          leftText: null,
-          leftType: 'empty',
-          rightNum: newLine,
-          rightText: text,
-          rightType: 'added',
-        });
-        unifiedRows.push({ oldNum: null, newNum: newLine, type: 'added', text });
+      } else if (marker === '+') {
+        added.push({ num: newLine, text });
+        unifiedItems.push({ oldNum: null, newNum: newLine, type: 'added', text });
         newLine += 1;
         addedCount += 1;
+      } else if (marker === ' ') {
+        pair();
+        splitItems.push(contextSplitRow(oldLine, newLine, text));
+        unifiedItems.push(contextUnifiedRow(oldLine, newLine, text));
+        oldLine += 1;
+        newLine += 1;
       }
-      continue;
     }
-
-    for (const text of lines) {
-      splitRows.push({
-        leftNum: oldLine,
-        leftText: text,
-        leftType: 'context',
-        rightNum: newLine,
-        rightText: text,
-        rightType: 'context',
-      });
-      unifiedRows.push({ oldNum: oldLine, newNum: newLine, type: 'context', text });
-      oldLine += 1;
-      newLine += 1;
-    }
+    pair();
   }
+  if (hunks.length > 0) gap(oldLines.length - oldLine + 1);
 
-  return { splitRows, unifiedRows, addedCount, removedCount };
+  return { splitItems, unifiedItems, addedCount, removedCount };
 }
+
+function FoldRow({ fold, onOpen }: { fold: Fold; onOpen: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      className="flex w-full items-center gap-2 border-y border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] px-4 py-1 text-start font-sans text-[11.5px] text-[var(--lg-text-3)] transition-colors hover:text-[var(--lg-text)] focus-visible:text-[var(--lg-text)]"
+    >
+      <span aria-hidden>⋯</span>
+      <span>展开 {fold.lines.length} 行未改动的内容</span>
+    </button>
+  );
+}
+
+const NO_FOLDS_OPEN: ReadonlySet<number> = new Set();
 
 export function DiffViewer({
   original,
@@ -161,12 +190,16 @@ export function DiffViewer({
   }, []);
 
   const effectiveMode: DiffViewMode = isNarrow ? 'unified' : mode;
-  const { splitRows, unifiedRows, addedCount, removedCount } = useMemo(
-    () => buildDiffModel(original, proposed),
-    [original, proposed],
-  );
+  const model = useMemo(() => buildDiffModel(original, proposed), [original, proposed]);
+  const { addedCount, removedCount } = model;
+  /* Folds opened for another pair of texts close again. */
+  const [opened, setOpened] = useState<{ model: DiffModel; ids: ReadonlySet<number> } | null>(null);
+  const openIds = opened?.model === model ? opened.ids : NO_FOLDS_OPEN;
+  const openFold = (id: number) => setOpened({ model, ids: new Set(openIds).add(id) });
+  const expand = <Row,>(items: Item<Row>[], row: (oldNum: number, newNum: number, text: string) => Row) =>
+    items.flatMap((item) => (isFold(item) && openIds.has(item.id) ? unfold(item, row) : [item]));
 
-  if (splitRows.length === 0) {
+  if (model.splitItems.length === 0) {
     return (
       <div className="flex flex-1 items-center justify-center p-10 text-[13px] text-[var(--lg-text-3)]">
         暂无内容差异
@@ -175,6 +208,7 @@ export function DiffViewer({
   }
 
   if (effectiveMode === 'unified') {
+    const unifiedRows = expand(model.unifiedItems, contextUnifiedRow);
     return (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {/* Unified Column Header */}
@@ -194,6 +228,7 @@ export function DiffViewer({
         <div className="min-h-0 min-w-0 flex-1 overflow-auto bg-[var(--lg-sheet)]">
           <div className="lg-mono min-w-full py-1.5 text-[12px] leading-[1.7] tabular-nums">
             {unifiedRows.map((row, idx) => {
+              if (isFold(row)) return <FoldRow key={`fold-${row.id}`} fold={row} onOpen={() => openFold(row.id)} />;
               const rowBg =
                 row.type === 'removed'
                   ? 'bg-[#FEF2F2] text-[#991B1B] dark:bg-rose-500/12 dark:text-rose-200'
@@ -231,6 +266,7 @@ export function DiffViewer({
     );
   }
 
+  const splitRows = expand(model.splitItems, contextSplitRow);
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       {/* Side-by-Side Header matching Screen C */}
@@ -253,6 +289,7 @@ export function DiffViewer({
       <div className="min-h-0 min-w-0 flex-1 overflow-auto bg-[var(--lg-sheet)]">
         <div className="lg-mono min-w-full py-1.5 text-[12px] leading-[1.72] tabular-nums">
           {splitRows.map((row, idx) => {
+            if (isFold(row)) return <FoldRow key={`fold-${row.id}`} fold={row} onOpen={() => openFold(row.id)} />;
             const leftBg =
               row.leftType === 'removed'
                 ? 'bg-[#FEF2F2] text-[#991B1B] dark:bg-rose-500/12 dark:text-rose-200'

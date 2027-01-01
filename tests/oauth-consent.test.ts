@@ -98,7 +98,10 @@ describe('OAuth consent page', () => {
     vi.spyOn(principalModule, 'requireUser').mockResolvedValue(user);
   });
 
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
   afterAll(async () => closeDb());
 
   it('shows the account, callback and choices with safe defaults', async () => {
@@ -150,6 +153,21 @@ describe('OAuth consent page', () => {
     expect(grant.expiresAt!.getTime() - before).toBeLessThan(30.1 * 86_400_000);
     expect(grant.requestedScopes).toEqual(['read', 'write', 'tree', 'delete']);
     expect(grant.requestedPathPrefixes).toEqual(['guides']);
+  });
+
+  it('keeps an authorization code redeemable for five minutes and no longer', async () => {
+    const issuedAt = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(issuedAt);
+    const { client, url } = await authorizeUrl();
+    const inTime = await approve(url, { grant_space: 'space_team' });
+    const late = await approve(url, { grant_space: 'space_team' });
+
+    vi.setSystemTime(issuedAt + 5 * 60_000 - 1);
+    await expect(redeem(inTime, client.clientId)).resolves.toMatchObject({ tokens: { token_type: 'Bearer' } });
+
+    vi.setSystemTime(issuedAt + 5 * 60_000);
+    await expect(redeem(late, client.clientId)).rejects.toMatchObject({ oauthCode: 'invalid_grant' });
   });
 
   it('narrows pages to a directory and rejects ones outside the request', async () => {
@@ -277,6 +295,7 @@ describe('import and export panel', () => {
     expect(renderToStaticMarkup(createElement(ImportExportPanel, { spaces: [] }))).toBe('');
     const html = renderToStaticMarkup(createElement(ImportExportPanel, { spaces: [{ slug: 'team', name: '产品团队' }] }));
     expect(html).toContain('不能当作备份');
-    expect(html).toContain('不含图片和附件、版本历史、页面权限');
+    expect(html).toContain('包含图片');
+    expect(html).toContain('不含版本历史、页面权限和没有被页面引用的图片');
   });
 });
