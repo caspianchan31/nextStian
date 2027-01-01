@@ -1,9 +1,15 @@
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { isValidElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import DocsPage, { generateMetadata } from '@/app/(shell)/docs/[[...slug]]/page';
+import { GET as spaceGet } from '@/app/api/admin/spaces/[slug]/route';
+import { GET as spacesGet } from '@/app/api/admin/spaces/route';
+import { GET as statsGet } from '@/app/api/stats/route';
 import { GET as metaGet } from '@/app/api/v1/meta/route';
 import { GET as actionsGet } from '@/app/api/v1/pages/[id]/actions/route';
 import { GET as pageGet } from '@/app/api/v1/pages/[id]/route';
@@ -24,6 +30,12 @@ import { TOOL_CATALOG } from '@/lib/mcp/tool-names';
 import { createProposal } from '@/lib/proposals/service';
 
 vi.mock('server-only', () => ({}));
+vi.mock('next/navigation', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('next/navigation')>()),
+  useRouter: () => ({ refresh: () => {}, replace: () => {}, push: () => {} }),
+  usePathname: () => '/docs/main',
+  useSearchParams: () => new URLSearchParams(),
+}));
 
 const user = (id: string, role: 'owner' | 'member') =>
   createUserPrincipal({ id, email: `${id}@example.com`, name: id, role });
@@ -157,6 +169,73 @@ async function restSurfaces(principal: Principal, ids: HiddenIds) {
   return surfaces;
 }
 
+async function rendered(action: () => Promise<unknown>): Promise<string> {
+  try {
+    const value = await action();
+    return isValidElement(value) ? renderToStaticMarkup(value) : JSON.stringify(value);
+  } catch (error) {
+    const digest = (error as { digest?: unknown }).digest;
+    if (typeof digest === 'string') return `thrown ${digest}`;
+    throw error;
+  }
+}
+
+async function webSurfaces(principal: Principal) {
+  vi.spyOn(principalMod, 'resolvePrincipal').mockResolvedValue(principal as never);
+  const surfaces: Record<string, string> = {};
+  try {
+    const slugs = [
+      ['main', 'open'],
+      ...HIDDEN_PATHS.flatMap((docPath) => {
+        const segments = docPath.replace(/\.mdx$/, '').split('/');
+        return [['main', ...segments], segments];
+      }),
+    ];
+    for (const slug of slugs) {
+      const props = { params: Promise.resolve({ slug }), searchParams: Promise.resolve({}) };
+      surfaces[`page /docs/${slug.join('/')}`] = await rendered(() => DocsPage(props));
+      surfaces[`metadata /docs/${slug.join('/')}`] = await rendered(() => generateMetadata(props));
+    }
+  } finally {
+    vi.restoreAllMocks();
+  }
+  return surfaces;
+}
+
+/** Space-wide numbers: page counts, versions, signatures, revision and call counters, change times. */
+async function totalsSurfaces(principal: Principal) {
+  vi.spyOn(principalMod, 'resolvePrincipal').mockResolvedValue(principal as never);
+  const request = (url: string) =>
+    new Request(`http://127.0.0.1:3000${url}`, { headers: { host: '127.0.0.1:3000' } });
+  try {
+    const stats = await statsGet(request('/api/stats?space=main'));
+    const list = await spacesGet(request('/api/admin/spaces'));
+    const single = await spaceGet(request('/api/admin/spaces/main'), { params: Promise.resolve({ slug: 'main' }) });
+    const { spaces } = (await list.json()) as { spaces: Array<{ slug: string }> };
+    return {
+      stats: [stats.status, await stats.json()],
+      spaces: [list.status, spaces.find((space) => space.slug === 'main')],
+      space: [single.status, await single.json()],
+    };
+  } finally {
+    vi.restoreAllMocks();
+  }
+}
+
+let hiddenChanges = 0;
+
+/** Edits the hidden subtree: a new hidden page, a revision and an MCP call. */
+async function changeHiddenSubtree() {
+  hiddenChanges += 1;
+  await docs.createDoc(owner, {
+    space: 'main',
+    path: `vault/extra-${hiddenChanges}.mdx`,
+    parentId: ids.vault,
+    content: content(`Vault extra ${hiddenChanges}`, 'VAULTBODY'),
+  });
+  await mcpSurfaces(owner, ids);
+}
+
 async function seedUsers(db: AppDb) {
   for (const item of [owner, editor, viewer]) {
     await db
@@ -223,6 +302,7 @@ const savedEnv = new Map(
 );
 const mcpBaseline = new Map<Principal, Record<string, string>>();
 const restBaseline = new Map<Principal, Record<string, string>>();
+const webBaseline = new Map<Principal, Record<string, string>>();
 let ids: HiddenIds;
 let assetsDir = '';
 
@@ -237,8 +317,10 @@ beforeAll(async () => {
   for (const principal of [owner, ...ungranted.map(([, item]) => item)]) {
     mcpBaseline.set(principal, (await mcpSurfaces(principal, ABSENT)).surfaces);
     restBaseline.set(principal, await restSurfaces(principal, ABSENT));
+    webBaseline.set(principal, await webSurfaces(principal));
   }
   restBaseline.set(ANONYMOUS_PRINCIPAL, await restSurfaces(ANONYMOUS_PRINCIPAL, ABSENT));
+  webBaseline.set(ANONYMOUS_PRINCIPAL, await webSurfaces(ANONYMOUS_PRINCIPAL));
   ids = await createHiddenPages(db);
 }, 120_000);
 
@@ -288,6 +370,7 @@ describe('restricted subtree on every read surface', () => {
   it('shows the subtree to the owner on each surface, so the comparisons below can fail', async () => {
     const mcp = (await mcpSurfaces(owner, ids)).surfaces;
     const rest = await restSurfaces(owner, ids);
+    const web = await webSurfaces(owner);
     for (const [after, before] of [
       [mcp, mcpBaseline.get(owner)!],
       [rest, restBaseline.get(owner)!],
@@ -295,6 +378,13 @@ describe('restricted subtree on every read surface', () => {
       expect(Object.keys(after)).toEqual(Object.keys(before));
       expect(Object.keys(after).filter((name) => after[name] === before[name])).toEqual([]);
     }
+    const before = webBaseline.get(owner)!;
+    expect(Object.keys(web)).toEqual(Object.keys(before));
+    expect(Object.keys(web).filter((name) => !name.endsWith('/docs/main/open') && web[name] === before[name])).toEqual(
+      [],
+    );
+    expect(web['page /docs/main/vault']).toContain('VAULTBODY');
+    expect(web['metadata /docs/main/vault/inner']).toContain('Vault inner');
   });
 
   it.each(ungranted)('answers %s over MCP as if the subtree did not exist', async (_name, principal) => {
@@ -305,6 +395,36 @@ describe('restricted subtree on every read surface', () => {
     'answers %s over REST v1 as if the subtree did not exist',
     async (_name, principal) => {
       expect(await restSurfaces(principal, ids)).toEqual(restBaseline.get(principal));
+    },
+  );
+
+  it.each([...ungranted, ['an anonymous reader', ANONYMOUS_PRINCIPAL] as [string, Principal]])(
+    'answers %s on the reading page and its title as if the subtree did not exist',
+    async (_name, principal) => {
+      expect(await webSurfaces(principal)).toEqual(webBaseline.get(principal));
+    },
+  );
+
+  it('moves the space totals for the owner when the subtree changes, so the comparisons below can fail', async () => {
+    const before = await totalsSurfaces(owner);
+    await changeHiddenSubtree();
+    const after = await totalsSurfaces(owner);
+    for (const name of ['stats', 'spaces', 'space'] as const) expect(after[name]).not.toEqual(before[name]);
+    expect(JSON.stringify(after.stats)).toContain('vault/inner/deep.mdx');
+  });
+
+  it.each([...ungranted, ['an anonymous reader', ANONYMOUS_PRINCIPAL] as [string, Principal]])(
+    'keeps the space totals for %s unchanged while the subtree changes',
+    async (_name, principal) => {
+      const before = await totalsSurfaces(principal);
+      expect(before.stats[0]).toBe(200);
+      expect((before.stats[1] as { docs: Array<{ path: string }> }).docs.map((doc) => doc.path)).toEqual(['open.mdx']);
+      expect(before.spaces[1]).toMatchObject({ docCount: 1 });
+      expect(before.space[1]).toMatchObject({ space: { docCount: 1 } });
+
+      await changeHiddenSubtree();
+
+      expect(await totalsSurfaces(principal)).toEqual(before);
     },
   );
 });

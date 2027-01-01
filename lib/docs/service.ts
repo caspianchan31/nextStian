@@ -67,6 +67,7 @@ import {
 } from './revisions';
 import { findSection, listSections, patchSectionBody, type PatchMode } from './sections';
 import { contentSignature } from './signature';
+import { visibleSpaceTotals } from './space-totals';
 import { assertNoNul, firstSubheading, splitFrontmatter, validateDocument } from './validate';
 import {
   assertPageAccess,
@@ -1183,16 +1184,25 @@ export async function getSpaceStats(
     .limit(1);
 
   const docs = await summaries(principal, '', space.slug);
-  const hasFullSpaceAccess = isPathAllowedInSpace(principal, space.id, '');
-  const signature = hasFullSpaceAccess
-    ? statsRow?.contentSignature || contentSignature(docs)
-    : contentSignature(docs);
+  const visible = await visibleSpaceTotals(db, principal, space.id, async () => docs);
+  if (visible) {
+    return {
+      spaceId: space.id,
+      spaceSlug: space.slug,
+      spaceVersion: visible.version,
+      signature: visible.signature,
+      docCount: visible.docCount,
+      revisions: visible.revisions,
+      calls: visible.calls,
+      docs,
+    };
+  }
 
   return {
     spaceId: space.id,
     spaceSlug: space.slug,
     spaceVersion: statsRow?.version ?? space.version,
-    signature,
+    signature: statsRow?.contentSignature || contentSignature(docs),
     docCount: docs.length,
     revisions: statsRow?.revisionCount ?? 0,
     calls: statsRow?.mcpCallCount ?? 0,

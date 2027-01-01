@@ -33,6 +33,7 @@ import {
 } from '@/lib/db';
 import type { SpaceRow } from '@/lib/db/schema';
 import { docsDir, SPACE_SLUG_REGEX, validateSpaceSlug } from '@/lib/docs/paths';
+import { spacesWithRestrictedPages, visibleSpaceTotals } from '@/lib/docs/space-totals';
 import { DocsError } from '@/lib/errors';
 import { isExpired, parseExpiresAt } from '@/lib/governance/expiry';
 import { realtimeAccessChanged } from '@/lib/realtime/hooks';
@@ -223,7 +224,7 @@ function buildSpaceSummary(
   space: SpaceRow,
   principal: Principal,
   memberRole: SpaceRole | null,
-  counts: { docCount: number; memberCount?: number },
+  counts: { docCount: number; memberCount?: number; version?: number; updatedAt?: string },
 ): SpaceSummary {
   const summary: SpaceSummary = {
     id: space.id,
@@ -233,12 +234,12 @@ function buildSpaceSummary(
     visibility: space.visibility,
     allowMcpWrite: space.allowMcpWrite,
     blockEditor: space.blockEditor,
-    version: space.version,
+    version: counts.version ?? space.version,
     docCount: counts.docCount,
     myRole: principal.kind === 'user' ? effectiveSpaceRole(principal.role, memberRole) : null,
     canManage: canManageSpace(principal, memberRole),
     createdAt: space.createdAt.toISOString(),
-    updatedAt: space.updatedAt.toISOString(),
+    updatedAt: counts.updatedAt ?? space.updatedAt.toISOString(),
   };
 
   // Security hygiene: never expose creator user ID or member count to anonymous callers.
@@ -386,6 +387,37 @@ async function loadSingleSpaceCounts(
   };
 }
 
+/** Replaces the space-wide page count, version and change time for a reader who cannot see every page. */
+export async function countsForReader<T extends { docCount: number }>(
+  db: AppDbOrTx,
+  principal: Principal,
+  space: Pick<SpaceRow, 'id' | 'slug' | 'createdAt'>,
+  counts: T,
+  hasRestrictedPages?: boolean,
+): Promise<T & { version?: number; updatedAt?: string }> {
+  const visible = await visibleSpaceTotals(
+    db,
+    principal,
+    space.id,
+    async () => {
+      // Loaded on demand: importing the docs service registers the starter content seed.
+      const { summaries } = await import('@/lib/docs/service');
+      return summaries(principal, '', space.slug).catch((error: unknown) => {
+        if (error instanceof DocsError && (error.code === 'not_found' || error.code === 'forbidden')) return [];
+        throw error;
+      });
+    },
+    hasRestrictedPages,
+  );
+  if (!visible) return counts;
+  return {
+    ...counts,
+    docCount: visible.docCount,
+    version: visible.version,
+    updatedAt: visible.updatedAt ?? space.createdAt.toISOString(),
+  };
+}
+
 async function countActiveSpaceOwnersTx(tx: AppTx, spaceId: string): Promise<number> {
   const [row] = await tx
     .select({ count: sql<number>`count(*)::int` })
@@ -474,11 +506,28 @@ export async function listSpacesForPrincipal(principal: Principal): Promise<Spac
     );
   }
 
-  return visibleSpaces.map((space) =>
-    buildSpaceSummary(space, principal, memberRoleMap.get(space.id) ?? null, {
-      docCount: docCountMap.get(space.id) ?? 0,
-      ...(memberCountMap ? { memberCount: memberCountMap.get(space.id) ?? 0 } : {}),
-    }),
+  const restricted = await spacesWithRestrictedPages(
+    db,
+    visibleSpaces.map((space) => space.id),
+  );
+  return Promise.all(
+    visibleSpaces.map(async (space) =>
+      buildSpaceSummary(
+        space,
+        principal,
+        memberRoleMap.get(space.id) ?? null,
+        await countsForReader(
+          db,
+          principal,
+          space,
+          {
+            docCount: docCountMap.get(space.id) ?? 0,
+            ...(memberCountMap ? { memberCount: memberCountMap.get(space.id) ?? 0 } : {}),
+          },
+          restricted.has(space.id),
+        ),
+      ),
+    ),
   );
 }
 
@@ -489,7 +538,7 @@ export async function getSpaceForPrincipal(
   const db = await ensureDbReady();
   const { space, memberRole } = await loadReadableSpace(db, principal, slug);
   const counts = await loadSingleSpaceCounts(db, space.id, principal.kind !== 'anonymous');
-  return buildSpaceSummary(space, principal, memberRole, counts);
+  return buildSpaceSummary(space, principal, memberRole, await countsForReader(db, principal, space, counts));
 }
 
 async function listStarterTopLevelNames(): Promise<Set<string>> {
@@ -759,7 +808,7 @@ export async function updateSpace(
       },
     });
     await realtimeAccessChanged(updated.id);
-    return buildSpaceSummary(updated, liveActor, memberRole, counts);
+    return buildSpaceSummary(updated, liveActor, memberRole, await countsForReader(db, liveActor, updated, counts));
   } catch (error) {
     mapSpaceDbError(error);
   }
