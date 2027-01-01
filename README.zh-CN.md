@@ -8,7 +8,6 @@
 
 <p>
   <a href="https://github.com/caspianchan31/nextStian/releases"><img src="https://img.shields.io/github/v/tag/caspianchan31/nextStian?sort=semver&style=flat-square&label=version" alt="最新版本" /></a>
-  <a href="https://github.com/caspianchan31/nextStian/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/caspianchan31/nextStian/ci.yml?branch=main&style=flat-square&label=CI" alt="CI 状态" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/github/license/caspianchan31/nextStian?style=flat-square" alt="开源协议 AGPL-3.0" /></a>
   <img src="https://img.shields.io/badge/MCP-20%20tools-16a34a?style=flat-square" alt="MCP 服务，20 个工具" />
   <img src="https://img.shields.io/badge/node-%3E%3D22.3-339933?style=flat-square" alt="Node.js 22.3 或更高" />

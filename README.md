@@ -8,7 +8,6 @@
 
 <p>
   <a href="https://github.com/caspianchan31/nextStian/releases"><img src="https://img.shields.io/github/v/tag/caspianchan31/nextStian?sort=semver&style=flat-square&label=version" alt="Latest version" /></a>
-  <a href="https://github.com/caspianchan31/nextStian/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/caspianchan31/nextStian/ci.yml?branch=main&style=flat-square&label=CI" alt="CI status" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/github/license/caspianchan31/nextStian?style=flat-square" alt="License: AGPL-3.0" /></a>
   <img src="https://img.shields.io/badge/MCP-20%20tools-16a34a?style=flat-square" alt="MCP server with 20 tools" />
   <img src="https://img.shields.io/badge/node-%3E%3D22.3-339933?style=flat-square" alt="Node.js 22.3 or newer" />
