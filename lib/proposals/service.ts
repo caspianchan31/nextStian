@@ -102,6 +102,18 @@ export interface ProposalSummary {
   mergedVersion: number | null;
   createdAt: string;
   reviewedAt: string | null;
+  /**
+   * Set in proposal lists on pending proposals that approval would turn stale, using the same
+   * checks as `approveProposal`. The stored status stays `pending` until someone acts on it.
+   */
+  outdated?: ProposalOutdated | null;
+}
+
+export interface ProposalOutdated {
+  /** `page_changed`: the page has a newer version. `page_deleted`: the page is gone. `path_taken`: a page now exists at a create proposal's path. */
+  reason: 'page_changed' | 'page_deleted' | 'path_taken';
+  /** The live page version when `reason` is `page_changed`, otherwise null. */
+  currentVersion: number | null;
 }
 
 export interface ProposalDetail extends ProposalSummary {
@@ -152,6 +164,68 @@ function toProposalSummary(row: ProposalRow, spaceSlug: string): ProposalSummary
 
 function emptyCounts(): ProposalCounts {
   return { all: 0, pending: 0, stale: 0, approved: 0, rejected: 0 };
+}
+
+const pageStemOf = (docPath: string) => docPath.replace(/\.mdx?$/i, '').toLowerCase();
+
+/** Pending proposals whose page moved on since they were submitted, keyed by proposal ID. */
+async function findOutdatedProposals(
+  db: AppDbOrTx,
+  rows: readonly ProposalRow[],
+): Promise<Map<string, ProposalOutdated>> {
+  const outdated = new Map<string, ProposalOutdated>();
+  const pending = rows.filter((row) => row.status === 'pending');
+  const creates = pending.filter((row) => row.action === 'create');
+  const edits = pending.filter((row) => row.action !== 'create');
+
+  const documentIds = Array.from(new Set(edits.flatMap((row) => (row.documentId ? [row.documentId] : []))));
+  const documents = documentIds.length
+    ? await db
+        .select({
+          id: schema.documents.id,
+          spaceId: schema.documents.spaceId,
+          version: schema.documents.version,
+          deletedAt: schema.documents.deletedAt,
+        })
+        .from(schema.documents)
+        .where(inArray(schema.documents.id, documentIds))
+    : [];
+  const documentsById = new Map(documents.map((row) => [row.id, row]));
+  for (const row of edits) {
+    const document = row.documentId ? documentsById.get(row.documentId) : undefined;
+    if (!document || document.spaceId !== row.spaceId || document.deletedAt !== null) {
+      outdated.set(row.id, { reason: 'page_deleted', currentVersion: null });
+    } else if (row.baseVersion === null || document.version !== row.baseVersion) {
+      outdated.set(row.id, { reason: 'page_changed', currentVersion: document.version });
+    }
+  }
+
+  const createSpaceIds = Array.from(new Set(creates.map((row) => row.spaceId)));
+  if (createSpaceIds.length) {
+    const live = await db
+      .select({ spaceId: schema.documents.spaceId, path: schema.documents.path })
+      .from(schema.documents)
+      .where(and(inArray(schema.documents.spaceId, createSpaceIds), isNull(schema.documents.deletedAt)));
+    const taken = new Set(live.map((row) => `${row.spaceId}\0${pageStemOf(row.path)}`));
+    for (const row of creates) {
+      if (taken.has(`${row.spaceId}\0${pageStemOf(row.path)}`)) {
+        outdated.set(row.id, { reason: 'path_taken', currentVersion: null });
+      }
+    }
+  }
+  return outdated;
+}
+
+async function toListedSummaries(
+  db: AppDbOrTx,
+  rows: readonly ProposalRow[],
+  spaceSlugById: ReadonlyMap<string, string>,
+): Promise<ProposalSummary[]> {
+  const outdated = await findOutdatedProposals(db, rows);
+  return rows.map((row) => ({
+    ...toProposalSummary(row, spaceSlugById.get(row.spaceId) ?? ''),
+    outdated: outdated.get(row.id) ?? null,
+  }));
 }
 
 function computeCounts(rows: readonly ProposalRow[]): ProposalCounts {
@@ -557,7 +631,7 @@ export async function listProposals(
   const filtered = statusFilter === 'all' ? readableRows : readableRows.filter((row) => row.status === statusFilter);
 
   return {
-    proposals: filtered.map((row) => toProposalSummary(row, spaceSlugById.get(row.spaceId) ?? '')),
+    proposals: await toListedSummaries(db, filtered, spaceSlugById),
     counts,
   };
 }
@@ -644,7 +718,7 @@ export async function listProposalsForApiKey(
     statusFilter === 'all' ? allowedRows : allowedRows.filter((row) => row.status === statusFilter);
 
   return {
-    proposals: filtered.map((row) => toProposalSummary(row, spaceSlugById.get(row.spaceId) ?? '')),
+    proposals: await toListedSummaries(db, filtered, spaceSlugById),
     counts,
   };
 }

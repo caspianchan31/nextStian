@@ -24,6 +24,7 @@ import {
   fetchProposal,
   fetchProposals,
   formatRelativeTime,
+  outdatedProposalText,
   rejectProposal,
   type ProposalCounts,
   type ProposalDetail,
@@ -538,6 +539,7 @@ export function ProposalsView({
               {proposals.map((item) => {
                 const isSelected = selectedId === item.id;
                 const badge = STATUS_BADGE_META[item.status];
+                const outdated = item.status === 'pending' ? outdatedProposalText(item) : null;
                 const isSpark = item.authorName.toLowerCase().includes('claude');
                 return (
                   <li key={item.id}>
@@ -579,6 +581,18 @@ export function ProposalsView({
                       <div className="line-clamp-2 text-[13px] font-semibold leading-snug text-[var(--lg-text)]">
                         {item.title || item.path}
                       </div>
+
+                      {outdated && (
+                        <div
+                          data-proposal-outdated
+                          title={outdated.detail}
+                          className="flex min-w-0 items-center gap-1 text-[11.5px] font-medium leading-snug text-[#C2410C] dark:text-orange-300"
+                        >
+                          <AlertTriangle className="h-3 w-3 shrink-0" strokeWidth={2} />
+                          <span className="truncate">{outdated.label}</span>
+                          <span className="sr-only">。{outdated.detail}</span>
+                        </div>
+                      )}
 
                       {item.summary && (
                         <div className="hidden line-clamp-2 text-[13px] leading-snug text-[var(--lg-text-2)] sky:[display:-webkit-box]">

@@ -84,6 +84,13 @@ export interface Proposal {
   mergedVersion: number | null;
   createdAt: string;
   reviewedAt: string | null;
+  /**
+   * Only in list results: set on a pending proposal that approval would mark stale
+   */
+  outdated?: null | {
+    reason: "page_changed" | "page_deleted" | "path_taken";
+    currentVersion: number | null;
+  };
 }
 export interface Asset {
   id: string;

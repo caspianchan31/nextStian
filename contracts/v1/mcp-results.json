@@ -112,7 +112,21 @@
         "reviewNote": { "type": ["string", "null"] },
         "mergedVersion": { "type": ["integer", "null"] },
         "createdAt": { "type": "string", "format": "date-time" },
-        "reviewedAt": { "type": ["string", "null"] }
+        "reviewedAt": { "type": ["string", "null"] },
+        "outdated": {
+          "description": "Only in list results: set on a pending proposal that approval would mark stale",
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["reason", "currentVersion"],
+              "properties": {
+                "reason": { "type": "string", "enum": ["page_changed", "page_deleted", "path_taken"] },
+                "currentVersion": { "type": ["integer", "null"] }
+              }
+            }
+          ]
+        }
       }
     },
     "Asset": {
