@@ -9,6 +9,7 @@ import type { HocuspocusProvider } from '@hocuspocus/provider';
 import type { Transaction } from '@tiptap/pm/state';
 import type { Doc } from 'yjs';
 import { colorSlot } from '@/lib/client/person-color';
+import { holdDuringComposition } from '@/lib/editor/composition-hold';
 import { FIELD } from '@/lib/realtime/protocol';
 
 /** A change that came from the room rather than from this writer. */
@@ -21,8 +22,10 @@ const personOf = (user: Record<string, unknown>) => ({
 });
 
 export function sharedExtensions({ provider, ydoc }: { provider: HocuspocusProvider; ydoc: Doc }): Extensions {
+  const hold = holdDuringComposition(ydoc);
   return [
-    Collaboration.configure({ document: ydoc, field: FIELD, provider }),
+    Collaboration.configure({ document: hold.doc, field: FIELD, provider }),
+    hold.extension,
     CollaborationCaret.configure({
       provider,
       user: {},
