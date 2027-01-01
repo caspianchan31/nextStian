@@ -168,11 +168,11 @@ describe('revoking access while connected', () => {
 
     /* Typing after the drop reaches nobody and is never saved. */
     revoked.insertParagraph(9, '撤权后。');
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(other.text()).not.toContain('撤权后。');
+    await until(() => server!.realtime.status().connections === 1, 5_000, 'the server to drop the socket');
     await server!.realtime.flush(pageId);
     expect(await saved()).toContain('撤权前。');
     expect(await saved()).not.toContain('撤权后。');
+    expect(other.text()).not.toContain('撤权后。');
   });
 
   it('rejects the next message from an editor whose check is older than its time to live', async () => {
@@ -183,10 +183,10 @@ describe('revoking access while connected', () => {
     await new Promise((resolve) => setTimeout(resolve, 1_100));
     revoked.insertParagraph(9, '过期后。');
     await until(() => revoked.state === 'revoked', 5_000, 'the message to be rejected');
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(other.text()).not.toContain('过期后。');
+    await until(() => server!.realtime.status().connections === 1, 5_000, 'the server to drop the socket');
     await server!.realtime.flush(pageId);
     expect(await saved()).not.toContain('过期后。');
+    expect(other.text()).not.toContain('过期后。');
   });
 
   it('drops an idle editor at the 30 s sweep when nothing notified the room', { timeout: 60_000 }, async () => {
