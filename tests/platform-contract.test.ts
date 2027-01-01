@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/lib/auth/network', () => ({ assertTrustedRequest: vi.fn() }));
@@ -12,6 +14,13 @@ import {
 } from '@/lib/platform/contract';
 
 describe('v1 stable platform contract', () => {
+  it('lists every database migration', () => {
+    const journal = JSON.parse(readFileSync(path.join(process.cwd(), 'drizzle', 'meta', '_journal.json'), 'utf8')) as {
+      entries: { tag: string }[];
+    };
+    expect([...PLATFORM_MIGRATIONS]).toEqual(journal.entries.map((entry) => entry.tag));
+  });
+
   it('publishes the Notion workspace capability manifest without authentication', async () => {
     const response = await getMeta(new Request('https://example.test/api/v1/meta'));
     expect(response.status).toBe(200);
