@@ -58,19 +58,13 @@ async function inputMethod(page: Page) {
 }
 
 async function caretAt(page: Page, text: string, key: 'Home' | 'End') {
-  const paragraph = prose(page).first().locator('p').filter({ hasText: text }).first();
-  await paragraph.click();
-  /* Set through the page's selection: a Home key press does not always reach the start of the line. */
-  await paragraph.evaluate((element, atStart) => {
-    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT, {
-      acceptNode: (node) => (node.parentElement?.closest('.ns-caret') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
-    });
-    const texts: Text[] = [];
-    while (walker.nextNode()) texts.push(walker.currentNode as Text);
-    const target = atStart ? texts[0] : texts[texts.length - 1];
-    window.getSelection()?.collapse(target, atStart ? 0 : target.length);
-  }, key === 'Home');
-  await page.waitForTimeout(100);
+  await prose(page).first().locator('p').filter({ hasText: text }).first().click();
+  /*
+   * Within 200 ms of the editor taking focus, ProseMirror takes a caret at the very start of the
+   * page for the browser resetting it, and puts it back where the click left it.
+   */
+  await page.waitForTimeout(300);
+  await page.keyboard.press(key);
 }
 
 type Ime = Awaited<ReturnType<typeof inputMethod>>;
