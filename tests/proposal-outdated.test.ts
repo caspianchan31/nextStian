@@ -1,12 +1,20 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { matchesProposalFilter, visibleProposalCounts } from '@/components/proposals-view';
+import { and, eq } from 'drizzle-orm';
+import {
+  getProposalDiffProposed,
+  isProposalVersionMismatch,
+  matchesProposalFilter,
+  visibleProposalCounts,
+} from '@/components/proposals-view';
 import { createApiKeyPrincipal, createUserPrincipal } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema, type AppDb } from '@/lib/db';
+import { rebaseSectionEdit } from '@/lib/docs/sections';
 import * as docs from '@/lib/docs/service';
 import {
   approveProposal,
   countPendingProposalsForSpace,
   createProposal,
+  getProposal,
   listProposals,
   listProposalsForApiKey,
   rejectProposal,
@@ -170,5 +178,151 @@ describe('outdated proposal marks', () => {
     await expect(listProposalsForApiKey(key('out-team-reader', [team.id]), { spaceSlug: 'main' })).rejects.toMatchObject({
       code: 'not_found',
     });
+  });
+});
+
+describe('section proposals on a page that moved on', () => {
+  const sections = (a: string, b: string, extra = '') =>
+    `---\ntitle: Sections\n---\n\n## Alpha\n\n${a}\n\n## Beta\n\n${b}\n${extra}`;
+
+  async function sectionPage(path = 'sections.mdx') {
+    return docs.createDoc(owner, { space: 'main', path, content: sections('alpha one', 'beta one') });
+  }
+
+  const proposeSection = async (path: string, heading: string, content: string, expectedVersion: number) => {
+    const result = await docs.patchSection(proposer, { space: 'main', path, heading, content, expectedVersion });
+    return result.proposalId!;
+  };
+
+  const live = async (path = 'sections.mdx') => docs.readDoc(owner, path, 'main');
+
+  it('merges edits to different sections one after another, whichever goes first', async () => {
+    const target = await sectionPage();
+    const alpha = await proposeSection(target.path, 'Alpha', 'alpha two', target.version);
+    const beta = await proposeSection(target.path, 'Beta', 'beta two', target.version);
+    expect((await outdatedById())[beta]).toBeNull();
+
+    const first = await approveProposal(owner, beta);
+    expect(first.conflict).toBe(false);
+
+    expect((await outdatedById())[alpha]).toBeNull();
+    expect(await countPendingProposalsForSpace(owner, DEFAULT_SPACE_ID)).toBe(1);
+    const detail = await getProposal(owner, alpha);
+    expect(detail.currentVersion).toBe(target.version + 1);
+    expect(detail.rebasedContent).toBe(sections('alpha two', 'beta two'));
+    expect(isProposalVersionMismatch(detail)).toBe(false);
+    expect(getProposalDiffProposed(detail)).toBe(detail.rebasedContent);
+
+    const second = await approveProposal(owner, alpha);
+    expect(second.conflict).toBe(false);
+    if (!second.conflict) expect(second.document.version).toBe(target.version + 2);
+    const page = await live();
+    expect(page.version).toBe(target.version + 2);
+    expect(page.content).toBe(sections('alpha two', 'beta two'));
+  });
+
+  it('keeps changes made by people elsewhere on the page, frontmatter included', async () => {
+    const target = await sectionPage();
+    const alpha = await proposeSection(target.path, 'Alpha', 'alpha two', target.version);
+    const edited = sections('alpha one', 'beta by a person', '\n## Gamma\n\nadded later\n').replace(
+      'title: Sections',
+      'title: Renamed',
+    );
+    await docs.replaceDoc(owner, { space: 'main', path: target.path, content: edited, expectedVersion: target.version });
+
+    expect((await outdatedById())[alpha]).toBeNull();
+    expect((await approveProposal(owner, alpha)).conflict).toBe(false);
+    expect((await live()).content).toBe(edited.replace('alpha one', 'alpha two'));
+  });
+
+  it('marks a second edit of the same section stale, in the list and on approval', async () => {
+    const target = await sectionPage();
+    const first = await proposeSection(target.path, 'Alpha', 'alpha two', target.version);
+    const second = await proposeSection(target.path, 'Alpha', 'alpha three', target.version);
+    expect((await approveProposal(owner, first)).conflict).toBe(false);
+
+    expect((await outdatedById())[second]).toEqual({ reason: 'page_changed', currentVersion: target.version + 1 });
+    expect((await getProposal(owner, second)).rebasedContent).toBeUndefined();
+    const outcome = await approveProposal(owner, second);
+    expect(outcome.conflict).toBe(true);
+    expect(outcome.proposal.status).toBe('stale');
+    expect((await live()).content).toBe(sections('alpha two', 'beta one'));
+  });
+
+  it('marks a section edit stale when a parent section or a subsection changed', async () => {
+    const nested = '---\ntitle: Nested\n---\n\n## Parent\n\nintro\n\n### Child\n\nchild one\n\n## Other\n\nother\n';
+    const target = await docs.createDoc(owner, { space: 'main', path: 'nested.mdx', content: nested });
+    const parent = await proposeSection(target.path, 'Parent', 'new intro\n\n### Child\n\nchild one', target.version);
+    const child = await proposeSection(target.path, 'Child', 'child two', target.version);
+    expect((await approveProposal(owner, child)).conflict).toBe(false);
+
+    expect((await outdatedById())[parent]).toMatchObject({ reason: 'page_changed' });
+    expect((await approveProposal(owner, parent)).conflict).toBe(true);
+    expect((await live('nested.mdx')).content).toContain('child two');
+  });
+
+  it('marks it stale when the heading is gone or now appears twice', async () => {
+    const target = await sectionPage();
+    const gone = await proposeSection(target.path, 'Beta', 'beta two', target.version);
+    const twice = await proposeSection(target.path, 'Alpha', 'alpha two', target.version);
+    const edited = `${sections('alpha one', 'beta one').replace('## Beta', '## Renamed')}\n## Alpha\n\nanother alpha\n`;
+    await docs.replaceDoc(owner, { space: 'main', path: target.path, content: edited, expectedVersion: target.version });
+
+    const marks = await outdatedById();
+    expect(marks[gone]).toMatchObject({ reason: 'page_changed' });
+    expect(marks[twice]).toMatchObject({ reason: 'page_changed' });
+    expect((await approveProposal(owner, gone)).conflict).toBe(true);
+    expect((await approveProposal(owner, twice)).conflict).toBe(true);
+    expect((await live()).content).toBe(edited);
+  });
+
+  it('marks it stale when the base version content is missing', async () => {
+    const target = await sectionPage();
+    const alpha = await proposeSection(target.path, 'Alpha', 'alpha two', target.version);
+    await docs.patchSection(owner, { space: 'main', path: target.path, heading: 'Beta', content: 'beta two', expectedVersion: target.version });
+    await db
+      .delete(schema.revisions)
+      .where(and(eq(schema.revisions.documentId, target.docId), eq(schema.revisions.version, target.version)));
+
+    expect((await outdatedById())[alpha]).toMatchObject({ reason: 'page_changed' });
+    expect((await approveProposal(owner, alpha)).conflict).toBe(true);
+    expect((await live()).content).toBe(sections('alpha one', 'beta two'));
+  });
+
+  it('gives API keys the same marks', async () => {
+    const target = await sectionPage();
+    const alpha = await proposeSection(target.path, 'Alpha', 'alpha two', target.version);
+    const same = await proposeSection(target.path, 'Beta', 'beta three', target.version);
+    await docs.patchSection(owner, { space: 'main', path: target.path, heading: 'Beta', content: 'beta two', expectedVersion: target.version });
+
+    const listed = await listProposalsForApiKey(key('out-section-reader', [DEFAULT_SPACE_ID]));
+    const marks = Object.fromEntries(listed.proposals.map((item) => [item.id, item.outdated]));
+    expect(marks[alpha]).toBeNull();
+    expect(marks[same]).toMatchObject({ reason: 'page_changed' });
+    expect(listed.counts.outdated).toBe(1);
+  });
+});
+
+describe('rebaseSectionEdit', () => {
+  const base = '---\ntitle: Top\n---\n\n# Top\n\nintro\n\n## A\n\na\n\n## B\n\nb\n';
+  const proposed = base.replace('## B\n\nb\n', '## B\n\nb2\n');
+
+  it('puts the section into the newer page and keeps the gap before the next heading', () => {
+    const live = '---\ntitle: Top\n---\n\n# Top\n\nintro changed\n\n## A\n\na\n\n## B\n\nb\n\n## C\n\nc\n';
+    expect(rebaseSectionEdit({ base, proposed, live, heading: 'B', format: 'md' })).toBe(
+      '---\ntitle: Top\n---\n\n# Top\n\nintro changed\n\n## A\n\na\n\n## B\n\nb2\n\n## C\n\nc\n',
+    );
+  });
+
+  it('refuses proposals that changed anything outside the section', () => {
+    const live = '---\ntitle: Top\n---\n\n# Top\n\nintro\n\n## A\n\nchanged\n\n## B\n\nb\n';
+    const wider = proposed.replace('intro', 'intro edited');
+    expect(rebaseSectionEdit({ base, proposed: wider, live, heading: 'B', format: 'md' })).toBeNull();
+  });
+
+  it('refuses a result whose section would swallow the headings after it', () => {
+    const live = '---\ntitle: Top\n---\n\n# Top\n\nintro changed\n\n## A\n\na\n\n## B\n\nb\n\n## C\n\nc\n';
+    const swallowing = proposed.replace('b2', 'b2\n\n```');
+    expect(rebaseSectionEdit({ base, proposed: swallowing, live, heading: 'B', format: 'md' })).toBeNull();
   });
 });
