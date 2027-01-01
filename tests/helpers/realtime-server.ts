@@ -19,10 +19,22 @@ export interface RealtimeServer {
   /** Stops the rooms and starts fresh ones on the same port, like a process restart. */
   restart(options?: { crash?: boolean }): Promise<void>;
   stop(options?: { crash?: boolean }): Promise<void>;
+  /** The server side of this user's latest socket, to hold back what the server reads from it. */
+  socketOf(userId: string): WebSocket | undefined;
 }
 
 export async function serveRealtime(options: RealtimeOptions = {}): Promise<RealtimeServer> {
-  let realtime = await startRealtime(options);
+  const sockets = new Map<string, WebSocket>();
+  const started = async () => {
+    const next = await startRealtime(options);
+    const accept = next.accept.bind(next);
+    next.accept = (socket, request, identity) => {
+      sockets.set(identity.principal.userId, socket);
+      accept(socket, request, identity);
+    };
+    return next;
+  };
+  let realtime = await started();
   let upgrade = createUpgradeHandler(realtime);
   const http = createServer((_request, response) => {
     response.statusCode = 404;
@@ -39,7 +51,7 @@ export async function serveRealtime(options: RealtimeOptions = {}): Promise<Real
     origin: `http://127.0.0.1:${port}`,
     async restart(stopOptions) {
       await realtime.stop(stopOptions);
-      realtime = await startRealtime(options);
+      realtime = await started();
       upgrade = createUpgradeHandler(realtime);
     },
     async stop(stopOptions) {
@@ -47,6 +59,7 @@ export async function serveRealtime(options: RealtimeOptions = {}): Promise<Real
       http.closeAllConnections();
       await new Promise<void>((resolve) => http.close(() => resolve()));
     },
+    socketOf: (userId) => sockets.get(userId),
   };
 }
 
@@ -83,6 +96,12 @@ export function socketWith(headers: Record<string, string>): new (address: strin
       super(address, protocols, { headers });
       /* A browser socket closed while connecting fails quietly; `ws` emits an error instead. */
       this.on('error', () => undefined);
+    }
+
+    /* A browser drops messages that arrive after `close()`; `ws` still delivers them. */
+    override emit(event: string | symbol, ...args: unknown[]): boolean {
+      if (event === 'message' && this.readyState !== WebSocket.OPEN) return false;
+      return super.emit(event, ...args);
     }
   };
 }
