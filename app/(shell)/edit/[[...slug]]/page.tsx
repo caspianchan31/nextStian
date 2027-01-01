@@ -20,6 +20,7 @@ import {
 } from '@/lib/docs/service';
 import { getSource } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
+import { isRealtimeEnabled } from '@/lib/realtime/config';
 
 export const metadata: Metadata = { title: '编辑页面' };
 
@@ -132,6 +133,7 @@ export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
             pageOrder={pageOrder}
             canRollback={canRollback}
             renderPreview={renderDraftPreview}
+            realtime={isRealtimeEnabled()}
           />
         ) : (
           <div className="flex flex-1 items-center justify-center p-8">

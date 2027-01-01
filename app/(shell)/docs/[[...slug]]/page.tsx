@@ -26,6 +26,7 @@ import { listVisibleSpaceSlugs, resolveAuthorizedSpaceWithRole, resolvePageRedir
 import { getSource, getSourceMeta, type Loader } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
 import { timeRender } from '@/lib/metrics/registry';
+import { isRealtimeEnabled } from '@/lib/realtime/config';
 
 async function loadPageForRoute(slug: readonly string[] | undefined) {
   const principal = await resolvePrincipal();
@@ -217,6 +218,7 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
           editable={principal.kind === 'user' && summary.canEdit === true}
           pageUrl={page.url}
           renderPreview={renderDraftPreview}
+          realtime={isRealtimeEnabled()}
         >
           <PageIconPicker
             key={`${summary.docId}@${summary.version}`}

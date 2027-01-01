@@ -6,14 +6,20 @@ import { serializeBlockDocument, type BlockDocument } from './document';
 /**
  * Refuses a change that cannot be written as Markdown. Applied, it would leave the editor showing
  * something the page's draft, and so the next save, does not hold.
+ * `trusted` lets through changes that must apply as they are, such as edits from a realtime room:
+ * refusing one would leave the editor out of step with the room.
  */
-export const keepSerializable = (base: () => BlockDocument, refused: () => void) =>
+export const keepSerializable = (
+  base: () => BlockDocument,
+  refused: () => void,
+  trusted: (transaction: Transaction) => boolean = () => false,
+) =>
   Extension.create({
     name: 'keepSerializable',
     addProseMirrorPlugins: () => [
       new Plugin({
         filterTransaction: (transaction) => {
-          if (!transaction.docChanged) return true;
+          if (!transaction.docChanged || trusted(transaction)) return true;
           try {
             serializeBlockDocument(base(), transaction.doc);
             return true;

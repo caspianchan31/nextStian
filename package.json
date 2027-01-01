@@ -70,6 +70,7 @@
     "@electric-sql/pglite": "0.6.4",
     "@floating-ui/react": "^0.27.20",
     "@fullcalendar/react": "^7.2.0",
+    "@hocuspocus/provider": "^4.11.0",
     "@hocuspocus/server": "^4.11.0",
     "@modelcontextprotocol/server": "^2.6.0",
     "@number-flow/react": "^0.6.2",
@@ -84,6 +85,8 @@
     "@tiptap/core": "^3.35.3",
     "@tiptap/extension-bold": "^3.35.3",
     "@tiptap/extension-code": "^3.35.3",
+    "@tiptap/extension-collaboration": "^3.35.3",
+    "@tiptap/extension-collaboration-caret": "^3.35.3",
     "@tiptap/extension-drag-handle": "^3.35.3",
     "@tiptap/extension-drag-handle-react": "^3.35.3",
     "@tiptap/extension-file-handler": "^3.35.3",
@@ -139,7 +142,6 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@hocuspocus/provider": "^4.11.0",
     "@modelcontextprotocol/client": "^2.6.0",
     "@playwright/test": "^1.66.1",
     "@tailwindcss/postcss": "^4.3.5",

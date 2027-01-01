@@ -44,6 +44,7 @@ import { isSaveShortcut } from '@/lib/editor/shortcuts';
 import { ConflictDialog } from './collab/conflict-dialog';
 import { DiffViewer } from './diff-viewer';
 import { EditorPreview, type RenderPreview } from './editor-preview';
+import { RealtimeBar, useRealtimeRoom, type RoomEnd } from './realtime-room';
 import {
   APPLE_SPRING,
   GlassTooltip,
@@ -217,12 +218,15 @@ export function updateEditorFrontmatter(source: string, title: string, descripti
 function DraftCompare({
   latest,
   mine,
+  note,
   onResume,
   onCopy,
   onDiscard,
 }: {
   latest: Doc;
   mine: EditorDraft;
+  /** Why the draft is shown, when it is not a draft the page moved on under. */
+  note?: string;
   onResume: () => void;
   onCopy: () => void;
   onDiscard: () => void;
@@ -233,7 +237,7 @@ function DraftCompare({
     <section aria-label="草稿对比" className="flex min-h-[540px] flex-1 flex-col lg:h-[calc(100dvh-252px)] lg:flex-none">
       <div className="flex flex-wrap items-center gap-2 border-b border-[var(--lg-hairline)] px-4 py-3 text-[12.5px] sm:px-5">
         <p className="min-w-0 flex-1 basis-[240px] text-[var(--lg-text)]">
-          页面现在是 v{latest.version}，你的草稿基于 v{mine.baseVersion}，还没有保存。
+          {note ?? `页面现在是 v${latest.version}，你的草稿基于 v${mine.baseVersion}，还没有保存。`}
         </p>
         <button type="button" className="lg-btn lg-btn-sm" onClick={onResume}>
           用草稿继续编辑
@@ -391,6 +395,7 @@ export function Editor({
   renderPreview,
   inline = false,
   onDone,
+  realtime = false,
 }: {
   initialUrl: string;
   startCreate?: boolean;
@@ -408,6 +413,8 @@ export function Editor({
   inline?: boolean;
   /** Called once the writer is done and everything typed is saved, or the writer chose to leave it. */
   onDone?: () => void;
+  /** The realtime switch is on: the block editor edits the page together with others. */
+  realtime?: boolean;
 }) {
   const router = useRouter();
   const spaceSlug = useMemo(
@@ -451,7 +458,7 @@ export function Editor({
   /* The last body sent on the way out, so leaving twice does not write twice. */
   const flushedBody = useRef<string | null>(null);
   /* The server's page next to the writer's draft. `stored`: the draft is only in storage so far. */
-  const [compare, setCompare] = useState<{ latest: Doc; mine: EditorDraft; stored: boolean } | null>(null);
+  const [compare, setCompare] = useState<{ latest: Doc; mine: EditorDraft; stored: boolean; note?: string } | null>(null);
   const [refusal, setRefusal] = useState<{ message: string; uncertain?: boolean } | null>(null);
   const writtenDraftKey = useRef<string | null>(null);
   const [createOpen, setCreateOpen] = useState(startCreate);
@@ -681,6 +688,138 @@ export function Editor({
   const stale = doc !== null && remoteVersion !== undefined && remoteVersion > doc.version;
   const lines = useMemo(() => (draft ? draft.split(/\r?\n/) : ['']), [draft]);
 
+  /*
+   * Realtime: the block editor edits in the page's room, which saves by itself. The page's own
+   * autosave stays out of it. Anything unsaved outside the room is saved first, then the room opens.
+   */
+  const [settling, setSettling] = useState(false);
+  const [leavingRoom, setLeavingRoom] = useState(false);
+  const docNow = useRef(doc);
+  docNow.current = doc;
+  const metaNow = useRef({ title: pageTitle, description: pageDescription });
+  metaNow.current = { title: pageTitle, description: pageDescription };
+  const room = useRealtimeRoom({
+    enabled: realtime,
+    documentId: doc?.docId,
+    wanted: blocks && !viewOnly && !compare && !createOpen && !leavingRoom,
+    canStart: !dirty && !saving && !busy && !settling && saveIssue === null,
+    onEnd: (documentId, reason) => void handBack(documentId, reason),
+    onLeave: (documentId, state) => void settleRoom(documentId, state),
+    onInjected: () => void refreshFromRoom(),
+  });
+  const inRoom = room.session !== null && (room.phase === 'live' || room.phase === 'offline');
+  const roomPending = room.phase === 'joining' || room.phase === 'connecting';
+
+  function sharedDraft(latest: Doc, content: string): EditorDraft {
+    return { baseVersion: latest.version, content, blocks: true, ...metaNow.current };
+  }
+
+  async function latestDoc(): Promise<Doc | null> {
+    const current = docNow.current;
+    if (!current) return null;
+    return api<Doc>(`/api/admin/doc?${buildEditorDocQuery(spaceSlug, current.path)}`).catch(() => null);
+  }
+
+  /** The page as the room last saved it, with what this writer sees now as the draft. */
+  function adoptLatest(latest: Doc) {
+    setDoc(latest);
+    setDraft(latest.content);
+    blockOutput.current = null;
+    api<{ revisions: Revision[] }>(`/api/admin/revisions?${buildEditorDocQuery(spaceSlug, latest.path)}`).then(
+      (history) => setRevisions(history.revisions),
+      () => undefined,
+    );
+  }
+
+  async function refreshFromRoom() {
+    const latest = await latestDoc();
+    if (latest && latest.docId === docNow.current?.docId) setDoc(latest);
+  }
+
+  /**
+   * The room ended under the writer: rebuilt from a newer version, or their access changed. What
+   * they see is compared with the saved page; only a difference is handed back to them.
+   */
+  async function handBack(documentId: string, reason: RoomEnd) {
+    if (docNow.current?.docId !== documentId) return;
+    const mine = draftNow.current;
+    if (reason === 'deleted') {
+      setPageAccess({ documentId, level: 'none' });
+      toast.error('页面已被删除，多人编辑已结束', { description: '你看到的内容仍在编辑器里，需要保留请先复制。' });
+      return;
+    }
+    if (reason === 'revoked') void refreshAccess(documentId);
+    const latest = await latestDoc();
+    if (!latest || docNow.current?.docId !== documentId) {
+      toast.error('多人编辑已断开，没能读取最新版本', { description: '你看到的内容仍在编辑器里，请复制后刷新页面。' });
+      return;
+    }
+    if (latest.content === mine) {
+      adoptLatest(latest);
+      if (reason === 'revoked') toast.info('你的编辑权限有变化，已退出多人编辑');
+      return;
+    }
+    setCompare({
+      latest,
+      mine: sharedDraft(latest, mine),
+      stored: false,
+      note:
+        reason === 'revoked'
+          ? '你的编辑权限有变化，已退出多人编辑。下面是你这边还没存上的内容，可以先复制。'
+          : `页面在多人编辑期间被别处改到了 v${latest.version}，房间已按新版本重建。下面是你这边还没存上的内容，由你决定要不要补回去。`,
+    });
+  }
+
+  /**
+   * The writer left the room, for source or to finish. The room saves within seconds; the editor
+   * waits for the saved page to hold what the writer saw, then carries on from that version.
+   */
+  async function settleRoom(documentId: string, state: { unsynced: boolean; others: boolean }) {
+    if (docNow.current?.docId !== documentId) return;
+    const mine = draftNow.current;
+    setSettling(true);
+    try {
+      const started = Date.now();
+      const patience = state.others && !state.unsynced ? 4_000 : 12_000;
+      let latest = await latestDoc();
+      while (latest?.content !== mine && Date.now() - started < patience) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        if (docNow.current?.docId !== documentId) return;
+        latest = await latestDoc();
+      }
+      if (docNow.current?.docId !== documentId) return;
+      if (!latest) {
+        toast.error('没能读取最新版本', { description: '你看到的内容仍在编辑器里，请复制后刷新页面。' });
+        return;
+      }
+      /* Everything this writer typed reached the room; the others' typing goes on there. */
+      if (latest.content === mine || (state.others && !state.unsynced)) {
+        adoptLatest(latest);
+        return;
+      }
+      setFinishing(false);
+      setLeavingRoom(false);
+      setCompare({
+        latest,
+        mine: sharedDraft(latest, mine),
+        stored: false,
+        note: `离开多人编辑时，你这边还有改动没存进 v${latest.version}。下面是差异，由你决定要不要补回去。`,
+      });
+    } finally {
+      setSettling(false);
+    }
+  }
+
+  async function refreshAccess(documentId: string) {
+    const query = new URLSearchParams({ space: spaceSlug, documentId });
+    try {
+      const data = await api<{ effective: { viewer: { level: string } } }>(`/api/admin/doc/permissions?${query}`);
+      setPageAccess({ documentId, level: data.effective.viewer.level });
+    } catch (failed) {
+      if (failed instanceof ApiError && [403, 404].includes(failed.status)) setPageAccess({ documentId, level: 'none' });
+    }
+  }
+
   /* Auto-fallback from split to edit on viewports < 1024px where split tab is hidden */
   useEffect(() => {
     if (inline) return;
@@ -817,7 +956,8 @@ export function Editor({
 
   useEffect(() => {
     /* An undecided draft must not be overwritten by whatever is typed meanwhile. */
-    if (!doc || compare?.stored) return;
+    /* A room holds its own content, and saves it; a tab copy of it would come back as a stale draft. */
+    if (!doc || compare?.stored || inRoom || settling) return;
     const key = editorDraftKey(spaceSlug, doc);
     if (dirty) {
       const kept = writeEditorDraft(key, {
@@ -832,7 +972,7 @@ export function Editor({
       removeEditorDraft(key);
       writtenDraftKey.current = null;
     }
-  }, [compare, dirty, doc, draft, mode, pageDescription, pageTitle, spaceSlug]);
+  }, [compare, dirty, doc, draft, inRoom, mode, pageDescription, pageTitle, settling, spaceSlug]);
 
   const discardDraft = () => {
     if (!doc) return;
@@ -850,12 +990,14 @@ export function Editor({
   }, [openDraftKey]);
 
   /* While autosave works, leaving sends what is pending; the guard is for drafts it cannot write. */
-  const unsaved = dirty && (saveIssue !== null || viewOnly || compare !== null);
+  const unsaved = inRoom ? room.unsynced : dirty && !settling && (saveIssue !== null || viewOnly || compare !== null);
   useUnsavedGuard(
     unsaved || (createOpen && createContent.trim() !== ''),
-    unsaved
-      ? '修改没能自动保存。离开后草稿只暂存在当前标签页，确定离开？'
-      : '新页面还没有创建，离开后填写的内容会丢失。确定离开？',
+    inRoom && unsaved
+      ? '连接中断，还有改动没同步出去。离开后这些改动会丢失，确定离开？'
+      : unsaved
+        ? '修改没能自动保存。离开后草稿只暂存在当前标签页，确定离开？'
+        : '新页面还没有创建，离开后填写的内容会丢失。确定离开？',
   );
 
   async function afterWrite(path: string) {
@@ -947,15 +1089,7 @@ export function Editor({
     const documentId = doc?.docId;
     if (!documentId || !(error instanceof ApiError) || ![403, 404].includes(error.status)) return;
     if (error.body.blockEditor === 'disabled') return;
-    const query = new URLSearchParams({ space: spaceSlug, documentId });
-    try {
-      const data = await api<{ effective: { viewer: { level: string } } }>(`/api/admin/doc/permissions?${query}`);
-      setPageAccess({ documentId, level: data.effective.viewer.level });
-    } catch (failed) {
-      if (failed instanceof ApiError && [403, 404].includes(failed.status)) {
-        setPageAccess({ documentId, level: 'none' });
-      }
-    }
+    await refreshAccess(documentId);
   }
 
   /** Shows the server's current page next to `mine`; nothing is written until the writer decides. */
@@ -1139,7 +1273,8 @@ export function Editor({
 
   /** Resolves `false` when nothing was sent. */
   async function save(auto = false): Promise<boolean> {
-    if (!doc || savingRef.current || !dirty || compare || viewOnly) return false;
+    /* A room saves by itself; leaving it waits for that save before this one may run. */
+    if (!doc || savingRef.current || !dirty || compare || viewOnly || inRoom || settling) return false;
     if (auto && composing) return false;
     const prepared = contentToSave(auto);
     if (!prepared) return false;
@@ -1169,6 +1304,8 @@ export function Editor({
    * when something typed could not be sent; `unload` says whether the request outlives the tab.
    */
   function flushPending(): { safe: boolean; unload: boolean } {
+    if (inRoom) return { safe: !room.unsynced, unload: !room.unsynced };
+    if (settling) return { safe: true, unload: true };
     if (!doc || !dirty) return { safe: true, unload: true };
     const kept = { safe: false, unload: false };
     if (savingRef.current && inFlight.current === contentForSave) return { safe: true, unload: false };
@@ -1215,7 +1352,7 @@ export function Editor({
   /* A save that was refused for this exact content is not repeated until the writer changes it. */
   const issueActive =
     saveIssue !== null && (saveIssue.kind === 'conflict' || saveIssue.content === contentForSave);
-  const saveState: SaveState | 'confirm' = saving
+  const saveState: SaveState | 'confirm' = saving || settling
     ? 'saving'
     : saveIssue?.kind === 'conflict'
       ? 'conflict'
@@ -1232,11 +1369,11 @@ export function Editor({
       : null;
 
   useEffect(() => {
-    if (!dirty || saving || busy || compare || viewOnly || createOpen || composing) return;
+    if (!dirty || saving || busy || compare || viewOnly || createOpen || composing || inRoom || settling) return;
     if (issueActive && retryIn === null) return;
     const timer = setTimeout(() => void saveRef.current(true), retryIn ?? AUTOSAVE_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [busy, compare, composing, contentForSave, createOpen, dirty, issueActive, retryIn, saving, viewOnly]);
+  }, [busy, compare, composing, contentForSave, createOpen, dirty, inRoom, issueActive, retryIn, saving, settling, viewOnly]);
 
   useEffect(() => {
     const online = () => void saveRef.current(true);
@@ -1249,6 +1386,12 @@ export function Editor({
   const inlinePath = inline && doc ? normalizeEditorDocPath(doc.path) : null;
   useEffect(() => (inlinePath ? editInPlace(spaceSlug, inlinePath) : undefined), [inlinePath, spaceSlug]);
   function finish() {
+    if (inRoom) {
+      if (room.unsynced && !window.confirm('连接中断，还有改动没同步出去。现在完成会丢掉这些改动，确定完成？')) return;
+      setFinishing(true);
+      setLeavingRoom(true);
+      return;
+    }
     if (!dirty) return onDone?.();
     if (issueActive || viewOnly || compare) {
       if (window.confirm('修改没能自动保存。离开后草稿只暂存在当前标签页，确定离开？')) onDone?.();
@@ -1257,7 +1400,7 @@ export function Editor({
     setFinishing(true);
   }
   useEffect(() => {
-    if (!finishing) return;
+    if (!finishing || inRoom || settling || roomPending) return;
     if (!dirty) {
       setFinishing(false);
       onDone?.();
@@ -1268,7 +1411,7 @@ export function Editor({
         if (!sent) setFinishing(false);
       });
     }
-  }, [compare, composing, dirty, finishing, issueActive, onDone, saving, viewOnly]);
+  }, [compare, composing, dirty, finishing, inRoom, issueActive, onDone, roomPending, saving, settling, viewOnly]);
 
   /* Leaving while autosave works: what is pending is sent on the way out, without asking. */
   useEffect(() => {
@@ -1571,7 +1714,27 @@ export function Editor({
     return <div className="flex min-w-0 flex-1 flex-col">{renderCreatePanel(true)}</div>;
   }
 
-  const statusChip = (
+  const roomState = room.phase === 'offline' ? 'offline' : room.unsynced ? 'syncing' : 'synced';
+  const statusChip = inRoom ? (
+    <GlassTooltip label="多人编辑：改动实时同步给其他人，服务器每隔几秒自动保存一次">
+      <span className="inline-flex cursor-default items-center gap-1.5 rounded-full border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3 py-1 text-[12px] font-medium text-[var(--lg-text-2)]">
+        <span
+          className={`h-1.5 w-1.5 rounded-full ${
+            roomState === 'offline'
+              ? 'bg-[var(--lg-red-dot)]'
+              : roomState === 'syncing'
+                ? 'bg-[var(--lg-amber-dot)]'
+                : 'bg-[var(--lg-green-dot)]'
+          }`}
+        />
+        <span>多人编辑</span>
+        <span>·</span>
+        <span role="status" aria-label="保存状态" data-state={roomState}>
+          {roomState === 'offline' ? '离线' : roomState === 'syncing' ? '同步中…' : '已同步'}
+        </span>
+      </span>
+    </GlassTooltip>
+  ) : (
     <GlassTooltip label={`正在编辑 v${doc.version}。别人先保存了新版本时会提示冲突，不会覆盖对方的内容`}>
       <span
         className="inline-flex cursor-default items-center gap-1.5 rounded-full border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3 py-1 text-[12px] font-medium text-[var(--lg-text-2)]"
@@ -1615,11 +1778,13 @@ export function Editor({
     >
       {blocksPending ? (
         <div className="ns-blocks-loading">正在载入块编辑…</div>
+      ) : blocks && (roomPending || settling) ? (
+        <div className="ns-blocks-loading">{settling ? '正在保存多人编辑的内容…' : '正在连接多人编辑…'}</div>
       ) : blocks ? (
         <BlockEditor
-          key={doc.docId ?? doc.path}
+          key={`${doc.docId ?? doc.path}:${inRoom ? room.session!.room : 'solo'}`}
           value={draft}
-          saved={handEdited.current ? undefined : doc.content}
+          saved={inRoom || !handEdited.current ? doc.content : undefined}
           format={doc.path.endsWith('.md') ? 'md' : 'mdx'}
           readOnly={busy || viewOnly}
           onChange={(source) => {
@@ -1629,6 +1794,8 @@ export function Editor({
           onExit={() => setMode('edit')}
           handleRef={blockHandle}
           uploadImage={uploadImage}
+          shared={inRoom ? room.session! : undefined}
+          header={inRoom ? <RealtimeBar phase={room.phase} people={room.people} unsynced={room.unsynced} /> : undefined}
         />
       ) : (
         <>
@@ -1648,7 +1815,7 @@ export function Editor({
             className="lg-mono w-full flex-1 resize-none overflow-x-auto whitespace-pre-wrap break-words bg-transparent py-4 pe-5 ps-4 text-[12.5px] leading-[21.5px] text-[var(--lg-text)] outline-none sm:whitespace-pre sm:break-normal sm:ps-1"
             spellCheck={false}
             value={draft}
-            readOnly={busy || viewOnly}
+            readOnly={busy || viewOnly || settling}
             onPaste={(event) => uploadToSource(event.clipboardData, true, event)}
             onDrop={(event) => uploadToSource(event.dataTransfer, false, event)}
             onScroll={(event) => {
@@ -1683,7 +1850,8 @@ export function Editor({
               : 'w-full bg-transparent text-[18px] font-semibold tracking-[-0.035em] text-[var(--lg-text)] outline-none placeholder:text-[var(--lg-text-3)] sm:text-[26px]'
           }
           value={pageTitle}
-          readOnly={busy || viewOnly || compare !== null}
+          readOnly={busy || viewOnly || compare !== null || inRoom || settling}
+          title={inRoom ? '多人编辑时标题和描述请在源码模式里修改' : undefined}
           onChange={(event) => setPageTitle(event.target.value)}
           placeholder="未命名页面"
         />
@@ -1696,7 +1864,8 @@ export function Editor({
               : 'w-full bg-transparent text-[13px] text-[var(--lg-text-2)] outline-none placeholder:text-[var(--lg-text-3)] sm:mt-2'
           }
           value={pageDescription}
-          readOnly={busy || viewOnly || compare !== null}
+          readOnly={busy || viewOnly || compare !== null || inRoom || settling}
+          title={inRoom ? '多人编辑时标题和描述请在源码模式里修改' : undefined}
           onChange={(event) => setPageDescription(event.target.value)}
           placeholder="添加页面描述…"
         />
@@ -1766,7 +1935,7 @@ export function Editor({
 
             <PrimaryActionButton
               loading={saving}
-              disabled={!dirty || busy || viewOnly || compare !== null}
+              disabled={!dirty || busy || viewOnly || compare !== null || inRoom || settling}
               onClick={() => void save()}
               className="!h-[32px] max-sm:flex-1"
             >
@@ -1895,7 +2064,7 @@ export function Editor({
         </div>
       )}
 
-      {stale && !compare && saveIssue?.kind !== 'conflict' && (
+      {stale && !compare && !inRoom && !settling && !roomPending && saveIssue?.kind !== 'conflict' && (
         <div className="flex flex-wrap items-center gap-3 border-b border-[var(--lg-hairline)] bg-[var(--lg-amber-soft)] px-5 py-2.5 text-[12.5px] text-[var(--lg-amber)]">
           <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={2} />
           <span className="min-w-0 flex-1">
@@ -1939,6 +2108,7 @@ export function Editor({
         <DraftCompare
           latest={compare.latest}
           mine={compare.mine}
+          note={compare.note}
           onResume={() => {
             if (
               window.confirm(

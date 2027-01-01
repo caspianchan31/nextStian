@@ -12,7 +12,7 @@ import {
   type MutableRefObject,
   type ReactNode,
 } from 'react';
-import { Extension, type Editor as TiptapEditor } from '@tiptap/core';
+import { Extension, type Editor as TiptapEditor, type Extensions } from '@tiptap/core';
 import { DragHandle } from '@tiptap/extension-drag-handle-react';
 import { PluginKey, type Transaction } from '@tiptap/pm/state';
 import { EditorContent, ReactRenderer, useEditor, useEditorState } from '@tiptap/react';
@@ -58,6 +58,9 @@ import { normalizeLink } from '@/lib/editor/shortcuts';
 import { imageUploadExtensions, type ImageUpload } from '@/lib/editor/upload';
 import { refuseImage, uploadNotices } from '@/lib/client/image-upload';
 import { isSafeUrl } from '@/lib/docs/validate';
+import type { RoomSession } from './realtime-room';
+
+type SharedKit = typeof import('@/lib/editor/shared');
 
 export interface BlockEditorHandle {
   /** The verified MDX, or why it cannot be written; `removed` lists saved read only content that is gone. */
@@ -76,6 +79,13 @@ interface BlockEditorProps {
   handleRef: MutableRefObject<BlockEditorHandle | null>;
   /** Uploads a pasted or dropped image. Without it, images are not uploaded from the editor. */
   uploadImage?: ImageUpload;
+  /**
+   * A realtime room the page is edited in. The room holds the content: `value` is only read when
+   * the editor opens, and `saved` moves the base the content is written back against.
+   */
+  shared?: RoomSession;
+  /** Shown above the toolbar, such as who else is editing. */
+  header?: ReactNode;
 }
 
 const chain = (editor: TiptapEditor) => editor.chain().focus();
@@ -469,6 +479,7 @@ function BlockSurface({
   editorRef,
   handleRef,
   uploadRef,
+  shared,
 }: {
   initial: BlockDocument;
   format: BlockFormat;
@@ -479,25 +490,29 @@ function BlockSurface({
   editorRef: MutableRefObject<TiptapEditor | null>;
   handleRef: MutableRefObject<BlockEditorHandle | null>;
   uploadRef: MutableRefObject<ImageUpload | undefined>;
+  shared?: { extensions: Extensions; fromRoom: SharedKit['fromRoom'] };
 }) {
   const extensions = useMemo(
     () => [
-      ...blockExtensions(format),
+      ...blockExtensions(format, { shared: !!shared }),
       SlashCommands,
       ...imageUploadExtensions(() => uploadRef.current, refuseImage, uploadNotices),
       keepSerializable(
         () => baseRef.current,
         () => toast.error('这一步改动无法写成 Markdown，已取消', { id: 'block-editor-unwritable' }),
+        shared?.fromRoom,
       ),
+      ...(shared?.extensions ?? []),
     ],
-    [baseRef, format, uploadRef],
+    [baseRef, format, shared, uploadRef],
   );
   const live = useRef<TiptapEditor | null>(null);
 
   const editor = useEditor({
     extensions,
     ...BLOCK_EDITOR_RULES,
-    content: initial.content,
+    /* A room's content comes from the room; seeding it here would add it twice. */
+    ...(shared ? {} : { content: initial.content }),
     editable: !readOnly,
     immediatelyRender: false,
     editorProps: {
@@ -574,7 +589,18 @@ function BlockSurface({
  * A block view over the page's MDX. The MDX string stays the only copy of the page: this reads it,
  * writes changed blocks back into it, and refuses pages it cannot reproduce exactly.
  */
-export function BlockEditor({ value, saved, format, readOnly, onChange, onExit, handleRef, uploadImage }: BlockEditorProps) {
+export function BlockEditor({
+  value,
+  saved,
+  format,
+  readOnly,
+  onChange,
+  onExit,
+  handleRef,
+  uploadImage,
+  shared,
+  header,
+}: BlockEditorProps) {
   const [session, setSession] = useState(() => ({ id: 0, opened: openBlockDocument(value, format) }));
   const emitted = useRef(value);
   const editorRef = useRef<TiptapEditor | null>(null);
@@ -606,6 +632,8 @@ export function BlockEditor({ value, saved, format, readOnly, onChange, onExit, 
    * with what was last typed. Run later, it took its own change for an outside one and lost the typing.
    */
   useLayoutEffect(() => {
+    /* In a room, the only changes are the room's, and they arrive through the editor itself. */
+    if (shared) return;
     if (value === emitted.current) return;
     emitted.current = value;
     const next = openBlockDocument(value, format);
@@ -616,7 +644,35 @@ export function BlockEditor({ value, saved, format, readOnly, onChange, onExit, 
       JSON.stringify(canonicalDocument(next.document.content)) === JSON.stringify(canonicalDocument(editor.getJSON()));
     if (next.ok) baseRef.current = next.document;
     if (!unchanged) setSession((current) => ({ id: current.id + 1, opened: next }));
-  }, [format, value]);
+  }, [format, shared, value]);
+
+  const [kit, setKit] = useState<SharedKit | null>(null);
+  useEffect(() => {
+    if (shared && !kit) void import('@/lib/editor/shared').then((loaded) => setKit(() => loaded));
+  }, [kit, shared]);
+  const sharedSurface = useMemo(
+    () => (shared && kit ? { extensions: kit.sharedExtensions(shared), fromRoom: kit.fromRoom } : undefined),
+    [kit, shared],
+  );
+
+  /*
+   * A room saves by itself, so the saved page moves on while the editor stays open. Unchanged
+   * blocks are written back as the latest saved page has them, the way the room writes them.
+   */
+  const changeRef = useRef(onChange);
+  changeRef.current = onChange;
+  useEffect(() => {
+    if (!shared || saved === undefined) return;
+    const next = openBlockDocument(saved, format);
+    if (!next.ok) return;
+    baseRef.current = next.document;
+    const editor = editorRef.current;
+    if (!editor) return;
+    const source = serializeBlockDocument(next.document, editor.state.doc);
+    if (source === emitted.current) return;
+    emitted.current = source;
+    changeRef.current(source);
+  }, [format, saved, shared]);
 
   /* A page the block editor cannot open goes to source rather than stopping the writer. */
   const exitRef = useRef(onExit);
@@ -642,8 +698,11 @@ export function BlockEditor({ value, saved, format, readOnly, onChange, onExit, 
     );
   }
 
+  if (shared && !sharedSurface) return <div className="ns-blocks-loading">正在载入多人编辑…</div>;
+
   return (
     <div className="ns-blocks">
+      {header}
       {opened.document.opaque.length > 0 && (
         <p className="ns-blocks-note">
           有 {opened.document.opaque.length} 个内容块只读（{[...new Set(opened.document.opaque)].join('、')}
@@ -651,7 +710,7 @@ export function BlockEditor({ value, saved, format, readOnly, onChange, onExit, 
         </p>
       )}
       <BlockSurface
-        key={session.id}
+        key={shared ? shared.room : session.id}
         initial={opened.document}
         format={format}
         readOnly={readOnly}
@@ -665,6 +724,7 @@ export function BlockEditor({ value, saved, format, readOnly, onChange, onExit, 
         editorRef={editorRef}
         handleRef={handleRef}
         uploadRef={uploadRef}
+        shared={sharedSurface}
       />
     </div>
   );

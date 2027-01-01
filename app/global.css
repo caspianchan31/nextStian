@@ -1978,6 +1978,112 @@ body {
   .ns-slash button:hover {
     background: var(--lg-accent-soft);
   }
+
+  /* Realtime: who else is editing, the connection, and other people's carets. One palette reads on
+     the default, dark and 晴空 themes; labels keep white text on it. */
+  .ns-realtime-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    min-height: 36px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--lg-hairline);
+    background: var(--lg-surface-subtle);
+    font-size: 12px;
+    color: var(--lg-text-2);
+  }
+
+  .ns-realtime-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .ns-realtime-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--lg-amber-dot);
+  }
+
+  .ns-realtime-state[data-state='live'] .ns-realtime-dot {
+    background: var(--lg-green-dot);
+  }
+
+  .ns-realtime-state[data-state='offline'] .ns-realtime-dot {
+    background: var(--lg-red-dot);
+  }
+
+  .ns-realtime-people {
+    display: flex;
+    margin-inline-start: auto;
+    padding-inline-start: 6px;
+  }
+
+  .ns-realtime-person {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    margin-inline-start: -6px;
+    border: 2px solid var(--lg-surface);
+    border-radius: 999px;
+    background: var(--ns-person);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+  }
+
+  .ns-realtime-people:empty {
+    display: none;
+  }
+
+  .ns-realtime-alone {
+    margin-inline-start: auto;
+    color: var(--lg-text-3);
+  }
+
+  .ns-caret {
+    position: relative;
+    margin-inline: -1px;
+    border-inline-start: 2px solid var(--ns-person);
+    word-break: normal;
+    pointer-events: none;
+  }
+
+  .ns-caret-label {
+    position: absolute;
+    bottom: 100%;
+    left: -2px;
+    z-index: 4;
+    max-width: 160px;
+    overflow: hidden;
+    padding: 1px 6px;
+    border-radius: 6px 6px 6px 0;
+    background: var(--ns-person);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.4;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    user-select: none;
+  }
+
+  .ns-caret-selection {
+    background: color-mix(in srgb, var(--ns-person) 22%, transparent);
+  }
+
+  :where(.ns-caret, .ns-caret-selection, .ns-realtime-person)[data-color='0'] { --ns-person: #2563eb; }
+  :where(.ns-caret, .ns-caret-selection, .ns-realtime-person)[data-color='1'] { --ns-person: #db2777; }
+  :where(.ns-caret, .ns-caret-selection, .ns-realtime-person)[data-color='2'] { --ns-person: #047857; }
+  :where(.ns-caret, .ns-caret-selection, .ns-realtime-person)[data-color='3'] { --ns-person: #b45309; }
+  :where(.ns-caret, .ns-caret-selection, .ns-realtime-person)[data-color='4'] { --ns-person: #7c3aed; }
+  :where(.ns-caret, .ns-caret-selection, .ns-realtime-person)[data-color='5'] { --ns-person: #dc2626; }
+  :where(.ns-caret, .ns-caret-selection, .ns-realtime-person)[data-color='6'] { --ns-person: #0e7490; }
+  :where(.ns-caret, .ns-caret-selection, .ns-realtime-person)[data-color='7'] { --ns-person: #4f46e5; }
 }
 
 @media (max-width: 639px) {

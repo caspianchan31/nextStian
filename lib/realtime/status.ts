@@ -4,6 +4,7 @@
  */
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
+import type { UserPrincipal } from '@/lib/auth/types';
 import { isRealtimeEnabled } from './config';
 
 export interface RealtimeGlobals {
@@ -13,6 +14,8 @@ export interface RealtimeGlobals {
   __nextstianRealtimeUpgrade?: (request: IncomingMessage, socket: Duplex, head: Buffer) => void;
   /** Called by server.mjs on shutdown, so rooms save before the process exits. */
   __nextstianRealtimeStop?: () => Promise<void>;
+  /** Called by the page route that hands a room name to the block editor. */
+  __nextstianRealtimeJoin?: (principal: UserPrincipal, pageId: string) => Promise<string | null>;
 }
 
 export const realtimeGlobals = globalThis as typeof globalThis & RealtimeGlobals;
