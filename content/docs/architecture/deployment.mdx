@@ -90,6 +90,8 @@ server {
 
 `client_max_body_size 55m` 用于兼容最大 `50 MiB` 的知识库 ZIP 导入归档与 `10 MiB` 图片上传。
 
+打开实时协作（`NEXTSTIAN_REALTIME=1`）时，还要给 `/api/realtime` 加一段放行 WebSocket 升级的 `location`，并把读写超时调到 120 秒，配置见仓库里的 `docs/guides/realtime.md`。Caddy 不用改。
+
   </Tab>
 </Tabs>
 

@@ -208,7 +208,7 @@ jobs:
   docker-smoke:
     name: Docker Build & Boot Smoke Test (PG 19)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout
@@ -373,6 +373,83 @@ jobs:
           docker stop -t 15 nextstian-rt
           test "$(docker inspect -f '{{.State.ExitCode}}' nextstian-rt)" = 0
           echo "Realtime start entry boot and WebSocket entry check passed!"
+
+      - name: Setup Node.js 22 for the realtime scripts
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies for the realtime scripts
+        run: npm ci
+
+      - name: Realtime load smoke and switch-off drill against the image
+        env:
+          NEXTSTIAN_LOAD_PASSWORD: ci-smoke-owner-password
+        run: |
+          set -euo pipefail
+          docker network create nextstian-drill-net
+          trap 'docker logs nextstian-drill-on || true; docker logs nextstian-drill-off || true; docker rm -f nextstian-drill-on nextstian-drill-off nextstian-drill-pg || true; docker network rm nextstian-drill-net || true' EXIT
+
+          docker run -d --name nextstian-drill-pg --network nextstian-drill-net \
+            -e POSTGRES_DB=nextstian -e POSTGRES_USER=nextstian -e POSTGRES_PASSWORD=nextstian_ci_password \
+            postgres:19-alpine
+          for i in $(seq 1 30); do
+            docker exec nextstian-drill-pg pg_isready -U nextstian -d nextstian >/dev/null 2>&1 && break
+            sleep 1
+          done
+
+          base=http://127.0.0.1:3002
+          app() {
+            docker run -d --name "$1" --network nextstian-drill-net -p 3002:3000 "${@:2}" \
+              -e DATABASE_URL=postgresql://nextstian:nextstian_ci_password@nextstian-drill-pg:5432/nextstian \
+              -e BETTER_AUTH_SECRET=ci-docker-smoke-secret-0123456789abcdef0123456789 \
+              -e BETTER_AUTH_URL="$base" \
+              -e NEXTSTIAN_SETUP_TOKEN=ci-docker-setup-token-0123456789abcdef \
+              nextstian:ci-smoke
+          }
+          wait_for() {
+            for i in $(seq 1 90); do
+              if eval "$1" >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo "Timed out waiting for: $1"
+            return 1
+          }
+
+          app nextstian-drill-on -e NEXTSTIAN_REALTIME=1
+          wait_for 'curl -fsS "$base/api/health/ready" | grep -q "\"realtime\":\"ok\""'
+          curl -fsS -H 'Content-Type: application/json' "$base/api/auth/setup" -o /dev/null \
+            -d '{"setupToken":"ci-docker-setup-token-0123456789abcdef","email":"owner@example.com","name":"Owner","password":"ci-smoke-owner-password"}'
+
+          # A short load run: temporary accounts and pages, typing, and clean up, on PostgreSQL 19.
+          npm run realtime:load -- --url "$base" --email owner@example.com --pages 2 --users 2 --duration 15
+
+          # Switch-off drill: restart with the switch off while someone types.
+          state="$RUNNER_TEMP/realtime-drill.json"
+          log="$RUNNER_TEMP/realtime-drill-on.log"
+          npm run realtime:drill -- --phase on --url "$base" --email owner@example.com --state "$state" --wait 120 >"$log" 2>&1 &
+          drill=$!
+          wait_for 'grep -q "typing into" "$log"'
+          # Shorter than the 10 s a room waits before saving during non-stop typing, so SIGTERM saves it.
+          sleep 4
+          docker stop -t 15 nextstian-drill-on
+          test "$(docker inspect -f '{{.State.ExitCode}}' nextstian-drill-on)" = 0
+          docker logs nextstian-drill-on >"$RUNNER_TEMP/realtime-drill-app.log" 2>&1
+          if grep -q stop_failed "$RUNNER_TEMP/realtime-drill-app.log"; then
+            echo "Rooms failed to save on SIGTERM"
+            exit 1
+          fi
+          wait "$drill"
+          cat "$log"
+          docker rm nextstian-drill-on
+
+          app nextstian-drill-off
+          wait_for 'curl -fsS "$base/api/health/ready"'
+          npm run realtime:drill -- --phase off --url "$base" --email owner@example.com --state "$state"
+          echo "Realtime load smoke and switch-off drill passed!"
 
   backup-restore-postgres19:
     name: Backup & Restore Drill (Compose / PG 19)

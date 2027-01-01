@@ -243,3 +243,26 @@ PR 1 的门槛任一项不过，就停在单人编辑，不继续后面的 PR。
 **没验证的**：真实 Safari 和真机、真实中文输入法（浏览器测试只是模拟组字事件）、断网后重连、反向代理下的 WebSocket；房间重建和撤权后的差异界面没有自动化测试。
 
 **留给 PR 6**：部署文档、压测、一键关闭演练、测试站真实反向代理下的 WebSocket，以及上面的人工清单：iOS Safari 和 Android 两人同时编辑；macOS、iOS 拼音和 Windows 微软拼音组字时对方输入；手机上的光标标签和在线名单；断网重连；重建或撤权后的差异交还；两套主题。
+
+## PR 6 结果（2027-01-01）
+
+仓库里能做的部分。测试站上的验证交给总开发，步骤和人工清单在 [`docs/guides/realtime.md`](../guides/realtime.md)。
+
+**部署文档**：`docs/guides/realtime.md` 写了开关怎么开关、`docker-compose.yml` 和 `.env` 要传什么、Nginx 放行 `/api/realtime` 的最小配置和超时（服务端每 20 秒 ping，代理超时建议 120 秒）、健康检查看 `/api/health/ready` 的 `realtime` 字段、各项上限和内存建议。Docker 镜像的默认启动命令按开关选 `server.mjs` 或 `next start`，不用改；`.env.example`、`docker-compose.yml` 的注释和站内部署页的 Nginx 一节改成指向这份文档。
+
+**压测**：`scripts/realtime-load.ts`（`npm run realtime:load`）。用 owner 或 admin 账号登录，建临时页面和临时编辑账号，多账号多页面多连接同时打字，记录连接耗时、输入送达延迟、保存后有没有丢字、阅读页渲染时间和进程内存，跑完清理，中途 Ctrl+C 也清理，被强杀可以按运行编号补清理。密码只走环境变量。本机（Windows，Node 26，PGlite，脚本和服务同机）：
+
+- 40 个连接（5 页 × 4 人 × 2），60 秒：2410 次输入，送达 p95 28 ms，没丢；阅读页 p95 49 → 95 ms；常驻内存 407 → 峰值 453 MiB。
+- 192 个连接（8 页 × 12 人 × 2），60 秒、每秒约 190 次输入：送达 p95 315 ms、p99 922 ms，没丢；阅读页 p95 109 → 485 ms；常驻内存 427 → 峰值 609 MiB，V8 堆峰值 255 MiB。
+
+**关闭演练**：
+
+- `scripts/realtime-drill.ts`（`npm run realtime:drill`）：开关开时进房间持续打字，期间关开关重启，之后检查服务器确认过的输入都在、协同没了、单人自动保存和 MCP 读写正常，再清理。本机用 `next start` 换掉 `server.mjs` 跑通了全部检查（Windows 发不了 SIGTERM，本机是先停手再强杀）。
+- CI 的 Docker 任务用这个脚本对镜像跑真实的 `docker stop`（SIGTERM），换成开关关的容器接同一个 PostgreSQL 19 再检查；同一任务跑 15 秒的小压测。
+- `tests/realtime-switch-off.test.ts`：进程内的同一流程，外加没刷新的旧标签页重连被拒、修订链和参与者。
+
+**补上的自动化**（PR 5 列为没验证的）：`e2e-realtime/handback.spec.ts`，Chromium 桌面两套主题，用 Playwright 代理 WebSocket 模拟断网：断网期间打字、恢复后补上；断网期间有外部写入，重连时房间重建、出现差异交还；断网期间这一页被改成只读，重连被拒、出现差异交还。
+
+**仍是人工的**：真实 iOS Safari 和安卓手机、真实中文输入法组字、真实断网（关 Wi-Fi、飞行模式）、手机上的光标标签和在线名单、两套主题下的显示、测试站真实反向代理和 CDN 下的 WebSocket 和空闲超时。清单在部署文档里。
+
+**没做的**：上限还不能用环境变量调（压测下默认值够用）；测试站压测数字要在测试站实测后补进部署文档。
