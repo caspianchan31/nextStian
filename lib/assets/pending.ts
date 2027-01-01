@@ -1,8 +1,9 @@
-import { and, eq, inArray, isNotNull, isNull, lte, notExists, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, lte, notExists, sql, type SQL } from 'drizzle-orm';
 import { sanitizeErrorForLog } from '../auth/guard';
-import type { ApiKeyPrincipal, Principal } from '../auth/types';
+import type { ApiKeyPrincipal, Principal, SpaceRole, SpaceVisibility, UserPrincipal } from '../auth/types';
 import { schema, type AppDbOrTx } from '../db';
 import { referencedAssetIds } from '../docs/bundle-assets';
+import { canReadPageChain, listPagePermissionsForSpace, type PagePermissionDocument } from '../docs/page-permissions';
 import { AssetStatusError, payloadTooLargeError } from './magic';
 
 /** Largest image a proposal-mode key or OAuth grant may upload before review. */
@@ -27,6 +28,42 @@ export function pendingOwnerFor(principal: Principal): string | null {
 }
 
 /**
+ * Whether a person with write access to the space may see a pending asset: while no pending
+ * proposal uses it, yes; after that only when they could approve one of those proposals.
+ */
+export async function canReviewPendingAsset(
+  db: AppDbOrTx,
+  principal: UserPrincipal,
+  space: { id: string; visibility: SpaceVisibility; allowMcpWrite: boolean },
+  memberRole: SpaceRole | null,
+  assetId: string,
+): Promise<boolean> {
+  const proposals = await db
+    .select({ documentId: schema.proposals.documentId, path: schema.proposals.path })
+    .from(schema.proposalAssets)
+    .innerJoin(schema.proposals, eq(schema.proposals.id, schema.proposalAssets.proposalId))
+    .where(and(eq(schema.proposalAssets.assetId, assetId), eq(schema.proposals.status, 'pending')));
+  if (proposals.length === 0 || proposals.some((row) => !row.documentId)) return true;
+  // Same check as approving a proposal: soft-deleted pages stay in the chain.
+  const documents = await db
+    .select({
+      id: schema.documents.id,
+      spaceId: schema.documents.spaceId,
+      parentId: schema.documents.parentId,
+      path: schema.documents.path,
+      accessMode: schema.documents.accessMode,
+    })
+    .from(schema.documents)
+    .where(eq(schema.documents.spaceId, space.id));
+  const documentsById = new Map<string, PagePermissionDocument>(documents.map((row) => [row.id, row]));
+  const grants = await listPagePermissionsForSpace(db, space.id);
+  return proposals.some((row) => {
+    const document = documentsById.get(row.documentId!);
+    return !document || canReadPageChain(principal, space, memberRole, document, grants, documentsById, row.path, 'edit');
+  });
+}
+
+/**
  * Rejects an upload that would take the owner over the unreviewed-image limits. Call inside the
  * transaction that inserts the asset; the lock keeps parallel uploads from passing together.
  */
@@ -34,7 +71,7 @@ export async function assertPendingQuotaTx(tx: AppDbOrTx, owner: string, addByte
   if (addBytes > PENDING_ASSET_MAX_BYTES) {
     throw payloadTooLargeError(PENDING_ASSET_MAX_BYTES);
   }
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`pending-assets:${owner}`}))`);
+  await lockPendingOwnerTx(tx, owner);
   const [usage] = await tx
     .select({
       count: sql<number>`count(*)::int`,
@@ -55,6 +92,41 @@ export async function assertPendingQuotaTx(tx: AppDbOrTx, owner: string, addByte
   }
 }
 
+/**
+ * Serializes uploads, proposal links and cleanup of one uploader's pending images until the
+ * transaction ends, so cleanup never trashes an image a proposal is linking at the same time.
+ */
+async function lockPendingOwnerTx(tx: AppDbOrTx, owner: string): Promise<void> {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`pending-assets:${owner}`}))`);
+}
+
+/**
+ * Trashes the pending images matching `where`, one uploader at a time under its lock. `where`
+ * is evaluated again after the lock is taken, so links committed meanwhile are seen.
+ */
+async function trashPendingAssets(
+  db: AppDbOrTx,
+  where: SQL | undefined,
+  deletedAt: Date | SQL,
+  actorName: string,
+): Promise<number> {
+  const owners = await db.selectDistinct({ owner: schema.assets.pendingOwner }).from(schema.assets).where(where);
+  let trashed = 0;
+  for (const { owner } of owners) {
+    if (!owner) continue;
+    trashed += await db.transaction(async (tx) => {
+      await lockPendingOwnerTx(tx, owner);
+      const rows = await tx
+        .update(schema.assets)
+        .set({ deletedAt, deletedByName: actorName })
+        .where(and(eq(schema.assets.pendingOwner, owner), where))
+        .returning({ id: schema.assets.id });
+      return rows.length;
+    });
+  }
+  return trashed;
+}
+
 /** Links the submitter's own unreviewed images that a new proposal's content uses. */
 export async function linkProposalAssetsTx(
   tx: AppDbOrTx,
@@ -62,6 +134,8 @@ export async function linkProposalAssetsTx(
 ): Promise<void> {
   const ids = [...new Set(referencedAssetIds(input.content, input.spaceSlug))].filter((id) => id.length <= 128);
   if (ids.length === 0) return;
+  const owner = submitterIdOf(input.principal);
+  await lockPendingOwnerTx(tx, owner);
   const owned = await tx
     .select({ id: schema.assets.id })
     .from(schema.assets)
@@ -69,7 +143,7 @@ export async function linkProposalAssetsTx(
       and(
         eq(schema.assets.spaceId, input.spaceId),
         inArray(schema.assets.id, ids),
-        eq(schema.assets.pendingOwner, submitterIdOf(input.principal)),
+        eq(schema.assets.pendingOwner, owner),
         isNull(schema.assets.deletedAt),
       ),
     );
@@ -123,20 +197,16 @@ async function trashProposalAssets(db: AppDbOrTx, proposalId: string, actorName:
     .where(eq(schema.proposals.id, proposalId))
     .limit(1);
   if (!proposal || (proposal.status !== 'rejected' && proposal.status !== 'stale')) return;
-  await db
-    .update(schema.assets)
-    .set({ deletedAt: sql`NOW()`, deletedByName: actorName })
-    .where(
-      and(
-        isNotNull(schema.assets.pendingOwner),
-        isNull(schema.assets.deletedAt),
-        inArray(
-          schema.assets.id,
-          db.select({ id: schema.proposalAssets.assetId }).from(schema.proposalAssets).where(eq(schema.proposalAssets.proposalId, proposalId)),
-        ),
-        notExists(usedByPendingProposal(proposalId)),
-      ),
-    );
+  const where = and(
+    isNotNull(schema.assets.pendingOwner),
+    isNull(schema.assets.deletedAt),
+    inArray(
+      schema.assets.id,
+      db.select({ id: schema.proposalAssets.assetId }).from(schema.proposalAssets).where(eq(schema.proposalAssets.proposalId, proposalId)),
+    ),
+    notExists(usedByPendingProposal(proposalId)),
+  );
+  await trashPendingAssets(db, where, sql`NOW()`, actorName);
 }
 
 /**
@@ -145,17 +215,11 @@ async function trashProposalAssets(db: AppDbOrTx, proposalId: string, actorName:
  */
 export async function expireUnusedPendingAssets(db: AppDbOrTx, now = new Date()): Promise<number> {
   const cutoff = new Date(now.getTime() - PENDING_ASSET_UNUSED_HOURS * HOUR_MS);
-  const rows = await db
-    .update(schema.assets)
-    .set({ deletedAt: now, deletedByName: 'system' })
-    .where(
-      and(
-        isNotNull(schema.assets.pendingOwner),
-        isNull(schema.assets.deletedAt),
-        lte(schema.assets.createdAt, cutoff),
-        notExists(usedByPendingProposal()),
-      ),
-    )
-    .returning({ id: schema.assets.id });
-  return rows.length;
+  const where = and(
+    isNotNull(schema.assets.pendingOwner),
+    isNull(schema.assets.deletedAt),
+    lte(schema.assets.createdAt, cutoff),
+    notExists(usedByPendingProposal()),
+  );
+  return trashPendingAssets(db, where, now, 'system');
 }

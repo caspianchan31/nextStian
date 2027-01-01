@@ -34,7 +34,7 @@ import {
 } from './magic';
 import { getAssetStorageDriver, type AssetStorageDriver } from './storage';
 import { loadOAuthPrincipalByTokenId } from '@/lib/auth/oauth';
-import { assertPendingQuotaTx, PENDING_ASSET_MAX_BYTES, pendingOwnerFor, submitterIdOf } from './pending';
+import { assertPendingQuotaTx, canReviewPendingAsset, PENDING_ASSET_MAX_BYTES, pendingOwnerFor, submitterIdOf } from './pending';
 
 export { ALLOWED_ASSET_MIME_TYPES, MAX_ASSET_BYTES, type AllowedAssetMimeType };
 
@@ -155,17 +155,23 @@ function assertApiKeyAssetMutationAllowed(principal: Principal, spaceId: string,
 
 /**
  * Whether `principal` may know about an asset at all. An image waiting for review is seen only by
- * the key or OAuth grant that uploaded it and by people who can approve proposals in the space.
+ * the key or OAuth grant that uploaded it and by people who can approve the proposals using it.
  */
-function canSeeAsset(
+async function canSeeAsset(
+  db: AppDbOrTx,
   principal: Principal,
   space: SpaceRow,
   memberRole: SpaceRole | null,
-  row: Pick<AssetRow, 'pendingOwner'>,
-): boolean {
+  row: Pick<AssetRow, 'id' | 'pendingOwner'>,
+): Promise<boolean> {
   if (!row.pendingOwner) return true;
   if (principal.kind === 'api_key') return submitterIdOf(principal) === row.pendingOwner;
-  if (principal.kind === 'user') return canWriteSpaceWithRole(principal, space, 'write', memberRole, false);
+  if (principal.kind === 'user') {
+    return (
+      canWriteSpaceWithRole(principal, space, 'write', memberRole, false) &&
+      (await canReviewPendingAsset(db, principal, space, memberRole, row.id))
+    );
+  }
   return false;
 }
 
@@ -328,7 +334,7 @@ export async function listAssetsWithMeta(
   const visibleRows = (
     await Promise.all(
       rows.map(async (row) => {
-        if (!canSeeAsset(principal, space, memberRole, row)) return null;
+        if (!(await canSeeAsset(db, principal, space, memberRole, row))) return null;
         const action = assetPageAction(principal, row);
         if (!row.documentId || (row.documentId === options?.documentId && action === 'read')) return row;
         try {
@@ -458,7 +464,7 @@ export async function getAssetContent(
   if (!row) {
     throw notFoundError();
   }
-  if (!canSeeAsset(principal, space, memberRole, row)) throw notFoundError();
+  if (!(await canSeeAsset(db, principal, space, memberRole, row))) throw notFoundError();
   await assertAssetPageAccess(db, principal, space, memberRole, row.documentId, assetPageAction(principal, row)).catch((error) => {
     throw error instanceof DocsError && error.code === 'forbidden' ? notFoundError() : error;
   });
@@ -511,11 +517,11 @@ export async function authorizeAssetDelete(principal: Principal, spaceSlug: stri
   assertAssetIdShape(assetId);
 
   const [existingAsset] = await db
-    .select({ documentId: schema.assets.documentId, pendingOwner: schema.assets.pendingOwner })
+    .select({ id: schema.assets.id, documentId: schema.assets.documentId, pendingOwner: schema.assets.pendingOwner })
     .from(schema.assets)
     .where(and(eq(schema.assets.spaceId, space.id), eq(schema.assets.id, assetId), isNull(schema.assets.deletedAt)))
     .limit(1);
-  if (!existingAsset || !canSeeAsset(principal, space, memberRole, existingAsset)) throw notFoundError();
+  if (!existingAsset || !(await canSeeAsset(db, principal, space, memberRole, existingAsset))) throw notFoundError();
   await assertAssetPageAccess(db, principal, space, memberRole, existingAsset.documentId, 'manage');
   return { db, space };
 }
@@ -592,7 +598,7 @@ export async function listDeletedAssets(principal: Principal, spaceSlug: string)
 
   const visible: AssetRow[] = [];
   for (const row of rows) {
-    if (!canSeeAsset(principal, space, memberRole, row)) continue;
+    if (!(await canSeeAsset(db, principal, space, memberRole, row))) continue;
     try {
       await assertAssetPageAccess(db, principal, space, memberRole, row.documentId, 'manage');
       visible.push(row);
@@ -614,11 +620,11 @@ export async function restoreAsset(
   assertAssetIdShape(assetId);
 
   const [existing] = await db
-    .select({ documentId: schema.assets.documentId, pendingOwner: schema.assets.pendingOwner })
+    .select({ id: schema.assets.id, documentId: schema.assets.documentId, pendingOwner: schema.assets.pendingOwner })
     .from(schema.assets)
     .where(and(eq(schema.assets.spaceId, space.id), eq(schema.assets.id, assetId), isNotNull(schema.assets.deletedAt)))
     .limit(1);
-  if (!existing || !canSeeAsset(principal, space, memberRole, existing)) throw notFoundError();
+  if (!existing || !(await canSeeAsset(db, principal, space, memberRole, existing))) throw notFoundError();
   await assertAssetPageAccess(db, principal, space, memberRole, existing.documentId, 'manage');
 
   const restored = await db.transaction(async (tx) => {

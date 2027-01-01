@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   expireUnusedPendingAssets,
+  linkProposalAssetsTx,
   PENDING_ASSET_MAX_BYTES,
   PENDING_ASSET_MAX_COUNT,
   PENDING_ASSET_UNUSED_HOURS,
@@ -27,8 +28,9 @@ import {
   verifyOAuthAccessToken,
 } from '@/lib/auth/oauth';
 import { ANONYMOUS_PRINCIPAL, createUserPrincipal, type ApiKeyPrincipal } from '@/lib/auth/types';
-import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema, type AppDb } from '@/lib/db';
+import { closeDb, createPgPool, DEFAULT_SPACE_ID, resetDbForTests, schema, type AppDb } from '@/lib/db';
 import { listBrokenLinks } from '@/lib/docs/links';
+import { updatePageAccess } from '@/lib/docs/page-permissions';
 import * as docs from '@/lib/docs/service';
 import { clearSearchCacheForTests } from '@/lib/docs/source';
 import { approveProposal, rejectProposal } from '@/lib/proposals/service';
@@ -212,6 +214,37 @@ describe('images uploaded by proposal-mode keys', () => {
     expect(await visibleTo(bot, foreign.asset.id)).toBe(false);
   });
 
+  it('hides the images of a proposal on a restricted page from editors who cannot review it', async () => {
+    const bot = await key('Proposal Bot');
+    const page = await docs.createDoc(owner, {
+      space: 'main',
+      path: 'guides/restricted.mdx',
+      title: 'Restricted',
+      content: '## One\n\nFirst.',
+    });
+    const [space] = await db.select().from(schema.spaces).where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+    await updatePageAccess(db, owner, space!, 'owner', {
+      id: page.docId, spaceId: DEFAULT_SPACE_ID, accessMode: 'inherit', path: page.path,
+    }, {
+      accessMode: 'restricted',
+      grants: [{ subjectType: bot.pagePermissionSubject.type, subjectId: bot.pagePermissionSubject.id, role: 'editor' }],
+    });
+
+    const { asset, markdownRef } = await uploadAsset(bot, 'main', { filename: 'restricted.png', bytes: png() });
+    expect(await visibleTo(editor, asset.id)).toBe(true);
+
+    await docs.patchSection(bot, {
+      space: 'main',
+      path: page.path,
+      heading: 'One',
+      content: `First with ${markdownRef}`,
+      expectedVersion: page.version,
+    });
+    expect(await visibleTo(bot, asset.id)).toBe(true);
+    expect(await visibleTo(owner, asset.id)).toBe(true);
+    expect(await visibleTo(editor, asset.id)).toBe(false);
+  });
+
   it('limits the size of each image and the images waiting per key', async () => {
     const bot = await key('Proposal Bot');
     await expect(
@@ -282,5 +315,48 @@ describe('images uploaded by proposal-mode keys', () => {
     expect(sameGrant.keyId).not.toBe(grant.keyId);
     expect(await visibleTo(sameGrant, asset.id)).toBe(true);
     expect(await visibleTo(await key('Other Bot', 'direct'), asset.id)).toBe(false);
+  });
+});
+
+describe.runIf(Boolean(process.env.DATABASE_URL))('pending image cleanup racing a new proposal (PostgreSQL)', () => {
+  it('keeps an image that a proposal links while another proposal using it is rejected', async () => {
+    const bot = await key('Proposal Bot');
+    const { asset, markdownRef } = await uploadAsset(bot, 'main', { filename: 'shared.png', bytes: png() });
+    const first = (await docs.createDoc(bot, { space: 'main', path: 'guides/first.mdx', title: 'First', content: markdownRef })) as { proposalId: string };
+    const second = (await docs.createDoc(bot, { space: 'main', path: 'guides/second.mdx', title: 'Second', content: 'No image yet' })) as { proposalId: string };
+
+    const observer = createPgPool(process.env.DATABASE_URL!, { max: 1 });
+    let rejected!: Promise<string>;
+    try {
+      await db.transaction(async (tx) => {
+        const holder = await tx.execute(sql`SELECT pg_backend_pid() AS pid`);
+        const holderPid = Number((holder as unknown as { rows: Array<{ pid: number }> }).rows[0].pid);
+        await linkProposalAssetsTx(tx, { proposalId: second.proposalId, spaceId: DEFAULT_SPACE_ID, spaceSlug: 'main', principal: bot, content: markdownRef });
+        let settled = false;
+        rejected = rejectProposal(owner, first.proposalId).then(
+          () => 'ok',
+          (error: { code?: string }) => error.code ?? String(error),
+        ).finally(() => {
+          settled = true;
+        });
+        const deadline = Date.now() + 10_000;
+        while (!settled && Date.now() < deadline) {
+          const blocked = await observer.query(
+            'SELECT count(*)::int AS waiting FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids(pid))',
+            [holderPid],
+          );
+          if (Number(blocked.rows[0].waiting) > 0) return;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      });
+    } finally {
+      await observer.end();
+    }
+
+    expect(await rejected).toBe('ok');
+    expect((await assetRow(asset.id)).deletedAt).toBeNull();
+    const approved = await approveProposal(owner, second.proposalId);
+    expect(approved.conflict).toBe(false);
+    expect((await assetRow(asset.id)).pendingOwner).toBeNull();
   });
 });
