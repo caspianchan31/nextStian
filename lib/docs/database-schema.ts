@@ -210,7 +210,7 @@ export function rowPropertiesError(definition: DatabaseDefinition, before: unkno
 
 /* ---------------------------------------------------------------- views */
 
-export const VIEW_TYPES = ['table', 'board'] as const;
+export const VIEW_TYPES = ['table', 'board', 'calendar'] as const;
 export type ViewType = (typeof VIEW_TYPES)[number];
 
 export const FILTER_OPERATORS = ['eq', 'neq', 'contains', 'not_contains', 'empty', 'not_empty', 'gt', 'lt'] as const;
@@ -245,6 +245,8 @@ export const ViewConfigSchema = z
     filters: z.array(ViewFilterSchema).max(MAX_VIEW_FILTERS).optional(),
     /** Board views: the select property whose options are the columns. */
     groupBy: columnId.optional(),
+    /** Calendar views: the date property that places a row on a day. */
+    dateProperty: columnId.optional(),
   })
   .strict();
 
@@ -271,6 +273,12 @@ export function readViewConfig(raw: unknown): ViewConfig {
 export function boardGroupProperty(definition: { properties: DatabaseProperty[] }, config: ViewConfig): DatabaseProperty | null {
   const selects = definition.properties.filter((property) => property.type === 'select');
   return selects.find((property) => property.key === config.groupBy) ?? selects[0] ?? null;
+}
+
+/** The date property a calendar places rows by: the configured one, else the first date property. */
+export function calendarDateProperty(definition: { properties: DatabaseProperty[] }, config: ViewConfig): DatabaseProperty | null {
+  const dates = definition.properties.filter((property) => property.type === 'date');
+  return dates.find((property) => property.key === config.dateProperty) ?? dates[0] ?? null;
 }
 
 /** Fractional order keys compare by code unit, not by locale. */
