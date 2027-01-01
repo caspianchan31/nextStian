@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { CheckCircle2, Lock } from 'lucide-react';
+import { loginHref, returnPathFromSearch } from '@/lib/auth/return-to';
 import { refreshSession, useSessionLoadFailed, useSessionState } from '@/lib/client/session';
 import { AcceptInviteForm, AuthPageShell, SetupOwnerForm, SignInForm } from './auth-forms';
 import { LoadError } from './load-error';
@@ -20,7 +21,11 @@ export function LoginPageView() {
 
   useEffect(() => {
     const raw = new URLSearchParams(window.location.search).get('oauth_return');
-    if (!raw) return;
+    if (!raw) {
+      const returnTo = returnPathFromSearch(window.location.search);
+      if (returnTo) setCallbackURL(returnTo);
+      return;
+    }
     try {
       const target = new URL(raw, window.location.origin);
       if (target.origin === window.location.origin && (target.pathname === '/api/oauth/authorize' || target.pathname === '/device')) {
@@ -115,13 +120,21 @@ export function SetupPageView() {
 
 export function InvitePageView({ token }: { token: string }) {
   const router = useRouter();
+  const [returnTo, setReturnTo] = useState<string | null>(null);
+
+  useEffect(() => {
+    setReturnTo(returnPathFromSearch(window.location.search));
+  }, []);
+  const next = returnTo ?? '/keys';
 
   return (
     <AuthPageShell>
       <AcceptInviteForm
         token={token}
+        nextHref={next}
+        loginHref={loginHref(returnTo)}
         onSuccess={() => {
-          setTimeout(() => router.replace('/keys'), 600);
+          setTimeout(() => router.replace(next), 600);
         }}
       />
     </AuthPageShell>

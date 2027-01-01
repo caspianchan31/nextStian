@@ -3,14 +3,20 @@ import { schema, type AppDbOrTx } from '@/lib/db';
 import { hasDistinctClientIp, resolveClientIp } from '@/lib/auth/rate-limit';
 import { recordAuditEventSafe } from './service';
 
-/** Sign-in and sign-out records. They carry the client IP, so only the site owner's export shows them. */
-export const SESSION_AUDIT_EVENT_TYPES: ReadonlySet<string> = new Set(['auth.signed_in', 'auth.signed_out']);
+/** Sign-in, sign-out and password change records. They carry the client IP, so only the site owner's export shows them. */
+export const SESSION_AUDIT_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'auth.signed_in',
+  'auth.signed_out',
+  'auth.password_changed',
+]);
 
-export type SessionAuditEventType = 'auth.signed_in' | 'auth.signed_out';
+export type SessionAuditEventType = 'auth.signed_in' | 'auth.signed_out' | 'auth.password_changed';
 
 export interface SessionAuditDetails {
-  method: 'email' | 'oidc' | 'oauth' | 'sign_out' | 'revoked';
+  method: 'email' | 'oidc' | 'oauth' | 'sign_out' | 'revoked' | 'change_password';
   provider?: string;
+  /** Password changes end every other session of the account. */
+  otherSessionsRevoked?: boolean;
 }
 
 /** The client IP as the rate limiter sees it. Proxy headers count only when the operator trusts the proxy. */
@@ -20,7 +26,7 @@ export function trustedClientIp(headers: Headers | null | undefined): string | n
   return hasDistinctClientIp(ip) ? ip : null;
 }
 
-/** Records a sign-in or sign-out at site level. Never throws, so it cannot fail the sign-in or sign-out. */
+/** Records a sign-in, sign-out or password change at site level. Never throws, so it cannot fail the request. */
 export async function recordSessionAuditEvent(
   db: AppDbOrTx,
   input: {

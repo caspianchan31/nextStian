@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, formatTime } from '@/lib/client/api';
 import { clearEditorDrafts } from '@/lib/client/editor-drafts';
-import { useSessionState } from '@/lib/client/session';
+import { subscribeSessionDevicesChanged, useSessionState } from '@/lib/client/session';
 
 interface SessionDevice {
   id: string;
@@ -67,6 +67,8 @@ export function SessionManager() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => subscribeSessionDevicesChanged(() => void load()), [load]);
 
   async function revoke(sessionId: string) {
     setBusyId(sessionId);

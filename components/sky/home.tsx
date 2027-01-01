@@ -1,13 +1,10 @@
 import Image from 'next/image';
 import Link from 'next/link';
 import { ArrowRight } from 'lucide-react';
-import { DEFAULT_SPACE_SLUG } from '@/lib/docs/paths';
 import preview from './home-preview.jpg';
 import '@/app/theme-sky-home.css';
 
-const DOCS_HREF = `/docs/${DEFAULT_SPACE_SLUG}`;
-
-export function SkyHome({ signedIn }: { signedIn: boolean }) {
+export function SkyHome({ signedIn, docsHref }: { signedIn: boolean; docsHref: string }) {
   return (
     <div className="sky-home">
       <header className="sky-home-header">
@@ -16,10 +13,10 @@ export function SkyHome({ signedIn }: { signedIn: boolean }) {
           NextStian
         </span>
         <nav className="sky-home-nav" aria-label="首页导航">
-          <Link href={DOCS_HREF} className="sky-home-btn">
+          <Link href={docsHref} className="sky-home-btn">
             查看文档
           </Link>
-          <Link href={signedIn ? DOCS_HREF : '/login'} className="sky-home-btn sky-home-btn-dark">
+          <Link href={signedIn ? docsHref : '/login'} className="sky-home-btn sky-home-btn-dark">
             {signedIn ? '进入文档' : '登录'}
           </Link>
         </nav>
@@ -37,7 +34,7 @@ export function SkyHome({ signedIn }: { signedIn: boolean }) {
           </h1>
           <p className="sky-home-lead">AI 的改动，可以先审后发。</p>
           <div className="sky-home-actions">
-            <Link href={DOCS_HREF} className="sky-home-btn sky-home-btn-lg sky-home-btn-dark">
+            <Link href={docsHref} className="sky-home-btn sky-home-btn-lg sky-home-btn-dark">
               开始阅读
               <ArrowRight size={16} strokeWidth={1.7} aria-hidden />
             </Link>

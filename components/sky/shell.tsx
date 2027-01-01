@@ -19,6 +19,8 @@ import {
 } from 'lucide-react';
 import { quickSignOut, UserAccountMenu } from '@/components/top-island';
 import { useSearchShortcutLabel } from '@/components/command-palette';
+import { loginHref } from '@/lib/auth/return-to';
+import { useCurrentPath } from '@/lib/client/current-path';
 import type { SessionUser } from '@/lib/client/session';
 import { DEFAULT_SPACE_SLUG } from '@/lib/client/spaces';
 import { useStats } from '@/lib/client/stats';
@@ -146,6 +148,7 @@ export function SkySidebarFooter({
   onClose: () => void;
 }) {
   const { setTheme } = useTheme();
+  const currentPath = useCurrentPath();
   const done = isMobile ? onClose : undefined;
   return (
     <div data-sky="footer" className="mt-2 flex shrink-0 items-center gap-1">
@@ -153,7 +156,7 @@ export function SkySidebarFooter({
         <UserAccountMenu user={user} onSignOut={quickSignOut} inSidebar />
       ) : (
         <>
-          <Link href={needsSetup ? '/setup' : '/login'} className="sky-nav" onClick={done}>
+          <Link href={needsSetup ? '/setup' : loginHref(currentPath)} className="sky-nav" onClick={done}>
             {needsSetup ? <ShieldCheck className="h-4 w-4" /> : <LogIn className="h-4 w-4" />}
             {needsSetup ? '初始化' : '登录'}
           </Link>
