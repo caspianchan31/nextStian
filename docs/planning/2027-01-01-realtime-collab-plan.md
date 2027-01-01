@@ -248,3 +248,26 @@ PR 1 的门槛任一项不过，就停在单人编辑，不继续后面的 PR。
 
 - `tests/realtime-sequences.test.ts` 的“restores the original over typing the restore had to save first, saved in time”（run 53108174078）：房间逻辑的真问题。Hocuspocus 4.11 把文档更新攒到下一轮事件循环再发，`broadcastStateless` 却立刻发。服务端把新版本写进房间后，`injected:n` 会先于内容到达客户端，客户端在内容没到时就确认了这次写入。测试里表现为客户端还显示恢复前的字；真实场景里，客户端在这段空隙里打的字会被当成“已经看到新版本”。现在写入房间后先 `doc.flush()` 再发 `injected:n`。测试客户端会记下内容没到就收到的通知（`announcedEarly`），恢复用例和随机序列测试都断言它为空；不修时这个断言每次都失败，修后同一序列本机连跑 150 次全过。协议的消息名和格式没变，只是现在保证 `injected:n` 到达时对应内容已经到了。
 - `tests/realtime-external-writes.test.ts` 的“access revoked while someone is offline keeps their backlog out”（job 164465316474）：测试时序问题，服务端没错。客户端调用 `close()` 后，服务端可能还没读到关闭帧，撤权时仍把 `permission-revoked` 发给这个连接。浏览器按规范会丢掉关闭中的 socket 收到的消息，测试用的 `ws` 却照样交给客户端，所以偶尔先看到 `permission-revoked`。测试 socket 现在按浏览器的规则丢弃这些消息，这个用例拆成三种顺序：服务端已读到关闭、还没读到关闭（暂停服务端 socket 做成固定用例，不模拟浏览器规则时每次都复现 CI 的报错）、撤权先于断线到达。三种情况重连都被 `forbidden` 拒绝，离线时打的字都没进任何保存版本，也没到另一个人那里。同时发现，按 `ws` 的行为，上一条修复会让“AI 在有人离线时写入”用例里关闭中的客户端收到并确认新版本，它离线时打的字随后被合并进房间；浏览器不会这样，测试 socket 改成浏览器规则后该用例通过。
+
+## PR 6 结果（2027-01-01）
+
+仓库里能做的部分。测试站上的验证交给总开发，步骤和人工清单在 [`docs/guides/realtime.md`](../guides/realtime.md)。
+
+**部署文档**：`docs/guides/realtime.md` 写了开关怎么开关、`docker-compose.yml` 和 `.env` 要传什么、Nginx 放行 `/api/realtime` 的最小配置和超时（服务端每 20 秒 ping，代理超时建议 120 秒）、健康检查看 `/api/health/ready` 的 `realtime` 字段、各项上限和内存建议。Docker 镜像的默认启动命令按开关选 `server.mjs` 或 `next start`，不用改；`.env.example`、`docker-compose.yml` 的注释和站内部署页的 Nginx 一节改成指向这份文档。
+
+**压测**：`scripts/realtime-load.ts`（`npm run realtime:load`）。用 owner 或 admin 账号登录，建临时页面和临时编辑账号，多账号多页面多连接同时打字，记录连接耗时、输入送达延迟、保存后有没有丢字、阅读页渲染时间和进程内存，跑完清理，中途 Ctrl+C 也清理，被强杀可以按运行编号补清理。密码只走环境变量。本机（Windows，Node 26，PGlite，脚本和服务同机）：
+
+- 40 个连接（5 页 × 4 人 × 2），60 秒：2410 次输入，送达 p95 28 ms，没丢；阅读页 p95 49 → 95 ms；常驻内存 407 → 峰值 453 MiB。
+- 192 个连接（8 页 × 12 人 × 2），60 秒、每秒约 190 次输入：送达 p95 315 ms、p99 922 ms，没丢；阅读页 p95 109 → 485 ms；常驻内存 427 → 峰值 609 MiB，V8 堆峰值 255 MiB。
+
+**关闭演练**：
+
+- `scripts/realtime-drill.ts`（`npm run realtime:drill`）：开关开时进房间持续打字，期间关开关重启，之后检查服务器确认过的输入都在、协同没了、单人自动保存和 MCP 读写正常，再清理。本机用 `next start` 换掉 `server.mjs` 跑通了全部检查（Windows 发不了 SIGTERM，本机是先停手再强杀）。
+- CI 的 Docker 任务用这个脚本对镜像跑真实的 `docker stop`（SIGTERM），换成开关关的容器接同一个 PostgreSQL 19 再检查；同一任务跑 15 秒的小压测。
+- `tests/realtime-switch-off.test.ts`：进程内的同一流程，外加没刷新的旧标签页重连被拒、修订链和参与者。
+
+**补上的自动化**（PR 5 列为没验证的）：`e2e-realtime/handback.spec.ts`，Chromium 桌面两套主题，用 Playwright 代理 WebSocket 模拟断网：断网期间打字、恢复后补上；断网期间有外部写入，重连时房间重建、出现差异交还；断网期间这一页被改成只读，重连被拒、出现差异交还。
+
+**仍是人工的**：真实 iOS Safari 和安卓手机、真实中文输入法组字、真实断网（关 Wi-Fi、飞行模式）、手机上的光标标签和在线名单、两套主题下的显示、测试站真实反向代理和 CDN 下的 WebSocket 和空闲超时。清单在部署文档里。
+
+**没做的**：上限还不能用环境变量调（压测下默认值够用）；测试站压测数字要在测试站实测后补进部署文档。
