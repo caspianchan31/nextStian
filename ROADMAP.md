@@ -281,20 +281,23 @@ Deleted attachments can be restored for 30 days. Adds a read cache for S3-compat
 
 Autosave with merged revisions, image paste and drop, aligned page tree rows with page icons, and less duplicated navigation. v2.2.1 turns block editing on by default. v2.2.2 leaves one entry point for each feature, puts Ask AI inside search, opens folder groups as pages and adds drag sorting. v2.2.3 edits a page in place on the reading page. See the `docs/releases/2026-12-31-v2.2.*-release.md` notes.
 
-### v2.3 — Recovery and AI Control *(Current Release: v2.3.1)*
+### v2.3 — Recovery and AI Control *(Released: v2.3.1)*
 
 v2.3.0 lets people choose the spaces, permissions, write mode, page scope and lifetime when they authorize an app, and edit or revoke it later on `/keys`. See `docs/releases/2026-12-31-v2.3.0-release.md`.
 
 v2.3.1 adds a space recycle bin with restore preview, marks outdated proposals in the list, and backs up and restores the database and attachments with one command. See `docs/releases/2027-01-01-v2.3.1-release.md`.
+
+### v2.4 — Take Content with You *(Current Release: v2.4.0)*
+
+v2.4.0 exports a space with its images, shows which pages link to a page, lists broken links, and adds database pages with a table view (the first part of v2.5). See `docs/releases/2027-01-01-v2.4.0-release.md`.
 
 ## Planned Order
 
 Order decided on 2026-12-31 and revised the same day. Dates and detailed scope are set per release.
 
 1. **v2.1.1 — Off-site database backups.** Scheduled off-site database backups with a restore drill. This is a deployment change, not a code release. See `docs/planning/2026-12-31-backup-restore-plan.md`.
-2. **v2.4 — Take content with you.** Export with images, backlinks and broken link checks.
-3. **v2.5 — Database views.** Table, board and calendar views over page properties.
-4. **v2.6 — Real-time collaboration.** Simultaneous editing on top of the existing revision history.
+2. **v2.5 — Database views.** Board and calendar views over page properties. The table view shipped in v2.4.0.
+3. **v2.6 — Real-time collaboration.** Simultaneous editing on top of the existing revision history.
 
 ## Cross-release commitments
 
