@@ -675,7 +675,7 @@ export async function updateSpace(
   const now = new Date();
 
   try {
-    const { updated, liveActor, memberRole, counts } = await db.transaction(async (tx) => {
+    const { previous, updated, liveActor, memberRole, counts } = await db.transaction(async (tx) => {
       const {
         space: current,
         liveActor: lockedActor,
@@ -731,9 +731,10 @@ export async function updateSpace(
       }
 
       const latestCounts = await loadSingleSpaceCounts(tx, current.id, true);
-      return { updated: row, liveActor: lockedActor, memberRole: currentRole, counts: latestCounts };
+      return { previous: current, updated: row, liveActor: lockedActor, memberRole: currentRole, counts: latestCounts };
     });
 
+    const change = <T,>(next: T | undefined, before: T) => (next === undefined ? null : { from: before, to: next });
     await recordAuditEventSafe(db, {
       spaceId: updated.id,
       ...principalAuditActor(liveActor),
@@ -746,6 +747,14 @@ export async function updateSpace(
         visibility: nextVisibility ?? null,
         allowMcpWrite: nextAllowMcpWrite ?? null,
         blockEditor: nextBlockEditor ?? null,
+        /* Kept apart from the flat fields above, which older readers and migration 0020 rely on. */
+        changes: {
+          name: change(nextName, previous.name),
+          description: change(nextDescription, previous.description),
+          visibility: change(nextVisibility, previous.visibility),
+          allowMcpWrite: change(nextAllowMcpWrite, previous.allowMcpWrite),
+          blockEditor: change(nextBlockEditor, previous.blockEditor),
+        },
       },
     });
     return buildSpaceSummary(updated, liveActor, memberRole, counts);

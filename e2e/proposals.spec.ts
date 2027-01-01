@@ -45,7 +45,7 @@ test('approves one proposal and rejects another', async ({ page, playwright, bas
 
   await page.getByRole('button', { name: new RegExp(rejectTitle) }).click();
   await page.getByLabel('审批意见').fill('Please cite a source.');
-  await page.getByRole('button', { name: '驳回 / 要求重提' }).click();
+  await page.getByRole('button', { name: '驳回', exact: true }).click();
   await expectToast(page, '已驳回该提案');
 
   await page.goto(docUrl(approvePath));

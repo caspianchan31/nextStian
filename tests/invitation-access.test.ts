@@ -125,6 +125,15 @@ describe('access granted by an invitation', () => {
     expect((await inviteAndAccept({ role: 'admin' })).grants).toEqual(mainGrant('admin'));
   });
 
+  it('records the invitee joining main in the space log', async () => {
+    await inviteAndAccept({ role: 'member', spaceRole: 'editor' });
+    const db = await ensureDbReady();
+    const events = await db.select().from(schema.auditEvents).where(eq(schema.auditEvents.eventType, 'member.added'));
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ spaceId: DEFAULT_SPACE_ID, actorName: 'Invitee', targetType: 'user' });
+    expect(events[0]?.metadata).toMatchObject({ role: 'editor', via: 'invitation' });
+  });
+
   it.each([
     ['an unknown space role', { spaceRole: 'owner' }],
     ['a non-string space role', { spaceRole: null }],

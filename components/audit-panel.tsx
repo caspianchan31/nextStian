@@ -3,45 +3,39 @@
 import { useEffect, useState } from 'react';
 import { Download, Search, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
+import { AUDIT_EVENT_LABELS, auditEventLabel, describeAuditChanges } from '@/lib/audit/labels';
 import { fetchSpaceAudit, type AuditEventItem } from '@/lib/client/audit';
 import { downloadAuditExport } from '@/lib/client/governance';
 import { loadErrorMessage } from '@/lib/client/api';
 import { LoadError } from './load-error';
 
-const LABELS: Record<string, string> = {
-  'space.created': '创建空间',
-  'space.updated': '更新空间',
-  'member.added': '添加成员',
-  'member.role_changed': '修改成员角色/到期',
-  'member.removed': '移除成员',
-  'editor.block_saved': '块编辑保存',
-  'member.revoked': '组同步撤销成员',
-  'page.access_changed': '修改页面权限',
-  'page.purged': '彻底删除页面',
-  'user.site_role_changed': '修改站点角色',
-  'user.access_revoked': '紧急撤销访问',
-  'user.disabled': '停用账号',
-  'user.enabled': '启用账号',
-  'user.removed': '移除账号',
-  'user.password_reset': '重置密码',
-  'audit.purged': '清理过期审计',
-  'user.password_recovered': '账号恢复',
-  'key.issued': '创建 Key',
-  'key.updated': '修改 Key',
-  'key.revoked': '撤销 Key',
-  'key.rotated': '轮换 Key',
-  'key.transferred': '变更 Key 负责人',
-  'access_review.started': '发起访问复查',
-  'access_review.completed': '批准访问复查',
-  'access_review.cancelled': '取消访问复查',
-  'audit.exported': '导出审计',
-  'api_key.secret_revealed': '取回 API Key 明文',
-};
+/** Account events go to the site log, so a space's log never has them. */
+const TYPE_OPTIONS = Object.entries(AUDIT_EVENT_LABELS).filter(([type]) => !type.startsWith('user.'));
+
+function targetText(event: AuditEventItem, name: (id: string) => string): string {
+  if (!event.targetId) return '';
+  switch (event.targetType) {
+    case 'user':
+      return name(event.targetId);
+    case 'document':
+      return `页面「${name(event.targetId)}」`;
+    case 'api_key':
+      return `「${name(event.targetId)}」`;
+    case 'space':
+      return '本空间';
+    case 'access_review':
+      return '访问复查';
+    default:
+      return name(event.targetId);
+  }
+}
 
 export function AuditPanel({ spaceSlug }: { spaceSlug: string }) {
   const [events, setEvents] = useState<AuditEventItem[]>([]);
+  const [names, setNames] = useState<Record<string, string>>({});
   const [query, setQuery] = useState('');
   const [applied, setApplied] = useState('');
+  const [eventType, setEventType] = useState('');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
@@ -68,9 +62,11 @@ export function AuditPanel({ spaceSlug }: { spaceSlug: string }) {
     let active = true;
     setLoading(true);
     setLoadError(null);
-    fetchSpaceAudit(spaceSlug, applied)
+    fetchSpaceAudit(spaceSlug, applied, eventType)
       .then((result) => {
-        if (active) setEvents(result.events);
+        if (!active) return;
+        setEvents(result.events);
+        setNames(result.names ?? {});
       })
       .catch((error) => {
         if (active) setLoadError(loadErrorMessage(error));
@@ -81,7 +77,9 @@ export function AuditPanel({ spaceSlug }: { spaceSlug: string }) {
     return () => {
       active = false;
     };
-  }, [applied, loadAttempt, spaceSlug]);
+  }, [applied, eventType, loadAttempt, spaceSlug]);
+
+  const nameOf = (id: string) => names[id] ?? `已删除的对象（${id.slice(0, 10)}）`;
 
   return (
     <section className="overflow-hidden rounded-[16px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] shadow-[var(--lg-shadow-xs)]">
@@ -93,16 +91,27 @@ export function AuditPanel({ spaceSlug }: { spaceSlug: string }) {
             <p className="mt-0.5 text-[12px] text-[var(--lg-text-3)]">空间设置、成员、权限与 Key 变更</p>
           </div>
         </div>
-        <form className="flex max-w-full items-center gap-2" onSubmit={(event) => { event.preventDefault(); setApplied(query); }}>
-          <label className="relative min-w-0">
+        <form className="flex w-full max-w-full items-center gap-2 sm:w-auto" onSubmit={(event) => { event.preventDefault(); setApplied(query); }}>
+          <label className="relative min-w-0 flex-1 sm:flex-none">
             <span className="sr-only">搜索操作记录</span>
             <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--lg-text-3)]" />
-            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索操作或成员" className="h-8 w-[180px] max-w-full rounded-[9px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] pl-7 pr-2 text-[12px] outline-none" />
+            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索操作、成员或页面" className="h-8 w-full rounded-[9px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] pl-7 pr-2 text-[12px] text-[var(--lg-text)] outline-none sm:w-[200px]" />
           </label>
-          <button type="submit" className="lg-btn lg-btn-sm">搜索</button>
+          <button type="submit" className="lg-btn lg-btn-sm shrink-0">搜索</button>
         </form>
       </div>
       <div className="flex flex-col gap-2 border-b border-[var(--lg-hairline)] px-5 py-3 text-[12px] text-[var(--lg-text-2)] sm:flex-row sm:flex-wrap sm:items-end">
+        <label className="flex flex-col gap-1">
+          操作类型
+          <select className="lg-input !py-1 text-[12px] sm:!w-auto" value={eventType} onChange={(event) => setEventType(event.target.value)}>
+            <option value="">全部类型</option>
+            {TYPE_OPTIONS.map(([type, label]) => (
+              <option key={type} value={type}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
         <label className="flex flex-col gap-1">
           起始日期
           <input type="date" className="lg-input !py-1 text-[12px]" value={since} max={until || undefined} onChange={(event) => setSince(event.target.value)} />
@@ -122,12 +131,33 @@ export function AuditPanel({ spaceSlug }: { spaceSlug: string }) {
       </div>
       {loading ? <div className="px-5 py-8 text-center text-[12px] text-[var(--lg-text-3)]">正在加载…</div> : loadError ? <LoadError title="没能读取操作记录" message={loadError} onRetry={() => setLoadAttempt((attempt) => attempt + 1)} /> : events.length === 0 ? <div className="px-5 py-8 text-center text-[12px] text-[var(--lg-text-3)]">暂无操作记录</div> : (
         <div className="divide-y divide-[var(--lg-hairline)]">
-          {events.map((event) => (
-            <div key={event.id} className="flex items-center justify-between gap-3 px-5 py-3 text-[12.5px]">
-              <div className="min-w-0"><div className="font-medium text-[var(--lg-text)]">{LABELS[event.eventType] ?? event.eventType}</div><div className="truncate text-[11.5px] text-[var(--lg-text-3)]">{event.actorName} · {event.targetType}{event.targetId ? ` · ${event.targetId}` : ''}</div></div>
-              <time className="shrink-0 text-[11px] text-[var(--lg-text-3)]">{new Date(event.createdAt).toLocaleString('zh-CN')}</time>
-            </div>
-          ))}
+          {events.map((event) => {
+            const target = targetText(event, nameOf);
+            const changes = describeAuditChanges(event.eventType, event.metadata, nameOf);
+            return (
+              <div key={event.id} className="flex flex-col gap-1 px-5 py-3 text-[12.5px] sm:flex-row sm:items-start sm:justify-between sm:gap-3">
+                <div className="min-w-0">
+                  <div className="break-words text-[var(--lg-text)]">
+                    <span className="font-semibold">{event.actorType === 'api_key' ? `Key「${event.actorName}」` : event.actorName}</span>
+                    <span className="mx-1 text-[var(--lg-text-2)]">{auditEventLabel(event.eventType)}</span>
+                    {target && <span className="font-medium">{target}</span>}
+                  </div>
+                  {changes.length > 0 && (
+                    <ul className="mt-0.5 flex flex-col gap-0.5 text-[11.5px] text-[var(--lg-text-2)]">
+                      {changes.map((line, index) => (
+                        <li key={index} className="break-words">
+                          {line}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+                <time className="shrink-0 text-[11px] text-[var(--lg-text-3)]" dateTime={event.createdAt}>
+                  {new Date(event.createdAt).toLocaleString('zh-CN')}
+                </time>
+              </div>
+            );
+          })}
         </div>
       )}
     </section>

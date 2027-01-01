@@ -30,7 +30,7 @@ import {
   validateClientAssetFile,
   type AssetItem,
 } from '@/lib/client/assets';
-import { APPLE_SPRING } from './ui/liquid-primitives';
+import { APPLE_SPRING, SegmentedControl } from './ui/liquid-primitives';
 import { AssetDeleteDialog } from './asset-delete-dialog';
 
 export function AssetDrawer({
@@ -48,7 +48,10 @@ export function AssetDrawer({
 }) {
   const prefersReducedMotion = useReducedMotion();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
   const { documentId } = useAssetDrawerState();
+  const [scope, setScope] = useState<'page' | 'space'>('page');
+  const listedDocumentId = scope === 'page' ? documentId : null;
 
   const [assets, setAssets] = useState<AssetItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -63,21 +66,38 @@ export function AssetDrawer({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const list = await fetchAssets(spaceSlug, documentId);
+      const list = await fetchAssets(spaceSlug, listedDocumentId);
       setAssets(list);
     } catch (error) {
-      const msg = (error as Error).message || '加载附件列表失败';
+      const msg = (error as Error).message || '加载图片列表失败';
       setErrorMsg(msg);
       setAssets([]);
     } finally {
       setLoading(false);
     }
-  }, [documentId, spaceSlug]);
+  }, [listedDocumentId, spaceSlug]);
 
   useEffect(() => {
     if (!open) return;
     void loadAssets();
   }, [open, loadAssets]);
+
+  useEffect(() => {
+    if (open) setScope('page');
+  }, [open, documentId]);
+
+  /** Focus moves into the drawer on open and back to what opened it on close. */
+  useEffect(() => {
+    if (!open) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const frame = requestAnimationFrame(() => panelRef.current?.focus({ preventScroll: true }));
+    return () => {
+      cancelAnimationFrame(frame);
+      const active = document.activeElement;
+      const focusLeftBehind = !active || active === document.body || Boolean(panelRef.current?.contains(active));
+      if (opener?.isConnected && focusLeftBehind) opener.focus({ preventScroll: true });
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -157,7 +177,7 @@ export function AssetDrawer({
     try {
       await deleteAssetItem(spaceSlug, asset.id);
       setAssets((prev) => prev.filter((item) => item.id !== asset.id));
-      toast.success('附件已删除', {
+      toast.success('图片已删除', {
         description: `${asset.filename}，${ASSET_TRASH_DAYS} 天内可在空间设置里恢复`,
       });
       setPendingDelete(null);
@@ -197,10 +217,12 @@ export function AssetDrawer({
           />
 
           <motion.aside
+            ref={panelRef}
             key="asset-drawer-panel"
             role="dialog"
-            aria-label="空间附件与图片库"
-            className="lg-float fixed right-3 top-[72px] z-40 flex max-h-[calc(100dvh-88px)] w-[calc(100vw-24px)] flex-col overflow-hidden sm:right-4 sm:top-[76px] sm:max-h-[calc(100dvh-96px)] sm:w-[364px]"
+            aria-label="图片库"
+            tabIndex={-1}
+            className="lg-float fixed right-3 top-[72px] z-40 flex max-h-[calc(100dvh-88px)] w-[calc(100vw-24px)] flex-col overflow-hidden outline-none sm:right-4 sm:top-[76px] sm:max-h-[calc(100dvh-96px)] sm:w-[364px]"
             initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, x: 18, scale: 0.985 }}
             animate={prefersReducedMotion ? { opacity: 1 } : { opacity: 1, x: 0, scale: 1 }}
             exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, x: 14, scale: 0.985 }}
@@ -214,10 +236,10 @@ export function AssetDrawer({
                 </span>
                 <div className="min-w-0">
                   <div className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--lg-text)]">
-                    {documentId ? '页面附件与图片库' : '空间附件与图片库'}
+                    图片库
                   </div>
                   <div className="lg-mono truncate text-[11px] text-[var(--lg-text-3)] tabular-nums">
-                    {spaceSlug} · {assets.length} 个文件 · {formatAssetBytes(totalBytes)}
+                    {spaceSlug} · {assets.length} 张 · {formatAssetBytes(totalBytes)}
                   </div>
                 </div>
               </div>
@@ -225,7 +247,7 @@ export function AssetDrawer({
               <div className="flex shrink-0 items-center gap-1">
                 <button
                   type="button"
-                  aria-label="刷新附件列表"
+                  aria-label="刷新图片列表"
                   onClick={() => void loadAssets()}
                   className="lg-btn lg-btn-icon !h-7 !w-7"
                 >
@@ -236,7 +258,7 @@ export function AssetDrawer({
                 </button>
                 <button
                   type="button"
-                  aria-label="关闭附件库"
+                  aria-label="关闭图片库"
                   onClick={onClose}
                   className="lg-btn lg-btn-icon !h-7 !w-7"
                 >
@@ -247,6 +269,23 @@ export function AssetDrawer({
 
             {/* Body */}
             <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto p-4">
+              {documentId && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <SegmentedControl
+                    value={scope}
+                    onChange={setScope}
+                    layoutId="asset-drawer-scope"
+                    ariaLabel="选择显示范围"
+                    options={[
+                      { id: 'page', label: '本页' },
+                      { id: 'space', label: '整个空间' },
+                    ]}
+                  />
+                  <span className="text-[11px] text-[var(--lg-text-3)]">
+                    {scope === 'page' ? '本页和空间公用的图片' : '空间里所有你能看到的图片'}
+                  </span>
+                </div>
+              )}
               {/* Drag & Drop Upload Zone (Write-capable users only) */}
               {canWrite ? (
                 <div
@@ -306,7 +345,7 @@ export function AssetDrawer({
                 </div>
               ) : (
                 <div className="rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--lg-text-2)]">
-                  当前为只读权限，可浏览并复制{documentId ? '页面' : '空间'}图片的 Markdown 引用。
+                  你只有阅读权限，可以浏览图片并复制 Markdown 引用。
                 </div>
               )}
 
@@ -325,12 +364,14 @@ export function AssetDrawer({
               ) : loading && assets.length === 0 ? (
                 <div className="flex items-center justify-center gap-2 py-10 text-[12.5px] text-[var(--lg-text-3)]">
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>正在载入空间附件…</span>
+                  <span>正在载入图片…</span>
                 </div>
               ) : assets.length === 0 ? (
                 <div className="flex flex-col items-center gap-2 rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)]/60 px-4 py-10 text-center">
                   <Images className="h-6 w-6 text-[var(--lg-text-3)]" strokeWidth={1.65} />
-                  <div className="text-[13px] font-medium text-[var(--lg-text)]">暂无附件图片</div>
+                  <div className="text-[13px] font-medium text-[var(--lg-text)]">
+                    {scope === 'page' && documentId ? '本页还没有图片' : '还没有图片'}
+                  </div>
                   <p className="text-[11.5px] leading-relaxed text-[var(--lg-text-3)]">
                     支持 {ASSET_FORMAT_HINT}，上传后可直接复制 Markdown 嵌入文档。
                   </p>

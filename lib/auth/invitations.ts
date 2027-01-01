@@ -3,6 +3,7 @@ import { hashPassword } from 'better-auth/crypto';
 import { and, desc, eq, gt, isNull } from 'drizzle-orm';
 import { DEFAULT_SPACE_ID, ensureDbReady, schema, type AppDbOrTx } from '@/lib/db';
 import type { InvitationRow } from '@/lib/db/schema';
+import { recordAuditEventSafe } from '@/lib/audit/service';
 import { DocsError } from '../errors';
 import { normalizeEmail, normalizeUserName, validatePassword } from './setup';
 import {
@@ -305,7 +306,7 @@ export async function acceptInvitation(input: AcceptInvitationInput): Promise<Us
   const userId = `usr_${randomBytes(12).toString('hex')}`;
   const accountId = `acc_${randomBytes(12).toString('hex')}`;
 
-  const createdRole = await db.transaction(async (tx) => {
+  const { createdRole, joinedMain } = await db.transaction(async (tx) => {
     const [inv] = await tx
       .select()
       .from(schema.invitations)
@@ -396,7 +397,7 @@ export async function acceptInvitation(input: AcceptInvitationInput): Promise<Us
     }
 
     // Automatically grant access to the default `main` space only; never auto-join private spaces.
-    await tx
+    const [joined] = await tx
       .insert(schema.spaceMemberGrants)
       .values({
         spaceId: DEFAULT_SPACE_ID,
@@ -405,10 +406,24 @@ export async function acceptInvitation(input: AcceptInvitationInput): Promise<Us
         createdAt: now,
         updatedAt: now,
       })
-      .onConflictDoNothing({ target: [schema.spaceMemberGrants.spaceId, schema.spaceMemberGrants.userId] });
+      .onConflictDoNothing({ target: [schema.spaceMemberGrants.spaceId, schema.spaceMemberGrants.userId] })
+      .returning({ role: schema.spaceMemberGrants.role });
 
-    return assignedRole;
+    return { createdRole: assignedRole, joinedMain: joined ? { role: joined.role, invitedBy: creator.id } : null };
   });
+
+  if (joinedMain) {
+    await recordAuditEventSafe(db, {
+      spaceId: DEFAULT_SPACE_ID,
+      actorType: 'user',
+      actorId: userId,
+      actorName: name,
+      eventType: 'member.added',
+      targetType: 'user',
+      targetId: userId,
+      metadata: { role: joinedMain.role, expiresAt: null, via: 'invitation', invitedBy: joinedMain.invitedBy },
+    });
+  }
 
   return createUserPrincipal({
     id: userId,

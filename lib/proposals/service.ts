@@ -112,10 +112,13 @@ function isDeadlockError(error: unknown): boolean {
 
 export interface ProposalCounts {
   all: number;
+  /** Includes the `outdated` ones, which are still pending until someone tries to approve them. */
   pending: number;
   stale: number;
   approved: number;
   rejected: number;
+  /** Pending proposals whose page moved on, so approving them would mark them stale. */
+  outdated: number;
 }
 
 export interface ProposalSummary {
@@ -199,7 +202,7 @@ function toProposalSummary(row: ProposalRow, spaceSlug: string): ProposalSummary
 }
 
 function emptyCounts(): ProposalCounts {
-  return { all: 0, pending: 0, stale: 0, approved: 0, rejected: 0 };
+  return { all: 0, pending: 0, stale: 0, approved: 0, rejected: 0, outdated: 0 };
 }
 
 const pageStemOf = (docPath: string) => docPath.replace(/\.mdx?$/i, '').toLowerCase();
@@ -252,20 +255,20 @@ async function findOutdatedProposals(
   return outdated;
 }
 
-async function toListedSummaries(
-  db: AppDbOrTx,
+function toListedSummaries(
   rows: readonly ProposalRow[],
   spaceSlugById: ReadonlyMap<string, string>,
-): Promise<ProposalSummary[]> {
-  const outdated = await findOutdatedProposals(db, rows);
+  outdated: ReadonlyMap<string, ProposalOutdated>,
+): ProposalSummary[] {
   return rows.map((row) => ({
     ...toProposalSummary(row, spaceSlugById.get(row.spaceId) ?? ''),
     outdated: outdated.get(row.id) ?? null,
   }));
 }
 
-function computeCounts(rows: readonly ProposalRow[]): ProposalCounts {
+function computeCounts(rows: readonly ProposalRow[], outdated: ReadonlyMap<string, ProposalOutdated>): ProposalCounts {
   const counts = emptyCounts();
+  counts.outdated = outdated.size;
   for (const row of rows) {
     counts.all += 1;
     switch (row.status) {
@@ -663,11 +666,12 @@ export async function listProposals(
     .orderBy(PROPOSAL_STATUS_PRIORITY, desc(schema.proposals.createdAt));
 
   const readableRows = await filterProposalRowsByPageAccess(db, actor, rows, spacesById, memberRoles);
-  const counts = computeCounts(readableRows);
+  const outdated = await findOutdatedProposals(db, readableRows);
+  const counts = computeCounts(readableRows, outdated);
   const filtered = statusFilter === 'all' ? readableRows : readableRows.filter((row) => row.status === statusFilter);
 
   return {
-    proposals: await toListedSummaries(db, filtered, spaceSlugById),
+    proposals: toListedSummaries(filtered, spaceSlugById, outdated),
     counts,
   };
 }
@@ -749,12 +753,13 @@ export async function listProposalsForApiKey(
   const allowedRows = (await filterProposalRowsByPageAccess(db, principal, rows, spacesById, memberRoles)).filter(
     (row) => isPathAllowedInSpace(principal, row.spaceId, row.path),
   );
-  const counts = computeCounts(allowedRows);
+  const outdated = await findOutdatedProposals(db, allowedRows);
+  const counts = computeCounts(allowedRows, outdated);
   const filtered =
     statusFilter === 'all' ? allowedRows : allowedRows.filter((row) => row.status === statusFilter);
 
   return {
-    proposals: await toListedSummaries(db, filtered, spaceSlugById),
+    proposals: toListedSummaries(filtered, spaceSlugById, outdated),
     counts,
   };
 }
@@ -1446,7 +1451,7 @@ export async function countPendingProposalsForSpace(
       new Map([[space.id, space]]),
       new Map([[space.id, memberRole]]),
     );
-    return readableRows.filter((row) => isPathAllowedInSpace(principal, space.id, row.path)).length;
+    return countReviewable(db, readableRows.filter((row) => isPathAllowedInSpace(principal, space.id, row.path)));
   }
 
   const rows = await db
@@ -1460,5 +1465,10 @@ export async function countPendingProposalsForSpace(
     new Map([[space.id, space]]),
     new Map([[space.id, memberRole]]),
   );
-  return readableRows.length;
+  return countReviewable(db, readableRows);
+}
+
+/** Outdated proposals can no longer merge, so they do not ask anyone for a review. */
+async function countReviewable(db: AppDbOrTx, rows: readonly ProposalRow[]): Promise<number> {
+  return rows.length - (await findOutdatedProposals(db, rows)).size;
 }

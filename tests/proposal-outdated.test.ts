@@ -1,9 +1,11 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { matchesProposalFilter, visibleProposalCounts } from '@/components/proposals-view';
 import { createApiKeyPrincipal, createUserPrincipal } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema, type AppDb } from '@/lib/db';
 import * as docs from '@/lib/docs/service';
 import {
   approveProposal,
+  countPendingProposalsForSpace,
   createProposal,
   listProposals,
   listProposalsForApiKey,
@@ -110,6 +112,8 @@ describe('outdated proposal marks', () => {
 
     const listed = await listProposals(owner, { spaceSlug: 'main' });
     expect(listed.counts.pending).toBe(5);
+    expect(listed.counts.outdated).toBe(3);
+    expect((await listProposals(owner, { spaceSlug: 'main', status: 'approved' })).counts.outdated).toBe(3);
     expect(listed.proposals.find((item) => item.id === changedProposal.id)?.status).toBe('pending');
 
     for (const id of [changedProposal.id, removedProposal.id, createProposalRow.id]) {
@@ -118,6 +122,22 @@ describe('outdated proposal marks', () => {
     const after = await outdatedById();
     for (const id of [changedProposal.id, removedProposal.id, createProposalRow.id]) expect(after[id]).toBeNull();
     expect((await approveProposal(owner, freshProposal.id)).conflict).toBe(false);
+  });
+
+  it('files outdated pending proposals under 已过期 in the list', async () => {
+    const fresh = await propose(await page('keep.mdx'));
+    const target = await page('moved-on.mdx');
+    const moved = await propose(target);
+    await docs.replaceDoc(owner, { space: 'main', path: target.path, content: body('edited'), expectedVersion: target.version });
+
+    const listed = await listProposals(owner, { spaceSlug: 'main' });
+    expect(visibleProposalCounts(listed.counts)).toMatchObject({ all: 2, pending: 1, stale: 1 });
+    const ids = (filter: 'pending' | 'stale') =>
+      listed.proposals.filter((item) => matchesProposalFilter(item, filter)).map((item) => item.id);
+    expect(ids('pending')).toEqual([fresh.id]);
+    expect(ids('stale')).toEqual([moved.id]);
+    expect(await countPendingProposalsForSpace(owner, DEFAULT_SPACE_ID)).toBe(1);
+    expect(visibleProposalCounts({ all: 1, pending: 1, stale: 0, approved: 0, rejected: 0 })).toMatchObject({ pending: 1, stale: 0 });
   });
 
   it('only marks pending proposals', async () => {

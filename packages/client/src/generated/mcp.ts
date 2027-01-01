@@ -653,10 +653,17 @@ export interface McpToolResults {
     proposals: Proposal[];
     counts: {
       all: number;
+      /**
+       * Includes the outdated ones
+       */
       pending: number;
       stale: number;
       approved: number;
       rejected: number;
+      /**
+       * Pending proposals that approval would mark stale
+       */
+      outdated?: number;
     };
   };
   create_asset_upload: {

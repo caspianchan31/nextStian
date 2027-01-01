@@ -33,10 +33,16 @@ for (const width of [1440, 390]) {
 
     await page.goto('/proposals');
     await expectTheme(page, theme);
-    const queue = page.getByRole('complementary', { name: 'Proposal 审批队列' });
+    const queue = page.getByRole('complementary', { name: '提案审批队列' });
     const item = queue.locator('[data-sky="queue-item"]').filter({ hasText: title });
     await expect(item).toHaveCount(1);
     await expect(item.locator('[data-proposal-outdated]')).toContainText('路径已被占用');
-    await expect(item.getByText('待审核')).toBeVisible();
+    await expect(item.getByText('已过期', { exact: true })).toBeVisible();
+
+    const filters = queue.getByRole('tablist', { name: '按提案状态筛选' });
+    await filters.getByRole('tab', { name: /^待审核/ }).click();
+    await expect(item).toHaveCount(0);
+    await filters.getByRole('tab', { name: /^已过期/ }).click();
+    await expect(item).toHaveCount(1);
   });
 }
