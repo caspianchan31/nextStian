@@ -163,6 +163,7 @@ describe('writes from outside the room', () => {
     const fresh = await call('replace_doc', { path: PATH, content: `${page.content}\nAgent line.\n`, expectedVersion: page.version });
     expect(fresh.isError).toBe(false);
     await until(() => mine.injected === 1 && theirs.injected === 1, 5_000, 'the agent write to reach both');
+    expect([mine.announcedEarly, theirs.announcedEarly]).toEqual([[], []]);
     expect(mine.text()).toContain('Agent line.');
     expect([mine.state, theirs.state]).toEqual(['synced', 'synced']);
 
@@ -190,6 +191,7 @@ describe('writes from outside the room', () => {
     expect(response.status).toBe(200);
     await until(() => mine.injected === 1, 5_000, 'the write to reach the room');
     expect(mine.state).toBe('synced');
+    expect(mine.announcedEarly).toEqual([]);
     expect(mine.text()).toContain('From outside.');
     await type(mine, 'Still typing.');
     await realtime.flush(pageId);
@@ -235,6 +237,7 @@ describe('writes from outside the room', () => {
     const first = await propose('Proposed line.');
     await expect(approveProposal(owner, first)).resolves.toMatchObject({ conflict: false });
     await until(() => mine.injected === 1, 5_000, 'the approved version to reach the room');
+    expect(mine.announcedEarly).toEqual([]);
     expect(mine.text()).toContain('Proposed line.');
 
     const second = await propose('Second proposal.');
@@ -257,6 +260,7 @@ describe('writes from outside the room', () => {
     expect(imported.errors).toEqual([]);
     await until(() => mine.injected === 1, 5_000, 'the import to reach the room');
     expect(mine.state).toBe('synced');
+    expect(mine.announcedEarly).toEqual([]);
     expect(mine.text()).toContain('Imported line.');
     expect((await everSaved()).some((content) => content.includes('Typed before the import.'))).toBe(true);
     await type(mine, 'After the import.');
@@ -351,6 +355,7 @@ describe('a room the page moved on without', () => {
     realtime.pagesChanged(DEFAULT_SPACE_ID);
     await until(() => mine.injected === 1, 5_000, 'the idle room to catch up');
     expect(mine.state).toBe('synced');
+    expect(mine.announcedEarly).toEqual([]);
     expect(mine.text()).toContain('Idle catch up.');
 
     await type(mine, 'Busy typing.');

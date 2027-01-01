@@ -150,7 +150,9 @@ describe('writes that take access away notify the rooms', () => {
     const client = await connect(alice);
     await updateSpace(owner, 'main', { name: 'Main renamed' });
     await updateSpaceMemberRole(owner, 'main', alice.userId, 'admin');
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    /* The rechecks have run; a close they sent arrives before the reply to this edit. */
+    client.insertParagraph(9, 'Still here.');
+    await until(() => client.settled, 5_000, 'the edit to reach the room');
     expect(client.state).toBe('synced');
   });
 
