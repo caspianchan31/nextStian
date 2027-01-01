@@ -2,8 +2,9 @@ import { Extension, type Editor } from '@tiptap/core';
 import { FileHandler } from '@tiptap/extension-file-handler';
 import { Plugin, PluginKey, type EditorState, type Transaction } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
+import { isVideoMarkup } from './video-markup';
 
-/** Uploads one image and returns the Markdown that shows it. */
+/** Uploads one image or video and returns the Markdown that shows it. */
 export type ImageUpload = (file: File) => Promise<string>;
 
 export interface UploadNotices {
@@ -90,9 +91,16 @@ export function placeholderPositions(state: EditorState): number[] {
  * hold it, as in a code block or between blocks. The selection stays where the writer has it.
  */
 export function insertImageAt(state: EditorState, pos: number, markdown: string): { tr: Transaction; to: number } {
-  const image = state.schema.nodes.opaqueInline.create({ raw: markdown, label: '图片' });
   const at = Math.max(0, Math.min(pos, state.doc.content.size));
   const $pos = state.doc.resolve(at);
+  if (isVideoMarkup(markdown)) {
+    /* A video is a block of its own, after the top-level block the spot is in. */
+    const video = state.schema.nodes.opaqueBlock.create({ raw: markdown.trim(), label: '视频' });
+    const from = $pos.depth === 0 ? at : $pos.after(1);
+    const tr = state.tr.insert(from, video);
+    return { tr: tr.setSelection(state.selection.map(tr.doc, tr.mapping)), to: from + video.nodeSize };
+  }
+  const image = state.schema.nodes.opaqueInline.create({ raw: markdown, label: '图片' });
   const inText = $pos.parent.inlineContent && !$pos.parent.type.spec.code;
   const node = inText ? image : state.schema.nodes.paragraph.create(null, image);
   const from = inText || !$pos.parent.inlineContent ? at : $pos.after();

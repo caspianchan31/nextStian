@@ -435,14 +435,14 @@ export function TopIsland({
             <button
               type="button"
               onClick={onToggleAssets}
-              title="图片库"
+              title="附件库"
               aria-expanded={assetsOpen}
               className={`lg-btn lg-btn-pill !h-8 !px-3 max-md:!w-8 max-md:!px-0 max-sm:!h-7 max-sm:!w-7 ${
                 assetsOpen ? '!border-transparent !bg-[var(--lg-ink)] !text-[var(--lg-ink-fg)]' : ''
               }`}
             >
               <ImageIcon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-              <span className="max-md:sr-only">图片库</span>
+              <span className="max-md:sr-only">附件库</span>
             </button>
           )}
 

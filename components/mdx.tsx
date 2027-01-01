@@ -65,6 +65,22 @@ function MarkdownOpenAPI({
   return <div className="my-5">{children}</div>;
 }
 
+/** `<Video src="..." title="..." />`. The renderer has already dropped an unsafe `src`. */
+export function MarkdownVideo({ src, title }: { src?: string; title?: string; children?: ReactNode }) {
+  if (typeof src !== 'string' || !src.trim()) return null;
+  return (
+    <video
+      src={src}
+      title={title}
+      aria-label={title || undefined}
+      controls
+      preload="metadata"
+      playsInline
+      className="my-5 block w-full max-w-full h-auto rounded-[14px] border border-[var(--lg-border)] bg-black shadow-sm"
+    />
+  );
+}
+
 export function getMDXComponents() {
   return {
     ...defaultMdxComponents,
@@ -82,6 +98,7 @@ export function getMDXComponents() {
     MermaidBlock,
     OpenAPIBlock,
     OpenAPI: MarkdownOpenAPI,
+    Video: MarkdownVideo,
     Steps,
     Step,
     Tabs: MarkdownTabs,

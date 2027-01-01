@@ -142,9 +142,23 @@ describe('pasting images into the block editor', () => {
     paste(editor, [new File(['%PDF'], 'a.pdf', { type: 'application/pdf' }), png('big.png', 10 * 1024 * 1024 + 1)]);
 
     expect(upload).not.toHaveBeenCalled();
-    expect(error).toHaveBeenCalledWith('a.pdf 没有上传', { description: '只能直接上传图片' });
+    expect(error).toHaveBeenCalledWith('a.pdf 没有上传', { description: '只能直接上传图片或视频' });
     expect(error).toHaveBeenCalledWith('big.png 没有上传', expect.objectContaining({ description: expect.stringContaining('10MB') }));
     expect(save()).toBe('Hello\n');
+  });
+
+  it('puts a pasted video after the paragraph as a block with a player', async () => {
+    const video = '<Video src="/api/spaces/main/assets/ast_1" title="clip.mp4" />';
+    const upload = vi.fn(() => Promise.resolve(video));
+    const { editor, save, container } = await mount('Hello world\n\nNext\n', upload);
+    caretAtEnd(editor, 'Hello');
+    paste(editor, [new File([new Uint8Array(8)], 'clip.mp4', { type: 'video/mp4' })]);
+
+    await vi.waitFor(() => expect(container.querySelector('.ns-opaque-video video')).not.toBeNull());
+    const player = container.querySelector('.ns-opaque-video video')!;
+    expect(player.getAttribute('src')).toBe('/api/spaces/main/assets/ast_1');
+    expect(player.hasAttribute('controls')).toBe(true);
+    expect(save()).toBe(`Hello world\n\n${video}\n\nNext\n`);
   });
 
   it('pastes the words of an Office copy, not the picture that comes with them', async () => {

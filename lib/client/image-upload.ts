@@ -2,11 +2,16 @@
 
 import { toast } from 'sonner';
 import { loadErrorMessage } from './api';
-import { validateClientAssetFile } from './assets';
+import { isVideoFile, validateClientAssetFile } from './assets';
 
-/** Why `file` cannot be uploaded as an image, or `null` when it can. */
-export function refuseImage(file: File): string | null {
-  if (file.type !== '' && !file.type.startsWith('image/')) return '只能直接上传图片';
+/**
+ * Why `file` cannot be uploaded into a page as an image or video, or `null` when it can.
+ * `.md` pages cannot hold the `<Video>` component, so videos need an `.mdx` page.
+ */
+export function refuseImage(file: File, format: 'md' | 'mdx' = 'mdx'): string | null {
+  const video = isVideoFile(file);
+  if (file.type !== '' && !file.type.startsWith('image/') && !video) return '只能直接上传图片或视频';
+  if (video && format === 'md') return '.md 页面不能放视频，请改用 .mdx 页面';
   return validateClientAssetFile(file);
 }
 
@@ -17,7 +22,7 @@ const failure = (error: unknown) =>
 export const uploadNotices = {
   refused: (file: File, reason: string) => toast.error(`${file.name || '文件'} 没有上传`, { description: reason }),
   failed: (file: File, error: unknown, id?: string | number) =>
-    toast.error(`${file.name || '图片'} 上传失败`, { id, description: failure(error) }),
+    toast.error(`${file.name || '文件'} 上传失败`, { id, description: failure(error) }),
 };
 
 /**
@@ -45,16 +50,18 @@ export async function uploadIntoSource(
   write: (value: string) => void,
   upload: (file: File) => Promise<string>,
   insert: Insert,
+  format: 'md' | 'mdx' = 'mdx',
 ): Promise<void> {
   let at = caret;
   let prefix = read().slice(0, at);
   for (const file of files) {
-    const refused = refuseImage(file);
+    const refused = refuseImage(file, format);
     if (refused) {
       uploadNotices.refused(file, refused);
       continue;
     }
-    const id = toast.loading(`正在上传 ${file.name || '图片'}…`);
+    const video = isVideoFile(file);
+    const id = toast.loading(`正在上传 ${file.name || (video ? '视频' : '图片')}…`);
     try {
       const markdown = await upload(file);
       const current = read();
@@ -64,7 +71,7 @@ export async function uploadIntoSource(
       write(next.value);
       at = next.caret;
       prefix = next.value.slice(0, at);
-      toast.success('已插入图片', { id, description: markdown });
+      toast.success(video ? '已插入视频' : '已插入图片', { id, description: markdown });
     } catch (error) {
       uploadNotices.failed(file, error, id);
     }

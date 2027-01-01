@@ -52,6 +52,7 @@ import {
   SegmentedControl,
 } from './ui/liquid-primitives';
 import { LoadError } from './load-error';
+import { isVideoMarkup } from '@/lib/editor/video-markup';
 
 const BlockEditor = dynamic(() => import('./block-editor').then((module) => module.BlockEditor), {
   ssr: false,
@@ -175,6 +176,15 @@ export function insertEditorMarkdown(source: string, markdown: string, start: nu
   if (start < bodyStart) {
     const head = source === '' || source.endsWith('\n') ? source : `${source}\n`;
     return { value: `${head}${markdown}\n`, caret: head.length + markdown.length };
+  }
+  if (isVideoMarkup(markdown)) {
+    /* A video is a block: blank lines around it keep it out of the paragraph at the caret. */
+    const before = source.slice(0, start);
+    const after = source.slice(end);
+    const lead = before === '' || /\n[ \t]*\n$/.test(before) || before.length === bodyStart ? '' : before.endsWith('\n') ? '\n' : '\n\n';
+    const trail = after === '' ? '\n' : /^\r?\n[ \t]*\r?\n/.test(after) ? '' : /^\r?\n/.test(after) ? '\n' : '\n\n';
+    const inserted = `${lead}${markdown.trim()}${trail}`;
+    return { value: `${before}${inserted}${after}`, caret: before.length + inserted.length };
   }
   return { value: `${source.slice(0, start)}${markdown}${source.slice(end)}`, caret: start + markdown.length };
 }
@@ -595,16 +605,23 @@ export function Editor({
     );
   }, [createFolder, createParentId, createPath, createPathTouched, createTitle, docs]);
 
+  const docPathNow = useRef(doc?.path);
+  docPathNow.current = doc?.path;
   const insertAtCursor = useCallback((markdown: string) => {
+    const video = isVideoMarkup(markdown);
+    if (video && docPathNow.current?.toLowerCase().endsWith('.md')) {
+      toast.error('.md 页面不能放视频，请改用 .mdx 页面');
+      return;
+    }
     if (blockHandle.current) {
       blockHandle.current.insertImage(markdown);
-      toast.success('已插入图片', { description: markdown });
+      toast.success(video ? '已插入视频' : '已插入图片', { description: markdown });
       return;
     }
     const textarea = textareaRef.current;
     if (!textarea) {
       setDraft((prev) => (prev.endsWith('\n') || prev === '' ? `${prev}${markdown}\n` : `${prev}\n${markdown}\n`));
-      toast.success('已插入图片 Markdown');
+      toast.success(video ? '已插入视频' : '已插入图片 Markdown');
       return;
     }
 
@@ -649,6 +666,7 @@ export function Editor({
       setDraft,
       uploadImage,
       (source, markdown, at) => insertEditorMarkdown(source, markdown, at, at),
+      doc?.path.toLowerCase().endsWith('.md') ? 'md' : 'mdx',
     );
   };
 

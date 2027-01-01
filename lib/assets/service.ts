@@ -23,18 +23,40 @@ import {
   ALLOWED_ASSET_MIME_TYPES,
   buildAssetMarkdownRef,
   buildAssetUrl,
-  detectImageMagic,
+  detectAssetMagic,
   isAllowedAssetMimeType,
+  isVideoMimeType,
   MAX_ASSET_BYTES,
+  maxBytesForMime,
+  maxUploadBytes,
+  maxVideoBytes,
   payloadTooLargeError,
   sanitizeAssetFilename,
   storageUnavailableError,
   tokenGoneError,
   type AllowedAssetMimeType,
+  type AssetMagicMatch,
 } from './magic';
-import { getAssetStorageDriver, type AssetStorageDriver } from './storage';
+import {
+  getAssetStorageDriver,
+  readAssetStream,
+  writeAssetStream,
+  type AssetByteRange,
+  type AssetReadStream,
+  type AssetStorageDriver,
+} from './storage';
 import { loadOAuthPrincipalByTokenId } from '@/lib/auth/oauth';
-import { assertPendingQuotaTx, canReviewPendingAsset, PENDING_ASSET_MAX_BYTES, pendingOwnerFor, submitterIdOf } from './pending';
+import {
+  assertPendingQuotaTx,
+  canReviewPendingAsset,
+  PENDING_ASSET_MAX_BYTES,
+  pendingMaxBytesFor,
+  pendingMaxUploadBytes,
+  pendingOwnerFor,
+  submitterIdOf,
+} from './pending';
+import { acquireVideoUploadSlot, inFlightPendingVideos, type UploadSlot } from './upload-slots';
+import { MeteredUpload, peekHead, type AssetUploadSource } from './upload-stream';
 
 export { ALLOWED_ASSET_MIME_TYPES, MAX_ASSET_BYTES, type AllowedAssetMimeType };
 
@@ -78,8 +100,14 @@ export interface IssuedUploadToken {
   spaceSlug: string;
   documentId: string | null;
   filename: string;
+  /** Largest file the link accepts, of any type. */
   maxBytes: number;
+  /** Largest image the link accepts. */
+  maxImageBytes: number;
+  /** Largest video the link accepts. */
+  maxVideoBytes: number;
   expiresAt: string;
+  /** Guessed from the filename extension; the upload response has the final one. */
   markdownRef: string;
   /** The image will wait for review, see {@link AssetItem.pendingReview}. */
   pendingReview?: true;
@@ -94,19 +122,103 @@ function notFoundError(): DocsError {
   return new DocsError('not_found', ASSET_NOT_FOUND_MESSAGE);
 }
 
-async function putToStorage(
+/** An upload whose type is known from its first bytes, the rest still arriving. */
+interface SniffedUpload {
+  magic: AssetMagicMatch;
+  body: AsyncIterable<Uint8Array>;
+  declaredBytes?: number;
+}
+
+async function sniffUpload(source: AssetUploadSource): Promise<SniffedUpload> {
+  const { head, body } = await peekHead(source.body);
+  return { magic: detectAssetMagic(head), body, declaredBytes: source.declaredBytes };
+}
+
+/** Size limit for this upload: by type, and by the review limits for a proposal-mode uploader. */
+function uploadLimitFor(mimeType: string, pendingOwner: string | null, tokenMaxBytes?: number): number {
+  let limit = pendingOwner ? pendingMaxBytesFor(mimeType) : maxBytesForMime(mimeType);
+  if (tokenMaxBytes !== undefined) limit = Math.min(limit, tokenMaxBytes);
+  return limit;
+}
+
+/**
+ * Writes the upload to the store while counting and hashing it. The object is removed again when
+ * the upload fails part way, for example by growing past `maxBytes`.
+ */
+async function streamToStorage(
   driver: AssetStorageDriver,
   storageKey: string,
-  bytes: Uint8Array,
-  mimeType: string,
-): Promise<void> {
+  upload: SniffedUpload,
+  maxBytes: number,
+): Promise<{ sizeBytes: number; sha256: string }> {
+  if (upload.declaredBytes !== undefined && upload.declaredBytes > maxBytes) throw payloadTooLargeError(maxBytes);
+  const metered = new MeteredUpload(upload.body, maxBytes);
   try {
-    await driver.put(storageKey, bytes, mimeType);
+    await writeAssetStream(driver, storageKey, metered, upload.magic.mimeType, { sizeHint: upload.declaredBytes });
   } catch (error) {
+    await driver.delete(storageKey).catch(() => undefined);
     if (error instanceof DocsError) throw error;
     console.error('[assets] storage_put_failed', sanitizeErrorForLog(error));
     throw storageUnavailableError('upload');
   }
+  return { sizeBytes: metered.bytes, sha256: metered.sha256 };
+}
+
+/**
+ * Fails before any bytes are stored when the uploader is already at its review limit, counting its
+ * other videos still streaming in. A video's slot then holds its place until the upload ends.
+ */
+async function precheckPendingQuota(
+  db: AppDbOrTx,
+  owner: string | null,
+  upload: SniffedUpload,
+  slot: UploadSlot | null,
+): Promise<void> {
+  if (!owner) return;
+  const bytes = upload.declaredBytes ?? 0;
+  slot?.holdPending(owner, bytes);
+  const inFlight = slot ? inFlightPendingVideos(owner, slot) : undefined;
+  await db.transaction((tx) => assertPendingQuotaTx(tx, owner, bytes, upload.magic.mimeType, inFlight));
+}
+
+/** Video uploads are limited per account: all keys and OAuth grants of one user share the limit. */
+function uploadAccountOf(userId: string): string {
+  return `user:${userId}`;
+}
+
+/** The account behind an upload link, read without spending it. */
+async function tokenUploadAccount(db: AppDbOrTx, tokenHash: string): Promise<string> {
+  const [row] = await db
+    .select({ creatorUserId: schema.assetUploadTokens.creatorUserId, principalId: schema.assetUploadTokens.principalId })
+    .from(schema.assetUploadTokens)
+    .where(eq(schema.assetUploadTokens.tokenHash, tokenHash))
+    .limit(1);
+  return uploadAccountOf(row?.creatorUserId ?? row?.principalId ?? 'unknown');
+}
+
+/** Runs a video upload in one of the limited upload slots (HTTP 429 when none is free). Images need none. */
+async function withVideoSlot<T>(account: string, mimeType: string, run: (slot: UploadSlot | null) => Promise<T>): Promise<T> {
+  const slot = isVideoMimeType(mimeType) ? acquireVideoUploadSlot(account) : null;
+  try {
+    return await run(slot);
+  } finally {
+    slot?.release();
+  }
+}
+
+function singleChunk(bytes: Uint8Array): AsyncIterable<Uint8Array> {
+  return (async function* () {
+    yield bytes;
+  })();
+}
+
+/** The Markdown or MDX an upload link returns, guessed from the file name before the file is seen. */
+function guessRefMimeType(filename: string): AllowedAssetMimeType | undefined {
+  const ext = /\.([a-z0-9]+)$/i.exec(filename)?.[1]?.toLowerCase();
+  if (ext === 'mp4' || ext === 'm4v') return 'video/mp4';
+  if (ext === 'webm') return 'video/webm';
+  if (ext === 'mov' || ext === 'qt') return 'video/quicktime';
+  return undefined;
 }
 
 async function assertAssetPageAccess(
@@ -261,6 +373,7 @@ function toAssetItem(
     spaceSlug,
     row.id,
     options?.altOverride ?? row.filename,
+    mimeType,
   );
 
   const item: AssetItem = {
@@ -368,6 +481,29 @@ export async function uploadAsset(
   spaceSlug: string,
   input: { filename: string; bytes: Uint8Array; alt?: string; documentId?: string },
 ): Promise<{ asset: AssetItem; markdownRef: string }> {
+  return uploadAssetStream(principal, spaceSlug, {
+    filename: input.filename,
+    body: singleChunk(input.bytes),
+    declaredBytes: input.bytes.byteLength,
+    alt: input.alt,
+    documentId: input.documentId,
+  });
+}
+
+/**
+ * Stores an upload while it arrives: the type is read from its first bytes, the size limit for
+ * that type is enforced as bytes come in, and the row is inserted only once the store has all of it.
+ * `lateFields` gives form fields sent after the file; a page named there is checked again.
+ */
+export async function uploadAssetStream(
+  principal: Principal,
+  spaceSlug: string,
+  input: AssetUploadSource & {
+    alt?: string;
+    documentId?: string;
+    lateFields?: () => Promise<{ alt?: string; documentId?: string }>;
+  },
+): Promise<{ asset: AssetItem; markdownRef: string }> {
   const db = await ensureDbReady();
   const { space, memberRole } = await loadReadableSpace(db, principal, spaceSlug);
 
@@ -380,74 +516,83 @@ export async function uploadAsset(
   }
   await assertAssetPageAccess(db, principal, space, memberRole, input.documentId, 'edit');
 
-  const magic = detectImageMagic(input.bytes);
-  const pendingOwner = pendingOwnerFor(principal);
-  if (pendingOwner && input.bytes.byteLength > PENDING_ASSET_MAX_BYTES) {
-    throw payloadTooLargeError(PENDING_ASSET_MAX_BYTES);
-  }
-  const sha256 = sha256Hex(input.bytes);
-  const assetId = `ast_${randomBytes(8).toString('hex')}`;
-  const filename = sanitizeAssetFilename(input.filename, magic.ext);
-  // Strictly isolate storage keys by spaceId and assetId (never deduplicate across spaces by sha256).
-  const storageKey = `${space.id}/${assetId}.${magic.ext}`;
+  const upload = await sniffUpload(input);
+  const { magic } = upload;
+  return withVideoSlot(uploadAccountOf(principal.userId), magic.mimeType, async (slot) => {
+    const pendingOwner = pendingOwnerFor(principal);
+    const limit = uploadLimitFor(magic.mimeType, pendingOwner);
+    if (upload.declaredBytes !== undefined && upload.declaredBytes > limit) throw payloadTooLargeError(limit);
+    await precheckPendingQuota(db, pendingOwner, upload, slot);
+    const assetId = `ast_${randomBytes(8).toString('hex')}`;
+    // Strictly isolate storage keys by spaceId and assetId (never deduplicate across spaces by sha256).
+    const storageKey = `${space.id}/${assetId}.${magic.ext}`;
 
-  const driver = getAssetStorageDriver();
-  await putToStorage(driver, storageKey, input.bytes, magic.mimeType);
+    const driver = getAssetStorageDriver();
+    const stored = await streamToStorage(driver, storageKey, upload, limit);
 
-  let inserted: AssetRow;
-  try {
-    inserted = await db.transaction(async (tx) => {
-      // Lock space row FOR NO KEY UPDATE to ensure the space still exists and obey global lock order.
-      const [lockedSpace] = await tx
-        .select()
-        .from(schema.spaces)
-        .where(eq(schema.spaces.id, space.id))
-        .for('no key update')
-        .limit(1);
-
-      if (!lockedSpace) {
-        throw notFoundError();
+    let documentId = input.documentId;
+    let alt = input.alt;
+    let inserted: AssetRow;
+    try {
+      if (input.lateFields) {
+        const late = await input.lateFields();
+        if (late.alt !== undefined) alt = late.alt;
+        if (late.documentId !== undefined && late.documentId !== documentId) {
+          documentId = late.documentId;
+          await assertAssetPageAccess(db, principal, space, memberRole, documentId, 'edit');
+        }
       }
+      const filename = sanitizeAssetFilename(input.filename, magic.ext);
+      inserted = await db.transaction(async (tx) => {
+        // Lock space row FOR NO KEY UPDATE to ensure the space still exists and obey global lock order.
+        const [lockedSpace] = await tx
+          .select()
+          .from(schema.spaces)
+          .where(eq(schema.spaces.id, space.id))
+          .for('no key update')
+          .limit(1);
 
-      if (principal.kind === 'api_key' && !lockedSpace.allowMcpWrite) {
-        throw new DocsError('forbidden', 'MCP/API key writes are disabled for this space');
-      }
-      if (pendingOwner) await assertPendingQuotaTx(tx, pendingOwner, input.bytes.byteLength);
+        if (!lockedSpace) {
+          throw notFoundError();
+        }
 
-      const [row] = await tx
-        .insert(schema.assets)
-        .values({
-          id: assetId,
-          spaceId: lockedSpace.id,
-          documentId: input.documentId ?? null,
-          filename,
-          mimeType: magic.mimeType,
-          sizeBytes: input.bytes.byteLength,
-          sha256,
-          storageKey,
-          uploadedByType: principal.actor.type,
-          uploadedById: principal.actor.id,
-          uploadedByName: principal.actor.name,
-          pendingOwner,
-        })
-        .returning();
+        if (principal.kind === 'api_key' && !lockedSpace.allowMcpWrite) {
+          throw new DocsError('forbidden', 'MCP/API key writes are disabled for this space');
+        }
+        if (pendingOwner) await assertPendingQuotaTx(tx, pendingOwner, stored.sizeBytes, magic.mimeType);
 
-      return row;
-    });
-  } catch (error) {
-    await driver.delete(storageKey).catch(() => undefined);
-    throw error;
-  }
+        const [row] = await tx
+          .insert(schema.assets)
+          .values({
+            id: assetId,
+            spaceId: lockedSpace.id,
+            documentId: documentId ?? null,
+            filename,
+            mimeType: magic.mimeType,
+            sizeBytes: stored.sizeBytes,
+            sha256: stored.sha256,
+            storageKey,
+            uploadedByType: principal.actor.type,
+            uploadedById: principal.actor.id,
+            uploadedByName: principal.actor.name,
+            pendingOwner,
+          })
+          .returning();
 
-  const asset = toAssetItem(inserted, space.slug, { altOverride: input.alt });
-  return { asset, markdownRef: asset.markdownRef };
+        return row;
+      });
+    } catch (error) {
+      await driver.delete(storageKey).catch(() => undefined);
+      throw error;
+    }
+
+    const asset = toAssetItem(inserted, space.slug, { altOverride: alt });
+    return { asset, markdownRef: asset.markdownRef };
+  });
 }
 
-export async function getAssetContent(
-  principal: Principal,
-  spaceSlug: string,
-  assetId: string,
-): Promise<{ asset: AssetItem; visibility: SpaceVisibility; bytes: Uint8Array }> {
+/** The asset row, once the caller has been checked against the space, the page and any review hold. */
+async function authorizeAssetRead(principal: Principal, spaceSlug: string, assetId: string) {
   const db = await ensureDbReady();
   const { space, memberRole } = await loadReadableSpace(db, principal, spaceSlug);
 
@@ -468,6 +613,15 @@ export async function getAssetContent(
   await assertAssetPageAccess(db, principal, space, memberRole, row.documentId, assetPageAction(principal, row)).catch((error) => {
     throw error instanceof DocsError && error.code === 'forbidden' ? notFoundError() : error;
   });
+  return { row, space };
+}
+
+export async function getAssetContent(
+  principal: Principal,
+  spaceSlug: string,
+  assetId: string,
+): Promise<{ asset: AssetItem; visibility: SpaceVisibility; bytes: Uint8Array }> {
+  const { row, space } = await authorizeAssetRead(principal, spaceSlug, assetId);
 
   // Authorization is complete; only now may the read cache or the store be consulted.
   const driver = getAssetStorageDriver();
@@ -488,6 +642,40 @@ export async function getAssetContent(
     visibility: space.visibility,
     bytes,
   };
+}
+
+/**
+ * Streams an asset, or an inclusive byte range of it, after the same checks as
+ * {@link getAssetContent}. `pickRange` sees the asset once it is authorized and names the range,
+ * or `'unsatisfiable'`, which returns `content: null` without reading the store.
+ */
+export async function openAssetContent(
+  principal: Principal,
+  spaceSlug: string,
+  assetId: string,
+  pickRange?: (asset: AssetItem) => AssetByteRange | 'unsatisfiable' | undefined,
+): Promise<{ asset: AssetItem; visibility: SpaceVisibility; content: AssetReadStream | null }> {
+  const { row, space } = await authorizeAssetRead(principal, spaceSlug, assetId);
+  const asset = toAssetItem(row, space.slug, { redactUploader: principal.kind === 'anonymous' });
+  const range = pickRange?.(asset);
+  if (range === 'unsatisfiable') return { asset, visibility: space.visibility, content: null };
+  if (range && (range.start < 0 || range.end < range.start || range.end >= row.sizeBytes)) {
+    throw new DocsError('bad_request', 'Range is outside the asset');
+  }
+
+  // Authorization is complete; only now may the read cache or the store be consulted.
+  const driver = getAssetStorageDriver();
+  let content: AssetReadStream | null;
+  try {
+    content = await readAssetStream(driver, row.storageKey, range);
+  } catch (error) {
+    if (error instanceof DocsError) throw error;
+    console.error('[assets] storage_get_failed', sanitizeErrorForLog(error));
+    throw storageUnavailableError('read');
+  }
+  if (!content) throw notFoundError();
+
+  return { asset, visibility: space.visibility, content };
 }
 
 /** Space-level checks shared by delete, restore and the deleted-assets list. */
@@ -707,7 +895,9 @@ export async function issueAssetUploadToken(
   const principalId = principal.kind === 'user' ? principal.userId : principal.keyId;
   const creatorUserId = principal.userId;
   const pendingOwner = pendingOwnerFor(principal);
-  const maxBytes = pendingOwner ? PENDING_ASSET_MAX_BYTES : MAX_ASSET_BYTES;
+  const maxImageBytes = pendingOwner ? PENDING_ASSET_MAX_BYTES : MAX_ASSET_BYTES;
+  const maxVideo = pendingOwner ? pendingMaxBytesFor('video/mp4') : maxVideoBytes();
+  const maxBytes = pendingOwner ? pendingMaxUploadBytes() : maxUploadBytes();
 
   await db.transaction(async (tx) => {
     const [lockedSpace] = await tx
@@ -756,8 +946,10 @@ export async function issueAssetUploadToken(
     documentId: input.documentId ?? null,
     filename,
     maxBytes,
+    maxImageBytes,
+    maxVideoBytes: maxVideo,
     expiresAt: expiresAt.toISOString(),
-    markdownRef: buildAssetMarkdownRef(space.slug, assetId, altSource),
+    markdownRef: buildAssetMarkdownRef(space.slug, assetId, altSource, guessRefMimeType(filename)),
     ...(pendingOwner ? { pendingReview: true as const } : {}),
   };
 }
@@ -929,6 +1121,21 @@ export async function consumeAssetUploadToken(
   rawToken: string,
   bytes: Uint8Array,
 ): Promise<{ asset: AssetItem; markdownRef: string }> {
+  return consumeAssetUploadTokenStream(rawToken, {
+    filename: 'upload',
+    body: singleChunk(bytes),
+    declaredBytes: bytes.byteLength,
+  });
+}
+
+/**
+ * Finishes an upload link while the file arrives. The type is read from the first bytes before the
+ * link is used up; the link is then spent even if the rest of the upload fails.
+ */
+export async function consumeAssetUploadTokenStream(
+  rawToken: string,
+  source: AssetUploadSource,
+): Promise<{ asset: AssetItem; markdownRef: string }> {
   if (
     typeof rawToken !== 'string' ||
     rawToken.trim().length === 0 ||
@@ -938,105 +1145,107 @@ export async function consumeAssetUploadToken(
     throw new DocsError('not_found', 'Upload token not found');
   }
 
-  // Validate size & magic bytes before consuming or touching storage.
-  const magic = detectImageMagic(bytes);
+  // Validate magic bytes (and any announced size) before consuming or touching storage.
+  const upload = await sniffUpload(source);
+  const { magic } = upload;
+  if (upload.declaredBytes !== undefined && upload.declaredBytes > maxBytesForMime(magic.mimeType)) {
+    throw payloadTooLargeError(maxBytesForMime(magic.mimeType));
+  }
 
   const db = await ensureDbReady();
   const tokenHash = sha256Hex(rawToken.trim());
+  // Take a video slot before the link is spent, so a busy server does not use it up.
+  const account = isVideoMimeType(magic.mimeType) ? await tokenUploadAccount(db, tokenHash) : '';
+  return withVideoSlot(account, magic.mimeType, async (slot) => {
+    // Single atomic SQL UPDATE guarantees strictly at most ONE concurrent caller consumes this token.
+    const consumedRows = await db
+      .update(schema.assetUploadTokens)
+      .set({ usedAt: sql`NOW()` })
+      .where(
+        and(
+          eq(schema.assetUploadTokens.tokenHash, tokenHash),
+          isNull(schema.assetUploadTokens.usedAt),
+          sql`${schema.assetUploadTokens.expiresAt} > NOW()`,
+        ),
+      )
+      .returning();
 
-  // Single atomic SQL UPDATE guarantees strictly at most ONE concurrent caller consumes this token.
-  const consumedRows = await db
-    .update(schema.assetUploadTokens)
-    .set({ usedAt: sql`NOW()` })
-    .where(
-      and(
-        eq(schema.assetUploadTokens.tokenHash, tokenHash),
-        isNull(schema.assetUploadTokens.usedAt),
-        sql`${schema.assetUploadTokens.expiresAt} > NOW()`,
-      ),
-    )
-    .returning();
-
-  const token = consumedRows[0];
-  if (!token) {
-    const [existing] = await db
-      .select({
-        usedAt: schema.assetUploadTokens.usedAt,
-        expiresAt: schema.assetUploadTokens.expiresAt,
-      })
-      .from(schema.assetUploadTokens)
-      .where(eq(schema.assetUploadTokens.tokenHash, tokenHash))
-      .limit(1);
-
-    if (!existing) {
-      throw new DocsError('not_found', 'Upload token not found');
-    }
-    if (existing.usedAt !== null) {
-      throw tokenGoneError('token_used', 'Upload token has already been used');
-    }
-    throw tokenGoneError('token_expired', 'Upload token has expired');
-  }
-
-  if (bytes.byteLength > token.maxBytes) {
-    throw payloadTooLargeError(token.maxBytes);
-  }
-
-  // Re-verify live issuer & space permissions after atomic consumption.
-  const { space, pendingOwner } = await verifyLiveTokenIssuer(db, token);
-  if (pendingOwner && bytes.byteLength > PENDING_ASSET_MAX_BYTES) {
-    throw payloadTooLargeError(PENDING_ASSET_MAX_BYTES);
-  }
-
-  const sha256 = sha256Hex(bytes);
-  const filename = sanitizeAssetFilename(token.filename, magic.ext);
-  const storageKey = `${space.id}/${token.assetId}.${magic.ext}`;
-
-  const driver = getAssetStorageDriver();
-  await putToStorage(driver, storageKey, bytes, magic.mimeType);
-
-  let inserted: AssetRow;
-  try {
-    inserted = await db.transaction(async (tx) => {
-      const [lockedSpace] = await tx
-        .select()
-        .from(schema.spaces)
-        .where(eq(schema.spaces.id, space.id))
-        .for('no key update')
+    const token = consumedRows[0];
+    if (!token) {
+      const [existing] = await db
+        .select({
+          usedAt: schema.assetUploadTokens.usedAt,
+          expiresAt: schema.assetUploadTokens.expiresAt,
+        })
+        .from(schema.assetUploadTokens)
+        .where(eq(schema.assetUploadTokens.tokenHash, tokenHash))
         .limit(1);
 
-      if (!lockedSpace) {
-        throw notFoundError();
+      if (!existing) {
+        throw new DocsError('not_found', 'Upload token not found');
       }
-      if (token.principalType === 'api_key' && !lockedSpace.allowMcpWrite) {
-        throw new DocsError('forbidden', 'MCP/API key writes are disabled for this space');
+      if (existing.usedAt !== null) {
+        throw tokenGoneError('token_used', 'Upload token has already been used');
       }
-      if (pendingOwner) await assertPendingQuotaTx(tx, pendingOwner, bytes.byteLength);
+      throw tokenGoneError('token_expired', 'Upload token has expired');
+    }
 
-      const [row] = await tx
-        .insert(schema.assets)
-        .values({
-          id: token.assetId,
-          spaceId: lockedSpace.id,
-          documentId: token.documentId ?? null,
-          filename,
-          mimeType: magic.mimeType,
-          sizeBytes: bytes.byteLength,
-          sha256,
-          storageKey,
-          uploadedByType: token.principalType,
-          uploadedById: token.principalId,
-          uploadedByName: token.principalName,
-          pendingOwner,
-        })
-        .returning();
+    // Re-verify live issuer & space permissions after atomic consumption.
+    const { space, pendingOwner } = await verifyLiveTokenIssuer(db, token);
+    const limit = uploadLimitFor(magic.mimeType, pendingOwner, token.maxBytes);
+    if (upload.declaredBytes !== undefined && upload.declaredBytes > limit) throw payloadTooLargeError(limit);
+    await precheckPendingQuota(db, pendingOwner, upload, slot);
 
-      return row;
-    });
-  } catch (error) {
-    await driver.delete(storageKey).catch(() => undefined);
-    throw error;
-  }
+    const filename = sanitizeAssetFilename(token.filename, magic.ext);
+    const storageKey = `${space.id}/${token.assetId}.${magic.ext}`;
 
-  const asset = toAssetItem(inserted, space.slug);
-  return { asset, markdownRef: asset.markdownRef };
+    const driver = getAssetStorageDriver();
+    const stored = await streamToStorage(driver, storageKey, upload, limit);
+
+    let inserted: AssetRow;
+    try {
+      inserted = await db.transaction(async (tx) => {
+        const [lockedSpace] = await tx
+          .select()
+          .from(schema.spaces)
+          .where(eq(schema.spaces.id, space.id))
+          .for('no key update')
+          .limit(1);
+
+        if (!lockedSpace) {
+          throw notFoundError();
+        }
+        if (token.principalType === 'api_key' && !lockedSpace.allowMcpWrite) {
+          throw new DocsError('forbidden', 'MCP/API key writes are disabled for this space');
+        }
+        if (pendingOwner) await assertPendingQuotaTx(tx, pendingOwner, stored.sizeBytes, magic.mimeType);
+
+        const [row] = await tx
+          .insert(schema.assets)
+          .values({
+            id: token.assetId,
+            spaceId: lockedSpace.id,
+            documentId: token.documentId ?? null,
+            filename,
+            mimeType: magic.mimeType,
+            sizeBytes: stored.sizeBytes,
+            sha256: stored.sha256,
+            storageKey,
+            uploadedByType: token.principalType,
+            uploadedById: token.principalId,
+            uploadedByName: token.principalName,
+            pendingOwner,
+          })
+          .returning();
+
+        return row;
+      });
+    } catch (error) {
+      await driver.delete(storageKey).catch(() => undefined);
+      throw error;
+    }
+
+    const asset = toAssetItem(inserted, space.slug);
+    return { asset, markdownRef: asset.markdownRef };
+  });
 }

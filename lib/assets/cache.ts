@@ -1,7 +1,8 @@
 import { readdir, rm, stat, utimes } from 'node:fs/promises';
 import path from 'node:path';
 import { LRUCache } from 'lru-cache';
-import type { AssetStorageDriver } from './storage';
+import { isVideoMimeType, MAX_IMAGE_BYTES } from './magic';
+import type { AssetByteRange, AssetPutStreamOptions, AssetReadStream, AssetStorageDriver } from './storage';
 
 function describeError(error: unknown): string {
   if (!(error instanceof Error)) return 'Error';
@@ -10,6 +11,20 @@ function describeError(error: unknown): string {
 }
 
 export const DEFAULT_ASSET_CACHE_MAX_MB = 5120;
+/**
+ * Largest object the read cache keeps: the image limit. Videos and other large objects are always
+ * streamed from the store, so they never fill the local disk.
+ */
+export const ASSET_CACHE_MAX_OBJECT_BYTES = MAX_IMAGE_BYTES;
+
+function singleChunkStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (bytes.byteLength > 0) controller.enqueue(bytes);
+      controller.close();
+    },
+  });
+}
 
 /** `NEXTSTIAN_ASSET_CACHE_MAX_MB`, default 5120 (about 5 GB). `0` turns the cache off. */
 export function assetCacheMaxBytes(): number {
@@ -35,6 +50,7 @@ export class AssetReadCache {
     readonly rootDir: string,
     readonly maxBytes: number,
     private readonly files: AssetStorageDriver,
+    readonly maxObjectBytes = ASSET_CACHE_MAX_OBJECT_BYTES,
   ) {
     this.index = new LRUCache<string, number>({
       maxSize: maxBytes,
@@ -99,13 +115,32 @@ export class AssetReadCache {
       this.index.delete(key);
       return null;
     }
-    const now = new Date();
-    await utimes(path.join(this.rootDir, ...key.split('/')), now, now).catch(() => undefined);
+    await this.touch(key);
     return bytes;
   }
 
+  /** Streams a cached copy, or `null` when it is not cached. */
+  async readStream(key: string, range?: AssetByteRange): Promise<AssetReadStream | null> {
+    await this.ready();
+    const size = this.index.get(key);
+    if (size === undefined || !this.files.getStream) return null;
+    if (range && range.end >= size) return null;
+    const found = await this.files.getStream(key, range);
+    if (!found) {
+      this.index.delete(key);
+      return null;
+    }
+    await this.touch(key);
+    return found;
+  }
+
+  private async touch(key: string): Promise<void> {
+    const now = new Date();
+    await utimes(path.join(this.rootDir, ...key.split('/')), now, now).catch(() => undefined);
+  }
+
   async store(key: string, bytes: Uint8Array, mimeType: string): Promise<void> {
-    if (bytes.byteLength > this.maxBytes) return;
+    if (bytes.byteLength > this.maxBytes || bytes.byteLength > this.maxObjectBytes) return;
     await this.ready();
     await this.files.put(key, bytes, mimeType);
     this.index.set(key, bytes.byteLength);
@@ -137,11 +172,75 @@ export class CachingAssetStorageDriver implements AssetStorageDriver {
     if (cached) return cached;
     const bytes = await this.remote.get(key);
     if (bytes) {
-      await this.cache.store(key, bytes, 'application/octet-stream').catch((error) => {
-        console.error('[assets] read_cache_store_failed', describeError(error));
-      });
+      await this.storeQuietly(key, bytes);
     }
     return bytes;
+  }
+
+  /**
+   * Videos stream straight to the store and are not cached. Other objects up to the cache's object
+   * limit (images) are collected and stored like {@link put}, so they are cached; larger ones stream.
+   */
+  async putStream(key: string, body: AsyncIterable<Uint8Array>, mimeType: string, options?: AssetPutStreamOptions): Promise<void> {
+    if (isVideoMimeType(mimeType)) {
+      if (!this.remote.putStream) throw new Error('Remote asset store cannot stream uploads');
+      return this.remote.putStream(key, body, mimeType, options);
+    }
+    const iterator = body[Symbol.asyncIterator]();
+    const head: Uint8Array[] = [];
+    let total = 0;
+    let ended = false;
+    while (total <= this.cache.maxObjectBytes) {
+      const next = await iterator.next();
+      if (next.done) {
+        ended = true;
+        break;
+      }
+      head.push(next.value);
+      total += next.value.byteLength;
+    }
+    if (ended) return this.put(key, Buffer.concat(head), mimeType);
+    if (!this.remote.putStream) {
+      await iterator.return?.();
+      throw new Error('Remote asset store cannot stream uploads');
+    }
+    const rest: AsyncIterable<Uint8Array> = {
+      async *[Symbol.asyncIterator]() {
+        yield* head.splice(0);
+        while (true) {
+          const next = await iterator.next();
+          if (next.done) return;
+          yield next.value;
+        }
+      },
+    };
+    return this.remote.putStream(key, rest, mimeType, options);
+  }
+
+  /**
+   * Cached copy when there is one. Otherwise a whole small object is read, cached and returned;
+   * a range, or a large object, is streamed from the store without caching.
+   */
+  async getStream(key: string, range?: AssetByteRange): Promise<AssetReadStream | null> {
+    const cached = await this.cache.readStream(key, range).catch(() => null);
+    if (cached) return cached;
+    if (!this.remote.getStream) {
+      const bytes = await this.get(key);
+      if (!bytes) return null;
+      const part = range ? bytes.subarray(range.start, range.end + 1) : bytes;
+      return { body: singleChunkStream(part), size: bytes.byteLength, ...(range ? { range } : {}) };
+    }
+    const found = await this.remote.getStream(key, range);
+    if (!found || range || found.size > this.cache.maxObjectBytes) return found;
+    const bytes = new Uint8Array(await new Response(found.body).arrayBuffer());
+    await this.storeQuietly(key, bytes);
+    return { body: singleChunkStream(bytes), size: bytes.byteLength };
+  }
+
+  private async storeQuietly(key: string, bytes: Uint8Array): Promise<void> {
+    await this.cache.store(key, bytes, 'application/octet-stream').catch((error) => {
+      console.error('[assets] read_cache_store_failed', describeError(error));
+    });
   }
 
   async delete(key: string): Promise<void> {
@@ -155,5 +254,9 @@ export class CachingAssetStorageDriver implements AssetStorageDriver {
 
   async probe(signal: AbortSignal): Promise<void> {
     await this.remote.probe?.(signal);
+  }
+
+  async abortStaleUploads(startedBefore: Date): Promise<number> {
+    return (await this.remote.abortStaleUploads?.(startedBefore)) ?? 0;
   }
 }

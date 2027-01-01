@@ -11,6 +11,7 @@ import { isSafeUrl } from '../docs/validate';
 import { fitCells } from './cells';
 import { HoldTab, ReadOnlyBlocks, SplitAtSoftBreak } from './keys';
 import { findTypedLinks } from './typed-links';
+import { videoTagAttributes } from './video';
 
 const dataAttribute = (name: string, fallback: string | boolean | null) => ({
   default: fallback,
@@ -28,16 +29,23 @@ export const OpaqueBlock = Node.create({
   draggable: false,
   addAttributes: () => ({ raw: dataAttribute('raw', ''), label: dataAttribute('label', '') }),
   parseHTML: () => [{ tag: 'div[data-opaque-block]' }],
-  renderHTML: ({ node, HTMLAttributes }) => [
-    'div',
-    mergeAttributes(HTMLAttributes, {
-      'data-opaque-block': '',
-      class: 'ns-opaque-block',
-      contenteditable: 'false',
-    }),
-    ['div', { class: 'ns-opaque-label' }, `${node.attrs.label} · 只读，请到源码模式修改`],
-    ['pre', {}, String(node.attrs.raw)],
-  ],
+  renderHTML: ({ node, HTMLAttributes }) => {
+    const raw = String(node.attrs.raw);
+    const video = videoTagAttributes(raw);
+    return [
+      'div',
+      mergeAttributes(HTMLAttributes, {
+        'data-opaque-block': '',
+        class: video ? 'ns-opaque-block ns-opaque-video' : 'ns-opaque-block',
+        contenteditable: 'false',
+        ...(video ? { title: raw } : {}),
+      }),
+      ['div', { class: 'ns-opaque-label' }, `${node.attrs.label} · 只读，请到源码模式修改`],
+      video
+        ? ['video', { src: video.src, title: video.title, controls: '', preload: 'metadata', playsinline: '', draggable: 'false' }]
+        : ['pre', {}, raw],
+    ];
+  },
 });
 
 const MARKDOWN_IMAGE = /^!\[((?:\\.|[^\\\]])*)\]\(\s*<?([^\s<>()]+)>?(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)$/;

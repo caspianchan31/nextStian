@@ -12,6 +12,10 @@ import { closeDb, resetDbForTests, schema } from '../lib/db';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const tsx = path.join(repo, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+/** A 3 MiB MP4 so the copy runs through many stream chunks. */
+const VIDEO = new Uint8Array(3 * 1024 * 1024 + 7);
+VIDEO.set([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+for (let index = 12; index < VIDEO.length; index += 1) VIDEO[index] = (index * 31) & 0xff;
 
 // Backup, wipe, restore and compare on embedded PGlite, through the same command users run.
 describe('one-command backup and restore (PGlite)', { timeout: 240_000 }, () => {
@@ -57,7 +61,7 @@ describe('one-command backup and restore (PGlite)', { timeout: 240_000 }, () => 
   const storedHashes = async () => {
     const result: Record<string, string> = {};
     const store = createLocalAssetStorageDriver(assetsDir);
-    for (const key of ['space_main/asset_a.png', 'space_main/asset_b.webp', 'space_main/purged.png']) {
+    for (const key of ['space_main/asset_a.png', 'space_main/asset_b.webp', 'space_main/clip.mp4', 'space_main/purged.png']) {
       const bytes = await store.get(key);
       if (bytes) result[key] = sha256Hex(bytes);
     }
@@ -78,15 +82,19 @@ describe('one-command backup and restore (PGlite)', { timeout: 240_000 }, () => 
 
     const db = await resetDbForTests({ dataDir, forcePglite: true });
     const store = createLocalAssetStorageDriver(assetsDir);
-    const files = { 'space_main/asset_a.png': 'first image', 'space_main/asset_b.webp': 'second image' };
-    for (const [index, [storageKey, text]] of Object.entries(files).entries()) {
-      const bytes = new TextEncoder().encode(text);
-      await store.put(storageKey, bytes, 'image/png');
+    const files: Record<string, Uint8Array> = {
+      'space_main/asset_a.png': new TextEncoder().encode('first image'),
+      'space_main/asset_b.webp': new TextEncoder().encode('second image'),
+      'space_main/clip.mp4': VIDEO,
+    };
+    for (const [index, [storageKey, bytes]] of Object.entries(files).entries()) {
+      const mimeType = storageKey.endsWith('.mp4') ? 'video/mp4' : 'image/png';
+      await store.put(storageKey, bytes, mimeType);
       await db.insert(schema.assets).values({
         id: `asset_${index}`,
         spaceId: 'space_main',
         filename: path.basename(storageKey),
-        mimeType: 'image/png',
+        mimeType,
         sizeBytes: bytes.byteLength,
         sha256: sha256Hex(bytes),
         storageKey,
@@ -106,18 +114,19 @@ describe('one-command backup and restore (PGlite)', { timeout: 240_000 }, () => 
 
   it('backs up the database, attachments and a manifest in one command', async () => {
     const result = await run('backup', bundle);
-    expect(result.output).toContain('3 attachment(s)');
+    expect(result.output).toContain('4 attachment(s)');
     expect(result.code).toBe(0);
 
     const manifest = JSON.parse(await readFile(path.join(bundle, 'manifest.json'), 'utf8')) as BackupManifest;
-    expect(manifest).toMatchObject({ engine: 'pglite', database: { file: 'database.tar.gz' }, assets: { count: 3, missing: [] } });
+    expect(manifest).toMatchObject({ engine: 'pglite', database: { file: 'database.tar.gz' }, assets: { count: 4, missing: [] } });
+    expect(manifest.assets.files).toContainEqual({ key: 'space_main/clip.mp4', bytes: VIDEO.byteLength, sha256: sha256Hex(VIDEO) });
     expect(manifest.migration.latest).toMatch(/^\d{4}_/);
     expect(manifest.appVersion).toBe(JSON.parse(await readFile(path.join(repo, 'package.json'), 'utf8')).version);
 
     counts = await rowCounts();
     hashes = await storedHashes();
-    expect(counts.assets).toBe(2);
-    expect(Object.keys(hashes)).toHaveLength(3);
+    expect(counts.assets).toBe(3);
+    expect(Object.keys(hashes)).toHaveLength(4);
     expect((await run('backup', bundle)).code).toBe(1);
   });
 
@@ -125,7 +134,7 @@ describe('one-command backup and restore (PGlite)', { timeout: 240_000 }, () => 
     const edited = await copyBundle('edited');
     const manifestPath = path.join(edited, 'manifest.json');
     const text = await readFile(manifestPath, 'utf8');
-    await writeFile(manifestPath, text.replace(/"count": 3/, '"count": 2'));
+    await writeFile(manifestPath, text.replace(/"count": 4/, '"count": 3'));
     const refusedEdit = await run('restore', edited, '--confirm');
     expect(refusedEdit.code).toBe(1);
     expect(refusedEdit.output).toContain('was changed after the backup was made');
@@ -146,7 +155,7 @@ describe('one-command backup and restore (PGlite)', { timeout: 240_000 }, () => 
     await rm(assetsDir, { recursive: true, force: true });
 
     const result = await run('restore', bundle, '--confirm');
-    expect(result.output).toContain('Restored 3 attachment(s)');
+    expect(result.output).toContain('Restored 4 attachment(s)');
     expect(result.code).toBe(0);
 
     expect(await rowCounts()).toEqual(counts);
@@ -174,7 +183,7 @@ describe('one-command backup and restore (PGlite)', { timeout: 240_000 }, () => 
     const { manifest, problems } = await verifyBundle(bundle, { engine: 'pglite', knownMigrations: [] });
     expect(problems.join(' ')).toContain('does not know');
 
-    expect(await restoreAssets(bundle, manifest!, s3)).toEqual({ restored: 3, failed: [] });
+    expect(await restoreAssets(bundle, manifest!, s3)).toEqual({ restored: 4, failed: [] });
     for (const [key, hash] of Object.entries(hashes)) {
       expect(sha256Hex((await s3.get(key))!)).toBe(hash);
     }

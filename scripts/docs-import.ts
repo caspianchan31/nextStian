@@ -157,6 +157,11 @@ async function main() {
   for (const file of result.skippedFiles) {
     console.log(`  - skipped ${file.path} (${file.reason})`);
   }
+  for (const item of result.skippedAssets ?? []) {
+    console.warn(
+      `[docs:import] Video ${item.id} (${item.filename}, ${item.bytes} bytes) was left out of the export (${item.reason}); its links still point at the exported space.`,
+    );
+  }
 }
 
 const isDirectEntry =

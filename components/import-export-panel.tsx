@@ -36,6 +36,8 @@ export interface ImportApiResult {
   importedMeta: number;
   importedAssets?: number;
   skippedFiles?: Array<{ path: string; reason: string }>;
+  /** Videos the export left out; their pages still link to the exported space. */
+  skippedAssets?: Array<{ id: string; filename: string; bytes: number; reason: string }>;
   errors: Array<{ path: string; message: string }>;
   message?: string;
 }
@@ -245,7 +247,13 @@ export function ImportExportPanel({
       anchor.remove();
       URL.revokeObjectURL(url);
 
-      toast.success('空间导出完成', { description: filename });
+      const skippedVideos = Number(response.headers.get('x-nextstian-skipped-assets') ?? 0);
+      toast.success('空间导出完成', {
+        description:
+          skippedVideos > 0
+            ? `${filename}。${skippedVideos} 个视频太大未打包，清单 manifest.json 的 assets.skipped 里列出了它们，页面里仍链接原地址。`
+            : filename,
+      });
     } catch (error) {
       toast.error((error as Error).message || '导出失败');
     } finally {
@@ -302,6 +310,7 @@ export function ImportExportPanel({
           importedMeta: data?.importedMeta ?? 0,
           importedAssets: data?.importedAssets,
           skippedFiles: Array.isArray(data?.skippedFiles) ? data.skippedFiles : [],
+          skippedAssets: Array.isArray(data?.skippedAssets) ? data.skippedAssets : undefined,
           errors: Array.isArray(data?.errors) ? data.errors : [],
         };
         setResult(okResult);
@@ -313,7 +322,9 @@ export function ImportExportPanel({
         toast.success(`ZIP 已导入空间 ${okResult.spaceSlug}`, {
           description: `导入 ${okResult.importedDocs} 个页面，跳过 ${okResult.skippedDocs} 个，更新 ${okResult.importedMeta} 个目录配置${
             okResult.importedAssets !== undefined ? `，图片 ${okResult.importedAssets} 张` : ''
-          }${okResult.skippedFiles?.length ? `，${okResult.skippedFiles.length} 个文件未导入` : ''}`,
+          }${okResult.skippedFiles?.length ? `，${okResult.skippedFiles.length} 个文件未导入` : ''}${
+            okResult.skippedAssets?.length ? `，${okResult.skippedAssets.length} 个视频导出时未打包` : ''
+          }`,
         });
       } catch (error) {
         toast.error((error as Error).message || '导入请求失败');
@@ -706,7 +717,15 @@ export function ImportExportPanel({
                 <span className="lg-chip">跳过 {result.skippedDocs} 个页面</span>
                 <span className="lg-chip">meta.json {result.importedMeta} 个</span>
                 {result.importedAssets !== undefined && (
-                  <span className="lg-chip">图片 {result.importedAssets} 张</span>
+                  <span className="lg-chip">附件 {result.importedAssets} 个</span>
+                )}
+                {result.skippedAssets && result.skippedAssets.length > 0 && (
+                  <span
+                    className="lg-chip"
+                    title={result.skippedAssets.map((item) => item.filename).join('\n')}
+                  >
+                    未打包视频 {result.skippedAssets.length} 个（仍链接原地址）
+                  </span>
                 )}
               </div>
             </div>

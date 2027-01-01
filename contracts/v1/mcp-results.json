@@ -283,10 +283,12 @@
         "assetId": { "type": "string" },
         "space": { "type": "string" },
         "filename": { "type": "string" },
-        "maxBytes": { "type": "integer" },
+        "maxBytes": { "type": "integer", "description": "Largest file of any type the link accepts." },
+        "maxImageBytes": { "type": "integer", "description": "Largest image the link accepts." },
+        "maxVideoBytes": { "type": "integer", "description": "Largest video the link accepts." },
         "expiresAt": { "type": "string", "format": "date-time" },
-        "markdownRef": { "type": "string" },
-        "pendingReview": { "type": "boolean", "const": true, "description": "Present when a proposal-mode key uploads: the image waits for the review of a proposal that uses it." }
+        "markdownRef": { "type": "string", "description": "Image Markdown, or <Video src title /> MDX when the filename has a video extension. The upload response has the final form." },
+        "pendingReview": { "type": "boolean", "const": true, "description": "Present when a proposal-mode key uploads: the file waits for the review of a proposal that uses it." }
       }
     },
     "list_assets": {

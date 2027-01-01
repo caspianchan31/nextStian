@@ -65,9 +65,10 @@ export const ALLOWED_COMPONENTS: Record<string, readonly string[]> = {
   Accordions: ['type'],
   Accordion: ['title', 'id', 'value'],
   OpenAPI: ['title', 'defaultExpanded', 'spec'],
+  Video: ['src', 'title'],
 };
 
-const urlAttributes = new Set(['href']);
+const urlAttributes = new Set(['href', 'src']);
 
 export function isSafeUrl(url: string): boolean {
   const compact = url.replace(/[\u0000-\u0020]+/g, '');
@@ -76,6 +77,13 @@ export function isSafeUrl(url: string): boolean {
     return false;
   }
   return scheme === undefined || scheme === 'http' || scheme === 'https' || scheme === 'mailto';
+}
+
+/** An address a `<video>` may load: relative, http or https. */
+export function isSafeMediaUrl(url: string): boolean {
+  if (!url.trim() || !isSafeUrl(url)) return false;
+  const compact = url.replace(/[\u0000-\u0020]+/g, '');
+  return !/^mailto:/i.test(compact);
 }
 
 export interface MdNode {
@@ -352,9 +360,12 @@ function checkNode(node: MdNode, depth: number, lineOffset: number, state: Check
         if (typeof attribute.value !== 'string') {
           reject(node, `attribute "${key}" must be a quoted string, expressions are not allowed`, lineOffset);
         }
-        if (urlAttributes.has(key) && !isSafeUrl(attribute.value as string)) {
+        if (urlAttributes.has(key) && !(key === 'src' ? isSafeMediaUrl : isSafeUrl)(attribute.value as string)) {
           reject(node, `unsafe URL in "${key}"`, lineOffset);
         }
+      }
+      if (name === 'Video' && !has(node, 'src')) {
+        reject(node, '<Video> needs a "src"', lineOffset);
       }
       if (name === 'Tab') {
         if (parent?.name !== 'Tabs') reject(node, '<Tab> must be inside <Tabs>', lineOffset);

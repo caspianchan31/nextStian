@@ -28,7 +28,7 @@ import {
 } from './openapi';
 import { READ_PARSE_BUDGET_MS, withParseBudget } from './parse-budget';
 import { limitRender } from './render-limit';
-import { ALLOWED_COMPONENTS, MAX_MATH_LENGTH, assertRenderSize, isSafeUrl } from './validate';
+import { ALLOWED_COMPONENTS, MAX_MATH_LENGTH, assertRenderSize, isSafeMediaUrl, isSafeUrl } from './validate';
 
 interface AnyNode {
   type: string;
@@ -122,6 +122,7 @@ function toComponent(state: { all: (node: any) => any[] }, node: AnyNode) {
     if (attribute.type !== 'mdxJsxAttribute' || typeof attribute.value !== 'string') continue;
     if (!ALLOWED_COMPONENTS[name].includes(key)) continue;
     if (key === 'href' && !isSafeUrl(attribute.value)) continue;
+    if (key === 'src' && !isSafeMediaUrl(attribute.value)) continue;
     properties[key] = attribute.value;
   }
   return { type: 'element', tagName: name, properties, children };

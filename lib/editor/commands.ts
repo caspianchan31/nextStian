@@ -1,4 +1,5 @@
 import { NodeSelection, TextSelection, type EditorState, type Transaction } from '@tiptap/pm/state';
+import { isVideoMarkup } from './video-markup';
 
 /** Swaps the top-level block holding the selection with its neighbour, keeping what is selected. */
 export function moveBlockTransaction(state: EditorState, step: -1 | 1): Transaction | null {
@@ -21,8 +22,15 @@ export function moveBlockTransaction(state: EditorState, step: -1 | 1): Transact
 
 /** A code block holds no image, and a selected node is not to be replaced, so those get it after. */
 export function insertImageTransaction(state: EditorState, markdown: string): Transaction {
-  const image = state.schema.nodes.opaqueInline.create({ raw: markdown, label: '图片' });
   const { selection } = state;
+  if (isVideoMarkup(markdown)) {
+    /* A video is a block of its own, after the top-level block holding the selection. */
+    const video = state.schema.nodes.opaqueBlock.create({ raw: markdown.trim(), label: '视频' });
+    const after = selection.$to.depth === 0 ? selection.to : selection.$to.after(1);
+    const tr = state.tr.insert(after, video);
+    return tr.setSelection(NodeSelection.create(tr.doc, after));
+  }
+  const image = state.schema.nodes.opaqueInline.create({ raw: markdown, label: '图片' });
   const selected = selection instanceof NodeSelection ? selection.node : null;
   if (selected?.isInline) return state.tr.insert(selection.to, image);
   if (!selected && !selection.$from.parent.type.spec.code) return state.tr.replaceSelectionWith(image, false);

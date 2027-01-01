@@ -63,7 +63,7 @@ export function sanitizeErrorForLog(error: unknown, secrets: readonly string[] =
 export function errorResponse(error: unknown): Response {
   const headers = { 'Cache-Control': 'private, no-store' };
   if (error instanceof DocsError) {
-    return Response.json(error.toJSON(), { status: error.status, headers });
+    return Response.json(error.toJSON(), { status: error.status, headers: { ...headers, ...error.responseHeaders } });
   }
   console.error('Request failed:', sanitizeErrorForLog(error));
   return Response.json(

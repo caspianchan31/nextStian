@@ -1,9 +1,17 @@
 import { DocsError, type ErrorCode } from '../errors';
 
+/** Largest image. Videos have their own limit, see {@link maxVideoBytes}. */
 export const MAX_ASSET_BYTES = 10 * 1024 * 1024; // 10 MiB (10,485,760 bytes)
+export const MAX_IMAGE_BYTES = MAX_ASSET_BYTES;
 export const MAX_MULTIPART_OVERHEAD_BYTES = 256 * 1024; // 256 KiB multipart form framing allowance
+/** Default largest video, `NEXTSTIAN_ASSET_MAX_VIDEO_MB` changes it. */
+export const DEFAULT_MAX_VIDEO_MB = 500;
+/** `size_bytes` is a 32-bit integer column. */
+export const MAX_VIDEO_MB_CEILING = 2047;
+/** Bytes read from the start of an upload to tell its type. */
+export const MAGIC_SNIFF_BYTES = 4096;
 
-export const ALLOWED_ASSET_MIME_TYPES = [
+export const ALLOWED_IMAGE_MIME_TYPES = [
   'image/png',
   'image/jpeg',
   'image/webp',
@@ -11,12 +19,66 @@ export const ALLOWED_ASSET_MIME_TYPES = [
   'image/avif',
 ] as const;
 
+export const ALLOWED_VIDEO_MIME_TYPES = ['video/mp4', 'video/webm', 'video/quicktime'] as const;
+
+export const ALLOWED_ASSET_MIME_TYPES = [...ALLOWED_IMAGE_MIME_TYPES, ...ALLOWED_VIDEO_MIME_TYPES] as const;
+
 export type AllowedAssetMimeType = (typeof ALLOWED_ASSET_MIME_TYPES)[number];
-export type AllowedAssetExt = 'png' | 'jpg' | 'webp' | 'gif' | 'avif';
+export type AllowedImageMimeType = (typeof ALLOWED_IMAGE_MIME_TYPES)[number];
+export type AllowedVideoMimeType = (typeof ALLOWED_VIDEO_MIME_TYPES)[number];
+export type AllowedAssetExt = 'png' | 'jpg' | 'webp' | 'gif' | 'avif' | 'mp4' | 'webm' | 'mov';
+export type AssetKind = 'image' | 'video';
+
+export const EXT_BY_MIME: Record<AllowedAssetMimeType, AllowedAssetExt> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/avif': 'avif',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'video/quicktime': 'mov',
+};
+
+/** File extensions stored objects and bundle entries may have, for patterns. */
+export const ASSET_EXT_PATTERN = 'png|jpg|webp|gif|avif|mp4|webm|mov';
 
 export interface AssetMagicMatch {
   mimeType: AllowedAssetMimeType;
   ext: AllowedAssetExt;
+}
+
+export function isVideoMimeType(value: unknown): value is AllowedVideoMimeType {
+  return typeof value === 'string' && (ALLOWED_VIDEO_MIME_TYPES as readonly string[]).includes(value);
+}
+
+export function assetKindOf(mimeType: string): AssetKind {
+  return isVideoMimeType(mimeType) ? 'video' : 'image';
+}
+
+/** `NEXTSTIAN_ASSET_MAX_VIDEO_MB`, default 500, at most 2047. */
+export function maxVideoBytes(): number {
+  const raw = process.env.NEXTSTIAN_ASSET_MAX_VIDEO_MB?.trim();
+  let mb = DEFAULT_MAX_VIDEO_MB;
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed >= 1) {
+      mb = Math.min(parsed, MAX_VIDEO_MB_CEILING);
+    } else {
+      console.error(`[assets] NEXTSTIAN_ASSET_MAX_VIDEO_MB must be a whole number of MiB; using ${DEFAULT_MAX_VIDEO_MB}`);
+    }
+  }
+  return mb * 1024 * 1024;
+}
+
+/** The size limit for a file of this type. */
+export function maxBytesForMime(mimeType: string): number {
+  return isVideoMimeType(mimeType) ? maxVideoBytes() : MAX_IMAGE_BYTES;
+}
+
+/** The largest file of any accepted type. */
+export function maxUploadBytes(): number {
+  return Math.max(MAX_IMAGE_BYTES, maxVideoBytes());
 }
 
 /**
@@ -24,11 +86,11 @@ export interface AssetMagicMatch {
  * (410 Gone for expired/used upload tokens, 413 Payload Too Large, 503 when the store is unreachable).
  */
 export class AssetStatusError extends DocsError {
-  readonly httpStatus: 410 | 413 | 415 | 503;
+  readonly httpStatus: 410 | 413 | 415 | 429 | 503;
   readonly errorKey: string;
 
   constructor(
-    httpStatus: 410 | 413 | 415 | 503,
+    httpStatus: 410 | 413 | 415 | 429 | 503,
     errorKey: string,
     code: ErrorCode,
     message: string,
@@ -160,6 +222,60 @@ function isAvif(bytes: Uint8Array): boolean {
   return false;
 }
 
+const MP4_BRANDS = new Set([
+  'isom', 'iso2', 'iso3', 'iso4', 'iso5', 'iso6', 'iso7', 'iso8', 'iso9',
+  'mp41', 'mp42', 'mp71', 'avc1', 'hvc1', 'hev1', 'av01', 'dash', 'cmfc', 'cmf2',
+  'M4V ', 'M4VH', 'M4VP', 'f4v ', 'mmp4', 'msnv', 'MSNV', 'XAVC', 'nvr1',
+]);
+/** Brands of HEIF/AVIF still images, which also start with `ftyp`. */
+const STILL_IMAGE_BRANDS = new Set(['mif1', 'msf1', 'heic', 'heix', 'heim', 'heis', 'hevc', 'hevx', 'avif', 'avis', 'miaf', 'avci', 'avcs', 'jpeg', 'jpgs']);
+
+function uint32At(bytes: Uint8Array, offset: number): number {
+  return ((bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]) >>> 0;
+}
+
+/**
+ * MP4 or QuickTime, told apart by the brands of the `ftyp` box the file must start with. Old QuickTime
+ * files without `ftyp` are refused: their first atoms say too little about what follows.
+ */
+function isoVideoType(bytes: Uint8Array): 'video/mp4' | 'video/quicktime' | null {
+  if (bytes.byteLength < 12) return null;
+  const atom = readAscii(bytes, 4, 4);
+  const size = uint32At(bytes, 0);
+  if (atom !== 'ftyp') return null;
+  if (size < 16 && size !== 0) return null;
+  const end = Math.min(size === 0 ? bytes.byteLength : size, bytes.byteLength, 1024);
+  const major = readAscii(bytes, 8, 4);
+  const brands = [major];
+  for (let offset = 16; offset + 4 <= end; offset += 4) brands.push(readAscii(bytes, offset, 4));
+  if (brands.some((brand) => STILL_IMAGE_BRANDS.has(brand))) return null;
+  if (major === 'qt  ') return 'video/quicktime';
+  if (MP4_BRANDS.has(major)) return 'video/mp4';
+  if (brands.some((brand) => MP4_BRANDS.has(brand))) return 'video/mp4';
+  if (brands.includes('qt  ')) return 'video/quicktime';
+  return null;
+}
+
+/** EBML header whose DocType is `webm`. Matroska files that are not WebM are refused. */
+function isWebm(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 8 || bytes[0] !== 0x1a || bytes[1] !== 0x45 || bytes[2] !== 0xdf || bytes[3] !== 0xa3) {
+    return false;
+  }
+  const limit = Math.min(bytes.byteLength, 128);
+  for (let offset = 4; offset + 3 < limit; offset += 1) {
+    if (bytes[offset] !== 0x42 || bytes[offset + 1] !== 0x82) continue;
+    const sizeByte = bytes[offset + 2];
+    let width = 1;
+    while (width <= 8 && !(sizeByte & (0x80 >> (width - 1)))) width += 1;
+    if (width > 8) return false;
+    let length = sizeByte & (0xff >> width);
+    for (let i = 1; i < width; i += 1) length = length * 256 + (bytes[offset + 2 + i] ?? 0);
+    const start = offset + 2 + width;
+    return length === 4 && readAscii(bytes, start, 4) === 'webm';
+  }
+  return false;
+}
+
 function looksLikeMarkupOrScript(bytes: Uint8Array): boolean {
   const sampleLen = Math.min(bytes.byteLength, 512);
   let text = '';
@@ -208,6 +324,37 @@ export function detectImageMagic(bytes: Uint8Array): AssetMagicMatch {
   throw new DocsError(
     'bad_request',
     'Unsupported file format. Only PNG, JPEG, WebP, GIF, and AVIF images are allowed.',
+  );
+}
+
+/**
+ * Image or video type from the first bytes of a file (at least {@link MAGIC_SNIFF_BYTES} when the
+ * file is that long). Never trusts Content-Type headers or filename extensions. Does not check size:
+ * callers apply {@link maxBytesForMime} while the file streams in.
+ */
+export function detectAssetMagic(head: Uint8Array): AssetMagicMatch {
+  if (!(head instanceof Uint8Array) || head.byteLength === 0) {
+    throw new DocsError('bad_request', 'Uploaded file is empty');
+  }
+  if (isPng(head)) return { mimeType: 'image/png', ext: 'png' };
+  if (isJpeg(head)) return { mimeType: 'image/jpeg', ext: 'jpg' };
+  if (isWebp(head)) return { mimeType: 'image/webp', ext: 'webp' };
+  if (isGif(head)) return { mimeType: 'image/gif', ext: 'gif' };
+  if (isAvif(head)) return { mimeType: 'image/avif', ext: 'avif' };
+  const iso = isoVideoType(head);
+  if (iso === 'video/mp4') return { mimeType: 'video/mp4', ext: 'mp4' };
+  if (iso === 'video/quicktime') return { mimeType: 'video/quicktime', ext: 'mov' };
+  if (isWebm(head)) return { mimeType: 'video/webm', ext: 'webm' };
+
+  if (looksLikeMarkupOrScript(head)) {
+    throw new DocsError(
+      'bad_request',
+      'Unsupported file format: SVG, XML, HTML, and scripts are not allowed. Upload PNG, JPEG, WebP, GIF, AVIF, MP4, WebM, or MOV.',
+    );
+  }
+  throw new DocsError(
+    'bad_request',
+    'Unsupported file format. Only PNG, JPEG, WebP, GIF, and AVIF images and MP4, WebM, and MOV videos are allowed.',
   );
 }
 
@@ -296,8 +443,30 @@ export function buildAssetMarkdownRef(
   spaceSlug: string,
   assetId: string,
   altOrFilename: string,
+  mimeType?: string,
 ): string {
+  if (mimeType && isVideoMimeType(mimeType)) {
+    return buildVideoRef(buildAssetUrl(spaceSlug, assetId), altOrFilename);
+  }
   return `![${sanitizeMarkdownAlt(altOrFilename)}](${buildAssetUrl(spaceSlug, assetId)})`;
+}
+
+/** A title safe inside a double-quoted MDX attribute. */
+export function sanitizeVideoTitle(raw: string): string {
+  if (typeof raw !== 'string') return 'video';
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/["<>{}\\`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160)
+    .trim();
+  return cleaned || 'video';
+}
+
+/** The MDX that plays a video: `<Video src="..." title="..." />`. Pages must be `.mdx`. */
+export function buildVideoRef(url: string, title: string): string {
+  return `<Video src="${url}" title="${sanitizeVideoTitle(title)}" />`;
 }
 
 /**

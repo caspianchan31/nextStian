@@ -523,7 +523,7 @@ export interface McpToolInputs {
     status?: "all" | "pending" | "approved" | "rejected" | "stale";
   };
   /**
-   * Issue a short-lived, single-use upload URL for an image asset (PNG, JPEG, WebP, GIF, or AVIF <= 10 MiB) in the target space. Requires write permission and respects allow_mcp_write. Proposal-mode keys can upload too (<= 5 MiB each, at most 20 images / 50 MiB waiting at once): the image is returned with pendingReview: true and only you and the reviewers can see it. Put its markdownRef in the content of your proposal; approving the proposal publishes the image with the page, rejecting it or leaving it unused for 24 hours deletes it.
+   * Issue a short-lived, single-use upload URL for an image (PNG, JPEG, WebP, GIF, or AVIF <= 10 MiB) or a video (MP4, WebM, or MOV, <= maxVideoBytes, 500 MiB by default) in the target space. The type is read from the file bytes, not the name. Send the file with PUT <uploadUrl> and the raw bytes as the body (set Content-Length), or POST multipart/form-data with a "file" field; the link is checked before any bytes are read, used up when the upload starts, and must be started before expiresAt. Requires write permission and respects allow_mcp_write. The upload response has the final markdownRef: an image gives ![alt](url), a video gives <Video src="url" title="..." />, which plays with controls in .mdx pages (not .md). Proposal-mode keys can upload too: images <= 5 MiB each with at most 20 images / 50 MiB waiting at once, videos <= maxVideoBytes each with at most 3 videos / 1 GiB waiting at once. The file is returned with pendingReview: true and only you and the reviewers can see it. Put its markdownRef in the content of your proposal; approving the proposal publishes the file with the page, rejecting it or leaving it unused for 24 hours deletes it. At most 2 video uploads per account (all its keys and grants) run at once, and 4 per server by default; over that the upload answers HTTP 429 upload_busy with Retry-After: 30 and the link stays unused, so retry after that many seconds. Waiting proposal videos include ones still uploading. MOV files must start with an ftyp box (current QuickTime and phone recordings do).
    */
   create_asset_upload: {
     /**
@@ -531,11 +531,11 @@ export interface McpToolInputs {
      */
     space?: string;
     /**
-     * Image filename, e.g. "architecture.png"
+     * File name with its real extension, e.g. "architecture.png" or "demo.mp4"; the extension picks the markdownRef form returned here
      */
     filename: string;
     /**
-     * Optional Markdown alt text for the returned markdownRef
+     * Optional alt text (image) or title (video) for the returned markdownRef
      */
     alt?: string;
     /**
@@ -548,7 +548,7 @@ export interface McpToolInputs {
     ttlSeconds?: number;
   };
   /**
-   * List uploaded image assets in the target space (PNG, JPEG, WebP, GIF, AVIF)
+   * List uploaded image and video assets in the target space (PNG, JPEG, WebP, GIF, AVIF, MP4, WebM, MOV)
    */
   list_assets: {
     /**
@@ -677,11 +677,25 @@ export interface McpToolResults {
     assetId: string;
     space: string;
     filename: string;
+    /**
+     * Largest file of any type the link accepts.
+     */
     maxBytes: number;
+    /**
+     * Largest image the link accepts.
+     */
+    maxImageBytes?: number;
+    /**
+     * Largest video the link accepts.
+     */
+    maxVideoBytes?: number;
     expiresAt: string;
+    /**
+     * Image Markdown, or <Video src title /> MDX when the filename has a video extension. The upload response has the final form.
+     */
     markdownRef: string;
     /**
-     * Present when a proposal-mode key uploads: the image waits for the review of a proposal that uses it.
+     * Present when a proposal-mode key uploads: the file waits for the review of a proposal that uses it.
      */
     pendingReview?: true;
   };
