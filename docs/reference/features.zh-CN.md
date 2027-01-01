@@ -47,7 +47,7 @@ NextStian 从第一天起就把 **AI Agent 当成一等共创者**，以单一�
         ▼                                          ▼
   ┌────────────────────────────────────────────────────────────────────────────┐
   │  NextStian（Next.js 16 App Router + Fumadocs 17 · 强制 Principal 鉴权）    │
-  │  ├── /docs/main/..., /edit, /keys, /proposals, /spaces（Liquid Glass 工作台）│
+  │  ├── /docs, /edit, /keys, /team, /proposals, /spaces（Liquid Glass 工作台）│
   │  ├── /api/auth/*, /setup, /login, /invite/*     （Better Auth + 邀请制）   │
   │  ├── /api/mcp                                   （20 工具 · Res · Prompts）│
   │  ├── /api/admin/spaces/*/webhooks               （HMAC-SHA256 + SSRF 防护）│
