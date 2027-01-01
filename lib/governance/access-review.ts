@@ -5,6 +5,7 @@ import { canAssignSpaceRole, canManageSpace, type Principal } from '../auth/type
 import { ensureDbReady, schema } from '../db';
 import type { AppDbOrTx, AppTx } from '../db/types';
 import { DocsError } from '../errors';
+import { realtimeAccessChanged } from '../realtime/hooks';
 import { isExpired } from './expiry';
 import { loadMemberRole, openManagedSpace } from './managed-space';
 
@@ -420,5 +421,6 @@ export async function approveAccessReview(principal: Principal, slug: string, re
     targetId: reviewId,
     metadata: { revoked: tally('revoked'), kept: tally('kept'), changed: tally('changed'), gone: tally('gone') },
   });
+  if (tally('revoked') > 0) await realtimeAccessChanged(space.id);
   return detail(db, space.id, reviewId);
 }

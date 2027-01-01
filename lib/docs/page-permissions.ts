@@ -18,6 +18,7 @@ import {
 } from '@/lib/auth/types';
 import { assertNoNul } from '@/lib/auth/guard';
 import { principalAuditActor, recordAuditEventSafe } from '@/lib/audit/service';
+import { realtimeAccessChanged } from '@/lib/realtime/hooks';
 import { isExpired, parseExpiresAt } from '@/lib/governance/expiry';
 
 export interface PagePermissionDocument {
@@ -368,5 +369,6 @@ export async function updatePageAccess(
       metadata: audit,
     });
   }
+  await realtimeAccessChanged(document.spaceId);
   return { accessMode: input.accessMode, grants: outcome.grants as PagePermissionGrant[] };
 }

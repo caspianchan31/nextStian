@@ -4,6 +4,7 @@ import type { AppDb } from '@/lib/db';
 import { schema } from '@/lib/db';
 import type { AppDbOrTx } from '@/lib/db/types';
 import { isExpired } from '@/lib/governance/expiry';
+import { realtimeAccessChanged } from '@/lib/realtime/hooks';
 import type { OidcConfig } from './oidc';
 import type { SpaceRole } from './types';
 
@@ -137,6 +138,9 @@ export async function syncOidcGroupMemberships(db: AppDb, userId: string, groups
           ? { role: item.fromRole, groups: item.groups, source: 'oidc' }
           : { from: item.fromRole, to: item.toRole, role: item.toRole, groups: item.groups, source: 'oidc' },
     });
+  }
+  for (const spaceId of new Set(changes.filter((item) => item.change === 'update' || item.change === 'revoke').map((item) => item.spaceId))) {
+    await realtimeAccessChanged(spaceId);
   }
   return changes;
 }

@@ -35,6 +35,7 @@ import type { SpaceRow } from '@/lib/db/schema';
 import { docsDir, SPACE_SLUG_REGEX, validateSpaceSlug } from '@/lib/docs/paths';
 import { DocsError } from '@/lib/errors';
 import { isExpired, parseExpiresAt } from '@/lib/governance/expiry';
+import { realtimeAccessChanged } from '@/lib/realtime/hooks';
 
 export const SPACE_NOT_FOUND_MESSAGE = 'Document or space not found';
 
@@ -757,6 +758,7 @@ export async function updateSpace(
         },
       },
     });
+    await realtimeAccessChanged(updated.id);
     return buildSpaceSummary(updated, liveActor, memberRole, counts);
   } catch (error) {
     mapSpaceDbError(error);
@@ -770,7 +772,7 @@ export async function deleteSpace(
   const db = await ensureDbReady();
   const now = new Date();
 
-  let result: { deleted: true; slug: string; assetStorageKeys: string[] };
+  let result: { deleted: true; slug: string; spaceId: string; assetStorageKeys: string[] };
   try {
     result = await db.transaction(async (tx) => {
       // Lock the space row FIRST with FOR UPDATE, then re-read live actor role.
@@ -853,12 +855,14 @@ export async function deleteSpace(
       return {
         deleted: true as const,
         slug: space.slug,
+        spaceId: space.id,
         assetStorageKeys: assetRows.map((row) => row.storageKey),
       };
     });
   } catch (error) {
     mapSpaceDbError(error);
   }
+  await realtimeAccessChanged(result.spaceId);
 
   // The stored objects are removed later by the purge job. Only drop locally cached copies now.
   if (result.assetStorageKeys.length > 0) {
@@ -1283,6 +1287,7 @@ export async function updateSpaceMemberRole(
       };
     });
     await recordAuditEventSafe(db, outcome.audit);
+    await realtimeAccessChanged(outcome.audit.spaceId);
     return outcome.item;
   } catch (error) {
     mapSpaceDbError(error);
@@ -1380,6 +1385,7 @@ export async function removeSpaceMember(
       };
     });
     await recordAuditEventSafe(db, outcome.audit);
+    await realtimeAccessChanged(outcome.audit.spaceId);
     return outcome.result;
   } catch (error) {
     mapSpaceDbError(error);

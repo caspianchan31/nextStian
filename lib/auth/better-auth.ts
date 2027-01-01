@@ -18,8 +18,20 @@ import {
 import { normalizeEmail, normalizeUserName } from './setup';
 import { getOidcConfig } from './oidc';
 import { extractOidcGroups, syncOidcGroupMemberships } from './oidc-groups';
+import { realtimeAccessChanged } from '@/lib/realtime/hooks';
 
 const SENSITIVE_LOG_KEY_RE = /(?:param|password|token|secret|hash|cookie|authorization|key)/i;
+
+/** Better Auth endpoints that end one or more sessions. */
+const SESSION_ENDING_PATHS = new Set([
+  '/sign-out',
+  '/revoke-session',
+  '/revoke-sessions',
+  '/revoke-other-sessions',
+  '/change-password',
+  '/reset-password',
+  '/delete-user',
+]);
 
 function sanitizeLogArg(arg: unknown): string {
   if (arg instanceof Error) {
@@ -434,6 +446,10 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
             reservation?.release();
           }
           // All other errors (401/403/etc.): keep the reserved slot consumed as a failure.
+        }
+        /* Ended sessions leave realtime rooms at once instead of at the next recheck. */
+        if (SESSION_ENDING_PATHS.has(ctx.path) && !isErrorResult(ctx.context.returned).isError) {
+          await realtimeAccessChanged();
         }
       }),
     },

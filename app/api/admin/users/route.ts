@@ -10,6 +10,7 @@ import { isOwnerRole, type SpaceRole, type UserPrincipal, type UserRole } from '
 import { DEFAULT_SPACE_ID, ensureDbReady, schema, type AppTx } from '@/lib/db';
 import { DocsError } from '@/lib/errors';
 import { isExpired } from '@/lib/governance/expiry';
+import { realtimeAccessChanged } from '@/lib/realtime/hooks';
 
 export interface PublicUserSummary {
   id: string;
@@ -309,6 +310,7 @@ async function removeUserById(actor: UserPrincipal, id: string) {
   }
 
   await recordUserEvent(actor, id, 'user.removed');
+  await realtimeAccessChanged();
   return { ok: true, removedUserId: id };
 }
 
@@ -456,6 +458,7 @@ export async function PATCH(request: Request) {
           metadata: { ...change.main, reason: 'site_role_changed' },
         });
       }
+      if (change && change.from !== role) await realtimeAccessChanged();
       return { user: serializeUserRow(updated) };
     }
 
@@ -479,6 +482,7 @@ export async function PATCH(request: Request) {
         return { sessions: sessions.length, tokens, keys };
       });
       await recordUserEvent(actor, id, 'user.access_revoked', counts);
+      await realtimeAccessChanged();
       return { ok: true, ...counts };
     }
 
@@ -542,6 +546,7 @@ export async function PATCH(request: Request) {
       }
 
       await recordUserEvent(actor, id, 'user.disabled');
+      await realtimeAccessChanged();
       return { user: serializeUserRow(updated) };
     }
 
@@ -637,6 +642,7 @@ export async function PATCH(request: Request) {
       }
 
       await recordUserEvent(actor, id, 'user.password_reset');
+      await realtimeAccessChanged();
       return { ok: true, userId: id };
     }
 

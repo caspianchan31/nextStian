@@ -17,6 +17,8 @@ export const INJECTION_FIELD = 'nextstian-injections';
 /** Close and refusal reasons a client sees. */
 export const CLOSE_REVOKED = 'permission-revoked';
 export const CLOSE_REBUILT = 'room-rebuilt';
+/** The page was deleted; nothing in the room is saved any more. */
+export const CLOSE_DELETED = 'page-deleted';
 export const DENY_STALE = 'stale-generation';
 export const DENY_UNAUTHENTICATED = 'unauthenticated';
 export const DENY_FORBIDDEN = 'forbidden';

@@ -39,6 +39,7 @@ import {
 } from '../docs/service';
 import { assertNoNul, validateDocument } from '../docs/validate';
 import { DocsError } from '../errors';
+import { realtimePagesChanged, withRealtimeWrite } from '../realtime/hooks';
 import {
   dispatchQueuedWebhookEvents,
   enqueueWebhookEventsTx,
@@ -923,6 +924,34 @@ export async function approveProposal(
     }
   | { conflict: true; proposal: ProposalDetail }
 > {
+  /* A live room on the page saves first; the stale proposal rules then apply as usual. */
+  return withRealtimeWrite(
+    async () => {
+      if (typeof proposalId !== 'string') return [];
+      const db = await ensureDbReady();
+      const [row] = await db
+        .select({ documentId: schema.proposals.documentId })
+        .from(schema.proposals)
+        .where(eq(schema.proposals.id, proposalId.trim()))
+        .limit(1);
+      return row?.documentId ? [row.documentId] : [];
+    },
+    () => approveProposalNow(actor, proposalId, options),
+  );
+}
+
+async function approveProposalNow(
+  actor: UserPrincipal,
+  proposalId: string,
+  options?: { reviewNote?: string },
+): Promise<
+  | {
+      conflict: false;
+      proposal: ProposalDetail;
+      document: { id: string; spaceSlug: string; path: string; version: number };
+    }
+  | { conflict: true; proposal: ProposalDetail }
+> {
   if (actor.kind !== 'user') {
     throw new DocsError('forbidden', 'Only signed-in human users can approve proposals');
   }
@@ -1399,6 +1428,7 @@ export async function approveProposal(
   }
 
   void dispatchQueuedWebhookEvents(queued);
+  realtimePagesChanged(initial.space.id);
 
   return {
     conflict: false,
