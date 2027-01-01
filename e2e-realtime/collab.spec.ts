@@ -88,10 +88,11 @@ test('a word being spelt by an input method survives typing from someone else', 
   const cdp = await page.context().newCDPSession(page);
   await cdp.send('Input.imeSetComposition', { text: 'zhong', selectionStart: 5, selectionEnd: 5 });
   await typeAfter(peer, '第二段。', '组字时别人输入');
-  await expect(prose(page)).toContainText('第二段。组字时别人输入');
+  await expect(prose(peer)).toContainText('第二段。组字时别人输入');
   await cdp.send('Input.imeSetComposition', { text: '中文', selectionStart: 2, selectionEnd: 2 });
   await cdp.send('Input.insertText', { text: '中文' });
 
+  /* Someone else's typing waits while a word is spelt and shows up once it is done. */
   for (const view of [page, peer]) {
     await expect(prose(view)).toContainText('第一段。中文');
     await expect(prose(view)).toContainText('第二段。组字时别人输入');
