@@ -4,7 +4,7 @@ import { ApiError } from '@/lib/client/api';
 import type { ProposalSummary } from '@/lib/client/proposals';
 import { orderForBulkApproval, runBulkApproval, supersededProposalIds } from '@/lib/client/proposals-bulk';
 import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema } from '@/lib/db';
-import { createDoc, readDoc } from '@/lib/docs/service';
+import { createDoc, patchSection, readDoc } from '@/lib/docs/service';
 import { approveProposal, createProposal, listProposals } from '@/lib/proposals/service';
 
 vi.mock('server-only', () => ({}));
@@ -55,7 +55,17 @@ describe('bulk approval order', () => {
     ];
     expect([...supersededProposalIds(items)].sort()).toEqual(['create-old', 'edit-old']);
   });
-});
+
+  it('expects section edits of one page to collide only on the same heading or with whole-page edits', () => {
+    const patch = (heading: string) => ({ action: 'patch_section' as const, documentId: 'doc_a', targetHeading: heading });
+    const items = [
+      proposal('alpha-old', 1, patch('Alpha')),
+      proposal('beta', 2, patch('Beta')),
+      proposal('alpha-new', 3, patch('Alpha')),
+      proposal('replace-old', 0, { documentId: 'doc_a' }),
+    ];
+    expect([...supersededProposalIds(items)].sort()).toEqual(['alpha-old', 'replace-old']);
+  });});
 
 describe('bulk approval summary', () => {
   it('leaves older proposals pending when the newer one for that page fails', async () => {
@@ -106,6 +116,23 @@ describe('bulk approval summary', () => {
   });
 });
 
+describe('bulk approval of section edits', () => {
+  it('still runs older edits of other sections when a newer one for the page fails', async () => {
+    const patch = (heading: string) => ({ action: 'patch_section' as const, documentId: 'doc_a', targetHeading: heading });
+    const calls: string[] = [];
+    const result = await runBulkApproval(
+      [proposal('alpha-old', 1, patch('Alpha')), proposal('beta', 2, patch('Beta')), proposal('alpha-new', 3, patch('Alpha'))],
+      async (id) => {
+        calls.push(id);
+        if (id === 'alpha-new') throw new ApiError(500, {});
+        return { conflict: false };
+      },
+    );
+    expect(calls).toEqual(['alpha-new', 'beta']);
+    expect(result.approved.map((item) => item.id)).toEqual(['beta']);
+    expect(result.failed.map((item) => item.proposal.id)).toEqual(['alpha-new', 'alpha-old']);
+  });
+});
 describe('bulk approval against the single-proposal service', () => {
   const owner = createUserPrincipal({ id: 'bulk-owner', email: 'bulk@example.com', name: 'Owner', role: 'owner' });
   const bot = createApiKeyPrincipal({
@@ -162,4 +189,28 @@ describe('bulk approval against the single-proposal service', () => {
     expect(live.version).toBe(page.version + 1);
     expect(live.content).toContain('newer');
   });
-});
+
+  it('merges edits to different sections of one page and leaves a second edit of the same section stale', async () => {
+    const sections = (alpha: string, beta: string) => source(`## Alpha\n\n${alpha}\n\n## Beta\n\n${beta}`);
+    const page = await createDoc(owner, { space: 'main', path: 'bulk-sections.mdx', content: sections('a1', 'b1') });
+    const propose = async (heading: string, content: string) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const result = await patchSection(bot, { space: 'main', path: page.path, heading, content, expectedVersion: page.version });
+      return result.proposalId!;
+    };
+    const alphaOld = await propose('Alpha', 'a-old');
+    const beta = await propose('Beta', 'b2');
+    const alphaNew = await propose('Alpha', 'a2');
+    const { proposals } = await listProposals(owner, { spaceSlug: 'main', status: 'pending' });
+    const mine = proposals.filter((item) => item.documentId === page.docId);
+    expect(mine.every((item) => item.outdated === null)).toBe(true);
+
+    const result = await runBulkApproval(mine, (id) => approveProposal(owner, id));
+
+    expect(result.approved.map((item) => item.id)).toEqual([alphaNew, beta]);
+    expect(result.stale.map((item) => item.id)).toEqual([alphaOld]);
+    expect(result.failed).toEqual([]);
+    const live = await readDoc(owner, page.path, 'main');
+    expect(live.version).toBe(page.version + 2);
+    expect(live.content).toBe(sections('a2', 'b2'));
+  });});

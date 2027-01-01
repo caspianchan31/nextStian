@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, or, sql } from 'drizzle-orm';
 import {
   canWriteSpaceWithRole,
   effectiveSpaceRole,
@@ -24,6 +24,7 @@ import {
   type PagePermissionDocument,
 } from '../docs/page-permissions';
 import { hashContent, insertRevisionTx, newDocId } from '../docs/revisions';
+import { rebaseSectionEdit } from '../docs/sections';
 import { attachToDirectoryPagesTx } from '../docs/directory-pages';
 import {
   bumpSpaceStatsTx,
@@ -56,6 +57,65 @@ const PROPOSAL_STATUS_PRIORITY = sql<number>`CASE ${schema.proposals.status}
 END`;
 
 const formatOf = (docPath: string): 'md' | 'mdx' => (docPath.endsWith('.md') ? 'md' : 'mdx');
+
+/**
+ * What a `patch_section` proposal merges as after its page got a newer version: the proposed
+ * section put into the live page. Null when the section changed since the base version, cannot
+ * be found exactly once, or the base version's content is gone; such a proposal goes stale.
+ */
+function rebasedSectionContent(
+  row: Pick<ProposalRow, 'action' | 'targetHeading' | 'path' | 'proposedContent'>,
+  live: { path: string; content: string },
+  baseContent: string | null | undefined,
+): string | null {
+  if (row.action !== 'patch_section' || !row.targetHeading || typeof baseContent !== 'string') return null;
+  const format = formatOf(live.path);
+  if (formatOf(row.path) !== format) return null;
+  return rebaseSectionEdit({
+    base: baseContent,
+    proposed: row.proposedContent,
+    live: live.content,
+    heading: row.targetHeading,
+    format,
+  });
+}
+
+/** Base version content of edit proposals, read from the target document's own revisions. */
+async function loadBaseContents(
+  db: AppDbOrTx,
+  rows: readonly Pick<ProposalRow, 'id' | 'spaceId' | 'documentId' | 'baseVersion'>[],
+): Promise<Map<string, string>> {
+  const wanted = rows.filter((row) => row.documentId !== null && row.baseVersion !== null);
+  const contents = new Map<string, string>();
+  if (wanted.length === 0) return contents;
+  const revisions = await db
+    .select({
+      spaceId: schema.revisions.spaceId,
+      documentId: schema.revisions.documentId,
+      version: schema.revisions.version,
+      content: schema.revisions.content,
+    })
+    .from(schema.revisions)
+    .where(
+      or(
+        ...wanted.map((row) =>
+          and(
+            eq(schema.revisions.spaceId, row.spaceId),
+            eq(schema.revisions.documentId, row.documentId!),
+            eq(schema.revisions.version, row.baseVersion!),
+          ),
+        ),
+      ),
+    );
+  const byKey = new Map(
+    revisions.map((revision) => [`${revision.spaceId}\0${revision.documentId}\0${revision.version}`, revision.content]),
+  );
+  for (const row of wanted) {
+    const content = byKey.get(`${row.spaceId}\0${row.documentId}\0${row.baseVersion}`);
+    if (content !== undefined) contents.set(row.id, content);
+  }
+  return contents;
+}
 
 /**
  * Pages approved from other create proposals while this one was pending, sitting directly under
@@ -149,7 +209,11 @@ export interface ProposalSummary {
 }
 
 export interface ProposalOutdated {
-  /** `page_changed`: the page has a newer version. `page_deleted`: the page is gone. `path_taken`: a page now exists at a create proposal's path. */
+  /**
+   * `page_changed`: the page has a newer version (for `patch_section`, one whose target section
+   * changed too). `page_deleted`: the page is gone. `path_taken`: a page now exists at a create
+   * proposal's path.
+   */
   reason: 'page_changed' | 'page_deleted' | 'path_taken';
   /** The live page version when `reason` is `page_changed`, otherwise null. */
   currentVersion: number | null;
@@ -163,6 +227,11 @@ export interface ProposalDetail extends ProposalSummary {
   currentVersion: number | null;
   /** Pre-merge baseline content: `''` for `create`, or historical revision content matching `baseVersion` (null if unavailable). */
   baseContent: string | null;
+  /**
+   * Set on pending `patch_section` proposals whose page has a newer version but whose section
+   * did not change: the content approval will write, the proposed section in the live page.
+   */
+  rebasedContent?: string | null;
 }
 
 export interface CreateProposalInput {
@@ -230,12 +299,31 @@ async function findOutdatedProposals(
         .where(inArray(schema.documents.id, documentIds))
     : [];
   const documentsById = new Map(documents.map((row) => [row.id, row]));
+  const moved: ProposalRow[] = [];
   for (const row of edits) {
     const document = row.documentId ? documentsById.get(row.documentId) : undefined;
     if (!document || document.spaceId !== row.spaceId || document.deletedAt !== null) {
       outdated.set(row.id, { reason: 'page_deleted', currentVersion: null });
-    } else if (row.baseVersion === null || document.version !== row.baseVersion) {
+    } else if (row.baseVersion === null) {
       outdated.set(row.id, { reason: 'page_changed', currentVersion: document.version });
+    } else if (document.version !== row.baseVersion) {
+      if (row.action === 'patch_section') moved.push(row);
+      else outdated.set(row.id, { reason: 'page_changed', currentVersion: document.version });
+    }
+  }
+  if (moved.length > 0) {
+    const [live, bases] = await Promise.all([
+      db
+        .select({ id: schema.documents.id, path: schema.documents.path, content: schema.documents.content })
+        .from(schema.documents)
+        .where(inArray(schema.documents.id, Array.from(new Set(moved.map((row) => row.documentId!))))),
+      loadBaseContents(db, moved),
+    ]);
+    const liveById = new Map(live.map((row) => [row.id, row]));
+    for (const row of moved) {
+      const page = liveById.get(row.documentId!);
+      if (page && rebasedSectionContent(row, page, bases.get(row.id)) !== null) continue;
+      outdated.set(row.id, { reason: 'page_changed', currentVersion: documentsById.get(row.documentId!)!.version });
     }
   }
 
@@ -407,13 +495,14 @@ async function buildProposalDetail(
   row: ProposalRow,
   spaceSlug: string,
 ): Promise<ProposalDetail> {
-  let liveDoc: { content: string; version: number } | undefined;
+  let liveDoc: { content: string; version: number; path: string } | undefined;
 
   if (row.documentId) {
     const [byId] = await db
       .select({
         content: schema.documents.content,
         version: schema.documents.version,
+        path: schema.documents.path,
       })
       .from(schema.documents)
       .where(
@@ -436,6 +525,7 @@ async function buildProposalDetail(
       .select({
         content: schema.documents.content,
         version: schema.documents.version,
+        path: schema.documents.path,
       })
       .from(schema.documents)
       .where(
@@ -450,6 +540,7 @@ async function buildProposalDetail(
   }
 
   let baseContent: string | null = null;
+  let baseFromDocument = false;
   if (row.action === 'create') {
     baseContent = '';
   } else if (row.baseVersion !== null) {
@@ -467,6 +558,7 @@ async function buildProposalDetail(
         .limit(1);
       if (revByDoc) {
         baseContent = revByDoc.content;
+        baseFromDocument = true;
       }
     }
 
@@ -487,12 +579,18 @@ async function buildProposalDetail(
     }
   }
 
+  const rebasedContent =
+    row.status === 'pending' && liveDoc && row.baseVersion !== null && liveDoc.version !== row.baseVersion
+      ? rebasedSectionContent(row, liveDoc, baseFromDocument ? baseContent : null)
+      : null;
+
   return {
     ...toProposalSummary(row, spaceSlug),
     proposedContent: row.proposedContent,
     currentContent: liveDoc?.content ?? null,
     currentVersion: liveDoc?.version ?? null,
     baseContent,
+    ...(rebasedContent !== null ? { rebasedContent } : {}),
   };
 }
 
@@ -1097,18 +1195,29 @@ export async function approveProposal(
             .limit(1)
         : [];
 
+      const pageMoved =
+        liveDoc !== undefined &&
+        liveDoc.deletedAt === null &&
+        lockedProposal.baseVersion !== null &&
+        liveDoc.version !== lockedProposal.baseVersion;
+      const rebased = pageMoved && liveDoc
+        ? rebasedSectionContent(lockedProposal, liveDoc, (await loadBaseContents(tx, [lockedProposal])).get(lockedProposal.id))
+        : null;
+
       const isStale =
         !liveDoc ||
         liveDoc.deletedAt !== null ||
         lockedProposal.baseVersion === null ||
-        liveDoc.version !== lockedProposal.baseVersion;
+        (liveDoc.version !== lockedProposal.baseVersion && rebased === null);
 
       if (isStale) {
         // Persist stale status and return normally so the transaction COMMITS!
         const defaultReason =
           !liveDoc || liveDoc.deletedAt !== null
             ? 'Target document was deleted since this proposal was created'
-            : `Base version v${lockedProposal.baseVersion} is stale (current live version is v${liveDoc.version})`;
+            : lockedProposal.action === 'patch_section' && lockedProposal.baseVersion !== null
+              ? `Section "${lockedProposal.targetHeading ?? ''}" changed since base version v${lockedProposal.baseVersion} (current live version is v${liveDoc.version})`
+              : `Base version v${lockedProposal.baseVersion} is stale (current live version is v${liveDoc.version})`;
         const [staleRow] = await tx
           .update(schema.proposals)
           .set({
@@ -1123,13 +1232,11 @@ export async function approveProposal(
         return { conflict: true, proposalRow: staleRow, spaceSlug: lockedSpace.slug };
       }
 
+      const mergedContent = rebased ?? lockedProposal.proposedContent;
       // Defense-in-depth MDX validation
-      const { data: fm } = validateDocument(
-        lockedProposal.proposedContent,
-        formatOf(liveDoc.path),
-      );
+      const { data: fm } = validateDocument(mergedContent, formatOf(liveDoc.path));
       const description = typeof fm.description === 'string' ? fm.description : '';
-      const contentHash = hashContent(lockedProposal.proposedContent);
+      const contentHash = hashContent(mergedContent);
       const nextVersion = liveDoc.version + 1;
 
       const updatedDocs = await tx
@@ -1137,7 +1244,7 @@ export async function approveProposal(
         .set({
           title: fm.title,
           description,
-          content: lockedProposal.proposedContent,
+          content: mergedContent,
           frontmatter: fm,
           contentHash,
           version: nextVersion,
@@ -1176,12 +1283,19 @@ export async function approveProposal(
         path: liveDoc.path,
         title: fm.title,
         description,
-        content: lockedProposal.proposedContent,
+        content: mergedContent,
         frontmatter: fm,
         contentHash,
         version: nextVersion,
         action: lockedProposal.action,
-        summary: revisionSummary,
+        summary:
+          rebased === null
+            ? revisionSummary
+            : [
+                summaryParts[0],
+                `基于 v${lockedProposal.baseVersion} 的章节修改套用到 v${liveDoc.version}`,
+                ...summaryParts.slice(1),
+              ].join(' · ').slice(0, 240),
         actor: { type: 'user', id: actor.userId, name: dualActorName },
         createdAt: now,
       });
