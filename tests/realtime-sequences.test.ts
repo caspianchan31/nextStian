@@ -88,7 +88,7 @@ interface Stats {
 }
 
 /** Runs one sequence and checks the invariants; returns what happened, for the log. */
-async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200) {
+async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200, flushTimeoutMs?: number) {
   const db = await resetDbForTests({ dataDir: 'memory://' });
   await db.insert(schema.user).values(
     [owner, ...editors].map((user) => ({ id: user.userId, name: user.name, email: user.email, emailVerified: true, role: user.role })),
@@ -98,7 +98,7 @@ async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200) {
   const cookies = await Promise.all(editors.map((user) => signIn(user)));
 
   /* An empty room unloads at once here, so going offline together rebuilds it, as in PR 1. */
-  const server = await serveRealtime({ saveDebounceMs, saveMaxDebounceMs: 5 * saveDebounceMs, limits: { roomIdleMs: 0 } });
+  const server = await serveRealtime({ saveDebounceMs, saveMaxDebounceMs: 5 * saveDebounceMs, flushTimeoutMs, limits: { roomIdleMs: 0 } });
   const clients: TestClient[] = [];
   const online = [true, true];
   const markers = new Map<string, { author: string; op: number }>();
@@ -335,13 +335,48 @@ describe('realtime room under random sequences', () => {
     ]);
   });
 
+  it('hands back typing done offline into a paragraph a restore removed', async () => {
+    /* The restore only deletes; before the fix the reconnecting client looked as if it had seen it. */
+    await runSequence([
+      { kind: 'insert', who: 0, at: 0, wait: false },
+      { kind: 'append', who: 0, at: 0, wait: true },
+      { kind: 'offline', who: 0 },
+      { kind: 'save' },
+      { kind: 'restore', back: 1 },
+      { kind: 'save' },
+      { kind: 'append', who: 0, at: 0, wait: false },
+    ]);
+  });
+
+  it.each([
+    ['in time', undefined],
+    ['after the restore gave up waiting', 15],
+  ])('restores the original over typing the restore had to save first, saved %s', async (_when, flushTimeoutMs) => {
+    /* A slow save used to finish after the restore and set the room back to the version it saved. */
+    await runSequence(
+      [
+        { kind: 'settle' },
+        { kind: 'append', who: 0, at: 1, wait: true },
+        { kind: 'online', who: 1 },
+        { kind: 'restore', back: 3 },
+      ],
+      undefined,
+      200,
+      flushTimeoutMs,
+    );
+  });
+
   it('keeps every word through random sequences', { timeout: 600_000 }, async () => {
     const stats: Stats = { runs: 0, markers: 0, handedBack: 0, rebuilt: 0, mcpWrites: 0, restores: 0 };
     await fc.assert(
       fc.asyncProperty(fc.array(opArbitrary, { minLength: 4, maxLength: 24 }), async (ops) => {
         await runSequence(ops, stats);
       }),
-      { numRuns: Number(process.env.REALTIME_SEQUENCE_RUNS ?? 40) },
+      {
+        numRuns: Number(process.env.REALTIME_SEQUENCE_RUNS ?? 40),
+        /* Replays a CI failure: set this to the seed in its report. */
+        ...(process.env.REALTIME_SEQUENCE_SEED ? { seed: Number(process.env.REALTIME_SEQUENCE_SEED) } : {}),
+      },
     );
     console.log(`realtime sequences: ${JSON.stringify(stats)}`);
   });

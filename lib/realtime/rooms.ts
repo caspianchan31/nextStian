@@ -36,6 +36,7 @@ import {
   FIELD,
   INJECTED,
   INJECTED_ACK,
+  INJECTION_FIELD,
   REALTIME_PATH,
 } from './protocol';
 
@@ -102,6 +103,8 @@ interface Room {
   /** The version this generation saved last, so its next save folds into the same revision. */
   run?: { generation: string; version: number };
   lock: Promise<unknown>;
+  /** A save an external write stopped waiting for; the lock is held until it ends. */
+  draining?: Promise<unknown>;
   /**
    * Why the room's changes are not saved: `no-editor` when nobody left may edit, `unsavable`
    * when the content does not convert back, `stale` when the page moved on without the room.
@@ -214,7 +217,7 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
 
   function withLock<T>(room: Room, task: () => Promise<T>): Promise<T> {
     const run = room.lock.then(task, task);
-    room.lock = run.catch(() => undefined);
+    room.lock = run.catch(() => undefined).then(() => room.draining);
     return run;
   }
 
@@ -611,17 +614,25 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
       if (!room) return write();
       return withLock(room, async () => {
         if (room.doc) {
+          const save = saveNow(room);
           let timer: NodeJS.Timeout | undefined;
-          const timeout = new Promise<never>((_, reject) => {
-            timer = setTimeout(
-              () => reject(new DocsError('version_conflict', 'The page is being edited; try again')),
-              options.flushTimeoutMs ?? 2_000,
-            );
+          const timeout = new Promise<false>((resolve) => {
+            timer = setTimeout(() => resolve(false), options.flushTimeoutMs ?? 2_000);
           });
+          let saved: boolean;
           try {
-            await Promise.race([saveNow(room), timeout]);
+            saved = await Promise.race([save.then(() => true), timeout]);
           } finally {
             clearTimeout(timer);
+          }
+          if (!saved) {
+            /* The caller gets a conflict now, but nothing else runs in the room until this save ends. */
+            room.draining = save
+              .catch(() => undefined)
+              .finally(() => {
+                room.draining = undefined;
+              });
+            throw new DocsError('version_conflict', 'The page is being edited; try again');
           }
           if (room.conflict) throw new DocsError('version_conflict', 'The page has unsaved changes; try again');
         }
@@ -646,7 +657,11 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
         if (room.base && roomSource(room) === room.base.source) {
           const next = base.block.schema.nodeFromJSON(base.block.content);
           const doc = room.doc;
-          doc.transact(() => updateYFragment(doc, doc.getXmlFragment(FIELD), next, { mapping: new Map(), isOMark: new Map() }), LOCAL);
+          doc.transact(() => {
+            updateYFragment(doc, doc.getXmlFragment(FIELD), next, { mapping: new Map(), isOMark: new Map() });
+            /* A version that only deletes would leave the clock where it was; this moves it. */
+            doc.getMap(INJECTION_FIELD).set('count', room.injections.length + 1);
+          }, LOCAL);
           room.base = base;
           if (roomSource(room) === base.source) {
             room.injections.push(Y.getState(doc.store, doc.clientID));
