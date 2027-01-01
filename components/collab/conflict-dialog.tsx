@@ -21,7 +21,7 @@ const TITLES: Record<ConflictOperation, string> = {
 
 const ACTION_LABELS: Record<string, string> = {
   baseline: '纳入版本管理',
-  import: '导入文档',
+  import: '导入页面',
   create: '新建页面',
   patch_section: '修改章节',
   replace: '整篇保存',

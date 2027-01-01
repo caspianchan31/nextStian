@@ -71,7 +71,7 @@ export async function renderDraftPreview(input: {
     const { body } = await renderMarkdown(splitFrontmatter(content).body, format);
     return { ok: true, body };
   } catch (error) {
-    if (error instanceof DocsError) return { ok: false, error: `这篇文档无法解析：${error.message}` };
+    if (error instanceof DocsError) return { ok: false, error: `这个页面无法解析：${error.message}` };
     console.error('Draft preview failed:', error instanceof Error ? error.message : 'unknown error');
     return { ok: false, error: '预览暂时不可用' };
   } finally {

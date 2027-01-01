@@ -154,6 +154,9 @@ async function main() {
     `[docs:import] Imported into space "${result.spaceSlug}" (mode=${args.mode}): ` +
       `${result.importedDocs} doc(s) imported, ${result.skippedDocs} skipped, ${result.importedMeta} meta.json updated.`,
   );
+  for (const file of result.skippedFiles) {
+    console.log(`  - skipped ${file.path} (${file.reason})`);
+  }
 }
 
 const isDirectEntry =

@@ -373,7 +373,7 @@ export function AssetDrawer({
                     {scope === 'page' && documentId ? '本页还没有图片' : '还没有图片'}
                   </div>
                   <p className="text-[11.5px] leading-relaxed text-[var(--lg-text-3)]">
-                    支持 {ASSET_FORMAT_HINT}，上传后可直接复制 Markdown 嵌入文档。
+                    支持 {ASSET_FORMAT_HINT}，上传后可直接复制 Markdown 嵌入页面。
                   </p>
                 </div>
               ) : (

@@ -894,7 +894,7 @@ function SidebarBody({
           />
         ) : (
           <div className="px-2.5 py-2 text-[12px] text-[var(--lg-text-3)]">
-            该空间暂无文档
+            该空间暂无页面
           </div>
         )}
       </div>

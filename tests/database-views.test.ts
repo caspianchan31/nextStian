@@ -234,7 +234,7 @@ describe('database definitions and row values', () => {
       .select({ version: schema.revisions.version, summary: schema.revisions.summary })
       .from(schema.revisions)
       .where(eq(schema.revisions.documentId, first.docId));
-    expect(revisions.map((item) => item.summary).sort()).toEqual(['新建文档', '更新属性'].sort());
+    expect(revisions.map((item) => item.summary).sort()).toEqual(['新建页面', '更新属性'].sort());
     expect(revisions.find((item) => item.summary === '更新属性')?.version).toBe(two.version + 1);
     const other = await updatePageProperties(owner, 'main', first.docId, { set: { points: 9 }, expectedVersion: two.version + 1 });
     const after = await db.select().from(schema.revisions).where(eq(schema.revisions.documentId, first.docId));

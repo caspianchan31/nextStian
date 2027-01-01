@@ -89,7 +89,7 @@ test('a page icon set from the title shows in the tree, breadcrumbs and search, 
   await expect(crumbs).toContainText(parent);
 
   await page.keyboard.press('Control+k');
-  await page.getByPlaceholder('搜索文档内容、页面或快捷指令…').fill(parent);
+  await page.getByPlaceholder('搜索页面标题、内容或快捷指令…').fill(parent);
   const result = page.getByRole('option').filter({ hasText: parent }).first();
   await expect(result.locator('[data-page-icon="emoji"]')).toHaveText('🚀');
   await page.keyboard.press('Escape');

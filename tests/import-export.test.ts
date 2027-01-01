@@ -314,6 +314,8 @@ describe('import/export engine — directory & ZIP roundtrip', () => {
     const skipZip = zipSync({
       'index.mdx': strToU8('---\ntitle: ShouldNotOverwrite\n---\n\nIgnored'),
       'new.mdx': strToU8('---\ntitle: New\n---\n\nAdded'),
+      'meta.json': strToU8(JSON.stringify({ title: 'Ignored', pages: ['index', 'old', 'new'] })),
+      'notes.txt': strToU8('not a page'),
     });
     const skipRes = await importFromZip(skipZip, { mode: 'skip-existing' });
     expect(skipRes).toEqual({
@@ -321,6 +323,11 @@ describe('import/export engine — directory & ZIP roundtrip', () => {
       importedDocs: 1,
       skippedDocs: 1,
       importedMeta: 0,
+      skippedFiles: [
+        { path: 'notes.txt', reason: 'unsupported_type' },
+        { path: 'index.mdx', reason: 'exists' },
+        { path: 'meta.json', reason: 'exists' },
+      ],
       errors: [],
     });
 

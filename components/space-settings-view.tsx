@@ -489,7 +489,7 @@ function DeleteSpaceModal({ open, space, onClose, onDeleted }: DeleteSpaceModalP
             永久删除知识空间
           </h3>
           <p id={bodyId} className="mt-1 text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
-            此操作将永久删除空间 <code className="lg-mono text-[var(--lg-text)]">{space.slug}</code> 及其下的文档、修订快照与成员配置，且不可恢复。
+            此操作将永久删除空间 <code className="lg-mono text-[var(--lg-text)]">{space.slug}</code> 及其下的页面、修订快照与成员配置，且不可恢复。
           </p>
         </div>
       </div>
@@ -582,7 +582,7 @@ function ConfirmPublicVisibilityModal({
       <p id={bodyId} className="mt-3 text-[13px] leading-relaxed text-[var(--lg-text-2)]">
         将空间 <strong className="font-semibold text-[var(--lg-text)]">{space.name}</strong>
         （<code className="lg-mono text-[12px] text-[var(--lg-text)]">{space.slug}</code>）切换为{' '}
-        <strong className="font-semibold text-[var(--lg-text)]">Public · 公开</strong> 后，该空间内所有文档将对互联网匿名访客可读，并出现在匿名{' '}
+        <strong className="font-semibold text-[var(--lg-text)]">Public · 公开</strong> 后，该空间内所有页面将对互联网匿名访客可读，并出现在匿名{' '}
         <code className="lg-mono text-[12px] text-[var(--lg-text)]">
           /llms.txt?space={space.slug}
         </code>{' '}
@@ -590,7 +590,7 @@ function ConfirmPublicVisibilityModal({
       </p>
 
       <div className="mt-3.5 rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--lg-text-2)]">
-        请确认该空间不包含内部机密、凭据或仅限团队查阅的文档；如仅需团队成员可读，建议保持{' '}
+        请确认该空间不包含内部机密、凭据或仅限团队查阅的页面；如仅需团队成员可读，建议保持{' '}
         <strong className="font-medium text-[var(--lg-text)]">Internal · 团队内</strong>。
       </div>
 
@@ -1132,7 +1132,7 @@ export function SpaceSettingsView({
             </div>
             <div className="flex items-center justify-between gap-2">
               <span className="lg-mono text-[11.5px] text-[var(--lg-text-3)]">
-                {space.docCount} 篇文档 · v{space.version}
+                {space.docCount} 个页面 · v{space.version}
               </span>
               <div className="flex items-center gap-2">
                 <button

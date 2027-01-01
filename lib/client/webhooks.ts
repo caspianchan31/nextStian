@@ -55,24 +55,24 @@ export const WEBHOOK_EVENT_META: Record<
   { label: string; group: 'doc' | 'proposal'; description: string }
 > = {
   'doc.created': {
-    label: '新建文档',
+    label: '新建页面',
     group: 'doc',
-    description: '文档首次创建并写入空间时触发',
+    description: '页面首次创建并写入空间时触发',
   },
   'doc.updated': {
-    label: '更新文档',
+    label: '更新页面',
     group: 'doc',
     description: '正文替换、章节 Patch、Frontmatter 更新或移动重命名时触发',
   },
   'doc.deleted': {
-    label: '软删文档',
+    label: '软删页面',
     group: 'doc',
-    description: '文档被软删除移出发布视图时触发',
+    description: '页面被软删除移出发布视图时触发',
   },
   'doc.restored': {
-    label: '恢复文档',
+    label: '恢复页面',
     group: 'doc',
-    description: '从历史修订或软删状态恢复文档时触发',
+    description: '从历史修订或软删状态恢复页面时触发',
   },
   'proposal.created': {
     label: '新建提案',
@@ -82,7 +82,7 @@ export const WEBHOOK_EVENT_META: Record<
   'proposal.approved': {
     label: '批准合并提案',
     group: 'proposal',
-    description: '人类编辑批准并合并提案至正式文档时触发',
+    description: '人类编辑批准并合并提案至正式页面时触发',
   },
   'proposal.rejected': {
     label: '驳回提案',

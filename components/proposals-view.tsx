@@ -393,7 +393,7 @@ export function ProposalsView({
           ? `审批意见：${updated.reviewNote}`
           : wasStale
             ? '过期提案已归档为已驳回，列表已清理'
-            : 'Agent 可基于最新文档重新提交',
+            : 'Agent 可基于页面最新内容重新提交',
       });
       await Promise.all([loadList(true), refreshStats(spaceSlug)]);
     } catch (error) {
@@ -431,20 +431,20 @@ export function ProposalsView({
     ? detail.status === 'approved' || detail.status === 'rejected'
       ? detail.action === 'create'
         ? detail.status === 'approved'
-          ? '合并前基线（新建文档）'
-          : '基线版本（新建文档）'
+          ? '合并前基线（新建页面）'
+          : '基线版本（新建页面）'
         : detail.baseVersion !== null
           ? `${detail.status === 'approved' ? '合并前基线' : '基线版本'} · v${detail.baseVersion}`
           : '基线版本'
       : detail.action === 'create'
         ? detail.currentVersion !== null
-          ? `新文档（线上已存在 v${detail.currentVersion}）`
-          : '新文档（线上尚不存在）'
+          ? `新页面（线上已存在 v${detail.currentVersion}）`
+          : '新页面（线上尚不存在）'
         : detail.currentVersion !== null
           ? `当前线上版本 · v${detail.currentVersion}`
           : detail.baseVersion !== null
-            ? `基线版本 · v${detail.baseVersion}（目标文档已删除）`
-            : '基线版本（目标文档已删除）'
+            ? `基线版本 · v${detail.baseVersion}（目标页面已删除）`
+            : '基线版本（目标页面已删除）'
     : '当前线上版本';
   const diffProposedLabel = detail
     ? `Agent 提议改稿 · #${shortProposalId(detail.id)}${
@@ -659,7 +659,7 @@ export function ProposalsView({
               在左侧选一个提案，查看改动
             </div>
             <p className="max-w-md text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
-              审阅 AI Agent 提议的文档变更、校验乐观锁基线版本，并在批准后原子写入最新快照与刷新{' '}
+              审阅 AI Agent 提议的页面变更、校验乐观锁基线版本，并在批准后原子写入最新快照与刷新{' '}
               <code className="lg-mono">/llms.txt</code>。
             </p>
           </div>
@@ -718,12 +718,12 @@ export function ProposalsView({
                           data-tone="green"
                         >
                           {detail.mergedVersion !== null
-                            ? `新建文档 · 已合并 v${detail.mergedVersion}`
-                            : '新建文档'}
+                            ? `新建页面 · 已合并 v${detail.mergedVersion}`
+                            : '新建页面'}
                         </span>
                       ) : detail.status === 'rejected' ? (
                         <span className="lg-chip lg-mono !rounded-full !px-2.5 !py-0.5 !text-[11px]">
-                          新建文档
+                          新建页面
                         </span>
                       ) : (
                         <span
@@ -732,7 +732,7 @@ export function ProposalsView({
                         >
                           {detail.currentVersion !== null
                             ? `新建冲突 · 线上已存在 v${detail.currentVersion}`
-                            : '新建文档'}
+                            : '新建页面'}
                         </span>
                       )
                     ) : detail.status === 'approved' ? (
@@ -758,8 +758,8 @@ export function ProposalsView({
                       >
                         {staleTargetDeleted
                           ? detail.baseVersion !== null
-                            ? `基于 v${detail.baseVersion} · 目标文档已删除`
-                            : '目标文档已删除'
+                            ? `基于 v${detail.baseVersion} · 目标页面已删除`
+                            : '目标页面已删除'
                           : detail.baseVersion !== null
                             ? detail.currentVersion !== null
                               ? versionMismatch || detail.status === 'stale'
@@ -813,7 +813,7 @@ export function ProposalsView({
                 <AlertTriangle className="h-4 w-4 shrink-0 text-[#D97706] dark:text-amber-400" strokeWidth={2} />
                 <span className="min-w-0 flex-1 leading-relaxed">
                   {staleTargetDeleted ? (
-                    <>目标文档已被删除，提案基准已过期，请驳回或要求 Agent 重提。</>
+                    <>目标页面已被删除，提案基准已过期，请驳回或要求 Agent 重提。</>
                   ) : detail.action === 'create' && detail.currentVersion !== null ? (
                     <>
                       目标路径 <code className="lg-mono">{detail.path}</code> 已在线上存在（当前{' '}
@@ -824,7 +824,7 @@ export function ProposalsView({
                       基准版本已过期（提案基于{' '}
                       <strong className="lg-mono">v{detail.baseVersion ?? '?'}</strong>，线上当前已更新至{' '}
                       <strong className="lg-mono">v{detail.currentVersion ?? '?'}</strong>
-                      ），为避免覆盖他人修改已禁止直接合并，请要求 Agent 基于最新文档重提。
+                      ），为避免覆盖他人修改已禁止直接合并，请要求 Agent 基于页面最新内容重提。
                     </>
                   )}
                 </span>
@@ -927,7 +927,7 @@ export function ProposalsView({
                       : detail.status === 'stale'
                         ? '这个提案基于的版本已过期，不能合并。可以点“驳回”把它归档。'
                         : staleTargetDeleted
-                          ? '目标文档已被删除，批准合并已锁定；可驳回并要求 Agent 重提。'
+                          ? '目标页面已被删除，批准合并已锁定；可驳回并要求 Agent 重提。'
                           : versionMismatch
                             ? '基准版本已变更，批准合并已锁定；可驳回并要求 Agent 重提。'
                             : detail.status === 'approved'

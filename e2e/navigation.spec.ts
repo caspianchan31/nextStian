@@ -14,7 +14,7 @@ test('a collapsed sidebar stays collapsed, leaves the tab order and keeps search
   await page.reload();
   await expect(aside).toHaveAttribute('inert', '');
   await search.click();
-  await expect(page.getByPlaceholder('搜索文档内容、页面或快捷指令…')).toBeVisible();
+  await expect(page.getByPlaceholder('搜索页面标题、内容或快捷指令…')).toBeVisible();
   await page.keyboard.press('Escape');
 
   await page.locator('[data-top-bar]').getByRole('button', { name: '切换目录侧栏' }).click();
@@ -69,9 +69,9 @@ test('⌘K searches the current space and copies a prompt for an AI', async ({ p
     await page.keyboard.press('Enter');
   } else {
     await page.keyboard.press('Control+K');
-    await page.getByPlaceholder('搜索文档内容、页面或快捷指令…').fill(word);
+    await page.getByPlaceholder('搜索页面标题、内容或快捷指令…').fill(word);
   }
-  const input = page.getByPlaceholder('搜索文档内容、页面或快捷指令…');
+  const input = page.getByPlaceholder('搜索页面标题、内容或快捷指令…');
   await expect(input).toHaveValue(word);
   await expect(page.getByRole('combobox', { name: '搜索范围' })).toHaveValue('');
   await expect(page.locator('[data-top-bar]').getByRole('button', { name: /Ask AI/ })).toHaveCount(0);

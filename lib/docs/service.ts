@@ -1518,7 +1518,7 @@ export async function createDoc(
       action: 'create',
       baseVersion: null,
       proposedContent: source,
-      summary: '新建文档',
+      summary: '新建页面',
     });
     return {
       ...asProposedWriteResult({
@@ -1629,7 +1629,7 @@ export async function createDoc(
       contentHash,
       version: startVersion,
       action: 'create',
-      summary: '新建文档',
+      summary: '新建页面',
       actor: principal.actor,
       createdAt: now,
     });
@@ -4529,7 +4529,7 @@ async function batchWriteDocsNow(
               targetHeading: null,
               baseVersion: null,
               proposedContent: source,
-              summary: op.summary?.trim().slice(0, 240) || batchSummary || '批量新建文档',
+              summary: op.summary?.trim().slice(0, 240) || batchSummary || '批量新建页面',
             });
             continue;
           }
@@ -4824,7 +4824,7 @@ async function batchWriteDocsNow(
             contentHash,
             version: startVersion,
             action: 'create',
-            summary: op.summary?.trim().slice(0, 240) || batchSummary || '批量新建文档',
+            summary: op.summary?.trim().slice(0, 240) || batchSummary || '批量新建页面',
             actor: principal.actor,
             createdAt: now,
           });

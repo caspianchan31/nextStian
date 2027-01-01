@@ -460,7 +460,7 @@ function WebhookFormModal({
                 onClick={() => setSelectedEvents([...DOC_EVENTS])}
                 className="cursor-pointer rounded-full border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--lg-text-2)] transition-colors hover:border-[var(--lg-border-strong)] hover:text-[var(--lg-text)]"
               >
-                仅文档
+                仅页面
               </button>
               <button
                 type="button"
@@ -907,7 +907,7 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
             尚未配置 Outbound Webhook
           </div>
           <p className="max-w-md text-[12.5px] leading-relaxed text-[var(--lg-text-3)]">
-            添加公网 <code className="lg-mono">https://</code> 回调地址，即可在文档变更或 AI Proposal 审批流转时触发外部 CI、索引同步或消息通知。
+            添加公网 <code className="lg-mono">https://</code> 回调地址，即可在页面变更或 AI Proposal 审批流转时触发外部 CI、索引同步或消息通知。
           </p>
         </div>
       ) : (

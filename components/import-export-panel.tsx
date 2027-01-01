@@ -35,6 +35,7 @@ export interface ImportApiResult {
   skippedDocs: number;
   importedMeta: number;
   importedAssets?: number;
+  skippedFiles?: Array<{ path: string; reason: string }>;
   errors: Array<{ path: string; message: string }>;
   message?: string;
 }
@@ -53,10 +54,18 @@ const MAX_CLIENT_UPLOAD_BYTES = 125 * 1024 * 1024;
 const MAX_EXPORT_IMAGE_MIB = 100;
 
 const MODE_DESCRIPTIONS: Record<ImportMode, string> = {
-  merge: '已存在路径递增新版本，不存在则新建文档。',
-  'skip-existing': '仅导入尚不存在的路径，跳过已有文档与目录配置。',
-  replace: '未包含在 ZIP 内的现有文档将被软删除（历史快照保留），再执行覆盖导入。',
+  merge: '已存在路径递增新版本，不存在则新建页面。',
+  'skip-existing': '仅导入尚不存在的路径，跳过已有页面与目录配置。',
+  replace: '未包含在 ZIP 内的现有页面将被软删除（历史快照保留），再执行覆盖导入。',
 };
+
+const SKIP_REASON_LABELS: Record<string, string> = {
+  exists: '空间里已有同路径内容，按“跳过已有”保留原样',
+  unsupported_type: '不是 .md、.mdx 或 meta.json，不会导入',
+  image_without_manifest: '图片只随“带图片导出”的 ZIP 一起导入，这个 ZIP 没有 manifest.json',
+};
+
+const MAX_SKIPPED_FILES_SHOWN = 100;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -292,6 +301,7 @@ export function ImportExportPanel({
           skippedDocs: data?.skippedDocs ?? 0,
           importedMeta: data?.importedMeta ?? 0,
           importedAssets: data?.importedAssets,
+          skippedFiles: Array.isArray(data?.skippedFiles) ? data.skippedFiles : [],
           errors: Array.isArray(data?.errors) ? data.errors : [],
         };
         setResult(okResult);
@@ -301,9 +311,9 @@ export function ImportExportPanel({
         await refreshStats(spaceSlug).catch(() => undefined);
         onImported?.(okResult);
         toast.success(`ZIP 已导入空间 ${okResult.spaceSlug}`, {
-          description: `导入 ${okResult.importedDocs} 篇文档，跳过 ${okResult.skippedDocs} 篇，更新 ${okResult.importedMeta} 个目录配置${
+          description: `导入 ${okResult.importedDocs} 个页面，跳过 ${okResult.skippedDocs} 个，更新 ${okResult.importedMeta} 个目录配置${
             okResult.importedAssets !== undefined ? `，图片 ${okResult.importedAssets} 张` : ''
-          }`,
+          }${okResult.skippedFiles?.length ? `，${okResult.skippedFiles.length} 个文件未导入` : ''}`,
         });
       } catch (error) {
         toast.error((error as Error).message || '导入请求失败');
@@ -423,7 +433,7 @@ export function ImportExportPanel({
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[var(--lg-text-3)]">归档内容</span>
                 <span className="lg-mono text-[11.5px] font-medium text-[var(--lg-text)]">
-                  全部 <code className="lg-mono">*.mdx</code> / <code className="lg-mono">*.md</code> 文档
+                  全部 <code className="lg-mono">*.mdx</code> / <code className="lg-mono">*.md</code> 页面
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2 border-t border-[var(--lg-hairline)] pt-1.5">
@@ -434,9 +444,9 @@ export function ImportExportPanel({
               </div>
               {liveStats && (
                 <div className="flex items-center justify-between gap-2 border-t border-[var(--lg-hairline)] pt-1.5">
-                  <span className="text-[var(--lg-text-3)]">当前活跃文档</span>
+                  <span className="text-[var(--lg-text-3)]">当前活跃页面</span>
                   <span className="lg-mono text-[11.5px] font-semibold text-[var(--lg-text)] tabular-nums">
-                    {liveStats.docs.length} 篇
+                    {liveStats.docs.length} 个
                   </span>
                 </div>
               )}
@@ -462,7 +472,7 @@ export function ImportExportPanel({
         <div className="flex flex-col gap-4 rounded-[16px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[13.5px] font-semibold text-[var(--lg-text)]">
-              上传 ZIP 导入文档
+              上传 ZIP 导入页面
             </span>
             <SegmentedControl<ImportMode>
               value={mode}
@@ -612,7 +622,7 @@ export function ImportExportPanel({
                 （<code className="lg-mono">{spaceSlug}</code>
                 {spaceDocCount !== null ? (
                   <>
-                    ，当前共有 <strong className="tabular-nums text-[var(--lg-text)]">{spaceDocCount}</strong> 篇现有文档
+                    ，当前共有 <strong className="tabular-nums text-[var(--lg-text)]">{spaceDocCount}</strong> 个现有页面
                   </>
                 ) : null}
                 ）。
@@ -627,8 +637,8 @@ export function ImportExportPanel({
               background: 'var(--lg-red-soft)',
             }}
           >
-            未包含在本次 ZIP 内的现有文档会移入回收站（可在空间设置的「回收站 · 已删除的页面」里恢复），未包含的目录{' '}
-            <code className="lg-mono">meta.json</code> 配置将被移除。若 ZIP 内不含任何有效文档，服务端将自动拒绝本次替换。
+            未包含在本次 ZIP 内的现有页面会移入回收站（可在空间设置的「回收站 · 已删除的页面」里恢复），未包含的目录{' '}
+            <code className="lg-mono">meta.json</code> 配置将被移除。若 ZIP 内不含任何有效页面，服务端将自动拒绝本次替换。
           </div>
 
           <div className="mt-5 flex items-center justify-end gap-2.5">
@@ -691,9 +701,9 @@ export function ImportExportPanel({
 
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="lg-chip" data-tone="green">
-                  导入 {result.importedDocs} 篇
+                  导入 {result.importedDocs} 个页面
                 </span>
-                <span className="lg-chip">跳过 {result.skippedDocs} 篇</span>
+                <span className="lg-chip">跳过 {result.skippedDocs} 个页面</span>
                 <span className="lg-chip">meta.json {result.importedMeta} 个</span>
                 {result.importedAssets !== undefined && (
                   <span className="lg-chip">图片 {result.importedAssets} 张</span>
@@ -715,6 +725,33 @@ export function ImportExportPanel({
                   </li>
                 ))}
               </ul>
+            )}
+
+            {!hasErrors && result.skippedFiles && result.skippedFiles.length > 0 && (
+              <details className="mt-3 text-[12px] text-[var(--lg-text-2)]">
+                <summary className="cursor-pointer select-none font-medium text-[var(--lg-text)]">
+                  {result.skippedFiles.length} 个文件未导入，查看文件名和原因
+                </summary>
+                <ul className="mt-2 flex max-h-52 flex-col gap-1.5 overflow-y-auto rounded-[10px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] p-3">
+                  {result.skippedFiles.slice(0, MAX_SKIPPED_FILES_SHOWN).map((file, idx) => (
+                    <li
+                      key={`${file.path}-${idx}`}
+                      className="flex flex-col gap-0.5 sm:flex-row sm:items-baseline sm:gap-2"
+                    >
+                      <code className="lg-mono shrink-0 break-all font-semibold text-[var(--lg-text)]">
+                        {file.path}
+                      </code>
+                      <span>{SKIP_REASON_LABELS[file.reason] ?? file.reason}</span>
+                    </li>
+                  ))}
+                </ul>
+                {result.skippedFiles.length > MAX_SKIPPED_FILES_SHOWN && (
+                  <p className="mt-1.5 text-[var(--lg-text-3)]">
+                    只列出前 {MAX_SKIPPED_FILES_SHOWN} 个，还有{' '}
+                    {result.skippedFiles.length - MAX_SKIPPED_FILES_SHOWN} 个未列出。
+                  </p>
+                )}
+              </details>
             )}
           </motion.div>
         )}
