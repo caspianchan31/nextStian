@@ -64,7 +64,23 @@ function submit(url: string, form: URLSearchParams, decision: string, options: {
   }));
 }
 
-const spaceLine = (html: string, slug: string) => new RegExp(`<span class="muted">${slug}</span> · (.*?)</li>`).exec(html)?.[1] ?? '';
+const spaceLine = (html: string, slug: string) => new RegExp(`<span class="muted">${slug} · (.*?)</span>`).exec(html)?.[1] ?? '';
+const checked = (html: string, name: string, value: string) =>
+  new RegExp(`name="${name}" value="${value}" checked`).test(html);
+
+async function approve(url: string, choice: Record<string, string | string[]>) {
+  const { form, cookie } = await openConsent(url);
+  for (const [key, value] of Object.entries(choice)) {
+    for (const item of Array.isArray(value) ? value : [value]) form.append(key, item);
+  }
+  return submit(url, form, 'approve', { cookie, accept: 'text/html' });
+}
+
+async function redeem(response: Response, clientId: string) {
+  const code = new URL(response.headers.get('location')!).searchParams.get('code')!;
+  const tokens = await redeemAuthorizationCode({ code, clientId, redirectUri: REDIRECT, codeVerifier: VERIFIER });
+  return { tokens, principal: await verifyOAuthAccessToken(tokens.access_token) };
+}
 
 describe('OAuth consent page', () => {
   beforeEach(async () => {
@@ -85,8 +101,8 @@ describe('OAuth consent page', () => {
   afterEach(() => vi.restoreAllMocks());
   afterAll(async () => closeDb());
 
-  it('lists the account, callback, spaces, paths and write mode that approval grants', async () => {
-    const { client, url } = await authorizeUrl({ path_prefix: 'guides/*' }, '<b>Agent</b>');
+  it('shows the account, callback and choices with safe defaults', async () => {
+    const { url } = await authorizeUrl({ path_prefix: 'guides/*', scope: 'read write tree delete' }, '<b>Agent</b>');
     const { response, html, form, cookie } = await openConsent(url);
     expect(response.status).toBe(200);
     expect(html).toContain('<html lang="zh-CN">');
@@ -97,32 +113,99 @@ describe('OAuth consent page', () => {
     expect(html).toContain('<p class="host">127.0.0.1:43140</p>');
     expect(html).toContain(user.email);
     expect(html).toContain('value="switch">换账号');
-    expect(html).toContain('直接写入');
-    expect(html).toContain('新建和修改页面');
-    expect(html).not.toContain('删除页面</li>');
-    expect(html).toContain('可访问的空间（3 个）');
-    expect(spaceLine(html, 'team')).toContain('可读写');
-    expect(spaceLine(html, 'team')).toContain('<code>guides</code>');
+    expect(html).toContain('<code>guides</code>');
+    expect(spaceLine(html, 'team')).toContain('可按下面的权限写入');
     expect(spaceLine(html, 'main')).toContain('你在该空间没有编辑权限');
     expect(spaceLine(html, 'frozen')).toContain('已关闭 API 和 MCP 写入');
     expect(html).not.toContain('别人的空间');
+    for (const id of ['space_main', 'space_team', 'space_frozen']) expect(checked(html, 'grant_space', id)).toBe(false);
+    expect(html).toContain('name="grant_scope_read" value="read" checked disabled');
+    expect(checked(html, 'grant_scope', 'write')).toBe(true);
+    expect(checked(html, 'grant_scope', 'tree')).toBe(true);
+    expect(html).toContain('name="grant_scope" value="delete"');
+    expect(checked(html, 'grant_scope', 'delete')).toBe(false);
+    expect(checked(html, 'grant_write_mode', 'propose')).toBe(true);
+    expect(checked(html, 'grant_write_mode', 'direct')).toBe(false);
+    expect(checked(html, 'grant_days', '30')).toBe(true);
 
-    const approved = await submit(url, form, 'approve', { cookie, accept: 'text/html' });
-    expect(approved.status).toBe(302);
-    const code = new URL(approved.headers.get('location')!).searchParams.get('code')!;
-    const tokens = await redeemAuthorizationCode({ code, clientId: client.clientId, redirectUri: REDIRECT, codeVerifier: VERIFIER });
-    const principal = await verifyOAuthAccessToken(tokens.access_token);
-    expect([...principal!.spaceIds].sort()).toEqual(['space_frozen', 'space_main', 'space_team']);
-    expect(principal!.pathPrefixes).toContain('space:space_team:guides');
-    expect(principal!.writeMode).toBe('direct');
+    const refused = await submit(url, form, 'approve', { cookie, accept: 'text/html' });
+    expect(refused.status).toBe(400);
+    expect(await refused.text()).toContain('请至少选择一个空间');
+    expect(await db.select().from(schema.oauthAuthorizationCodes)).toHaveLength(0);
   });
 
-  it('describes proposal mode without offering direct destructive actions', async () => {
-    const { url } = await authorizeUrl({ scope: 'read write delete', write_mode: 'propose' });
-    const { html } = await openConsent(url);
-    expect(html).toContain('提交编辑提案');
-    expect(html).not.toContain('<li>删除页面</li>');
-    expect(spaceLine(html, 'team')).toContain('可提交提案');
+  it('grants only what the user ticked, defaulting to proposals and 30 days', async () => {
+    const { client, url } = await authorizeUrl({ path_prefix: 'guides/*', scope: 'read write tree delete' });
+    const before = Date.now();
+    const approved = await approve(url, { grant_space: 'space_team', grant_scope: 'write', grant_write_mode: 'propose', grant_days: '30' });
+    expect(approved.status).toBe(302);
+    const { principal, tokens } = await redeem(approved, client.clientId);
+    expect(principal!.spaceIds).toEqual(['space_team']);
+    expect(principal!.scopes).toEqual(['read', 'write']);
+    expect(principal!.pathPrefixes).toEqual(['space:space_team:guides']);
+    expect(principal!.writeMode).toBe('propose');
+    expect(tokens.scope).toBe('read write');
+    const [grant] = await db.select().from(schema.oauthGrants);
+    expect(grant.expiresAt!.getTime() - before).toBeGreaterThan(29.9 * 86_400_000);
+    expect(grant.expiresAt!.getTime() - before).toBeLessThan(30.1 * 86_400_000);
+    expect(grant.requestedScopes).toEqual(['read', 'write', 'tree', 'delete']);
+    expect(grant.requestedPathPrefixes).toEqual(['guides']);
+  });
+
+  it('narrows pages to a directory and rejects ones outside the request', async () => {
+    const { client, url } = await authorizeUrl({ path_prefix: 'guides' });
+    const outside = await approve(url, { grant_space: 'space_team', grant_path: 'other' });
+    expect(outside.status).toBe(400);
+    expect(await outside.text()).toContain('目录超出了应用申请的页面范围');
+    const inside = await approve(url, { grant_space: 'space_team', grant_path: 'guides/api' });
+    const { principal } = await redeem(inside, client.clientId);
+    expect(principal!.pathPrefixes).toEqual(['space:space_team:guides/api']);
+  });
+
+  it('refuses a directory the path rules would rewrite instead of widening it', async () => {
+    const { url } = await authorizeUrl();
+    for (const grant_path of ['content/docs', 'content/docs/guides']) {
+      const refused = await approve(url, { grant_space: 'space_team', grant_path });
+      expect(refused.status).toBe(400);
+      expect(await refused.text()).toContain('不要带 content/docs');
+    }
+  });
+
+  it('rejects choices beyond the request or the account', async () => {
+    const { url } = await authorizeUrl({ scope: 'read write' });
+    const extraScope = await approve(url, { grant_space: 'space_team', grant_scope: 'delete' });
+    expect(extraScope.status).toBe(400);
+    expect(await extraScope.text()).toContain('超出了应用申请的范围');
+    const hiddenSpace = await approve(url, { grant_space: 'space_hidden' });
+    expect(hiddenSpace.status).toBe(400);
+    expect(await hiddenSpace.text()).toContain('你现在不能读取');
+    const badDays = await approve(url, { grant_space: 'space_team', grant_days: '365' });
+    expect(badDays.status).toBe(400);
+    expect(await db.select().from(schema.oauthAuthorizationCodes)).toHaveLength(0);
+  });
+
+  it('hides write options for read-only requests and direct writes when the app asked for proposals', async () => {
+    const readOnly = await authorizeUrl({ scope: 'read' });
+    const { html: readHtml } = await openConsent(readOnly.url);
+    expect(readHtml).not.toContain('grant_write_mode');
+    expect(readHtml).not.toContain('name="grant_scope" ');
+    expect(spaceLine(readHtml, 'team')).toBe('只读');
+
+    const proposals = await authorizeUrl({ scope: 'read write delete', write_mode: 'propose' });
+    const { html } = await openConsent(proposals.url);
+    expect(checked(html, 'grant_write_mode', 'propose')).toBe(true);
+    expect(html).not.toContain('value="direct"');
+    const forced = await approve(proposals.url, { grant_space: 'space_team', grant_write_mode: 'direct' });
+    expect(forced.status).toBe(400);
+    expect(await forced.text()).toContain('不能改成直接写入');
+  });
+
+  it('uses the sky palette when the site theme cookie says so', async () => {
+    const { url } = await authorizeUrl();
+    const response = await authorizeGET(new Request(url, { headers: { host: '127.0.0.1:3000', accept: 'text/html', cookie: 'nextstian-theme=sky' } }));
+    const html = await response.text();
+    expect(html).toContain('<html lang="zh-CN" class="sky">');
+    expect(html).toContain('name="color-scheme" content="light"');
   });
 
   it('shows Chinese error pages to browsers and keeps JSON for other clients', async () => {

@@ -36,6 +36,30 @@ Docker Compose 部署在 `.env` 里设置即可，`docker-compose.yml` 会把它
 
 OAuth access token 和 API Key 使用同一个权限交集模型。用户角色、空间角色、页面 ACL、路径前缀和 `allow_mcp_write` 都继续生效。服务端只保存授权码、access token 和 refresh token 的 SHA-256 哈希，不保存这些值的明文。
 
+## 授权页选项
+
+应用在授权请求里申请的 `scope`、`path_prefix` 和 `write_mode` 只是上限。用户在授权页上可以在这个范围内收窄：
+
+- 空间（`grant_space`，可多选）：默认不选，至少选一个，只列出账号能读的空间。
+- 权限（`grant_scope`，可多选）：读必选；写、目录操作按应用申请显示，删除默认不勾。
+- 写入方式（`grant_write_mode`）：`propose` 先提交提案（默认）或 `direct` 直接写入。只有应用申请了写入才显示；应用申请 `write_mode=propose` 时只能选提案。
+- 页面范围（`grant_path`）：默认全部（或应用申请的目录），可以限定到某些目录，多个目录用逗号分隔。目录按空间里的路径原样填写，例如 `guides/api`；带 `content/docs` 这类会被改写的前缀时直接报错，不会悄悄放宽。
+- 有效期（`grant_days`）：7、30 或 90 天，默认 30。到期后 refresh token 不能再续期，需要重新授权；续期不会顺延有效期。
+
+服务端会重新校验提交的选项，不能超出应用申请的范围和用户当前角色。实际权限始终是授权范围和用户当前角色的交集。
+
+## 管理自己的授权
+
+登录后在 `/keys` 的「我授权的应用」里可以看到自己授权过的每个应用，修改上面的选项或撤销授权。修改和撤销在下一次请求时生效。修改同样不能超出应用当初申请的范围和用户当前角色。
+
+对应接口只接受本人的登录会话，OAuth token 和 API Key 不能调用：
+
+- `GET /api/admin/oauth-grants` 返回 `{"grants":[...]}`。
+- `PATCH /api/admin/oauth-grants`，请求体 `{"id","spaceIds":[],"scopes":[],"writeMode":"propose|direct","pathPrefixes":[],"expiresInDays":7|30|90}`。除 `id` 外都可以省略，省略的字段保持当前值；`pathPrefixes` 传空数组表示应用申请的全部范围；不传 `expiresInDays` 时保留原有效期（升级前的旧授权改为 30 天）。
+- `DELETE /api/admin/oauth-grants`，请求体 `{"id":"..."}`。
+
+升级前已有的授权保持原来的范围，refresh 照旧续期，直到用户在 `/keys` 里修改它。
+
 ### 动态注册示例
 
 ```bash
@@ -125,6 +149,6 @@ API Key 的有效权限在每个请求边界重新计算，结果同时受以下
 | `editor` | `read`、`write`、`tree`、`delete` |
 | `admin`、`owner` | `read`、`write`、`tree`、`delete`、`admin` |
 
-`writeMode` 默认为 `direct`。`propose` 只允许经 MCP 提交文档编辑类提案，`move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`、REST 文档写入和附件上传不会进入审批队列，直接返回 `403`。空间关闭 `allow_mcp_write` 后，API Key 在该空间只保留 `read`。
+`writeMode` 默认为 `direct`。`propose` 下，MCP 的 `create_doc`、`patch_section`、`replace_doc`、`update_frontmatter`、`batch_write` 和 REST 的 `POST`、`PUT /api/v1/pages` 会改为提交提案（REST 新建返回 `201` 和一条提案），由人审核后生效；`move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`、REST 删除页面、恢复版本和附件上传不会进入审批队列，直接返回 `403`。OAuth 授权选择“先提交提案”时规则相同。空间关闭 `allow_mcp_write` 后，API Key 在该空间只保留 `read`。
 
 权限变更、Key 吊销、成员移除、角色降级和 `allow_mcp_write` 变更会影响下一次请求。成员关系变化会按当前空间可见性和角色重新收窄权限，令牌本身不会因为每一次成员变化而重签发。已建立的 Streamable HTTP 连接不会缓存旧的授权结果。

@@ -1,11 +1,29 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { requireUser } from '@/lib/auth/principal';
-import { createAuthorizationCode, describeAuthorization, getOAuthClient, parseOAuthScopes, resolveAuthorization } from '@/lib/auth/oauth';
+import {
+  createAuthorizationCode,
+  describeAuthorization,
+  getOAuthClient,
+  OAUTH_DEFAULT_GRANT_DAYS,
+  parseOAuthScopes,
+  resolveAuthorization,
+  type OAuthGrantChoice,
+} from '@/lib/auth/oauth';
 import { copySetCookieHeaders, getAuth } from '@/lib/auth/better-auth';
 import { assertTrustedRequest, resolveConfiguredOrigin, resolveRequestOrigin } from '@/lib/auth/network';
 import { sanitizeErrorForLog } from '@/lib/auth/guard';
+import type { UserPrincipal } from '@/lib/auth/types';
+import { SKY_THEME, SKY_THEME_COOKIE } from '@/lib/client/theme';
 import { DocsError } from '@/lib/errors';
-import { renderConsentPage, renderErrorPage, renderNoAccessPage, type HiddenFields } from './consent-page';
+import {
+  choiceErrorMessage,
+  defaultSelection,
+  renderConsentPage,
+  renderErrorPage,
+  renderNoAccessPage,
+  type ConsentSelection,
+  type HiddenFields,
+} from './consent-page';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -29,7 +47,7 @@ function oauthError(error: unknown, request: Request): Response {
   if (prefersHtml(request)) {
     const url = new URL(request.url);
     const retryHref = url.searchParams.has('client_id') ? `${url.pathname}${url.search}` : null;
-    return htmlResponse(renderErrorPage({ code, message: known?.message ?? null, retryHref }), status);
+    return htmlResponse(renderErrorPage({ code, message: known?.message ?? null, retryHref, sky: prefersSky(request) }), status);
   }
   return Response.json({ error: code, error_description: known?.message ?? 'OAuth request failed' }, { status, headers });
 }
@@ -54,6 +72,10 @@ function readCookie(request: Request, name: string): string | null {
     if (key === name) return value.join('=') || null;
   }
   return null;
+}
+
+function prefersSky(request: Request): boolean {
+  return readCookie(request, SKY_THEME_COOKIE) === SKY_THEME;
 }
 
 function sameSecret(left: string | null, right: string | null): boolean {
@@ -85,6 +107,32 @@ function parseRequest(url: URL) {
   return { clientId, redirectUri, challenge, state, scopes, pathPrefixes, writeMode };
 }
 
+/** The user's picks on the consent form. Fields are prefixed `grant_` so they never mix with the app's request. */
+function parseChoice(form: FormData): { choice: OAuthGrantChoice; selection: ConsentSelection } {
+  const text = (name: string) => form.getAll(name).map((value) => String(value));
+  const path = text('grant_path').join(',');
+  const rawDays = form.get('grant_days');
+  const days = rawDays === null ? OAUTH_DEFAULT_GRANT_DAYS : Number(rawDays);
+  const writeMode = form.get('grant_write_mode');
+  const choice: OAuthGrantChoice = {
+    spaceIds: text('grant_space'),
+    scopes: text('grant_scope'),
+    writeMode: writeMode === null ? undefined : String(writeMode),
+    pathPrefixes: path.split(',').map((value) => value.trim()).filter(Boolean),
+    expiresInDays: days,
+  };
+  return {
+    choice,
+    selection: {
+      spaceIds: [...choice.spaceIds],
+      scopes: [...choice.scopes],
+      writeMode: choice.writeMode === 'direct' ? 'direct' : 'propose',
+      path,
+      days,
+    },
+  };
+}
+
 function requestFields(input: ReturnType<typeof parseRequest>): HiddenFields {
   return [
     ['client_id', input.clientId],
@@ -99,6 +147,40 @@ function requestFields(input: ReturnType<typeof parseRequest>): HiddenFields {
   ];
 }
 
+async function consentPage(
+  request: Request,
+  user: UserPrincipal,
+  input: ReturnType<typeof parseRequest>,
+  hidden: HiddenFields,
+  headers: Record<string, string>,
+  picked?: { selection: ConsentSelection; error: string },
+): Promise<Response> {
+  const sky = prefersSky(request);
+  const account = { name: user.name, email: user.email };
+  let resolved: Awaited<ReturnType<typeof resolveAuthorization>>;
+  try {
+    resolved = await resolveAuthorization({ clientId: input.clientId, user, redirectUri: input.redirectUri, scopes: input.scopes, pathPrefixes: input.pathPrefixes, writeMode: input.writeMode as 'direct' | 'propose' });
+  } catch (error) {
+    if (!(error instanceof DocsError && error.code === 'forbidden')) throw error;
+    return htmlResponse(renderNoAccessPage({ account, hidden, sky }), 403, headers);
+  }
+  const offer = describeAuthorization(user, resolved);
+  return htmlResponse(
+    renderConsentPage({
+      clientName: resolved.client.name,
+      redirectUri: input.redirectUri,
+      account,
+      offer,
+      selection: picked?.selection ?? defaultSelection(offer),
+      error: picked?.error,
+      hidden,
+      sky,
+    }),
+    picked ? 400 : 200,
+    headers,
+  );
+}
+
 async function handleGet(request: Request): Promise<Response> {
   try {
     const url = new URL(request.url);
@@ -109,20 +191,7 @@ async function handleGet(request: Request): Promise<Response> {
     const user = await requireUser(request);
     const consentToken = randomBytes(32).toString('base64url');
     const hidden: HiddenFields = [...requestFields(input), ['consent_token', consentToken], ['account', user.userId]];
-    const cookie = { 'Set-Cookie': consentCookie(consentToken, request) };
-    const account = { name: user.name, email: user.email };
-    let grant: Awaited<ReturnType<typeof resolveAuthorization>>;
-    try {
-      grant = await resolveAuthorization({ clientId: input.clientId, user, redirectUri: input.redirectUri, scopes: input.scopes, pathPrefixes: input.pathPrefixes, writeMode: input.writeMode as 'direct' | 'propose' });
-    } catch (error) {
-      if (!(error instanceof DocsError && error.code === 'forbidden')) throw error;
-      return htmlResponse(renderNoAccessPage({ account, hidden }), 403, cookie);
-    }
-    return htmlResponse(
-      renderConsentPage({ clientName: client.name, redirectUri: input.redirectUri, account, grant: describeAuthorization(user, grant), hidden }),
-      200,
-      cookie,
-    );
+    return await consentPage(request, user, input, hidden, { 'Set-Cookie': consentCookie(consentToken, request) });
   } catch (error) {
     if (error instanceof DocsError && error.code === 'unauthorized') {
       return Response.redirect(loginUrl(request, new URL(request.url)), 302);
@@ -158,6 +227,7 @@ export async function POST(request: Request) {
     }
     const base = new URL(request.url);
     for (const [key, value] of form.entries()) {
+      if (key.startsWith('grant_')) continue;
       if (key === 'path_prefix') base.searchParams.append(key, String(value));
       else if (key !== 'decision') base.searchParams.set(key, String(value));
     }
@@ -175,7 +245,16 @@ export async function POST(request: Request) {
     const user = await requireUser(request);
     const shownAccount = form.get('account');
     if (shownAccount !== null && shownAccount !== user.userId) throw new DocsError('forbidden', 'OAuth account changed since the consent page was shown');
-    const code = await createAuthorizationCode({ clientId: input.clientId, user, redirectUri: input.redirectUri, codeChallenge: input.challenge, scopes: input.scopes, pathPrefixes: input.pathPrefixes, writeMode: input.writeMode as 'direct' | 'propose' });
+    const { choice, selection } = parseChoice(form);
+    let code: string;
+    try {
+      code = await createAuthorizationCode({ clientId: input.clientId, user, redirectUri: input.redirectUri, codeChallenge: input.challenge, scopes: input.scopes, pathPrefixes: input.pathPrefixes, writeMode: input.writeMode as 'direct' | 'propose', choice });
+    } catch (error) {
+      const field = error instanceof DocsError ? error.details?.field : undefined;
+      if (!(error instanceof DocsError) || typeof field !== 'string') throw error;
+      const hidden: HiddenFields = [...requestFields(input), ['consent_token', String(form.get('consent_token'))], ['account', user.userId]];
+      return await consentPage(request, user, input, hidden, {}, { selection, error: choiceErrorMessage(field, error.code) });
+    }
     target.searchParams.set('code', code);
     if (state) target.searchParams.set('state', state);
     return new Response(null, { status: 302, headers: { Location: target.toString(), 'Set-Cookie': consentCookie('', request, 0) } });
