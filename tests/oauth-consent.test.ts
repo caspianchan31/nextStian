@@ -224,6 +224,46 @@ describe('OAuth consent page', () => {
     const html = await response.text();
     expect(html).toContain('<html lang="zh-CN" class="sky">');
     expect(html).toContain('name="color-scheme" content="light"');
+    expect(html).toContain(':root.sky{');
+    expect(html).toContain('.remote{');
+  });
+
+  it('tells the user before approval to paste a dead loopback callback back to the app', async () => {
+    const { url } = await authorizeUrl();
+    const { html } = await openConsent(url);
+    expect(html).toContain('运行这个应用的那台电脑');
+    expect(html).not.toContain('这台电脑上的本地程序');
+    const hint = html.indexOf('<p class="remote">');
+    expect(hint).toBeGreaterThan(-1);
+    expect(hint).toBeLessThan(html.indexOf('value="approve"'));
+    expect(html).toContain('点允许后如果打不开 <code>127.0.0.1</code>，把地址栏整条网址复制给应用');
+    expect(html).toContain('改用 API Key，见<a href="/keys#connect">接入页</a>');
+  });
+
+  it('shows no loopback hint for a hosted callback', async () => {
+    const hosted = 'https://agent.example.com/oauth/callback';
+    vi.stubEnv('NEXTSTIAN_OAUTH_ALLOWED_REDIRECT_URIS', hosted);
+    try {
+      const client = await registerOAuthClient({ name: 'Hosted Agent', redirectUris: [hosted] });
+      const query = new URLSearchParams({
+        client_id: client.clientId,
+        redirect_uri: hosted,
+        response_type: 'code',
+        code_challenge: createHash('sha256').update(VERIFIER).digest('base64url'),
+        code_challenge_method: 'S256',
+        scope: 'read',
+        state: 'st',
+      });
+      const { response, html } = await openConsent(`${ORIGIN}/api/oauth/authorize?${query}`);
+      expect(response.status).toBe(200);
+      expect(html).toContain('<p class="host">agent.example.com</p>');
+      expect(html).toContain('外部网站');
+      expect(html).not.toContain('<p class="remote">');
+      expect(html).not.toContain('地址栏整条网址');
+      expect(html).not.toContain('运行这个应用的那台电脑');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('shows Chinese error pages to browsers and keeps JSON for other clients', async () => {

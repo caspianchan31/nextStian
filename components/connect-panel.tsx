@@ -116,6 +116,11 @@ export function ConnectPanel({
           登录失败（例如授权页提示回调地址和应用注册的地址不一致）时，改用「API Key」方式接入。
         </p>
       )}
+      {auth === 'oauth' && client === 'codex' && (
+        <p className="rounded-[10px] border border-[var(--lg-border-strong)] bg-[var(--lg-sheet)] px-3 py-2 text-[12px] text-[var(--lg-text)]">
+          Codex 运行在云端、SSH、容器或沙箱里时，登录命令加 --no-browser。点「允许访问」后页面打不开 127.0.0.1 没关系，把地址栏整条网址粘回命令，5 分钟内完成。还不行再切到「API Key」方式接入。
+        </p>
+      )}
 
       {auth === 'oauth' && (
         <div className="flex min-w-0 flex-col gap-2 rounded-[12px] border border-[var(--lg-border-strong)] bg-[var(--lg-sheet)] p-3">
