@@ -41,6 +41,8 @@
     "build": "next build",
     "start": "next start --hostname 127.0.0.1",
     "start:realtime": "node server.mjs",
+    "realtime:load": "tsx scripts/realtime-load.ts",
+    "realtime:drill": "tsx scripts/realtime-drill.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx scripts/db-migrate.ts",
     "admin:recover": "tsx scripts/admin-recover.ts",

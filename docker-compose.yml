@@ -117,7 +117,8 @@ services:
       NEXTSTIAN_OIDC_GROUPS_CLAIM: ${NEXTSTIAN_OIDC_GROUPS_CLAIM:-groups}
       NEXTSTIAN_OIDC_GROUP_SPACE_ROLES: ${NEXTSTIAN_OIDC_GROUP_SPACE_ROLES:-}
       NEXTSTIAN_AUDIT_RETENTION_DAYS: ${NEXTSTIAN_AUDIT_RETENTION_DAYS:-}
-      # Realtime collaboration (in development). Empty keeps `next start` and single-user editing.
+      # Realtime collaboration: `1` starts server.mjs instead of `next start`; empty keeps single-user
+      # editing. The proxy must pass WebSocket upgrades on /api/realtime. See docs/guides/realtime.md.
       NEXTSTIAN_REALTIME: ${NEXTSTIAN_REALTIME:-}
     healthcheck:
       test:
