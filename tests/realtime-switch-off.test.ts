@@ -106,6 +106,7 @@ async function listen(): Promise<{ url: string; origin: string }> {
     response.end();
   });
   http.on('upgrade', (request, socket, head) => {
+    socket.on('error', () => socket.destroy());
     const bridge = realtimeGlobals.__nextstianRealtimeUpgrade;
     if ((request.url ?? '/').split('?', 1)[0] !== REALTIME_PATH) return refuse(socket, '404 Not Found');
     if (typeof bridge !== 'function') {

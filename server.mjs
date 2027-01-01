@@ -46,6 +46,7 @@ const server = createServer((req, res) => {
  * route alone, so the realtime path must never become a Next.js route.
  */
 server.on('upgrade', (req, socket, head) => {
+  socket.on('error', () => socket.destroy());
   const pathname = (req.url ?? '/').split('?', 1)[0];
   if (pathname !== REALTIME_PATH) {
     /* Until that first request, forward upgrades such as dev HMR to Next.js here. */
