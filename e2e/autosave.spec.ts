@@ -132,7 +132,8 @@ test('leaving the editor through the sidebar sends pending text without a prompt
   await typeAtEnd(page, `\n\n${text}`);
   await treeLink(page, otherTitle).click();
 
-  await expect(page).toHaveURL(new RegExp(`${otherUrl}$`));
+  await expect(page).toHaveURL(new RegExp(`${editUrl(otherUrl)}$`));
+  await expect(page.getByLabel('页面标题')).toHaveValue(otherTitle);
   await expect.poll(async () => (await readDoc(page, path)).content).toContain(text);
   expect(dialogs).toEqual([]);
 });

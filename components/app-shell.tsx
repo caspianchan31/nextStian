@@ -339,6 +339,11 @@ function isOpenPage(pathname: string, url: string) {
   return pathname === url || pathname === `/edit${url.replace(/^\/docs/, '')}`;
 }
 
+/** On an edit page, a page link opens that page in the editor too. */
+function pageHref(pathname: string, url: string) {
+  return /^\/edit(?:\/|$)/.test(pathname) ? `/edit${url.replace(/^\/docs/, '')}` : url;
+}
+
 /** The arrow cell of a tree row. Rows without children leave the cell empty so titles line up. */
 function TreeToggle({ open, label, onToggle }: { open: boolean; label: string; onToggle: () => void }) {
   return (
@@ -443,7 +448,7 @@ function SidebarTree({
                 )}
                 <Link
                   ref={handleRef}
-                  href={node.url}
+                  href={pageHref(pathname, node.url)}
                   draggable={canWrite && canDragTreePage(node) ? true : undefined}
                   data-tree-row
                   data-active={active ? 'true' : 'false'}
@@ -513,7 +518,7 @@ function SidebarTree({
                 )}
                 <Link
                   ref={handleRef}
-                  href={home.url}
+                  href={pageHref(pathname, home.url)}
                   draggable={canWrite && canDragTreePage(home) ? true : undefined}
                   data-tree-row
                   data-folder-home
@@ -752,7 +757,7 @@ function SidebarBody({
                 {favoritePages.slice(0, 6).map((page) => (
                   <Link
                     key={page.url}
-                    href={page.url}
+                    href={pageHref(pathname, page.url)}
                     onClick={() => {
                       onPageOpen(page);
                       if (isMobile) onClose();
@@ -776,7 +781,7 @@ function SidebarBody({
                 {recentPages.slice(0, 6).map((page) => (
                   <Link
                     key={pagePreferenceKey(page.space, page.path)}
-                    href={page.url}
+                    href={pageHref(pathname, page.url)}
                     onClick={() => {
                       onPageOpen(page);
                       if (isMobile) onClose();
@@ -1620,8 +1625,8 @@ export function AppShell({
   }, [activeSpace, activeUser, spaces]);
 
   const handleQuickCreate = useCallback(() => {
-    router.push(`/edit/${encodeURIComponent(activeSpace)}?new=1`);
-  }, [activeSpace, router]);
+    router.push(`/edit/${encodeURIComponent(activeSpace)}?new=1&from=${encodeURIComponent(pathname)}`);
+  }, [activeSpace, pathname, router]);
 
   const handleCreateChild = useCallback(
     (node: PageActionNode) => {
@@ -1631,10 +1636,10 @@ export function AppShell({
       }
       setMobileOpen(false);
       router.push(
-        `/edit/${encodeURIComponent(activeSpace)}?new=1&parentId=${encodeURIComponent(node.id)}`,
+        `/edit/${encodeURIComponent(activeSpace)}?new=1&parentId=${encodeURIComponent(node.id)}&from=${encodeURIComponent(pathname)}`,
       );
     },
-    [activeSpace, router],
+    [activeSpace, pathname, router],
   );
 
   const isFavorite = useCallback(
@@ -1743,7 +1748,9 @@ export function AppShell({
       onFolderAction: (action, folder) => {
         setMobileOpen(false);
         if (action === 'child') {
-          router.push(`/edit/${encodeURIComponent(activeSpace)}?new=1&folder=${encodeURIComponent(folder.path)}`);
+          router.push(
+            `/edit/${encodeURIComponent(activeSpace)}?new=1&folder=${encodeURIComponent(folder.path)}&from=${encodeURIComponent(pathname)}`,
+          );
           return;
         }
         createFolderHome(activeSpace, folder.path, folder.name).then(
@@ -1755,7 +1762,7 @@ export function AppShell({
         );
       },
     }),
-    [activeSpace, reorderPage, router],
+    [activeSpace, pathname, reorderPage, router],
   );
 
   useEffect(() => {

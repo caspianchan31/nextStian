@@ -10,6 +10,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  History,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -347,9 +348,9 @@ export function buildEditorDocumentPath(spaceSlug: string, relPath: string): str
   return pageLink(spaceSlug.trim().replace(/^\/+|\/+$/g, ''), normalizeEditorDocPath(relPath), '/edit');
 }
 
-const ROLLBACK_DENIED = '回滚到旧版本需要空间的 admin 或 owner 角色';
+const ROLLBACK_DENIED = '恢复旧版本需要本空间的管理员或所有者角色';
 
-/** Mirrors `restoreRevision`: rolling back needs the space `admin` scope, whatever the page grant says. */
+/** Mirrors `restoreRevision`: restoring an old version needs the space `admin` scope, whatever the page grant says. */
 export function RollbackButton({
   allowed,
   busy,
@@ -374,7 +375,7 @@ export function RollbackButton({
       onClick={onClick}
       onBlur={onBlur}
     >
-      {confirming ? '确认回滚' : '回滚'}
+      {confirming ? '确认恢复' : '恢复此版本'}
     </button>
   );
 }
@@ -384,6 +385,8 @@ export function Editor({
   startCreate = false,
   parentId,
   folder,
+  returnTo,
+  pageOrder,
   canRollback,
   renderPreview,
   inline = false,
@@ -394,6 +397,10 @@ export function Editor({
   parentId?: string;
   /** Directory without a home page to create the new page in. A chosen parent page wins. */
   folder?: string;
+  /** Where cancelling a new page opened by link goes back to. */
+  returnTo?: string;
+  /** Page ids in sidebar order, so the parent picker lists pages the way the sidebar does. */
+  pageOrder?: readonly string[];
   canRollback: boolean;
   /** Server action that renders the draft like the reading page. */
   renderPreview: RenderPreview;
@@ -524,6 +531,8 @@ export function Editor({
   const [pageAccess, setPageAccess] = useState<{ documentId: string; level: string } | null>(null);
 
   const createParentOptions = useMemo(() => {
+    const rank = new Map(pageOrder?.map((id, index) => [id, index]));
+    const place = (item: DocInfo) => (item.docId ? rank.get(item.docId) : undefined) ?? Number.MAX_SAFE_INTEGER;
     const byParent = new Map<string, DocInfo[]>();
     for (const item of docs) {
       const key = item.parentId ?? '';
@@ -531,7 +540,7 @@ export function Editor({
       bucket.push(item);
       byParent.set(key, bucket);
     }
-    for (const bucket of byParent.values()) bucket.sort((a, b) => a.path.localeCompare(b.path));
+    for (const bucket of byParent.values()) bucket.sort((a, b) => place(a) - place(b) || a.path.localeCompare(b.path));
 
     const result: Array<{ item: DocInfo; depth: number }> = [];
     const visit = (parent: string, depth: number, seen: Set<string>) => {
@@ -544,7 +553,7 @@ export function Editor({
     };
     visit('', 0, new Set());
     return result;
-  }, [docs]);
+  }, [docs, pageOrder]);
 
   const createParentTrail = useMemo(() => {
     if (!createParentId) return [];
@@ -886,7 +895,7 @@ export function Editor({
       setCreateOpen(false);
       await afterWrite(result.path);
       router.replace(buildEditorDocumentPath(spaceSlug, result.path));
-      toast.success('文档创建成功', { description: `${spaceSlug}/${result.path}` });
+      toast.success('页面已创建', { description: `${spaceSlug}/${result.path}` });
     } catch (error) {
       fail(error);
     } finally {
@@ -1299,6 +1308,7 @@ export function Editor({
   }, [createOpen]);
 
   const previewRef = useRef<HTMLDivElement>(null);
+  const historyRef = useRef<HTMLElement>(null);
   useEffect(() => {
     if (preview) previewRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }, [preview]);
@@ -1323,8 +1333,8 @@ export function Editor({
         return;
       }
       await afterWrite(relPath);
-      toast.success('版本回滚成功', {
-        description: `${spaceSlug}/${relPath} 恢复自 v${version}，记录为 v${result.version}`,
+      toast.success(`已恢复到 v${version}`, {
+        description: `保存为新版本 v${result.version}`,
       });
     } catch (error) {
       if (error instanceof ApiError && error.body.error === 'version_conflict') {
@@ -1354,17 +1364,36 @@ export function Editor({
   }
 
   function cancelCreate() {
+    if (createContent.trim() !== '' && !window.confirm('新页面还没有创建，填写的内容会丢失。确定取消？')) return;
     setCreateOpen(false);
-    if (startCreate && doc) router.replace(buildEditorDocumentPath(spaceSlug, doc.path));
+    if (!startCreate) return;
+    if (returnTo) router.replace(returnTo);
+    else if (doc) router.replace(buildEditorDocumentPath(spaceSlug, doc.path));
   }
 
   function renderCreatePanel(showCancel: boolean) {
     return (
-      <section className="border-b border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] px-5 py-5">
+      <form
+        className="border-b border-[var(--lg-hairline)] bg-[var(--lg-surface-subtle)] px-5 py-5"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void createDocument();
+        }}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) {
+            if (event.key === 'Enter') event.preventDefault();
+            return;
+          }
+          if (event.key === 'Escape' && showCancel && !createBusy) {
+            event.preventDefault();
+            cancelCreate();
+          }
+        }}
+      >
         <div className="mx-auto flex w-full max-w-4xl flex-col gap-4">
           <div>
             <h2 className="text-[15px] font-semibold text-[var(--lg-text)]">
-              {createParentId ? '新建子页面' : docs.length === 0 ? '创建空间的第一篇文档' : '新建文档'}
+              {createParentId ? '新建子页面' : docs.length === 0 ? '创建空间的第一个页面' : '新建页面'}
             </h2>
             <p className="mt-1 text-[12.5px] text-[var(--lg-text-2)]">
               {createParentId ? '创建后会继承父页面的层级和可见性。' : null} 输入一次页面名称，系统会自动生成标题、路径和 URL。正文可在创建后继续编辑。
@@ -1435,7 +1464,7 @@ export function Editor({
               className="lg-input"
               value={createDescription}
               onChange={(event) => setCreateDescription(event.target.value)}
-              placeholder="这篇文档会解决什么问题？"
+              placeholder="这个页面讲什么？"
               autoComplete="off"
             />
           </label>
@@ -1448,7 +1477,7 @@ export function Editor({
               aria-expanded={createAdvanced}
             >
               <span>高级设置</span>
-              <span className="text-[var(--lg-text-3)]">{createAdvanced ? '收起' : '路径、格式和初始正文'}</span>
+              <span className="text-[var(--lg-text-3)]">{createAdvanced ? '收起' : '文件路径和初始正文'}</span>
             </button>
             {createAdvanced && (
               <div className="space-y-3 border-t border-[var(--lg-hairline)] px-3.5 py-3">
@@ -1487,13 +1516,13 @@ export function Editor({
                 取消
               </button>
             )}
-            <PrimaryActionButton loading={createBusy} onClick={() => void createDocument()}>
+            <PrimaryActionButton type="submit" loading={createBusy}>
               <Plus className="h-3.5 w-3.5" strokeWidth={2} />
               创建并编辑
             </PrimaryActionButton>
           </div>
         </div>
-      </section>
+      </form>
     );
   }
 
@@ -1502,7 +1531,7 @@ export function Editor({
       return (
         <div className="flex flex-1 items-center justify-center gap-2.5 p-10 text-[13px] text-[var(--lg-text-2)]">
           <RefreshCw className="h-4 w-4 animate-spin text-[var(--lg-text-3)]" />
-          正在载入空间 <code className="lg-mono">{spaceSlug}</code> 的文档与修订历史…
+          正在载入空间 <code className="lg-mono">{spaceSlug}</code> 的页面和版本历史…
         </div>
       );
     }
@@ -1510,7 +1539,7 @@ export function Editor({
     if (loadError) {
       return (
         <LoadError
-          title={`没能载入空间 ${spaceSlug} 的文档`}
+          title={`没能载入空间 ${spaceSlug} 的页面`}
           message={loadError}
           onRetry={() => setLoadAttempt((attempt) => attempt + 1)}
         />
@@ -1523,14 +1552,14 @@ export function Editor({
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
             <div className="text-[14px] font-semibold text-[var(--lg-text)]">
-              空间 <code className="lg-mono">{spaceSlug}</code> 暂无可编辑文档
+              空间 <code className="lg-mono">{spaceSlug}</code> 还没有页面
             </div>
             <p className="max-w-md text-[12.5px] text-[var(--lg-text-2)]">
-              现在可以直接在这里创建首篇文档，也可以通过 MCP <code className="lg-mono">create_doc</code> 或 ZIP 导入。
+              现在可以直接在这里创建第一个页面，也可以通过 MCP <code className="lg-mono">create_doc</code> 或 ZIP 导入。
             </p>
             <button type="button" className="lg-btn lg-btn-primary" onClick={() => leaveBlocks() && beginCreate([])}>
               <Plus className="h-3.5 w-3.5" />
-              新建第一篇文档
+              新建第一个页面
             </button>
           </div>
         )}
@@ -1543,7 +1572,7 @@ export function Editor({
   }
 
   const statusChip = (
-    <GlassTooltip label={`乐观锁校验：expectedVersion = ${doc.version}`}>
+    <GlassTooltip label={`正在编辑 v${doc.version}。别人先保存了新版本时会提示冲突，不会覆盖对方的内容`}>
       <span
         className="inline-flex cursor-default items-center gap-1.5 rounded-full border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3 py-1 text-[12px] font-medium text-[var(--lg-text-2)]"
       >
@@ -1698,36 +1727,17 @@ export function Editor({
         </div>
       ) : (
         <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--lg-hairline)] px-4 py-3 max-sm:flex-col max-sm:items-stretch max-sm:gap-2 max-sm:px-3 max-sm:py-2 sm:px-5">
-          <div className="flex min-w-0 flex-wrap items-center gap-2.5 max-sm:w-full max-sm:flex-nowrap">
+          <div className="flex min-w-0 flex-wrap items-center gap-2.5 max-sm:w-full">
             <span className="lg-chip lg-mono !rounded-full !px-2.5 !py-0.5">{spaceSlug}</span>
-            <select
-              aria-label="选择文档"
-              className="lg-input !w-auto max-w-[260px] !rounded-[9px] !py-1.5 font-medium max-sm:min-w-0 max-sm:flex-1"
-              value={doc.path}
-              onChange={(event) => {
-                const next = docs.find((item) => item.path === event.target.value);
-                if (!next) return;
-                /* What autosave can still write is sent; the rest is only dropped when the writer says so. */
-                if (dirty && !flushPending().safe) {
-                  if (!window.confirm('放弃未保存的修改？')) return;
-                  /* A draft still waiting for a decision stays for the next visit. */
-                  if (!compare?.stored) discardDraft();
-                }
-                if (comparableDocumentUrl(next.url) === comparableDocumentUrl(initialUrl)) {
-                  open(next.path).catch(fail);
-                } else {
-                  router.replace(next.url.replace(/^\/docs/, '/edit'));
-                }
-              }}
-            >
-              {docs.map((item) => (
-                <option key={item.path} value={item.path}>
-                  {item.title} ({item.path})
-                </option>
-              ))}
-            </select>
-
             {statusChip}
+            <button
+              type="button"
+              className="lg-btn lg-btn-sm !h-[28px] ms-auto lg:hidden"
+              onClick={() => historyRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+            >
+              <History className="h-3.5 w-3.5" strokeWidth={1.9} />
+              <span>版本历史</span>
+            </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 max-sm:flex-nowrap max-sm:gap-2">
@@ -1738,7 +1748,7 @@ export function Editor({
             >
               <Plus className="h-3.5 w-3.5" strokeWidth={1.9} />
               <span>
-                新建<span className="max-sm:hidden">文档</span>
+                新建<span className="max-sm:hidden">页面</span>
               </span>
             </button>
             <SegmentedControl
@@ -1889,8 +1899,8 @@ export function Editor({
         <div className="flex flex-wrap items-center gap-3 border-b border-[var(--lg-hairline)] bg-[var(--lg-amber-soft)] px-5 py-2.5 text-[12.5px] text-[var(--lg-amber)]">
           <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={2} />
           <span className="min-w-0 flex-1">
-            远端文档已更新至 <strong className="lg-mono">v{remoteVersion}</strong>，当前草稿基于{' '}
-            <code className="lg-mono">v{doc.version}</code>，直接保存将被乐观锁拒绝。
+            页面已被更新到 <strong className="lg-mono">v{remoteVersion}</strong>，你正在编辑的是{' '}
+            <code className="lg-mono">v{doc.version}</code>，直接保存会提示冲突。
           </span>
           {dirty && (
             <button
@@ -1976,15 +1986,28 @@ export function Editor({
                   animate={{ opacity: 1, y: 0 }}
                   transition={APPLE_SPRING}
                 >
-                  <div className="mb-2 flex items-center justify-between">
-                    <span className="text-[12px] font-semibold text-[var(--lg-text)]">
-                      历史快照 <span className="lg-mono">v{preview.version}</span>（只读）
-                    </span>
-                    <button type="button" className="lg-btn lg-btn-sm" onClick={() => setPreview(null)}>
+                  <div className="mb-2 flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-semibold text-[var(--lg-text)]">
+                        <span className="lg-mono">v{preview.version}</span> 和当前版本的差异
+                      </div>
+                      <p className="mt-0.5 text-[11.5px] text-[var(--lg-text-3)]">
+                        恢复到 v{preview.version} 时，红色的行会被删掉，绿色的行会加回来。
+                      </p>
+                    </div>
+                    <button type="button" className="lg-btn lg-btn-sm shrink-0" onClick={() => setPreview(null)}>
                       收起
                     </button>
                   </div>
-                  <pre className="lg-code max-h-60">{preview.content}</pre>
+                  <div className="flex max-h-[420px] min-h-[120px] flex-col overflow-hidden rounded-[10px] border border-[var(--lg-hairline)]">
+                    <DiffViewer
+                      original={doc.content}
+                      proposed={preview.content}
+                      originalLabel={`当前版本 v${doc.version}`}
+                      proposedLabel={`v${preview.version}`}
+                      mode="unified"
+                    />
+                  </div>
                 </motion.div>
               )}
             </div>
@@ -2008,10 +2031,10 @@ export function Editor({
             </div>
           )}
 
-          {/* Column 3: Revision Timeline (Design Master 03) */}
-          <aside className="flex min-w-0 flex-col lg:min-h-0">
+          {/* Column 3: Version history (Design Master 03) */}
+          <aside ref={historyRef} aria-label="版本历史" className="flex min-w-0 scroll-mt-16 flex-col lg:min-h-0">
             <div className="border-b border-[var(--lg-hairline)] px-5 py-2.5 text-[12px] font-medium text-[var(--lg-text)]">
-              修订时间轴 · {revisions.length} 个快照
+              版本历史 · {revisions.length} 个版本
             </div>
 
             {!canRollback && revisions.length > 1 && (
@@ -2046,7 +2069,6 @@ export function Editor({
                       <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11.5px] font-medium text-[var(--lg-text)]">
                         {index === 0 && <span className="lg-status-dot !h-1.5 !w-1.5" />}
                         <span className="lg-mono font-semibold">v{revision.version}</span>
-                        {index === 0 && <span className="text-[var(--lg-text-2)]">· 当前生效</span>}
                       </span>
 
                       <span
@@ -2067,37 +2089,45 @@ export function Editor({
                       </span>
 
                       <div className="flex shrink-0 items-center gap-1.5">
-                        <button
-                          type="button"
-                          className="lg-btn lg-btn-sm !h-[26px] !px-2.5 !text-[11.5px]"
-                          onClick={() => show(revision.version)}
-                        >
-                          {isViewing ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
-                          {isViewing ? '收起' : '查看'}
-                        </button>
-
                         {index === 0 ? (
                           <span className="whitespace-nowrap rounded-md bg-[var(--lg-tile)] px-2 py-1 text-[11px] font-medium text-[var(--lg-text-3)]">
                             当前版本
                           </span>
                         ) : (
-                          <RollbackButton
-                            allowed={canRollback}
-                            busy={busy}
-                            confirming={isConfirming}
-                            onClick={() => {
-                              if (!isConfirming) return setConfirmVersion(revision.version);
-                              if (dirty && !window.confirm('回滚会丢弃未保存的草稿，继续？')) {
-                                setConfirmVersion(null);
-                                return;
-                              }
-                              void restore(doc.path, revision.version, doc.version);
-                            }}
-                            onBlur={() => setConfirmVersion(null)}
-                          />
+                          <>
+                            <button
+                              type="button"
+                              className="lg-btn lg-btn-sm !h-[26px] !px-2.5 !text-[11.5px]"
+                              aria-pressed={isViewing}
+                              onClick={() => show(revision.version)}
+                            >
+                              {isViewing ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                              {isViewing ? '收起' : '对比'}
+                            </button>
+                            <RollbackButton
+                              allowed={canRollback}
+                              busy={busy}
+                              confirming={isConfirming}
+                              onClick={() => {
+                                if (!isConfirming) return setConfirmVersion(revision.version);
+                                if (dirty && !window.confirm('恢复会丢弃未保存的修改，继续？')) {
+                                  setConfirmVersion(null);
+                                  return;
+                                }
+                                void restore(doc.path, revision.version, doc.version);
+                              }}
+                              onBlur={() => setConfirmVersion(null)}
+                            />
+                          </>
                         )}
                       </div>
                     </div>
+
+                    {isConfirming && (
+                      <p role="status" className="text-[11.5px] leading-relaxed text-[var(--lg-text-2)]">
+                        会用 v{revision.version} 的正文和标题生成一个新版本，页面链接和所在位置保持不变。再点一次确认。
+                      </p>
+                    )}
                   </motion.li>
                 );
               })}

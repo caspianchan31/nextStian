@@ -106,8 +106,8 @@ describe('editing on the reading page', () => {
     expect(button('块编辑')?.getAttribute('aria-pressed')).toBe('true');
     expect(button('源码')).toBeDefined();
     expect(container.querySelector('[aria-label="选择文档"]')).toBeNull();
-    expect(container.textContent).not.toContain('修订时间轴');
-    expect(button('新建文档')).toBeUndefined();
+    expect(container.textContent).not.toContain('版本历史');
+    expect(button('新建页面')).toBeUndefined();
     expect(button('分栏')).toBeUndefined();
     expect(container.querySelector('a[href="/edit/main/page"]')?.textContent).toBe('完整编辑器');
     expect((container.querySelector('[aria-label="页面标题"]') as HTMLInputElement).value).toBe('页面');
