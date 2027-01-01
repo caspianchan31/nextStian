@@ -1,6 +1,7 @@
 import { asc, eq, lte, sql } from 'drizzle-orm';
 import { sanitizeErrorForLog } from '../auth/guard';
 import { ensureDbReady, schema, type AppDbOrTx } from '../db';
+import { expireUnusedPendingAssets } from './pending';
 import { ASSET_TRASH_DAYS } from './service';
 import { getAssetStorageDriver } from './storage';
 
@@ -72,7 +73,10 @@ export async function purgeDeletedAssets(now = new Date()): Promise<{ expired: n
 
 export function startAssetPurgeSweeper(): void {
   const run = () =>
-    void purgeDeletedAssets().catch((error) => console.error('[assets] purge_sweep_failed', sanitizeErrorForLog(error)));
+    void ensureDbReady()
+      .then((db) => expireUnusedPendingAssets(db))
+      .then(() => purgeDeletedAssets())
+      .catch((error) => console.error('[assets] purge_sweep_failed', sanitizeErrorForLog(error)));
   setInterval(run, SWEEP_INTERVAL_MS).unref();
   setTimeout(run, 60_000).unref();
 }

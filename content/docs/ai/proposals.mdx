@@ -13,8 +13,17 @@ description: 通过 API Key write_mode 控制直写或提案草稿模式，利�
 | **`propose`（仅提议草稿）** | 日常 Coding Agent、外部自动化助手 | 仅限经 `/api/mcp` 调用 `create_doc`、`patch_section`、`replace_doc`、`update_frontmatter`、`batch_write` | 自动创建 `pending` Proposal 进入 `/proposals` 队列，**不修改线上正文** |
 
 <Callout type="warn" title="propose 模式的严格收口">
-处于 `write_mode = 'propose'` 的 API Key 调用任何破坏性或绕过审批的操作——包括 `move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`、`create_asset_upload` 以及 REST 写接口 `/api/admin/doc`——均会被服务端强制返回 `403`。
+处于 `write_mode = 'propose'` 的 API Key 调用任何破坏性或绕过审批的操作——包括 `move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`、删除或恢复附件，以及 REST 写接口 `/api/admin/doc`——均会被服务端强制返回 `403`。上传图片是允许的，见下文。
 </Callout>
+
+## 提案里带图片
+
+`propose` 模式的 Key 和 OAuth 授权也可以用 `create_asset_upload`（或 `POST /api/spaces/<space>/assets`）上传图片，然后把返回的 `markdownRef` 写进提案正文：
+
+- 批准前图片处于待审状态（返回里带 `pendingReview: true`），只有上传它的 Key / OAuth 授权和能审核这条提案的人看得到（还没写进提案时，空间里有编辑权限的人都能看到）；访客、其他成员和其他 Key 看不到，列表、导出和导入去重也不会用到它。
+- 提案批准后，图片变成所在页面的普通附件。提案被驳回或过期时，图片移入附件回收站（没有别的待审提案在用时）；上传后 24 小时没有被任何待审提案使用的图片也会移入回收站。
+- 限额：单张不超过 5 MiB；每个 Key / OAuth 授权同时最多 20 张、共 50 MiB 待审图片，超出返回 `413`（`pending_quota_exceeded`）。
+- `propose` 模式仍然不能删除、恢复或改动已有附件。
 
 ## Proposal 状态机与乐观锁基线检测
 

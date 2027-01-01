@@ -120,7 +120,7 @@ export function renderConsentPage(input: {
       .map((scope) => option('checkbox', 'grant_scope', scope, selection.scopes.includes(scope), SCOPE_LABELS[scope] ?? scope)),
   ].join('');
   const proposalsOnly = offer.limits.writeMode === 'propose';
-  const propose = option('radio', 'grant_write_mode', 'propose', proposalsOnly || selection.writeMode === 'propose', '<strong>先提交提案</strong><span class="muted">：新建和修改要审核通过后才生效；移动、删除、恢复版本和上传附件会被拒绝。</span>');
+  const propose = option('radio', 'grant_write_mode', 'propose', proposalsOnly || selection.writeMode === 'propose', '<strong>先提交提案</strong><span class="muted">：新建、修改和上传的图片要审核通过后才生效；移动、删除、恢复版本和删除附件会被拒绝。</span>');
   const direct = proposalsOnly
     ? '<p class="muted">应用申请的是提案方式，不能改成直接写入。</p>'
     : option('radio', 'grant_write_mode', 'direct', selection.writeMode === 'direct', '<strong>直接写入</strong><span class="muted">：修改立即生效，不经人工审核。</span>');

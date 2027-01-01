@@ -315,7 +315,7 @@ export async function planBundleAssets(db: AppDbOrTx, space: SpaceRow, bundle: B
           documentId: schema.assets.documentId,
         })
         .from(schema.assets)
-        .where(and(eq(schema.assets.spaceId, space.id), isNull(schema.assets.deletedAt), inArray(schema.assets.sha256, hashes)))
+        .where(and(eq(schema.assets.spaceId, space.id), isNull(schema.assets.deletedAt), isNull(schema.assets.pendingOwner), inArray(schema.assets.sha256, hashes)))
         .orderBy(schema.assets.createdAt, schema.assets.id)
     : [];
 

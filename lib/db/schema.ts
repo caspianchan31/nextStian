@@ -530,12 +530,35 @@ export const assets = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     deletedAt: timestamp('deleted_at', { withTimezone: true }),
     deletedByName: text('deleted_by_name'),
+    /**
+     * Set while the asset waits for a proposal review: only this uploader and the reviewers may
+     * see it. `key:<api key id>` or `oauth:<grant family id>`. Cleared when a proposal is approved.
+     */
+    pendingOwner: text('pending_owner'),
   },
   (table) => [
     index('assets_space_created_idx').on(table.spaceId, table.createdAt),
     index('assets_space_sha256_idx').on(table.spaceId, table.sha256),
     index('assets_space_document_idx').on(table.spaceId, table.documentId),
     index('assets_deleted_at_idx').on(table.deletedAt),
+    index('assets_pending_owner_idx').on(table.pendingOwner),
+  ],
+);
+
+/** Pending assets a proposal's content uses, linked when the proposal is submitted. */
+export const proposalAssets = pgTable(
+  'proposal_assets',
+  {
+    proposalId: text('proposal_id')
+      .notNull()
+      .references(() => proposals.id, { onDelete: 'cascade' }),
+    assetId: text('asset_id')
+      .notNull()
+      .references(() => assets.id, { onDelete: 'cascade' }),
+  },
+  (table) => [
+    primaryKey({ columns: [table.proposalId, table.assetId] }),
+    index('proposal_assets_asset_idx').on(table.assetId),
   ],
 );
 
@@ -1042,6 +1065,7 @@ export const schema = {
   spaceStats,
   proposals,
   assets,
+  proposalAssets,
   assetUploadTokens,
   assetPurges,
   webhooks,

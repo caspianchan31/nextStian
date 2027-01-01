@@ -108,6 +108,10 @@ export interface Asset {
   uploadedById: string | null;
   uploadedByName: string;
   createdAt: string;
+  /**
+   * Present while the image waits for a proposal review; only the uploader and reviewers can see it.
+   */
+  pendingReview?: true;
 }
 export interface McpToolInputs {
   /**
@@ -519,7 +523,7 @@ export interface McpToolInputs {
     status?: "all" | "pending" | "approved" | "rejected" | "stale";
   };
   /**
-   * Issue a short-lived, single-use upload URL for an image asset (PNG, JPEG, WebP, GIF, or AVIF <= 10 MiB) in the target space. Requires write permission and respects allow_mcp_write.
+   * Issue a short-lived, single-use upload URL for an image asset (PNG, JPEG, WebP, GIF, or AVIF <= 10 MiB) in the target space. Requires write permission and respects allow_mcp_write. Proposal-mode keys can upload too (<= 5 MiB each, at most 20 images / 50 MiB waiting at once): the image is returned with pendingReview: true and only you and the reviewers can see it. Put its markdownRef in the content of your proposal; approving the proposal publishes the image with the page, rejecting it or leaving it unused for 24 hours deletes it.
    */
   create_asset_upload: {
     /**
@@ -676,6 +680,10 @@ export interface McpToolResults {
     maxBytes: number;
     expiresAt: string;
     markdownRef: string;
+    /**
+     * Present when a proposal-mode key uploads: the image waits for the review of a proposal that uses it.
+     */
+    pendingReview?: true;
   };
   list_assets: {
     space: string;

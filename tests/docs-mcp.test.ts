@@ -3362,7 +3362,7 @@ describe('v0.4 Wave 3: MCP media tools (create_asset_upload & list_assets) and p
         expect(await readCallCount('space_priv_media')).toBe(3);
         expect(await readCallCount(DEFAULT_SPACE_ID)).toBe(0);
 
-        // 8. Path-prefix-restricted key and propose-only key are both denied MCP create_asset_upload (forbidden)
+        // 8. Path-prefix-restricted key is denied MCP create_asset_upload (forbidden); a propose-only key gets a pending upload
         const prefixIssued = await issueKey(ownerUser, {
           name: 'Prefix Restricted Media Bot',
           scopes: ['read', 'write'],
@@ -3402,7 +3402,7 @@ describe('v0.4 Wave 3: MCP media tools (create_asset_upload & list_assets) and p
           const [rCT, rST] = InMemoryTransport.createLinkedPair();
           await Promise.all([rServer.connect(rST), rClient.connect(rCT)]);
           try {
-            const deniedUpload = await callMcpTool<{ error: string }>(
+            const upload = await callMcpTool<{ error?: string; pendingReview?: boolean }>(
               rClient,
               'create_asset_upload',
               {
@@ -3410,8 +3410,13 @@ describe('v0.4 Wave 3: MCP media tools (create_asset_upload & list_assets) and p
                 filename: 'restricted.png',
               },
             );
-            expect(deniedUpload.isError).toBe(true);
-            expect(deniedUpload.data.error).toBe('forbidden');
+            if (restrictedPrincipal === proposePrincipal) {
+              expect(upload.isError).toBeFalsy();
+              expect(upload.data.pendingReview).toBe(true);
+            } else {
+              expect(upload.isError).toBe(true);
+              expect(upload.data.error).toBe('forbidden');
+            }
           } finally {
             await rClient.close();
             await rServer.close();

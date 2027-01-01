@@ -784,7 +784,7 @@
   },
   {
     "name": "create_asset_upload",
-    "description": "Issue a short-lived, single-use upload URL for an image asset (PNG, JPEG, WebP, GIF, or AVIF <= 10 MiB) in the target space. Requires write permission and respects allow_mcp_write.",
+    "description": "Issue a short-lived, single-use upload URL for an image asset (PNG, JPEG, WebP, GIF, or AVIF <= 10 MiB) in the target space. Requires write permission and respects allow_mcp_write. Proposal-mode keys can upload too (<= 5 MiB each, at most 20 images / 50 MiB waiting at once): the image is returned with pendingReview: true and only you and the reviewers can see it. Put its markdownRef in the content of your proposal; approving the proposal publishes the image with the page, rejecting it or leaving it unused for 24 hours deletes it.",
     "inputSchema": {
       "type": "object",
       "properties": {

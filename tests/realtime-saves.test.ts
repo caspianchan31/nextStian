@@ -262,7 +262,7 @@ describe('room runs in replaceDoc', () => {
 
 describe('participants migration', () => {
   it('is additive, listed in the platform contract, and defaults to no participants', async () => {
-    expect(PLATFORM_MIGRATIONS.at(-1)).toBe('0025_revision_participants');
+    expect(PLATFORM_MIGRATIONS).toContain('0025_revision_participants');
     const migration = readFileSync(path.join(process.cwd(), 'drizzle', '0025_revision_participants.sql'), 'utf8');
     expect(migration).not.toMatch(/\bDROP\b|\bTRUNCATE\b|DELETE FROM|^\s*UPDATE\b/im);
     const columns = await db.execute(
@@ -285,7 +285,9 @@ describe('participants migration', () => {
       }
     };
     try {
-      for (const tag of PLATFORM_MIGRATIONS.slice(0, -1)) await apply(tag);
+      for (const tag of PLATFORM_MIGRATIONS.slice(0, PLATFORM_MIGRATIONS.indexOf('0025_revision_participants'))) {
+        await apply(tag);
+      }
       await pglite.exec(`
         INSERT INTO "spaces" ("id", "slug", "name", "description", "visibility", "version")
           VALUES ('space_old', 'old', 'Old', '', 'public', 1) ON CONFLICT DO NOTHING;
