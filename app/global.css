@@ -1513,6 +1513,18 @@ body {
   }
 }
 
+/* A sidebar row with both the favorite star and the ⋯ menu keeps its title clear of them once they show. */
+.group:hover > .lg-nav-item[data-row-actions='2'],
+.group:focus-within > .lg-nav-item[data-row-actions='2'] {
+  padding-inline-end: 64px;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .lg-nav-item[data-row-actions='2'] {
+    padding-inline-end: 64px;
+  }
+}
+
 /* Query terms marked in a page opened from search (fumadocs `useHighlightQuery`). */
 ::highlight(fd-search) {
   background-color: var(--lg-amber-soft);

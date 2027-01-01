@@ -91,12 +91,24 @@ async function openAddMember() {
   });
 }
 
+async function pick(name: string) {
+  const option = await vi.waitFor(() => {
+    const found = [...document.querySelectorAll('[role="dialog"] [cmdk-item]')].find((item) => item.textContent?.includes(name));
+    if (!found) throw new Error(`no option ${name}`);
+    return found as HTMLElement;
+  });
+  option.click();
+  await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')?.textContent).toContain(`已选：${name}`));
+}
+
 describe('the add member form', () => {
   it('adds a read-only member when the role is left alone', async () => {
     const rolePicker = await openAddMember();
     expect(rolePicker.value).toBe('viewer');
     await vi.waitFor(() => expect(document.body.textContent).toContain(describeSpaceAccess('viewer', 'team')));
+    expect((await button('添加成员')).disabled).toBe(true);
 
+    await pick('Bob');
     (await button('添加成员')).click();
     await vi.waitFor(() => expect(sent).toHaveLength(1));
     expect(sent[0]).toMatchObject({ userId: bob.id, role: 'viewer' });
@@ -108,8 +120,26 @@ describe('the add member form', () => {
     rolePicker.dispatchEvent(new Event('change', { bubbles: true }));
     await vi.waitFor(() => expect(document.body.textContent).toContain(describeSpaceAccess('editor', 'team')));
 
+    await pick('Bob');
     (await button('添加成员')).click();
     await vi.waitFor(() => expect(sent).toHaveLength(1));
     expect(sent[0]).toMatchObject({ userId: bob.id, role: 'editor' });
+  });
+
+  it('searches members by email and points to invitations for someone new', async () => {
+    await openAddMember();
+    const search = document.querySelector('[role="dialog"] [cmdk-input]') as HTMLInputElement;
+    expect(document.activeElement).toBe(search);
+
+    const type = (value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, value);
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    type('bob@example');
+    await vi.waitFor(() => expect(document.querySelectorAll('[role="dialog"] [cmdk-item]')).toHaveLength(1));
+    type('nobody@example.com');
+    await vi.waitFor(() => expect(document.querySelectorAll('[role="dialog"] [cmdk-item]')).toHaveLength(0));
+    const invite = document.querySelector('[role="dialog"] a[href="/keys"]');
+    expect(invite?.textContent).toBe('API Key 与成员管理');
   });
 });

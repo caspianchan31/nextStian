@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState, useSyncExternalStore } from 'react';
 import { useRouter } from 'next/navigation';
 import { Command } from 'cmdk';
 import { useTheme } from 'fumadocs-ui/provider/base';
@@ -25,10 +25,12 @@ import { pageIconFor } from '@/lib/client/page-tree';
 import {
   ALL_SPACES,
   buildAskPrompt,
+  groupResultsByPage,
   hitTrail,
   llmsIndexPath,
-  pageHitsById,
+  pageTitleFromUrl,
   promptPassages,
+  searchShortcutLabel,
   searchSpaceFilter,
   spaceSlugOfUrl,
 } from '@/lib/client/search-display';
@@ -49,6 +51,25 @@ import {
 
 type Choice = { value: string; label: string; count?: number };
 type FilterName = keyof SearchFilters;
+
+const noSubscription = () => () => {};
+
+function devicePlatform() {
+  const agent = navigator as Navigator & { userAgentData?: { platform?: string } };
+  return agent.userAgentData?.platform || navigator.platform || navigator.userAgent;
+}
+
+/** "⌘K" or "Ctrl K" for this device, or null while rendering on the server. */
+export function useSearchShortcutLabel(): string | null {
+  return useSyncExternalStore(
+    noSubscription,
+    () => searchShortcutLabel(devicePlatform()),
+    () => null,
+  );
+}
+
+/** Another modal dialog owns the keyboard, and the palette would open behind it. */
+const modalIsOpen = () => document.querySelector('[aria-modal="true"]') !== null;
 
 const UPDATED_LABELS: Record<UpdatedRange, string> = { '7d': '近 7 天', '30d': '近 30 天', '365d': '近一年' };
 const TYPE_LABELS: Record<ContentType, string> = {
@@ -129,6 +150,7 @@ export function CommandPalette({
     const onKey = (event: KeyboardEvent) => {
       if (event.target instanceof HTMLSelectElement) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        if (!open && modalIsOpen()) return;
         event.preventDefault();
         onOpenChange(!open);
       }
@@ -208,11 +230,13 @@ export function CommandPalette({
     },
   ].filter((item) => matches(`${item.label} ${item.hint}`));
 
-  const pages = (stats?.docs ?? []).filter((doc) => matches(`${doc.title} ${doc.path}`));
-  const hitPages = pageHitsById(hits);
   const filtered = Object.values(selected).some(Boolean);
+  const titleMatches =
+    needle && filtered ? [] : (stats?.docs ?? []).filter((doc) => matches(`${doc.title} ${doc.path}`));
+  const results = groupResultsByPage(titleMatches, hits.slice(0, 8));
   const passages = needle && !loading ? promptPassages(hits, spaceFilter, space.nameOf) : [];
   const scopeLabel = spaceFilter ? `「${space.nameOf(spaceFilter)}」空间` : '所有可读空间';
+  const resultsHeading = `页面 · ${spaceFilter ? space.nameOf(spaceFilter) : '所有可读空间'}`;
   const spaceCounts = new Map((facets?.space ?? []).map((item) => [item.value, item.count]));
   const readable =
     space.spaces.length > 0
@@ -340,45 +364,44 @@ export function CommandPalette({
           <Command.Empty>{loading ? '正在检索…' : `没有找到与「${query}」匹配的文档或指令`}</Command.Empty>
         )}
 
-        {pages.length > 0 && !(needle && filtered) && (
-          <Command.Group heading={`页面 · ${space.name}`}>
-            {pages.map((doc) => (
-              <Command.Item key={doc.path} value={`page:${doc.path}`} onSelect={run(() => router.push(doc.url))}>
-                <span className="flex min-w-0 flex-1 items-center gap-2.5">
-                  <PageIcon icon={pageIconFor(pageIcons, doc.url)} className="!h-4 !w-4 !text-[14px]" />
-                  <span className="truncate font-medium">{doc.title}</span>
-                </span>
-                <span className="lg-mono hidden max-w-[40%] truncate text-[11.5px] opacity-55 sm:block">
-                  {doc.path}
-                </span>
-              </Command.Item>
-            ))}
-          </Command.Group>
-        )}
-
-        {hits.length > 0 && (
-          <Command.Group heading="正文匹配">
-            {hits.slice(0, 8).map((hit) => (
-              <Command.Item
-                key={hit.id}
-                value={`hit:${hit.id}`}
-                onSelect={run(() => router.push(highlightUrl(hit.url, query)))}
-              >
-                <span className="flex min-w-0 flex-1 items-center gap-2.5">
-                  {hit.type === 'page' ? (
-                    <PageIcon icon={pageIconFor(pageIcons, hit.url)} className="!h-4 !w-4 !text-[14px]" />
-                  ) : (
-                    <Hash className="h-3.5 w-3.5 shrink-0 opacity-55" strokeWidth={1.9} />
-                  )}
-                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                    <span className="truncate">{highlighted(hit, 16)}</span>
-                    <span className="truncate text-[11px] font-normal text-[var(--lg-text-3)]">
-                      {hitTrail(hit, hitPages.get(hit.pageId), space.nameOf(spaceSlugOfUrl(hit.url)))}
+        {results.length > 0 && (
+          <Command.Group heading={resultsHeading}>
+            {results.map((result) => {
+              const spaceName = space.nameOf(spaceSlugOfUrl(result.url));
+              return (
+                <Fragment key={result.url}>
+                  <Command.Item
+                    value={`page:${result.url}`}
+                    onSelect={run(() => router.push(result.page ? highlightUrl(result.url, query) : result.url))}
+                  >
+                    <span className="flex min-w-0 flex-1 items-center gap-2.5">
+                      <PageIcon icon={pageIconFor(pageIcons, result.url)} className="!h-4 !w-4 !text-[14px]" />
+                      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <span className="truncate font-medium">
+                          {result.page ? highlighted(result.page, 16) : result.title || pageTitleFromUrl(result.url)}
+                        </span>
+                        <span className="truncate text-[11px] font-normal text-[var(--lg-text-3)]">
+                          {result.page ? hitTrail(result.page, result.page, spaceName) : spaceName}
+                        </span>
+                      </span>
                     </span>
-                  </span>
-                </span>
-              </Command.Item>
-            ))}
+                  </Command.Item>
+                  {result.sections.map((hit) => (
+                    <Command.Item
+                      key={hit.id}
+                      value={`hit:${hit.id}`}
+                      onSelect={run(() => router.push(highlightUrl(hit.url, query)))}
+                      className="!ps-9"
+                    >
+                      <span className="flex min-w-0 flex-1 items-center gap-2.5">
+                        <Hash className="h-3.5 w-3.5 shrink-0 opacity-55" strokeWidth={1.9} />
+                        <span className="truncate">{highlighted(hit, 16)}</span>
+                      </span>
+                    </Command.Item>
+                  ))}
+                </Fragment>
+              );
+            })}
           </Command.Group>
         )}
 

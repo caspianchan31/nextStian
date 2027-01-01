@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useSyncExternalStore } from 'react';
+import { useState, useSyncExternalStore, type ReactNode } from 'react';
 import Link from 'next/link';
 import { Check, Copy, FileCode2, FilePenLine } from 'lucide-react';
 import { toast } from 'sonner';
@@ -54,11 +54,14 @@ export function DocActions({
   markdownUrl,
   editUrl,
   spaceSlug,
+  extra,
 }: {
   markdownUrl: string;
   /** `null` for a signed-in reader who may not edit this page. */
   editUrl: string | null;
   spaceSlug?: string;
+  /** More page actions, shown after the edit button. */
+  extra?: ReactNode;
 }) {
   const [copied, setCopied] = useState(false);
   const startEditing = useStartEditing();
@@ -103,6 +106,7 @@ export function DocActions({
           <span>编辑本页</span>
         </Link>
       )}
+      {extra}
     </div>
   );
 }

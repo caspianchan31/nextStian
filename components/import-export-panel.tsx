@@ -25,6 +25,7 @@ import {
   PrimaryActionButton,
   SegmentedControl,
 } from './ui/liquid-primitives';
+import { ModalDialog } from './ui/modal-dialog';
 
 type ImportMode = 'merge' | 'skip-existing' | 'replace';
 
@@ -155,13 +156,6 @@ export function ImportExportPanel({
   useEffect(() => {
     if (!confirmReplaceOpen) return;
     let active = true;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !importing) {
-        setConfirmReplaceOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-
     fetch(`/api/stats?space=${encodeURIComponent(spaceSlug)}`, {
       credentials: 'same-origin',
       cache: 'no-store',
@@ -177,9 +171,8 @@ export function ImportExportPanel({
 
     return () => {
       active = false;
-      window.removeEventListener('keydown', onKeyDown);
     };
-  }, [confirmReplaceOpen, importing, spaceSlug]);
+  }, [confirmReplaceOpen, spaceSlug]);
 
   const acceptFile = useCallback((file: File | null) => {
     if (!file) return;
@@ -583,97 +576,82 @@ export function ImportExportPanel({
         </div>
       </div>
 
-      {/* Liquid Glass Confirmation Dialog for Replace Mode */}
-      <AnimatePresence>
-        {confirmReplaceOpen && selectedFile && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[80] flex items-center justify-center bg-black/35 p-4 backdrop-blur-md"
-            onClick={() => {
-              if (!importing) setConfirmReplaceOpen(false);
+      {confirmReplaceOpen && selectedFile && (
+        <ModalDialog
+          role="alertdialog"
+          labelledBy="replace-confirm-title"
+          describedBy="replace-confirm-body"
+          className="max-w-md"
+          busy={importing}
+          onClose={() => setConfirmReplaceOpen(false)}
+          onSubmit={() => void executeImport(true)}
+        >
+          <div className="flex items-start gap-3">
+            <span
+              className="grid h-10 w-10 shrink-0 place-items-center rounded-[12px] border"
+              style={{
+                borderColor: 'rgba(255, 59, 48, 0.28)',
+                background: 'var(--lg-red-soft)',
+                color: 'var(--lg-red)',
+              }}
+            >
+              <AlertTriangle className="h-5 w-5" strokeWidth={2} />
+            </span>
+            <div className="min-w-0">
+              <h3
+                id="replace-confirm-title"
+                className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--lg-text)]"
+              >
+                确认全量替换空间「{activeSpaceMeta.name}」？
+              </h3>
+              <p id="replace-confirm-body" className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
+                即将使用 <code className="lg-mono">{selectedFile.name}</code> 覆盖目标空间{' '}
+                <strong className="font-semibold text-[var(--lg-text)]">
+                  {activeSpaceMeta.name}
+                </strong>{' '}
+                （<code className="lg-mono">{spaceSlug}</code>
+                {spaceDocCount !== null ? (
+                  <>
+                    ，当前共有 <strong className="tabular-nums text-[var(--lg-text)]">{spaceDocCount}</strong> 篇现有文档
+                  </>
+                ) : null}
+                ）。
+              </p>
+            </div>
+          </div>
+
+          <div
+            className="mt-4 rounded-[12px] border px-3.5 py-3 text-[12px] leading-relaxed text-[var(--lg-text-2)]"
+            style={{
+              borderColor: 'rgba(255, 59, 48, 0.22)',
+              background: 'var(--lg-red-soft)',
             }}
           >
-            <motion.div
-              role="alertdialog"
-              aria-modal="true"
-              aria-labelledby="replace-confirm-title"
-              initial={{ opacity: 0, scale: 0.96, y: 8 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.97, y: 6 }}
-              transition={APPLE_SPRING}
-              onClick={(event) => event.stopPropagation()}
-              className="lg-float w-full max-w-md p-6"
+            未包含在本次 ZIP 内的现有文档会移入回收站（可在空间设置的「回收站 · 已删除的页面」里恢复），未包含的目录{' '}
+            <code className="lg-mono">meta.json</code> 配置将被移除。若 ZIP 内不含任何有效文档，服务端将自动拒绝本次替换。
+          </div>
+
+          <div className="mt-5 flex items-center justify-end gap-2.5">
+            <button
+              type="button"
+              disabled={importing}
+              onClick={() => setConfirmReplaceOpen(false)}
+              className="lg-btn"
+              data-autofocus
             >
-              <div className="flex items-start gap-3">
-                <span
-                  className="grid h-10 w-10 shrink-0 place-items-center rounded-[12px] border"
-                  style={{
-                    borderColor: 'rgba(255, 59, 48, 0.28)',
-                    background: 'var(--lg-red-soft)',
-                    color: 'var(--lg-red)',
-                  }}
-                >
-                  <AlertTriangle className="h-5 w-5" strokeWidth={2} />
-                </span>
-                <div className="min-w-0">
-                  <h3
-                    id="replace-confirm-title"
-                    className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--lg-text)]"
-                  >
-                    确认全量替换空间「{activeSpaceMeta.name}」？
-                  </h3>
-                  <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
-                    即将使用 <code className="lg-mono">{selectedFile.name}</code> 覆盖目标空间{' '}
-                    <strong className="font-semibold text-[var(--lg-text)]">
-                      {activeSpaceMeta.name}
-                    </strong>{' '}
-                    （<code className="lg-mono">{spaceSlug}</code>
-                    {spaceDocCount !== null ? (
-                      <>
-                        ，当前共有 <strong className="tabular-nums text-[var(--lg-text)]">{spaceDocCount}</strong> 篇现有文档
-                      </>
-                    ) : null}
-                    ）。
-                  </p>
-                </div>
-              </div>
-
-              <div
-                className="mt-4 rounded-[12px] border px-3.5 py-3 text-[12px] leading-relaxed text-[var(--lg-text-2)]"
-                style={{
-                  borderColor: 'rgba(255, 59, 48, 0.22)',
-                  background: 'var(--lg-red-soft)',
-                }}
-              >
-                未包含在本次 ZIP 内的现有文档将被软删除（可在修订历史中恢复），未包含的目录{' '}
-                <code className="lg-mono">meta.json</code> 配置将被移除。若 ZIP 内不含任何有效文档，服务端将自动拒绝本次替换。
-              </div>
-
-              <div className="mt-5 flex items-center justify-end gap-2.5">
-                <button
-                  type="button"
-                  disabled={importing}
-                  onClick={() => setConfirmReplaceOpen(false)}
-                  className="lg-btn"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  disabled={importing}
-                  data-confirming="true"
-                  onClick={() => void executeImport(true)}
-                  className="lg-btn-destructive !h-[34px] !px-3.5"
-                >
-                  确认全量替换
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+              取消
+            </button>
+            <button
+              type="submit"
+              disabled={importing}
+              data-confirming="true"
+              className="lg-btn-destructive !h-[34px] !px-3.5"
+            >
+              确认全量替换
+            </button>
+          </div>
+        </ModalDialog>
+      )}
 
       {/* Import Result / Validation Error Banner */}
       <AnimatePresence>

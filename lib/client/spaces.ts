@@ -189,6 +189,19 @@ export function extractDocSubpath(
 }
 
 /**
+ * Where "read this page" leads from the current pathname. A reading page links to itself: its first
+ * segment may be a space this visitor cannot see, which must not be folded into a page of `space`.
+ */
+export function docReadingHref(
+  pathname: string,
+  space: string,
+  knownSlugs?: readonly string[],
+): string {
+  if (pathname === '/docs' || pathname.startsWith('/docs/')) return pathname;
+  return `/docs/${encodeURIComponent(space)}${extractDocSubpath(pathname, knownSlugs)}`;
+}
+
+/**
  * Computes the smart destination URL when switching spaces from the current pathname.
  */
 export function buildSpaceSwitchUrl(pathname: string, targetSlug: string): string {

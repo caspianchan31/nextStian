@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useId, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
   autoUpdate,
   flip,
@@ -249,9 +249,7 @@ function WebhookFormModal({
   onClose,
   onSaved,
 }: WebhookFormModalProps) {
-  const prefersReducedMotion = useReducedMotion();
   const titleId = useId();
-  const transition = prefersReducedMotion ? { duration: 0.01 } : MODAL_SPRING;
 
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
@@ -280,15 +278,6 @@ function WebhookFormModal({
     setBusy(false);
   }, [editing, open]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [busy, onClose, open]);
-
   const allSelected = selectedEvents.length === WEBHOOK_EVENTS.length;
 
   function toggleEvent(eventKey: WebhookEvent) {
@@ -300,8 +289,7 @@ function WebhookFormModal({
     if (error) setError(null);
   }
 
-  async function handleSubmit(event: FormEvent) {
-    event.preventDefault();
+  async function handleSubmit() {
     setError(null);
 
     const cleanName = name.trim();
@@ -360,227 +348,208 @@ function WebhookFormModal({
     }
   }
 
+  if (!open) return null;
+
   return (
-    <FloatingPortal>
-      <AnimatePresence>
-        {open && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={prefersReducedMotion ? { duration: 0.01 } : { duration: 0.16 }}
-            onClick={() => {
-              if (!busy) onClose();
-            }}
-            className="fixed inset-0 z-[80] flex items-center justify-center bg-black/28 p-4 backdrop-blur-[8px] dark:bg-black/60"
+    <ModalDialog
+      labelledBy={titleId}
+      className="max-w-[540px]"
+      busy={busy}
+      onClose={onClose}
+      onSubmit={() => void handleSubmit()}
+    >
+      <div className="mb-4 flex items-start justify-between gap-3">
+        <div>
+          <div className="lg-mono text-[11px] font-medium text-[var(--lg-text-3)]">
+            webhooks · {spaceSlug}
+          </div>
+          <h2
+            id={titleId}
+            className="mt-1 text-[16.5px] font-bold tracking-[-0.025em] text-[var(--lg-text)]"
           >
-            <motion.div
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby={titleId}
-              initial={{ opacity: 0, scale: 0.96, y: 8 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.97, y: 6 }}
-              transition={transition}
-              onClick={(event) => event.stopPropagation()}
-              className="lg-float max-h-[90vh] w-full max-w-[540px] overflow-y-auto p-6"
-            >
-              <div className="mb-4 flex items-start justify-between gap-3">
-                <div>
-                  <div className="lg-mono text-[11px] font-medium text-[var(--lg-text-3)]">
-                    webhooks · {spaceSlug}
-                  </div>
-                  <h2
-                    id={titleId}
-                    className="mt-1 text-[16.5px] font-bold tracking-[-0.025em] text-[var(--lg-text)]"
-                  >
-                    {editing ? '编辑 Webhook 订阅' : '新增 Webhook 订阅'}
-                  </h2>
-                </div>
+            {editing ? '编辑 Webhook 订阅' : '新增 Webhook 订阅'}
+          </h2>
+        </div>
+        <button
+          type="button"
+          aria-label="关闭弹窗"
+          disabled={busy}
+          onClick={onClose}
+          className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--lg-text-3)] hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
+        >
+          <X className="h-4 w-4" strokeWidth={1.9} />
+        </button>
+      </div>
+
+      <div className="flex flex-col gap-4">
+        <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
+          <span>名称</span>
+          <input
+            type="text"
+            required
+            data-autofocus
+            maxLength={80}
+            value={name}
+            onChange={(event) => {
+              setName(event.target.value);
+              if (error) setError(null);
+            }}
+            placeholder="例如：CI 文档索引同步 / 飞书审批通知"
+            className="lg-input"
+          />
+        </label>
+
+        <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
+          <span>目标接收 URL（仅限公网 https:// · 严格防 SSRF）</span>
+          <input
+            type="url"
+            required
+            maxLength={2048}
+            value={url}
+            onChange={(event) => {
+              setUrl(event.target.value);
+              if (error) setError(null);
+            }}
+            placeholder="https://hooks.example.com/nextstian"
+            className="lg-input lg-mono"
+          />
+          <span className="text-[11.5px] font-normal leading-relaxed text-[var(--lg-text-3)]">
+            严格限制公网 <code className="lg-mono">https://</code> 端点：服务端在 DNS 解析后拒绝所有内网 IPv4/IPv6、回环地址、CGNAT 与云元数据网段，并禁止 30x 重定向。
+          </span>
+        </label>
+
+        <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
+          <span>HMAC-SHA256 签名密钥（可选）</span>
+          <input
+            type="text"
+            maxLength={200}
+            value={secret}
+            onChange={(event) => setSecret(event.target.value)}
+            placeholder={
+              editing
+                ? '留空则保持当前密钥不变；输入新值将轮换覆盖'
+                : '留空自动生成高熵 whsec_ 密钥（创建后仅展示一次）'
+            }
+            className="lg-input lg-mono"
+            autoComplete="off"
+          />
+          <span className="text-[11.5px] font-normal text-[var(--lg-text-3)]">
+            投递时通过 <code className="lg-mono">X-NextStian-Signature-256</code> 与{' '}
+            <code className="lg-mono">X-NextStian-Timestamp</code> 供接收端验签。
+          </span>
+        </label>
+
+        {/* 7 Event Multi-Select Capsules */}
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[12px] font-medium text-[var(--lg-text)]">
+              订阅事件（<span className="lg-mono tabular-nums">{selectedEvents.length}</span>/{WEBHOOK_EVENTS.length}）
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedEvents(allSelected ? [] : [...WEBHOOK_EVENTS])
+                }
+                className="cursor-pointer rounded-full border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--lg-text-2)] transition-colors hover:border-[var(--lg-border-strong)] hover:text-[var(--lg-text)]"
+              >
+                {allSelected ? '清空' : '全选'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedEvents([...DOC_EVENTS])}
+                className="cursor-pointer rounded-full border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--lg-text-2)] transition-colors hover:border-[var(--lg-border-strong)] hover:text-[var(--lg-text)]"
+              >
+                仅文档
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedEvents([...PROPOSAL_EVENTS])}
+                className="cursor-pointer rounded-full border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--lg-text-2)] transition-colors hover:border-[var(--lg-border-strong)] hover:text-[var(--lg-text)]"
+              >
+                仅提案
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+            {WEBHOOK_EVENTS.map((eventKey) => {
+              const active = selectedEvents.includes(eventKey);
+              const meta = WEBHOOK_EVENT_META[eventKey];
+              return (
                 <button
+                  key={eventKey}
                   type="button"
-                  aria-label="关闭弹窗"
-                  disabled={busy}
-                  onClick={onClose}
-                  className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--lg-text-3)] hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
+                  role="checkbox"
+                  aria-checked={active}
+                  onClick={() => toggleEvent(eventKey)}
+                  className={`flex cursor-pointer items-center justify-between gap-2 rounded-[11px] border px-3 py-2 text-start transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--lg-focus-ring)] ${
+                    active
+                      ? 'border-[#18181B] bg-[#18181B]/[0.045] text-[var(--lg-text)] dark:border-[#F4F4F5] dark:bg-white/[0.08]'
+                      : 'border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] text-[var(--lg-text-2)] hover:border-[var(--lg-border-strong)] hover:text-[var(--lg-text)]'
+                  }`}
                 >
-                  <X className="h-4 w-4" strokeWidth={1.9} />
-                </button>
-              </div>
-
-              <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-                <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
-                  <span>名称</span>
-                  <input
-                    type="text"
-                    required
-                    autoFocus
-                    maxLength={80}
-                    value={name}
-                    onChange={(event) => {
-                      setName(event.target.value);
-                      if (error) setError(null);
-                    }}
-                    placeholder="例如：CI 文档索引同步 / 飞书审批通知"
-                    className="lg-input"
-                  />
-                </label>
-
-                <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
-                  <span>目标接收 URL（仅限公网 https:// · 严格防 SSRF）</span>
-                  <input
-                    type="url"
-                    required
-                    maxLength={2048}
-                    value={url}
-                    onChange={(event) => {
-                      setUrl(event.target.value);
-                      if (error) setError(null);
-                    }}
-                    placeholder="https://hooks.example.com/nextstian"
-                    className="lg-input lg-mono"
-                  />
-                  <span className="text-[11.5px] font-normal leading-relaxed text-[var(--lg-text-3)]">
-                    严格限制公网 <code className="lg-mono">https://</code> 端点：服务端在 DNS 解析后拒绝所有内网 IPv4/IPv6、回环地址、CGNAT 与云元数据网段，并禁止 30x 重定向。
-                  </span>
-                </label>
-
-                <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
-                  <span>HMAC-SHA256 签名密钥（可选）</span>
-                  <input
-                    type="text"
-                    maxLength={200}
-                    value={secret}
-                    onChange={(event) => setSecret(event.target.value)}
-                    placeholder={
-                      editing
-                        ? '留空则保持当前密钥不变；输入新值将轮换覆盖'
-                        : '留空自动生成高熵 whsec_ 密钥（创建后仅展示一次）'
-                    }
-                    className="lg-input lg-mono"
-                    autoComplete="off"
-                  />
-                  <span className="text-[11.5px] font-normal text-[var(--lg-text-3)]">
-                    投递时通过 <code className="lg-mono">X-NextStian-Signature-256</code> 与{' '}
-                    <code className="lg-mono">X-NextStian-Timestamp</code> 供接收端验签。
-                  </span>
-                </label>
-
-                {/* 7 Event Multi-Select Capsules */}
-                <div className="flex flex-col gap-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[12px] font-medium text-[var(--lg-text)]">
-                      订阅事件（<span className="lg-mono tabular-nums">{selectedEvents.length}</span>/{WEBHOOK_EVENTS.length}）
+                  <span className="min-w-0">
+                    <span className="lg-mono block truncate text-[12px] font-semibold">
+                      {eventKey}
                     </span>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setSelectedEvents(allSelected ? [] : [...WEBHOOK_EVENTS])
-                        }
-                        className="cursor-pointer rounded-full border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--lg-text-2)] transition-colors hover:border-[var(--lg-border-strong)] hover:text-[var(--lg-text)]"
-                      >
-                        {allSelected ? '清空' : '全选'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedEvents([...DOC_EVENTS])}
-                        className="cursor-pointer rounded-full border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--lg-text-2)] transition-colors hover:border-[var(--lg-border-strong)] hover:text-[var(--lg-text)]"
-                      >
-                        仅文档
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedEvents([...PROPOSAL_EVENTS])}
-                        className="cursor-pointer rounded-full border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--lg-text-2)] transition-colors hover:border-[var(--lg-border-strong)] hover:text-[var(--lg-text)]"
-                      >
-                        仅提案
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                    {WEBHOOK_EVENTS.map((eventKey) => {
-                      const active = selectedEvents.includes(eventKey);
-                      const meta = WEBHOOK_EVENT_META[eventKey];
-                      return (
-                        <button
-                          key={eventKey}
-                          type="button"
-                          role="checkbox"
-                          aria-checked={active}
-                          onClick={() => toggleEvent(eventKey)}
-                          className={`flex cursor-pointer items-center justify-between gap-2 rounded-[11px] border px-3 py-2 text-start transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--lg-focus-ring)] ${
-                            active
-                              ? 'border-[#18181B] bg-[#18181B]/[0.045] text-[var(--lg-text)] dark:border-[#F4F4F5] dark:bg-white/[0.08]'
-                              : 'border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] text-[var(--lg-text-2)] hover:border-[var(--lg-border-strong)] hover:text-[var(--lg-text)]'
-                          }`}
-                        >
-                          <span className="min-w-0">
-                            <span className="lg-mono block truncate text-[12px] font-semibold">
-                              {eventKey}
-                            </span>
-                            <span className="block truncate text-[11px] text-[var(--lg-text-3)]">
-                              {meta.label}
-                            </span>
-                          </span>
-                          <span
-                            className={`grid h-4 w-4 shrink-0 place-items-center rounded-full border transition-colors ${
-                              active
-                                ? 'border-transparent bg-[#18181B] text-white dark:bg-[#F4F4F5] dark:text-[#090A0D]'
-                                : 'border-black/20 bg-transparent dark:border-white/25'
-                            }`}
-                          >
-                            {active && <Check className="h-2.5 w-2.5" strokeWidth={3} />}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Enabled switch */}
-                <div className="flex items-center justify-between gap-3 rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3.5 py-2.5">
-                  <div className="min-w-0">
-                    <div className="text-[12.5px] font-medium text-[var(--lg-text)]">
-                      立即启用推送
-                    </div>
-                    <div className="text-[11.5px] text-[var(--lg-text-3)]">
-                      暂停后保留订阅配置，但不发送实时事件通知。
-                    </div>
-                  </div>
-                  <IOSSwitch
-                    checked={enabled}
-                    onChange={setEnabled}
-                    label="启用该 Webhook"
-                    disabled={busy}
-                  />
-                </div>
-
-                {error && (
-                  <p className="text-[12px] font-medium text-[var(--lg-red)]" role="alert">
-                    {error}
-                  </p>
-                )}
-
-                <div className="mt-1 flex items-center justify-end gap-2 border-t border-[var(--lg-hairline)] pt-4">
-                  <button type="button" disabled={busy} onClick={onClose} className="lg-btn">
-                    取消
-                  </button>
-                  <PrimaryActionButton
-                    type="submit"
-                    loading={busy}
-                    disabled={busy || !name.trim() || !url.trim() || selectedEvents.length === 0}
+                    <span className="block truncate text-[11px] text-[var(--lg-text-3)]">
+                      {meta.label}
+                    </span>
+                  </span>
+                  <span
+                    className={`grid h-4 w-4 shrink-0 place-items-center rounded-full border transition-colors ${
+                      active
+                        ? 'border-transparent bg-[#18181B] text-white dark:bg-[#F4F4F5] dark:text-[#090A0D]'
+                        : 'border-black/20 bg-transparent dark:border-white/25'
+                    }`}
                   >
-                    <span>{editing ? '保存修改' : '创建 Webhook'}</span>
-                  </PrimaryActionButton>
-                </div>
-              </form>
-            </motion.div>
-          </motion.div>
+                    {active && <Check className="h-2.5 w-2.5" strokeWidth={3} />}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Enabled switch */}
+        <div className="flex items-center justify-between gap-3 rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3.5 py-2.5">
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-medium text-[var(--lg-text)]">
+              立即启用推送
+            </div>
+            <div className="text-[11.5px] text-[var(--lg-text-3)]">
+              暂停后保留订阅配置，但不发送实时事件通知。
+            </div>
+          </div>
+          <IOSSwitch
+            checked={enabled}
+            onChange={setEnabled}
+            label="启用该 Webhook"
+            disabled={busy}
+          />
+        </div>
+
+        {error && (
+          <p className="text-[12px] font-medium text-[var(--lg-red)]" role="alert">
+            {error}
+          </p>
         )}
-      </AnimatePresence>
-    </FloatingPortal>
+
+        <div className="mt-1 flex items-center justify-end gap-2 border-t border-[var(--lg-hairline)] pt-4">
+          <button type="button" disabled={busy} onClick={onClose} className="lg-btn">
+            取消
+          </button>
+          <PrimaryActionButton
+            type="submit"
+            loading={busy}
+            disabled={busy || !name.trim() || !url.trim() || selectedEvents.length === 0}
+          >
+            <span>{editing ? '保存修改' : '创建 Webhook'}</span>
+          </PrimaryActionButton>
+        </div>
+      </div>
+    </ModalDialog>
   );
 }
 
@@ -597,89 +566,61 @@ function ConfirmDeleteWebhookModal({
   onClose,
   onConfirm,
 }: ConfirmDeleteWebhookModalProps) {
-  const prefersReducedMotion = useReducedMotion();
   const titleId = useId();
-  const transition = prefersReducedMotion ? { duration: 0.01 } : MODAL_SPRING;
+  const bodyId = useId();
 
-  useEffect(() => {
-    if (!target) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [busy, onClose, target]);
+  if (!target) return null;
 
   return (
-    <FloatingPortal>
-      <AnimatePresence>
-        {target && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={prefersReducedMotion ? { duration: 0.01 } : { duration: 0.16 }}
-            onClick={() => {
-              if (!busy) onClose();
-            }}
-            className="fixed inset-0 z-[80] flex items-center justify-center bg-black/28 p-4 backdrop-blur-[8px] dark:bg-black/60"
+    <ModalDialog
+      role="alertdialog"
+      labelledBy={titleId}
+      describedBy={bodyId}
+      className="max-w-[420px]"
+      busy={busy}
+      onClose={onClose}
+      onSubmit={() => onConfirm(target)}
+    >
+      <div className="flex items-start gap-3">
+        <span
+          className="grid h-9 w-9 shrink-0 place-items-center rounded-[11px] border"
+          style={{
+            borderColor: 'rgba(255, 59, 48, 0.24)',
+            background: 'var(--lg-red-soft)',
+            color: 'var(--lg-red)',
+          }}
+        >
+          <AlertTriangle className="h-4.5 w-4.5" strokeWidth={2} />
+        </span>
+        <div className="min-w-0">
+          <h3
+            id={titleId}
+            className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--lg-text)]"
           >
-            <motion.div
-              role="alertdialog"
-              aria-modal="true"
-              aria-labelledby={titleId}
-              initial={{ opacity: 0, scale: 0.96, y: 8 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.97, y: 6 }}
-              transition={transition}
-              onClick={(event) => event.stopPropagation()}
-              className="lg-float w-full max-w-[420px] p-6"
-            >
-              <div className="flex items-start gap-3">
-                <span
-                  className="grid h-9 w-9 shrink-0 place-items-center rounded-[11px] border"
-                  style={{
-                    borderColor: 'rgba(255, 59, 48, 0.24)',
-                    background: 'var(--lg-red-soft)',
-                    color: 'var(--lg-red)',
-                  }}
-                >
-                  <AlertTriangle className="h-4.5 w-4.5" strokeWidth={2} />
-                </span>
-                <div className="min-w-0">
-                  <h3
-                    id={titleId}
-                    className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--lg-text)]"
-                  >
-                    删除 Webhook？
-                  </h3>
-                  <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--lg-text-2)]">
-                    确认删除 <strong className="font-semibold text-[var(--lg-text)]">{target.name}</strong>（
-                    <code className="lg-mono break-all text-[12px]">{target.url}</code>）？删除后将立即停止事件推送并清理关联投递记录。
-                  </p>
-                </div>
-              </div>
+            删除 Webhook？
+          </h3>
+          <p id={bodyId} className="mt-1.5 text-[13px] leading-relaxed text-[var(--lg-text-2)]">
+            确认删除 <strong className="font-semibold text-[var(--lg-text)]">{target.name}</strong>（
+            <code className="lg-mono break-all text-[12px]">{target.url}</code>）？删除后将立即停止事件推送并清理关联投递记录。
+          </p>
+        </div>
+      </div>
 
-              <div className="mt-5 flex items-center justify-end gap-2">
-                <button type="button" disabled={busy} onClick={onClose} className="lg-btn">
-                  取消
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  data-confirming="true"
-                  onClick={() => onConfirm(target)}
-                  className="lg-btn-destructive !h-[34px] !px-3.5"
-                >
-                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.9} />
-                  <span>{busy ? '删除中…' : '确认删除'}</span>
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </FloatingPortal>
+      <div className="mt-5 flex items-center justify-end gap-2">
+        <button type="button" disabled={busy} onClick={onClose} className="lg-btn" data-autofocus>
+          取消
+        </button>
+        <button
+          type="submit"
+          disabled={busy}
+          data-confirming="true"
+          className="lg-btn-destructive !h-[34px] !px-3.5"
+        >
+          <Trash2 className="h-3.5 w-3.5" strokeWidth={1.9} />
+          <span>{busy ? '删除中…' : '确认删除'}</span>
+        </button>
+      </div>
+    </ModalDialog>
   );
 }
 
@@ -806,30 +747,23 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
     }
   }
 
-  async function handleTestPing(item: WebhookItem, mode: 'ping' | 'connectivity' = 'ping') {
+  async function handleTestPing(item: WebhookItem) {
     if (testingId) return;
     setTestingId(item.id);
     try {
       const delivery = await testSpaceWebhook(spaceSlug, item.id);
-      const label = mode === 'connectivity' ? '连通测试' : '测试 Ping';
       if (delivery.ok) {
-        toast.success(
-          mode === 'connectivity' ? '连通测试成功（已发送 webhook.ping）' : '测试 Ping 成功',
-          {
-            description: `${item.name} · ${delivery.statusCode ?? 200} OK · ${delivery.durationMs} ms`,
-          },
-        );
+        toast.success('测试 Ping 成功', {
+          description: `${item.name} · ${delivery.statusCode ?? 200} OK · ${delivery.durationMs} ms`,
+        });
       } else {
-        toast.warning(`${label}未成功`, {
+        toast.warning('测试 Ping 未成功', {
           description: `${item.name} · ${formatDeliveryFailureLabel(delivery)}`,
         });
       }
       await loadWebhooks();
     } catch (err) {
-      toast.error(
-        (err as Error).message ||
-          (mode === 'connectivity' ? '连通测试失败' : '发送测试 Ping 失败'),
-      );
+      toast.error((err as Error).message || '发送测试 Ping 失败');
     } finally {
       setTestingId(null);
     }
@@ -1020,7 +954,7 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
                       <button
                         type="button"
                         disabled={isTesting}
-                        onClick={() => void handleTestPing(item, 'ping')}
+                        onClick={() => void handleTestPing(item)}
                         className="lg-btn lg-btn-sm !h-[30px] !rounded-[9px] !px-2.5 !text-[12px]"
                       >
                         {isTesting ? (
@@ -1117,7 +1051,7 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
                             className="py-2.5 first:pt-1 last:pb-0.5"
                           >
                             {/* Desktop >= sm: 5-column aligned row matching Screen E */}
-                            <div className="hidden grid-cols-[minmax(120px,1.1fr)_minmax(120px,1.2fr)_minmax(145px,1.2fr)_minmax(76px,0.75fr)_76px] items-center gap-3 sm:grid">
+                            <div className="hidden grid-cols-[minmax(120px,1.1fr)_minmax(120px,1.2fr)_minmax(145px,1.2fr)_minmax(76px,0.75fr)] items-center gap-3 sm:grid">
                               <span className="lg-mono truncate text-[12.5px] font-medium text-[var(--lg-text)]">
                                 {delivery.event}
                               </span>
@@ -1148,23 +1082,10 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
 
                               <span
                                 title={formatTime(delivery.createdAt)}
-                                className="truncate text-[12px] text-[var(--lg-text-3)] tabular-nums"
+                                className="truncate text-end text-[12px] text-[var(--lg-text-3)] tabular-nums"
                               >
                                 {formatRelativeTime(delivery.createdAt)}
                               </span>
-
-                              <div className="flex justify-end">
-                                {!delivery.ok ? (
-                                  <button
-                                    type="button"
-                                    disabled={isTesting}
-                                    onClick={() => void handleTestPing(item, 'connectivity')}
-                                    className="lg-btn lg-btn-sm !h-[26px] whitespace-nowrap !rounded-[8px] !px-2.5 !text-[11.5px]"
-                                  >
-                                    测试连通
-                                  </button>
-                                ) : null}
-                              </div>
                             </div>
 
                             {/* Mobile < sm (390px): compact two-line stacked layout, zero overflow */}
@@ -1189,21 +1110,9 @@ export function WebhooksPanel({ spaceSlug, canManage }: WebhooksPanelProps) {
                                   <span>{statusText}</span>
                                 </span>
                               </div>
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="lg-mono min-w-0 truncate text-[11.5px] text-[var(--lg-text-3)]">
-                                  {shortRequestTarget(delivery)} · {formatRelativeTime(delivery.createdAt)}
-                                </span>
-                                {!delivery.ok && (
-                                  <button
-                                    type="button"
-                                    disabled={isTesting}
-                                    onClick={() => void handleTestPing(item, 'connectivity')}
-                                    className="lg-btn lg-btn-sm !h-[24px] shrink-0 whitespace-nowrap !rounded-[7px] !px-2 !text-[11px]"
-                                  >
-                                    测试连通
-                                  </button>
-                                )}
-                              </div>
+                              <span className="lg-mono min-w-0 truncate text-[11.5px] text-[var(--lg-text-3)]">
+                                {shortRequestTarget(delivery)} · {formatRelativeTime(delivery.createdAt)}
+                              </span>
                             </div>
                           </li>
                         );

@@ -68,6 +68,55 @@ export function pageHitsById<T extends TrailHit>(hits: readonly T[]): Map<string
   return new Map(hits.filter((hit) => hit.type === 'page').map((hit) => [hit.pageId, hit]));
 }
 
+export interface PageResult<H extends TrailHit> {
+  url: string;
+  /** Title from the title match, empty when only the full-text search found the page. */
+  title: string;
+  page?: H;
+  sections: H[];
+}
+
+const pageKey = (url: string) => {
+  const path = url.split(/[?#]/)[0];
+  try {
+    return decodeURI(path);
+  } catch {
+    return path;
+  }
+};
+
+/**
+ * One entry per page: title matches first, then pages in the order the search ranked them.
+ * Matching headings and passages go under their page instead of being listed as pages again.
+ */
+export function groupResultsByPage<H extends TrailHit>(
+  titleMatches: readonly { url: string; title: string }[],
+  hits: readonly H[],
+): PageResult<H>[] {
+  const groups = new Map<string, PageResult<H>>();
+  for (const doc of titleMatches) {
+    if (!groups.has(pageKey(doc.url))) groups.set(pageKey(doc.url), { url: doc.url, title: doc.title, sections: [] });
+  }
+  for (const hit of hits) {
+    const key = pageKey(hit.url);
+    const group = groups.get(key) ?? { url: hit.url.split('#')[0], title: '', sections: [] };
+    groups.set(key, group);
+    if (hit.type !== 'page') group.sections.push(hit);
+    else group.page ??= hit;
+  }
+  return [...groups.values()];
+}
+
+/** Title of a page found only through one of its sections. */
+export function pageTitleFromUrl(url: string): string {
+  return decodedPagePath(url).split('/').at(-1) || decodedPagePath(url);
+}
+
+/** The search shortcut as this device writes it: ⌘K on Apple systems, Ctrl K elsewhere. */
+export function searchShortcutLabel(platform: string): string {
+  return /mac|iphone|ipad|ipod/i.test(platform) ? '⌘K' : 'Ctrl K';
+}
+
 /** Readable "space / folder / page" line under a search result. */
 export function hitTrail(hit: TrailHit, page: TrailHit | undefined, spaceName: string): string {
   // The first breadcrumb is the page tree root, which the space name already stands for.

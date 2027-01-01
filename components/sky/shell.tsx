@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { quickSignOut, UserAccountMenu } from '@/components/top-island';
+import { useSearchShortcutLabel } from '@/components/command-palette';
 import type { SessionUser } from '@/lib/client/session';
 import { DEFAULT_SPACE_SLUG } from '@/lib/client/spaces';
 import { useStats } from '@/lib/client/stats';
@@ -86,6 +87,7 @@ export function SkySidebarHeader({
 }) {
   const pathname = usePathname();
   const signedIn = Boolean(useContext(SkyShellContext)?.user);
+  const shortcut = useSearchShortcutLabel();
   const done = isMobile ? onClose : undefined;
   return (
     <>
@@ -114,7 +116,7 @@ export function SkySidebarHeader({
         >
           <Search className="h-4 w-4" strokeWidth={1.7} />
           搜索
-          <span className="ms-auto text-[12px] text-[var(--lg-text-3)]">Ctrl K</span>
+          {shortcut && !isMobile && <span className="ms-auto text-[12px] text-[var(--lg-text-3)]">{shortcut}</span>}
         </button>
         <Link href={`/${signedIn ? 'proposals' : 'playground'}${spaceQuery(space)}`} onClick={done} className="sky-nav">
           <Sparkles className="h-4 w-4" strokeWidth={1.7} />
