@@ -24,3 +24,23 @@ export const BROKEN_LINK_REASONS: Record<BrokenLinkReason, string> = {
 
 export const fetchBrokenLinks = (spaceSlug: string) =>
   api<BrokenLinkListing>(`/api/spaces/${encodeURIComponent(spaceSlug)}/broken-links`);
+
+export interface BacklinkItem {
+  docId: string;
+  title: string;
+  url: string;
+  spaceSlug: string;
+  spaceName: string;
+  breadcrumbs: string[];
+}
+
+export interface BacklinkListing {
+  complete: boolean;
+  pages: BacklinkItem[];
+  more: number;
+}
+
+export const fetchBacklinks = (spaceSlug: string, docId: string) =>
+  api<BacklinkListing>(
+    `/api/spaces/${encodeURIComponent(spaceSlug)}/pages/${encodeURIComponent(docId)}/backlinks`,
+  );
