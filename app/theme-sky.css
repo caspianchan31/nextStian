@@ -353,7 +353,6 @@
   margin-inline: auto;
 }
 
-.sky [data-sky='article-crumbs'],
 /* Copy and llms.txt live in the top bar; editing stays on the page. */
 .sky [data-sky='doc-actions'] .lg-btn:not(.lg-btn-primary, [data-sky-keep]) {
   display: none;
