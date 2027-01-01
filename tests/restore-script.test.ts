@@ -74,7 +74,7 @@ describe.skipIf(windows && !existsSync(bash))('restore-postgres.sh', { timeout: 
   it('keeps the collaboration tables when the backup has them', async () => {
     const result = await restore(currentBackup);
     expect(result).toMatchObject({ code: 0, restored: 'restored\n' });
-    expect(result.dropped.trim()).toBe('document_search_index');
+    expect(result.dropped.trim()).toBe('document_search_index, document_links, document_link_sources');
   });
 
   it('drops them only for a backup that predates them', async () => {

@@ -61,6 +61,7 @@ import { SearchIndexPanel } from './search-index-panel';
 import { CollaborationSettingsPanel } from './collab/collaboration-settings-panel';
 import { DeletedAssetsPanel } from './deleted-assets-panel';
 import { DeletedPagesPanel } from './deleted-pages-panel';
+import { BrokenLinksPanel } from './broken-links-panel';
 import type { RenderPreview } from './editor-preview';
 
 const MODAL_SPRING = { type: 'spring' as const, stiffness: 420, damping: 32 };
@@ -1498,6 +1499,8 @@ export function SpaceSettingsView({
       )}
 
       <DeletedPagesPanel spaceSlug={space.slug} renderPreview={renderPreview} />
+
+      <BrokenLinksPanel spaceSlug={space.slug} />
 
       <SearchIndexPanel siteRole={actorSiteRole} />
 
