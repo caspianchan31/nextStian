@@ -84,8 +84,14 @@ npm run admin:recover -- --email owner@example.com --reset-password --enable
 
 - 空间审计：空间管理员在空间设置的“操作记录”里导出 CSV 或 JSON。带 `admin` scope 的 API Key 也能调用 `GET /api/admin/spaces/<空间>/audit/export`，且只能拿到它能读的页面的事件。参数有 `format`、`since`、`until`、`pageId`。
 - 站点审计：站点所有者在“用户中心”导出，或调用 `GET /api/admin/audit/export`。
+- 登录和退出：记在站点审计里，只有站点所有者能导出，站点管理员和空间管理员都拿不到，空间审计里也不会出现。
+  - `auth.signed_in`：邮箱密码登录（含首次设置和接受邀请后的自动登录）和 OIDC/OAuth 登录成功时记录。`metadata` 里有 `method`（`email`、`oidc` 或 `oauth`）、`provider`、`sessionId` 和 `ip`。
+  - `auth.signed_out`：本人退出，或在会话列表里结束某台设备时记录。`method` 为 `sign_out` 或 `revoked`。
+  - 登录失败不记。改密码和重置密码会结束并重建会话，但不算登录或退出，它们有各自的记录。浏览器信息不记。
+  - `ip` 按限流同样的规则取：只有设置了 `NEXTSTIAN_TRUST_PROXY=1` 才读取代理头，否则为 `null`。导出时这两类记录的 IP 不遮盖。
+  - 这两类记录不会发到 Webhook。写入失败只记服务端错误日志，不影响登录和退出。
 - 单次最多 10000 条。超出时响应头 `X-Audit-Truncated: 1`，缩小时间范围分批导出。
-- 导出内容会遮盖邮箱、IP 和密钥，URL 只保留协议和主机。
+- 导出内容会遮盖邮箱、IP 和密钥，URL 只保留协议和主机。登录和退出记录的 IP 例外。
 
 保留期用环境变量 `NEXTSTIAN_AUDIT_RETENTION_DAYS` 设置，范围 30 到 3650 天。不设置或超出范围时永久保留。超期事件不再出现在导出里，并在服务启动约一分钟后及之后每 6 小时删除一次。已结束的访问复查按同一期限删除。删除不可恢复，缩短保留期前先导出存档。
 

@@ -1,4 +1,5 @@
 import { and, desc, eq, gt } from 'drizzle-orm';
+import { recordSessionAuditEvent } from '@/lib/audit/session-events';
 import { copySetCookieHeaders, getAuth } from '@/lib/auth/better-auth';
 import { assertTrustedRequest } from '@/lib/auth/network';
 import { errorResponse, readBody, str } from '@/lib/auth/guard';
@@ -96,9 +97,19 @@ export async function DELETE(request: Request) {
       return Response.json({ ok: true, current: true }, { headers });
     }
 
-    await db
+    const removed = await db
       .delete(schema.session)
-      .where(and(eq(schema.session.id, target.id), eq(schema.session.userId, user.userId)));
+      .where(and(eq(schema.session.id, target.id), eq(schema.session.userId, user.userId)))
+      .returning({ id: schema.session.id });
+    if (removed.length > 0) {
+      await recordSessionAuditEvent(db, {
+        eventType: 'auth.signed_out',
+        userId: user.userId,
+        sessionId: target.id,
+        headers: request.headers,
+        details: { method: 'revoked' },
+      });
+    }
     await realtimeAccessChanged();
     return Response.json({ ok: true, current: false }, { headers: { 'Cache-Control': 'private, no-store' } });
   } catch (error) {

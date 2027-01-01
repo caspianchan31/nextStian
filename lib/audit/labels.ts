@@ -27,6 +27,8 @@ export const AUDIT_EVENT_LABELS: Record<string, string> = {
   'user.removed': '删除账号',
   'user.password_reset': '重置密码',
   'user.password_recovered': '恢复账号',
+  'auth.signed_in': '登录',
+  'auth.signed_out': '退出登录',
 };
 
 export const auditEventLabel = (eventType: string) => AUDIT_EVENT_LABELS[eventType] ?? eventType;

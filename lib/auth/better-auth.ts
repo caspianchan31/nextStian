@@ -19,6 +19,7 @@ import { normalizeEmail, normalizeUserName } from './setup';
 import { getOidcConfig } from './oidc';
 import { extractOidcGroups, syncOidcGroupMemberships } from './oidc-groups';
 import { realtimeAccessChanged } from '@/lib/realtime/hooks';
+import { recordSessionAuditEvent, type SessionAuditDetails } from '@/lib/audit/session-events';
 
 const SENSITIVE_LOG_KEY_RE = /(?:param|password|token|secret|hash|cookie|authorization|key)/i;
 
@@ -32,6 +33,36 @@ const SESSION_ENDING_PATHS = new Set([
   '/reset-password',
   '/delete-user',
 ]);
+
+/** Session deletions the user asked for. Password changes and resets end sessions too but are not sign-outs. */
+const SIGN_OUT_METHODS = new Map<string, SessionAuditDetails['method']>([
+  ['/sign-out', 'sign_out'],
+  ['/revoke-session', 'revoked'],
+  ['/revoke-sessions', 'revoked'],
+  ['/revoke-other-sessions', 'revoked'],
+]);
+
+interface SessionHookContext {
+  path?: string;
+  params?: Record<string, unknown>;
+  headers?: Headers;
+  request?: Request;
+}
+
+/**
+ * Which sign-in opened this session, or null when it is not a sign-in. Only the email and the
+ * provider callback endpoints count; a password change also issues a session but is not a login.
+ */
+function signInDetails(context: SessionHookContext | null, oidcProviderId: string | null): SessionAuditDetails | null {
+  if (context?.path === '/sign-in/email') return { method: 'email' };
+  if (context?.path === '/callback/:id') {
+    const provider = typeof context.params?.id === 'string' ? context.params.id : undefined;
+    return { method: provider !== undefined && provider === oidcProviderId ? 'oidc' : 'oauth', provider };
+  }
+  return null;
+}
+
+const hookHeaders = (context: SessionHookContext | null) => context?.headers ?? context?.request?.headers ?? null;
 
 function sanitizeLogArg(arg: unknown): string {
   if (arg instanceof Error) {
@@ -522,6 +553,30 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
                 message: 'Account has been disabled',
               });
             }
+          },
+          after: async (session, context) => {
+            const details = signInDetails(context as SessionHookContext | null, oidc?.providerId ?? null);
+            if (!details) return;
+            await recordSessionAuditEvent(db, {
+              eventType: 'auth.signed_in',
+              userId: session.userId,
+              sessionId: session.id,
+              headers: hookHeaders(context as SessionHookContext | null),
+              details,
+            });
+          },
+        },
+        delete: {
+          after: async (session, context) => {
+            const method = context?.path ? SIGN_OUT_METHODS.get(context.path) : undefined;
+            if (!method) return;
+            await recordSessionAuditEvent(db, {
+              eventType: 'auth.signed_out',
+              userId: session.userId,
+              sessionId: session.id,
+              headers: hookHeaders(context as SessionHookContext | null),
+              details: { method },
+            });
           },
         },
       },
