@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
-import { and, asc, desc, eq, isNotNull, isNull, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import { parseDocument, stringify } from 'yaml';
 import {
   canAccessFolderInSpace,
@@ -52,6 +52,7 @@ import {
   toSegments,
 } from './paths';
 import { recordRedirectsTx, releaseRedirectsTx } from './redirects';
+import { flushRealtimePages, realtimePagesChanged, withRealtimeWrite } from '../realtime/hooks';
 
 registerStarterDocsBootstrap();
 import {
@@ -162,8 +163,9 @@ async function runWriteTx<T>(
   spaceId: string,
   fn: (tx: AppTx) => Promise<T>,
 ): Promise<T> {
+  let result: T;
   try {
-    return await db.transaction(async (tx) => {
+    result = await db.transaction(async (tx) => {
       await lockSpaceForWriteTx(tx, spaceId);
       return fn(tx);
     });
@@ -174,6 +176,53 @@ async function runWriteTx<T>(
     }
     throw error;
   }
+  realtimePagesChanged(spaceId);
+  return result;
+}
+
+/** A page a write is aimed at, as the caller named it. */
+interface RoomTarget {
+  path: string;
+  space?: string;
+}
+
+/**
+ * Which of the pages with a live realtime room a write lands on, so those rooms save first. Only
+ * called while some page has a room. `wholeSpace` takes every room in the targets' spaces, for
+ * writes that can also rewrite other pages (moves, batches, imports). Nothing here authorizes:
+ * saving a room early is harmless, and the write itself checks access as before.
+ */
+async function roomPagesAt(
+  principal: Principal,
+  live: readonly string[],
+  targets: readonly RoomTarget[],
+  wholeSpace = false,
+): Promise<string[]> {
+  const db = await ensureDbReady();
+  const visible = await listVisibleSpaceSlugs(principal, db);
+  const wanted = new Map<string, Set<string>>();
+  for (const target of targets) {
+    try {
+      const parsed = resolveSpaceDocTarget(target.path, visible, target.space);
+      const paths = wanted.get(parsed.spaceSlug) ?? new Set<string>();
+      paths.add(parsed.path.toLowerCase());
+      wanted.set(parsed.spaceSlug, paths);
+    } catch {
+      /* A path the write will refuse anyway. */
+    }
+  }
+  if (wanted.size === 0) return [];
+  const rows = await db
+    .select({ id: schema.documents.id, path: schema.documents.path, space: schema.spaces.slug })
+    .from(schema.documents)
+    .innerJoin(schema.spaces, eq(schema.spaces.id, schema.documents.spaceId))
+    .where(and(inArray(schema.documents.id, [...live]), isNull(schema.documents.deletedAt)));
+  return rows
+    .filter((row) => {
+      const paths = wanted.get(row.space);
+      return paths !== undefined && (wholeSpace || paths.has(row.path.toLowerCase()));
+    })
+    .map((row) => row.id);
 }
 
 export interface SpaceCallbackOptions {
@@ -1637,6 +1686,17 @@ export async function patchSection(
   input: PatchInput,
   options?: WriteOptions,
 ): Promise<DocWriteResult> {
+  return withRealtimeWrite(
+    (live) => roomPagesAt(principal, live, [input]),
+    () => patchSectionNow(principal, input, options),
+  );
+}
+
+async function patchSectionNow(
+  principal: Principal,
+  input: PatchInput,
+  options?: WriteOptions,
+): Promise<DocWriteResult> {
   if (!Number.isSafeInteger(input.expectedVersion)) {
     throw new DocsError('bad_request', 'patch_section requires an integer expectedVersion');
   }
@@ -1858,6 +1918,28 @@ export async function replaceDoc(
   options?: ReplaceOptions,
 ): Promise<DocWriteResult>;
 export async function replaceDoc(
+  principal: Principal,
+  input: {
+    path: string;
+    space?: string;
+    content: string;
+    expectedVersion: number;
+    summary?: string;
+    viaMcp?: boolean;
+    editor?: 'blocks';
+    autosave?: boolean;
+  },
+  options?: ReplaceOptions,
+): Promise<DocWriteResult> {
+  /* A room's own save already holds its lock; everything else is an external write. */
+  if (options?.room) return replaceDocNow(principal, input, options);
+  return withRealtimeWrite(
+    (live) => roomPagesAt(principal, live, [input]),
+    () => replaceDocNow(principal, input, options),
+  );
+}
+
+async function replaceDocNow(
   principal: Principal,
   input: {
     path: string;
@@ -2129,6 +2211,17 @@ export async function updateFrontmatter(
   input: UpdateFrontmatterInput,
   options?: WriteOptions,
 ): Promise<DocWriteResult> {
+  return withRealtimeWrite(
+    (live) => roomPagesAt(principal, live, [input]),
+    () => updateFrontmatterNow(principal, input, options),
+  );
+}
+
+async function updateFrontmatterNow(
+  principal: Principal,
+  input: UpdateFrontmatterInput,
+  options?: WriteOptions,
+): Promise<DocWriteResult> {
   assertNoNul(input.space, 'Space');
   assertNoNul(input.set, 'Frontmatter');
   assertNoNul(input.summary, 'Summary');
@@ -2358,7 +2451,11 @@ export async function moveDoc(
   input: MoveInput,
   options?: WriteOptions,
 ): Promise<WriteResult> {
-  return (await runMove(principal, input, options, false)) as WriteResult;
+  /* A move can rewrite links in any page of the space, so every room there saves first. */
+  return withRealtimeWrite(
+    (live) => roomPagesAt(principal, live, [{ path: input.from, space: input.space }], true),
+    async () => (await runMove(principal, input, options, false)) as WriteResult,
+  );
 }
 
 /** What `moveDoc` would change, after the same permission and conflict checks. Writes nothing. */
@@ -3234,6 +3331,17 @@ export async function deleteDoc(
   input: { path: string; space?: string; expectedVersion?: number; viaMcp?: boolean },
   options?: WriteOptions,
 ): Promise<WriteResult & { deleted: true }> {
+  return withRealtimeWrite(
+    (live) => roomPagesAt(principal, live, [input]),
+    () => deleteDocNow(principal, input, options),
+  );
+}
+
+async function deleteDocNow(
+  principal: Principal,
+  input: { path: string; space?: string; expectedVersion?: number; viaMcp?: boolean },
+  options?: WriteOptions,
+): Promise<WriteResult & { deleted: true }> {
   assertNotProposeOnlyKey(principal);
   assertNoNul(input.space, 'Space');
   const db = await ensureDbReady();
@@ -3380,6 +3488,11 @@ export async function listRevisions(
   deleted: boolean;
   revisions: RevisionMeta[];
 }> {
+  /*
+   * A live room saves first, so the list is what a restore will pick from: otherwise the room's
+   * next save could fold the newest listed revision into a later one.
+   */
+  await flushRealtimePages((live) => roomPagesAt(principal, live, [{ path: input, space: spaceSlug }]));
   const db = await ensureDbReady();
   const { space, docPath } = await authorizeDoc(db, principal, 'read', input, {
     spaceSlug,
@@ -3483,6 +3596,24 @@ export async function getRevision(
 
 /** Restores content of an older revision as a new version; stays in the current space/path. */
 export async function restoreRevision(
+  principal: Principal,
+  input: {
+    path: string;
+    space?: string;
+    version: number;
+    expectedVersion?: number;
+    viaMcp?: boolean;
+  },
+  options?: WriteOptions,
+): Promise<WriteResult> {
+  /* The room saves before the target revision is looked up, so the pick sees the saved history. */
+  return withRealtimeWrite(
+    (live) => roomPagesAt(principal, live, [input]),
+    () => restoreRevisionNow(principal, input, options),
+  );
+}
+
+async function restoreRevisionNow(
   principal: Principal,
   input: {
     path: string;
@@ -4130,6 +4261,25 @@ function applyFrontmatterChanges(
  * error rolls back the entire transaction so zero partial writes or partial proposals are persisted.
  */
 export async function batchWriteDocs(
+  principal: Principal,
+  input: BatchWriteInput,
+  options?: WriteOptions,
+): Promise<BatchWriteResult> {
+  return withRealtimeWrite(
+    (live) =>
+      roomPagesAt(
+        principal,
+        live,
+        (Array.isArray(input.operations) ? input.operations : []).map((operation) => ({
+          path: typeof operation?.path === 'string' ? operation.path : '',
+          space: operation?.space ?? input.space,
+        })),
+      ),
+    () => batchWriteDocsNow(principal, input, options),
+  );
+}
+
+async function batchWriteDocsNow(
   principal: Principal,
   input: BatchWriteInput,
   options?: WriteOptions,
@@ -4899,6 +5049,7 @@ export async function batchWriteDocs(
 
     for (const spaceId of authorizedSpaceIds) {
       options?.onAuthorizedSpace?.(spaceId);
+      realtimePagesChanged(spaceId);
     }
 
     void dispatchQueuedWebhookEvents(queued);

@@ -5,6 +5,7 @@ import { errorResponse, readBody, str } from '@/lib/auth/guard';
 import { requireUser } from '@/lib/auth/principal';
 import { ensureDbReady, schema } from '@/lib/db';
 import { DocsError } from '@/lib/errors';
+import { realtimeAccessChanged } from '@/lib/realtime/hooks';
 
 async function currentSessionId(request: Request): Promise<string | null> {
   const auth = await getAuth(request);
@@ -89,6 +90,7 @@ export async function DELETE(request: Request) {
         headers: request.headers,
         asResponse: true,
       });
+      await realtimeAccessChanged();
       const headers = new Headers({ 'Cache-Control': 'private, no-store' });
       copySetCookieHeaders(signOutResponse.headers, headers);
       return Response.json({ ok: true, current: true }, { headers });
@@ -97,6 +99,7 @@ export async function DELETE(request: Request) {
     await db
       .delete(schema.session)
       .where(and(eq(schema.session.id, target.id), eq(schema.session.userId, user.userId)));
+    await realtimeAccessChanged();
     return Response.json({ ok: true, current: false }, { headers: { 'Cache-Control': 'private, no-store' } });
   } catch (error) {
     return errorResponse(error);

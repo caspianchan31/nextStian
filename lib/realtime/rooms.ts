@@ -25,7 +25,9 @@ import { getPrincipalMemberRole, replaceDoc } from '@/lib/docs/service';
 import { openBlockDocument, verifyBlockDocument, type BlockDocument } from '@/lib/editor/document';
 import { DocsError } from '@/lib/errors';
 import { DEFAULT_REALTIME_LIMITS, type RealtimeLimits } from './config';
+import { heldPages, holdingPages, registerRealtimeHooks, unregisterRealtimeHooks, type RealtimeHooks } from './hooks';
 import {
+  CLOSE_DELETED,
   CLOSE_REBUILT,
   CLOSE_REVOKED,
   DENY_FORBIDDEN,
@@ -85,6 +87,8 @@ interface Change {
 interface Room {
   pageId: string;
   spaceId: string;
+  /** The page's path when the room last looked; a change means it moved and access is rechecked. */
+  path: string;
   generation: string;
   /** Last time a page load or a connection asked for this room. */
   touchedAt: number;
@@ -107,9 +111,12 @@ interface Room {
   draining?: Promise<unknown>;
   /**
    * Why the room's changes are not saved: `no-editor` when nobody left may edit, `unsavable`
-   * when the content does not convert back, `stale` when the page moved on without the room.
+   * when the content does not convert back. A room whose page moved on without it (a save that
+   * hits a version conflict) is never kept: it is rebuilt at once and its changes handed back.
    */
   conflict?: string;
+  /** A background catch up with the latest version is queued under the lock. */
+  catchingUp?: boolean;
 }
 
 export interface RealtimeStatus {
@@ -171,7 +178,7 @@ function bytesOf(data: RawData): Uint8Array {
   return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
 }
 
-export interface Realtime {
+export interface Realtime extends RealtimeHooks {
   readonly limits: RealtimeLimits;
   /** Takes over a socket the entry has authenticated. */
   accept(socket: WebSocket, request: IncomingMessage, identity: Identity): void;
@@ -184,8 +191,11 @@ export interface Realtime {
   accessChanged(spaceId?: string): Promise<void>;
   /** Saves the room now, under the room lock. */
   flush(pageId: string): Promise<void>;
-  /** MCP, REST, source saves, restores: save the room, write, then update or rebuild the room. */
-  externalWrite<T>(pageId: string, write: () => Promise<T>): Promise<T>;
+  /**
+   * MCP, REST, source saves, restores, proposals, imports, moves, deletes: save the rooms, write,
+   * then update or rebuild the rooms.
+   */
+  externalWrite<T>(pageIds: string | readonly string[], write: () => Promise<T>): Promise<T>;
   conflictOf(pageId: string): string | undefined;
   /** The page's current room name, without creating one. */
   roomName(pageId: string): string | undefined;
@@ -289,17 +299,20 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
     let written: { version: number } | undefined;
     for await (const principal of savers(room)) {
       try {
-        written = await replaceDoc(
-          principal,
-          { space: space.slug, path: row.path, content: source, expectedVersion: base.version, editor: 'blocks', autosave: true },
-          { room: { participants, runVersion: room.run?.generation === generation ? room.run.version : undefined } },
+        written = await holdingPages([room.pageId], () =>
+          replaceDoc(
+            principal,
+            { space: space.slug, path: row.path, content: source, expectedVersion: base.version, editor: 'blocks', autosave: true },
+            { room: { participants, runVersion: room.run?.generation === generation ? room.run.version : undefined } },
+          ),
         );
         break;
       } catch (error) {
         /* Lost access between the check and the write: the next person in line may still save. */
         if (error instanceof DocsError && (error.code === 'forbidden' || error.code === 'not_found')) continue;
         if (error instanceof DocsError && error.code === 'version_conflict') {
-          room.conflict = 'stale';
+          /* The page moved on without the room: freeze it, start over, hand the changes back. */
+          if (room.doc === doc) rebuild(room);
           return;
         }
         throw error;
@@ -387,6 +400,8 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
       prosemirrorToYXmlFragment(base.block.schema.nodeFromJSON(base.block.content), document.getXmlFragment(FIELD));
       room.doc = document;
       room.base = base;
+      room.path = row.path;
+      room.spaceId = row.spaceId;
       room.injections = [];
       room.changes.clear();
       room.run = undefined;
@@ -511,7 +526,141 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
     room.base = undefined;
     room.changes.clear();
     room.run = undefined;
+    room.conflict = undefined;
     closeAll(old, CLOSE_REBUILT);
+  }
+
+  /** The page is gone: close the room for good; its name stops working. */
+  function remove(room: Room, reason: string) {
+    if (rooms.get(room.pageId) === room) rooms.delete(room.pageId);
+    void release(room).catch(() => undefined);
+    const old = room.doc;
+    room.doc = undefined;
+    room.base = undefined;
+    room.changes.clear();
+    closeAll(old, reason);
+  }
+
+  /** Must run under the room lock, after a version the room did not write. */
+  function ingest(room: Room, row: DocumentRow) {
+    const doc = room.doc;
+    if (!doc || !room.base) return;
+    const base = openBase(row);
+    if (!base) {
+      rebuild(room);
+      return;
+    }
+    /* Same content under a new version, such as restoring an identical revision. */
+    if (row.content === room.base.source) {
+      room.base = { ...room.base, version: row.version };
+      return;
+    }
+    /*
+     * The room holds exactly the version the write replaced, so nothing unsaved is in it: apply
+     * the new version as a minimal change. Edits still on their way are caught by the injection
+     * acknowledgement.
+     */
+    if (roomSource(room) === room.base.source) {
+      const next = base.block.schema.nodeFromJSON(base.block.content);
+      doc.transact(() => {
+        updateYFragment(doc, doc.getXmlFragment(FIELD), next, { mapping: new Map(), isOMark: new Map() });
+        /* A version that only deletes would leave the clock where it was; this moves it. */
+        doc.getMap(INJECTION_FIELD).set('count', room.injections.length + 1);
+      }, LOCAL);
+      room.base = base;
+      if (roomSource(room) === base.source) {
+        room.injections.push(Y.getState(doc.store, doc.clientID));
+        doc.broadcastStateless(`${INJECTED}:${room.injections.length}`);
+        return;
+      }
+    }
+    /* The room has unsaved typing, or the update did not land exactly: rebuild and hand it back. */
+    rebuild(room);
+  }
+
+  /**
+   * Must run under the room lock. Brings the room to the page's latest saved state after a write
+   * it did not make: a new version is written in or the room is rebuilt, a deleted page closes
+   * the room, and a moved page has its connections checked again.
+   */
+  async function adopt(room: Room): Promise<void> {
+    const row = await loadRow(room.pageId);
+    if (!row) {
+      remove(room, CLOSE_DELETED);
+      return;
+    }
+    const moved = row.path !== room.path || row.spaceId !== room.spaceId;
+    room.path = row.path;
+    room.spaceId = row.spaceId;
+    if (room.doc && room.base && row.version !== room.base.version) ingest(room, row);
+    if (moved && room.doc) await recheck(room);
+  }
+
+  /** Saves the room first so the write sees its content. Must run under the room lock. */
+  async function prepare(room: Room): Promise<void> {
+    if (!room.doc) return;
+    const save = saveNow(room);
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), options.flushTimeoutMs ?? 2_000);
+    });
+    let saved: boolean;
+    try {
+      saved = await Promise.race([save.then(() => true), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!saved) {
+      /* The caller gets a conflict now, but nothing else runs in the room until this save ends. */
+      room.draining = save
+        .catch(() => undefined)
+        .finally(() => {
+          room.draining = undefined;
+        });
+      throw new DocsError('version_conflict', 'The page is being edited; try again');
+    }
+    /*
+     * Changes nobody can save (`no-editor`, `unsavable`) do not hold the write up: they stay in
+     * the room, so the write's new version rebuilds it and hands them back to whoever is there.
+     */
+  }
+
+  async function externalWrite<T>(pageIds: string | readonly string[], write: () => Promise<T>): Promise<T> {
+    const held = heldPages();
+    const ids = [...new Set(typeof pageIds === 'string' ? [pageIds] : pageIds)].filter((id) => !held.has(id)).sort();
+    const targets = ids.map((id) => rooms.get(id)).filter((room): room is Room => room !== undefined);
+    if (targets.length === 0) return write();
+    const run = async () => {
+      for (const room of targets) await prepare(room);
+      try {
+        return await write();
+      } finally {
+        for (const room of targets) {
+          await adopt(room).catch(() => {
+            if (room.doc) rebuild(room);
+          });
+        }
+      }
+    };
+    /* Locks are taken in page ID order, so two writes to overlapping pages cannot deadlock. */
+    const locked = (index: number): Promise<T> =>
+      index === targets.length ? run() : withLock(targets[index], () => locked(index + 1));
+    return holdingPages(ids, () => locked(0));
+  }
+
+  function pagesChanged(spaceId: string) {
+    const held = heldPages();
+    for (const room of rooms.values()) {
+      if (room.spaceId !== spaceId || !room.doc || room.catchingUp || held.has(room.pageId)) continue;
+      room.catchingUp = true;
+      void withLock(room, async () => {
+        room.catchingUp = false;
+        await adopt(room);
+      }).catch(() => {
+        room.catchingUp = false;
+        if (room.doc) rebuild(room);
+      });
+    }
   }
 
   async function recheck(room: Room) {
@@ -543,7 +692,7 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
   }, options.sweepMs ?? 30_000);
   sweep.unref();
 
-  return {
+  const realtime: Realtime = {
     limits,
 
     accept(socket, request, identity) {
@@ -587,6 +736,7 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
         room = {
           pageId,
           spaceId: row.spaceId,
+          path: row.path,
           generation: nextGeneration(),
           touchedAt: Date.now(),
           bytes: 0,
@@ -609,70 +759,16 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
       if (room) await withLock(room, () => saveNow(room));
     },
 
-    async externalWrite(pageId, write) {
-      const room = rooms.get(pageId);
-      if (!room) return write();
-      return withLock(room, async () => {
-        if (room.doc) {
-          const save = saveNow(room);
-          let timer: NodeJS.Timeout | undefined;
-          const timeout = new Promise<false>((resolve) => {
-            timer = setTimeout(() => resolve(false), options.flushTimeoutMs ?? 2_000);
-          });
-          let saved: boolean;
-          try {
-            saved = await Promise.race([save.then(() => true), timeout]);
-          } finally {
-            clearTimeout(timer);
-          }
-          if (!saved) {
-            /* The caller gets a conflict now, but nothing else runs in the room until this save ends. */
-            room.draining = save
-              .catch(() => undefined)
-              .finally(() => {
-                room.draining = undefined;
-              });
-            throw new DocsError('version_conflict', 'The page is being edited; try again');
-          }
-          if (room.conflict) throw new DocsError('version_conflict', 'The page has unsaved changes; try again');
-        }
-        const result = await write();
-        const row = await loadRow(pageId);
-        if (!room.doc) return result;
-        const base = row && openBase(row);
-        if (!base) {
-          rebuild(room);
-          return result;
-        }
-        /* Same content under a new version, such as restoring an identical revision. */
-        if (room.base && row.content === room.base.source) {
-          room.base = { ...room.base, version: row.version };
-          return result;
-        }
-        /*
-         * The room holds exactly the version the write replaced, so nothing unsaved is in it:
-         * apply the new version as a minimal change. Edits still on their way are caught by the
-         * injection acknowledgement.
-         */
-        if (room.base && roomSource(room) === room.base.source) {
-          const next = base.block.schema.nodeFromJSON(base.block.content);
-          const doc = room.doc;
-          doc.transact(() => {
-            updateYFragment(doc, doc.getXmlFragment(FIELD), next, { mapping: new Map(), isOMark: new Map() });
-            /* A version that only deletes would leave the clock where it was; this moves it. */
-            doc.getMap(INJECTION_FIELD).set('count', room.injections.length + 1);
-          }, LOCAL);
-          room.base = base;
-          if (roomSource(room) === base.source) {
-            room.injections.push(Y.getState(doc.store, doc.clientID));
-            doc.broadcastStateless(`${INJECTED}:${room.injections.length}`);
-            return result;
-          }
-        }
-        /* The room has unsaved typing, or the update did not land exactly: rebuild and hand it back. */
-        rebuild(room);
-        return result;
-      });
+    externalWrite,
+    pagesChanged,
+    livePages: () => [...rooms.keys()],
+
+    async flushPages(pageIds) {
+      const held = heldPages();
+      for (const pageId of pageIds) {
+        const room = rooms.get(pageId);
+        if (room && !held.has(pageId)) await withLock(room, () => saveNow(room));
+      }
     },
 
     conflictOf: (pageId) => rooms.get(pageId)?.conflict,
@@ -690,6 +786,7 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
 
     async stop(stopOptions) {
       stopping = true;
+      unregisterRealtimeHooks(realtime);
       clearInterval(sweep);
       crashing = stopOptions?.crash === true;
       await Promise.all([...rooms.values()].map((room) => release(room).catch(() => undefined)));
@@ -697,4 +794,7 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
       for (const socket of sockets) socket.terminate();
     },
   };
+  /* Writes elsewhere in the process reach the rooms through lib/realtime/hooks.ts. */
+  registerRealtimeHooks(realtime);
+  return realtime;
 }

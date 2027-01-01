@@ -27,6 +27,7 @@ import {
 import { ensureDbReady, schema, type AppDb, type AppDbOrTx, type AppTx } from '../db';
 import type { FolderMetaRow } from '../db/schema';
 import { DocsError } from '../errors';
+import { withRealtimeWrite } from '../realtime/hooks';
 import {
   FolderMetaSchema,
   isValidMetaPageEntry,
@@ -523,6 +524,27 @@ function validateEntries(rawEntries: RawEntry[]): {
 }
 
 async function applyImport(
+  rawEntries: RawEntry[],
+  options: ImportOptions = {},
+  bundle?: BundleInput,
+): Promise<ImportResult> {
+  /* An import can overwrite any page of the space, so every live room there saves first. */
+  const spaceSlug = normalizeSpaceSlug(options.spaceSlug ?? DEFAULT_SPACE_SLUG);
+  return withRealtimeWrite(
+    async (live) => {
+      const db = options.db ?? (await ensureDbReady());
+      const rows = await db
+        .select({ id: schema.documents.id })
+        .from(schema.documents)
+        .innerJoin(schema.spaces, eq(schema.spaces.id, schema.documents.spaceId))
+        .where(and(inArray(schema.documents.id, [...live]), eq(schema.spaces.slug, spaceSlug)));
+      return rows.map((row) => row.id);
+    },
+    () => applyImportNow(rawEntries, options, bundle),
+  );
+}
+
+async function applyImportNow(
   rawEntries: RawEntry[],
   options: ImportOptions = {},
   bundle?: BundleInput,

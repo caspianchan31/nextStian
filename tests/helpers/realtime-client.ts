@@ -3,10 +3,10 @@ import { HocuspocusProvider, WebSocketStatus } from '@hocuspocus/provider';
 import type { Schema } from '@tiptap/pm/model';
 import { yXmlFragmentToProseMirrorRootNode } from '@tiptap/y-tiptap';
 import * as Y from 'yjs';
-import { CLOSE_REBUILT, CLOSE_REVOKED, DENY_STALE, FIELD, INJECTED, INJECTED_ACK } from '@/lib/realtime/protocol';
+import { CLOSE_DELETED, CLOSE_REBUILT, CLOSE_REVOKED, DENY_STALE, FIELD, INJECTED, INJECTED_ACK } from '@/lib/realtime/protocol';
 import { socketWith } from './realtime-server';
 
-export type ClientState = 'connecting' | 'synced' | 'stale' | 'revoked' | 'denied';
+export type ClientState = 'connecting' | 'synced' | 'stale' | 'revoked' | 'deleted' | 'denied';
 
 /** What a signed-in browser tab sends with its upgrade. */
 export interface Browser {
@@ -72,8 +72,9 @@ export class TestClient {
       },
       onClose: ({ event }) => {
         /* Other closes, such as a server restart, are retried by the provider. */
-        if (event.reason === CLOSE_REBUILT || event.reason === CLOSE_REVOKED) this.stop(event.reason);
-        else {
+        if (event.reason === CLOSE_REBUILT || event.reason === CLOSE_REVOKED || event.reason === CLOSE_DELETED) {
+          this.stop(event.reason);
+        } else {
           if (this.state === 'synced') this.state = 'connecting';
           this.synced = this.ready = false;
         }
@@ -97,6 +98,7 @@ export class TestClient {
     this.closedAt = Date.now();
     if (reason === DENY_STALE || reason === CLOSE_REBUILT) this.state = 'stale';
     else if (reason === CLOSE_REVOKED) this.state = 'revoked';
+    else if (reason === CLOSE_DELETED) this.state = 'deleted';
     else if (this.state !== 'stale') this.state = 'denied';
     /* A stale or refused client stops talking to the room; its work is shown to the user instead. */
     this.provider.disconnect();
