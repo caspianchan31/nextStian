@@ -95,7 +95,8 @@ export async function describeFile(dir: string, file: string): Promise<BundleFil
   return { file, bytes: (await stat(full)).size, sha256: await hashFile(full) };
 }
 
-function setChecksum(files: readonly BundleAsset[]): string {
+/** One checksum over a set of listed files. Shared with the web export with images. */
+export function setChecksum(files: readonly BundleAsset[]): string {
   return sha256Hex(files.map((file) => `${file.key} ${file.sha256}\n`).join(''));
 }
 
@@ -137,8 +138,9 @@ export async function exportAssets(
   };
 }
 
-function manifestChecksum(manifest: Omit<BackupManifest, 'checksum'> & { checksum?: string }): string {
-  const { checksum: _checksum, ...body } = manifest;
+/** SHA-256 of a manifest without its `checksum` field. */
+export function manifestChecksum(manifest: object): string {
+  const { checksum: _checksum, ...body } = manifest as { checksum?: unknown };
   return sha256Hex(JSON.stringify(body));
 }
 

@@ -50,6 +50,13 @@
 
 带图导出复用 v2.3 的清单格式，ZIP 里包含附件。
 
+- 实现：`GET /api/admin/export?assets=1`，核心在 `lib/docs/bundle-assets.ts` 和 `lib/docs/import-export.ts` 的 `exportToZipStreamWithAssets`。清单复用 `lib/backup/bundle.ts` 的集合校验值和清单校验值，格式名 `nextstian-export`。
+- 范围：只导出读者能读到的页面，以及这些页面引用、属于本空间、未删除、所属页面也能读的图片。读不到的图片不进 ZIP，也不进清单。
+- 链接：导出时 `/api/spaces/<space>/assets/<id>` 改成相对 `assets/<id>.<ext>` 的路径；导入时改回目标空间的地址，同一空间已有相同校验值的图片直接复用。
+- 体积：图片合计 100 MiB、2000 张，超过时导出返回 413 并写明大小。导出边读图片边发送；网页导入改为原始 ZIP 上传（上限 125 MiB），先写临时文件，再逐条读取。multipart 上传仍是 25 MiB。
+- 兼容：没有清单的旧 ZIP 行为不变，`assets/` 里的图片被忽略。新 ZIP 导入旧版本时只导入文字。
+- 测试：`tests/export-with-images.test.ts`。
+
 ## 已核实
 
 - 软删除期间的附件不计入空间的图片总量（附件抽屉里的合计），在空间设置“已删除的图片”里单独显示数量和大小。文件在 30 天内仍占用存储。

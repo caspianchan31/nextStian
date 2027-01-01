@@ -265,6 +265,7 @@ npm run docs:export -- ./export-docs
 ```
 
 You can also upload or download ZIP bundles directly from the web UI via the admin import/export endpoints (`/api/admin/import` and `/api/admin/export`).
+Add `assets=1` to the export to include the images the exported pages link to: they go under `assets/` with relative links that work after unzipping, listed with checksums in `manifest.json` (the v2.3 backup manifest format). Importing that ZIP restores the images and rewrites the links. Only pages the caller can read, and their images, are exported; images are capped at 100 MiB per export.
 
 ### 3. Upgrading from v0.1 to v0.2
 
