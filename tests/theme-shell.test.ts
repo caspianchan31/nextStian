@@ -6,13 +6,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdminGate } from '@/components/admin-gate';
 import { AppShell, type NavNode } from '@/components/app-shell';
 import { setSessionSnapshot } from '@/lib/client/session';
-import { buildSpaceSwitchUrl, type SpaceNavItem } from '@/lib/client/spaces';
+import { buildSpaceSwitchUrl, docReadingHref, type SpaceNavItem } from '@/lib/client/spaces';
 
-const look = vi.hoisted(() => ({ theme: 'sky' }));
+const look = vi.hoisted(() => ({ theme: 'sky', pathname: '/docs/main/guide' }));
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ refresh: () => {}, replace: () => {}, push: () => {} }),
-  usePathname: () => '/docs/main/guide',
+  usePathname: () => look.pathname,
 }));
 vi.mock('fumadocs-ui/provider/base', () => ({
   useTheme: () => ({ resolvedTheme: look.theme, setTheme: () => {} }),
@@ -46,6 +46,7 @@ let container: HTMLElement;
 
 beforeEach(() => {
   look.theme = 'sky';
+  look.pathname = '/docs/main/guide';
   setSessionSnapshot(null);
   vi.stubGlobal('fetch', async () => {
     throw new TypeError('Failed to fetch');
@@ -171,5 +172,68 @@ describe('top navigation', () => {
     (await find('[aria-label^="切换知识空间"]') as HTMLButtonElement).click();
     await vi.waitFor(() => expect(document.body.querySelector('[role="menuitemradio"]')).not.toBeNull());
     expect(document.body.textContent).not.toContain('空间设置');
+  });
+  for (const sky of [false, true]) {
+    it(`keeps the reading link on a page in a space the visitor cannot see (${sky ? 'sky' : 'default'} theme)`, async () => {
+      look.pathname = '/docs/engineering-wiki/daily-report';
+      renderAs(null, sky, [mainSpace(false)]);
+      await find('header[data-top-bar]');
+
+      expect(hrefs().filter((href) => href.startsWith('/docs/main/engineering-wiki'))).toEqual([]);
+      if (!sky) {
+        const read = [...container.querySelectorAll('nav[aria-label="主视图"] a')].find((tab) => tab.textContent === '阅读');
+        expect(read?.getAttribute('href')).toBe('/docs/engineering-wiki/daily-report');
+      }
+    });
+  }
+
+  it('leads back to reading from the editor in the same space', () => {
+    expect(docReadingHref('/edit/team/guide/intro', 'team', ['main', 'team'])).toBe('/docs/team/guide/intro');
+    expect(docReadingHref('/edit/main', 'main', ['main'])).toBe('/docs/main');
+    expect(docReadingHref('/docs/engineering-wiki/daily-report', 'main', ['main'])).toBe('/docs/engineering-wiki/daily-report');
+  });
+
+  const arrowDown = () =>
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+  const focusedRole = () => document.activeElement?.getAttribute('role');
+
+  it('walks the space switcher with arrow keys and shows the MCP write switch for a new space', async () => {
+    renderAs(owner, false);
+    (await find('[aria-label^="切换知识空间"]') as HTMLButtonElement).click();
+    const menu = await vi.waitFor(() => {
+      const found = document.querySelector('[role="menu"]');
+      if (!found) throw new Error('no menu');
+      return found;
+    });
+    await vi.waitFor(() => expect(menu.contains(document.activeElement)).toBe(true));
+
+    arrowDown();
+    await vi.waitFor(() => expect(focusedRole()).toMatch(/^menuitem/));
+    const create = [...menu.querySelectorAll('[role="menuitem"]')].find((item) => item.textContent === '新建知识空间');
+    (create as HTMLButtonElement).click();
+
+    const mcp = await vi.waitFor(() => {
+      const found = document.querySelector('[role="dialog"] [role="switch"][aria-label="允许 MCP 写入"]');
+      if (!found) throw new Error('no switch');
+      return found;
+    });
+    expect(mcp.getAttribute('aria-checked')).toBe('true');
+    expect(document.querySelector('[role="dialog"]')?.textContent).not.toMatch(/v0\.\d/);
+  });
+
+  it('walks the account menu with arrow keys', async () => {
+    renderAs(owner, false);
+    (await find('[aria-label="账号菜单：Owner"]') as HTMLButtonElement).click();
+    const menu = await vi.waitFor(() => {
+      const found = document.querySelector('[role="menu"]');
+      if (!found) throw new Error('no menu');
+      return found;
+    });
+    await vi.waitFor(() => expect(menu.contains(document.activeElement)).toBe(true));
+
+    arrowDown();
+    await vi.waitFor(() => expect(document.activeElement?.textContent).toBe('通知'));
+    arrowDown();
+    await vi.waitFor(() => expect(document.activeElement?.textContent).toBe('评审'));
   });
 });

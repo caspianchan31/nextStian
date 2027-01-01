@@ -1,11 +1,12 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
   autoUpdate,
   flip,
+  FloatingFocusManager,
   FloatingPortal,
   offset,
   shift,
@@ -13,6 +14,7 @@ import {
   useDismiss,
   useFloating,
   useInteractions,
+  useListNavigation,
   useRole,
 } from '@floating-ui/react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
@@ -34,7 +36,7 @@ import {
 import { toast } from 'sonner';
 import type { UserRole } from '@/lib/auth/types';
 import { signOut, useSessionState, type SessionUser } from '@/lib/client/session';
-import { DEFAULT_SPACE_SLUG, extractDocSubpath } from '@/lib/client/spaces';
+import { DEFAULT_SPACE_SLUG, docReadingHref } from '@/lib/client/spaces';
 import { useStats } from '@/lib/client/stats';
 import { SKY_THEME } from '@/lib/client/theme';
 import { APPLE_SPRING } from './ui/liquid-primitives';
@@ -45,6 +47,9 @@ function roleBadgeTone(role: UserRole): 'green' | 'amber' | undefined {
   if (role === 'admin') return 'amber';
   return undefined;
 }
+
+const MENU_ITEM_CLASS =
+  'flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-text-2)] outline-none transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)] focus-visible:bg-[var(--lg-accent-soft)] focus-visible:text-[var(--lg-text)]';
 
 export async function quickSignOut() {
   try {
@@ -66,6 +71,8 @@ export function UserAccountMenu({
   const prefersReducedMotion = useReducedMotion();
   const { resolvedTheme, setTheme } = useTheme();
   const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const listRef = useRef<Array<HTMLElement | null>>([]);
   const sky = resolvedTheme === SKY_THEME;
 
   const { refs, floatingStyles, context } = useFloating({
@@ -78,8 +85,31 @@ export function UserAccountMenu({
 
   const click = useClick(context);
   const dismiss = useDismiss(context);
-  const role = useRole(context, { role: 'dialog' });
-  const { getReferenceProps, getFloatingProps } = useInteractions([click, dismiss, role]);
+  const role = useRole(context, { role: 'menu' });
+  const listNavigation = useListNavigation(context, {
+    listRef,
+    activeIndex,
+    onNavigate: setActiveIndex,
+    loop: true,
+  });
+  const { getReferenceProps, getFloatingProps, getItemProps } = useInteractions([
+    click,
+    dismiss,
+    role,
+    listNavigation,
+  ]);
+
+  function itemProps(index: number, onClick: () => void) {
+    return {
+      role: 'menuitem',
+      ...getItemProps({
+        ref: (node: HTMLElement | null) => {
+          listRef.current[index] = node;
+        },
+        onClick,
+      }),
+    };
+  }
 
   const transition = prefersReducedMotion ? { duration: 0.01 } : APPLE_SPRING;
 
@@ -90,7 +120,7 @@ export function UserAccountMenu({
         type="button"
         aria-label={`账号菜单：${user.name}`}
         aria-expanded={open}
-        aria-haspopup="dialog"
+        aria-haspopup="menu"
         className={inSidebar ? 'sky-account' : 'lg-btn lg-btn-pill !h-8 max-w-[140px] !gap-1.5 !px-2.5 max-md:!w-8 max-md:!px-0 max-sm:!h-7 max-sm:!w-7'}
         {...getReferenceProps()}
       >
@@ -109,109 +139,111 @@ export function UserAccountMenu({
       <FloatingPortal>
         <AnimatePresence>
           {open && (
-            <div
-              ref={refs.setFloating}
-              style={floatingStyles}
-              className="z-[65]"
-              {...getFloatingProps()}
-            >
-              <motion.div
-                initial={{ opacity: 0, y: -4, scale: 0.97 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: -3, scale: 0.98 }}
-                transition={transition}
-                className="lg-float w-[248px] !rounded-[16px] p-2.5"
+            <FloatingFocusManager context={context} modal={false}>
+              <div
+                ref={refs.setFloating}
+                style={floatingStyles}
+                className="z-[65] outline-none"
+                {...getFloatingProps()}
               >
-                <div className="flex items-start gap-2.5 px-1.5 py-1">
-                  <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[var(--lg-ink)] text-[12px] font-semibold text-[var(--lg-ink-fg)]">
-                    {user.name.slice(0, 1).toUpperCase()}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-[13px] font-semibold text-[var(--lg-text)]">
-                        {user.name}
-                      </span>
-                      <span
-                        className="lg-chip !px-1.5 !py-0 !text-[10px] uppercase"
-                        data-tone={roleBadgeTone(user.role)}
+                <motion.div
+                  initial={{ opacity: 0, y: -4, scale: 0.97 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: -3, scale: 0.98 }}
+                  transition={transition}
+                  className="lg-float w-[248px] !rounded-[16px] p-2.5"
+                >
+                  <div className="flex items-start gap-2.5 px-1.5 py-1">
+                    <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[var(--lg-ink)] text-[12px] font-semibold text-[var(--lg-ink-fg)]">
+                      {user.name.slice(0, 1).toUpperCase()}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[13px] font-semibold text-[var(--lg-text)]">
+                          {user.name}
+                        </span>
+                        <span
+                          className="lg-chip !px-1.5 !py-0 !text-[10px] uppercase"
+                          data-tone={roleBadgeTone(user.role)}
+                        >
+                          {user.role}
+                        </span>
+                      </div>
+                      <div
+                        className="lg-mono mt-0.5 truncate text-[11px] text-[var(--lg-text-3)]"
+                        title={user.email}
                       >
-                        {user.role}
-                      </span>
-                    </div>
-                    <div
-                      className="lg-mono mt-0.5 truncate text-[11px] text-[var(--lg-text-3)]"
-                      title={user.email}
-                    >
-                      {user.email}
+                        {user.email}
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                <div className="my-2 border-t border-[var(--lg-hairline)]" />
+                  <div className="my-2 border-t border-[var(--lg-hairline)]" />
 
-                <div className="flex flex-col gap-0.5">
-                  <Link
-                    href="/inbox"
-                    onClick={() => setOpen(false)}
-                    className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
-                  >
-                    <Bell className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-                    <span>通知</span>
-                  </Link>
+                  <div className="flex flex-col gap-0.5">
+                    <Link
+                      href="/inbox"
+                      {...itemProps(0, () => setOpen(false))}
+                      className={MENU_ITEM_CLASS}
+                    >
+                      <Bell className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                      <span>通知</span>
+                    </Link>
 
-                  <Link
-                    href="/reviews"
-                    onClick={() => setOpen(false)}
-                    className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
-                  >
-                    <ClipboardCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-                    <span>评审</span>
-                  </Link>
+                    <Link
+                      href="/reviews"
+                      {...itemProps(1, () => setOpen(false))}
+                      className={MENU_ITEM_CLASS}
+                    >
+                      <ClipboardCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                      <span>评审</span>
+                    </Link>
 
-                  <Link
-                    href="/keys"
-                    onClick={() => setOpen(false)}
-                    className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
-                  >
-                    <KeyRound className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-                    <span>API Key 与成员管理</span>
-                  </Link>
+                    <Link
+                      href="/keys"
+                      {...itemProps(2, () => setOpen(false))}
+                      className={MENU_ITEM_CLASS}
+                    >
+                      <KeyRound className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                      <span>API Key 与成员管理</span>
+                    </Link>
 
-                  <Link
-                    href="/account"
-                    onClick={() => setOpen(false)}
-                    className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-                    <span>用户中心</span>
-                  </Link>
+                    <Link
+                      href="/account"
+                      {...itemProps(3, () => setOpen(false))}
+                      className={MENU_ITEM_CLASS}
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                      <span>用户中心</span>
+                    </Link>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOpen(false);
-                      setTheme(sky ? 'light' : SKY_THEME);
-                    }}
-                    className="flex w-full cursor-pointer items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
-                  >
-                    <CloudSun className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-                    <span>{sky ? '切回默认外观' : '切换到晴空主题'}</span>
-                  </button>
+                    <button
+                      type="button"
+                      {...itemProps(4, () => {
+                        setOpen(false);
+                        setTheme(sky ? 'light' : SKY_THEME);
+                      })}
+                      className={`${MENU_ITEM_CLASS} cursor-pointer`}
+                    >
+                      <CloudSun className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                      <span>{sky ? '切回默认外观' : '切换到晴空主题'}</span>
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOpen(false);
-                      void onSignOut();
-                    }}
-                    className="flex w-full cursor-pointer items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-red)] transition-colors hover:bg-[var(--lg-red-soft)]"
-                  >
-                    <LogOut className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-                    <span>退出登录</span>
-                  </button>
-                </div>
-              </motion.div>
-            </div>
+                    <button
+                      type="button"
+                      {...itemProps(5, () => {
+                        setOpen(false);
+                        void onSignOut();
+                      })}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-[10px] px-2.5 py-2 text-[12.5px] font-medium text-[var(--lg-red)] outline-none transition-colors hover:bg-[var(--lg-red-soft)] focus-visible:bg-[var(--lg-red-soft)]"
+                    >
+                      <LogOut className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                      <span>退出登录</span>
+                    </button>
+                  </div>
+                </motion.div>
+              </div>
+            </FloatingFocusManager>
           )}
         </AnimatePresence>
       </FloatingPortal>
@@ -234,9 +266,6 @@ export function ThemeSwitch() {
   const toggle = (next: 'light' | 'dark') => {
     if (resolvedTheme === next) return;
     setTheme(next);
-    toast.success('外观已切换', {
-      description: next === 'dark' ? '黑曜石深色 Liquid Glass' : '暖雪花浅色 Liquid Glass',
-    });
   };
 
   return (
@@ -294,7 +323,6 @@ export function TopIsland({
   knownSpaces?: readonly string[];
 }) {
   const pathname = usePathname();
-  const subpath = extractDocSubpath(pathname, knownSpaces);
   const [refract, setRefract] = useState(false);
   const session = useSessionState(initialUser);
   const activeUser = session ? session.user : (initialUser ?? null);
@@ -306,7 +334,7 @@ export function TopIsland({
   const pending = useStats(activeSpace)?.pendingProposals ?? 0;
 
   const tabs = [
-    { id: 'docs', label: '阅读', href: `/docs/${encodedSpace}${subpath}`, badge: 0 },
+    { id: 'docs', label: '阅读', href: docReadingHref(pathname, activeSpace, knownSpaces), badge: 0 },
     ...(activeUser ? [{ id: 'proposals', label: '提案', href: `/proposals${spaceSuffix}`, badge: pending }] : []),
     { id: 'playground', label: '演练台', href: `/playground${spaceSuffix}`, badge: 0 },
   ];

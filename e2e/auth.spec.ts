@@ -18,10 +18,10 @@ test('the account menu switches to the sky theme and back', async ({ page, theme
   await expectTheme(page, 'light');
 
   await page.getByRole('button', { name: `账号菜单：${OWNER.name}` }).click();
-  await page.getByRole('button', { name: '切换到晴空主题' }).click();
+  await page.getByRole('menuitem', { name: '切换到晴空主题' }).click();
   await expectTheme(page, 'sky');
 
   await page.getByRole('button', { name: `账号菜单：${OWNER.name}` }).click();
-  await page.getByRole('button', { name: '切回默认外观' }).click();
+  await page.getByRole('menuitem', { name: '切回默认外观' }).click();
   await expectTheme(page, 'light');
 });
