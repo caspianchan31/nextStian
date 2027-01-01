@@ -118,7 +118,7 @@ describe('rolling back to an older revision', () => {
 
   it('disables the button and says which role is needed', () => {
     expect(button(false)).toContain('disabled=""');
-    expect(button(false)).toContain('回滚到旧版本需要空间的 admin 或 owner 角色');
+    expect(button(false)).toContain('恢复旧版本需要本空间的管理员或所有者角色');
     expect(button(true)).not.toContain('disabled=""');
     expect(button(true)).not.toContain('admin');
   });
