@@ -1,11 +1,19 @@
-/** A browser stand-in for the realtime prototype: a Yjs document and the Hocuspocus provider. */
+/** A browser stand-in for a realtime room: a Yjs document and the Hocuspocus provider. */
 import { HocuspocusProvider, WebSocketStatus } from '@hocuspocus/provider';
 import type { Schema } from '@tiptap/pm/model';
 import { yXmlFragmentToProseMirrorRootNode } from '@tiptap/y-tiptap';
 import * as Y from 'yjs';
-import { CLOSE_REBUILT, CLOSE_REVOKED, DENY_STALE, FIELD, INJECTED, INJECTED_ACK } from './realtime-prototype';
+import { CLOSE_REBUILT, CLOSE_REVOKED, DENY_STALE, FIELD, INJECTED, INJECTED_ACK } from '@/lib/realtime/protocol';
+import { socketWith } from './realtime-server';
 
 export type ClientState = 'connecting' | 'synced' | 'stale' | 'revoked' | 'denied';
+
+/** What a signed-in browser tab sends with its upgrade. */
+export interface Browser {
+  url: string;
+  origin: string;
+  cookie: string;
+}
 
 export async function until(check: () => boolean, timeoutMs = 10_000, what = 'condition'): Promise<void> {
   const started = Date.now();
@@ -32,11 +40,11 @@ export class TestClient {
   private synced = false;
   private ready = false;
 
-  constructor(url: string, readonly name: string, token: string, readonly schema: Schema) {
+  constructor(browser: Browser, readonly name: string, readonly schema: Schema) {
     this.provider = new HocuspocusProvider({
-      url,
+      url: browser.url,
       name,
-      token,
+      WebSocketPolyfill: socketWith({ cookie: browser.cookie, origin: browser.origin }),
       document: this.ydoc,
       delay: 50,
       initialDelay: 0,
@@ -94,8 +102,8 @@ export class TestClient {
     this.provider.disconnect();
   }
 
-  static async open(url: string, name: string, token: string, schema: Schema): Promise<TestClient> {
-    const client = new TestClient(url, name, token, schema);
+  static async open(browser: Browser, name: string, schema: Schema): Promise<TestClient> {
+    const client = new TestClient(browser, name, schema);
     await until(() => client.state !== 'connecting', 10_000, `${name} to sync`);
     return client;
   }

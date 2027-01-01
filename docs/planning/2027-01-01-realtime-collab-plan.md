@@ -125,7 +125,7 @@ PR 1 的门槛任一项不过，就停在单人编辑，不继续后面的 PR。
 
 ## 未核实
 
-- Next.js 16 的自定义 server 和 `instrumentation.ts`、开发模式热更新一起用时有没有坑。PR 2 第一件事就验证。
+- Next.js 16 的自定义 server 和 `instrumentation.ts`、开发模式热更新一起用时有没有坑。PR 2 第一件事就验证。（PR 2 已核实，见下文“PR 2 结果”。）
 - 单个房间的实际内存占用，要等 PR 1 的原型实测。
 - Hocuspocus 对 awareness 字段有没有内置校验。（PR 1 已核实：没有内置校验，但 4.11 有 `beforeHandleAwareness` 钩子，可以按会话改写每个客户端的状态，原型已这样做。）
 
@@ -150,3 +150,25 @@ PR 1 的门槛任一项不过，就停在单人编辑，不继续后面的 PR。
 随机序列里交还给用户的内容约占一半，因为序列里重启、断线和不等同步就写入的操作很密集；所有人等同步时不交还任何内容（有单独用例）。
 
 没验证的：真实编辑器绑定（原型客户端直接改 Yjs 结构，和 Tiptap 绑定对新增段落、段尾输入的改法一致，PR 5 用 Playwright 验证）；删除段落与别人同时往该段输入（Yjs 删除优先，属于协同编辑的正常语义，不在“丢内容”门槛内）；单个房间的内存；消息大小和连接数上限（PR 2）。
+
+## PR 2 结果（2027-01-01）
+
+**先验证的三件事**，都在 Next.js 16.5.3 上跑通：
+
+- 自定义 server（`server.mjs`）调用 `app.prepare()` 时 `instrumentation.ts` 在同一进程里执行，开发和生产模式都是。协同模块由 `instrumentation.ts` 启动，和路由共用同一个数据库句柄和登录实例，通过 `globalThis` 把升级处理函数交给 `server.mjs`。
+- 开发模式热更新正常：Next.js 在第一个请求时给 HTTP 服务挂自己的升级监听，只处理命中它路由的路径，`/api/realtime` 不是 Next.js 路由，所以两边不冲突。改组件后热更新消息照常推送。有测试保证 `app/api/realtime` 不存在。
+- Docker 镜像：本机没有 Docker，交给 CI 的 Docker 任务，开关关和开各起一次容器。
+
+**做了什么**
+
+- 原型搬到 `lib/realtime/`：`rooms.ts`（房间，逻辑和 PR 1 一致，改成挂在已有 HTTP 服务上）、`entry.ts`（连接入口）、`runtime.ts`（进程内单例）、`status.ts`（健康检查读的状态）、`config.ts`（开关和上限）、`protocol.ts`（和浏览器共用的常量）。
+- 开关 `NEXTSTIAN_REALTIME=1`，默认关。关着时 `npm start`、`npm run dev` 和镜像启动命令都不变，仍是 `next start` / `next dev`，健康检查输出也不变。开着时要用 `npm run start:realtime` / `npm run dev:realtime`；镜像按开关自动选择。开着却用 `next start` 启动时，协同不启动，健康检查显示 `realtime: "unavailable"`，单人编辑照常。
+- 入口检查（在 WebSocket 握手之前）：路径、Host 和 Origin（必须带 Origin 且同源，跨站拒绝）、登录 cookie（会话有效、用户未停用）、带任何 `Authorization` 头一律拒绝（API Key 和 MCP 不进房间）、每用户连接数。进房间时再按页面查编辑权限，跨空间和受限祖先页都拒绝。之后每条消息按短时效缓存复查会话和权限，每 30 秒全量复查。
+- 房间：页面加载时由服务端 `join` 发房间名（只给有编辑权的人）；第一个连接进来时从最新版本建房；最后一个人离开后保留 30 秒，短暂断线重连不换代次；之后卸载，房间名作废。发出去但一直没人连的房间名 5 分钟后清掉。
+- 上限（`lib/realtime/config.ts`，压测后再定）：单条消息 1 MiB、单页 32 个连接、单用户 16 个连接、同时 200 个房间、房间累计更新 8 MiB（超过就先保存再重建）、未鉴权连接 10 秒超时、空闲 60 秒断开。页面大小沿用块编辑器的上限。
+- 退出：`server.mjs` 收到 SIGTERM 时先让房间保存，最多等 8 秒。
+- 测试：PR 1 的会话表换成真实登录 cookie 和 Origin；新增 `tests/realtime-entry.test.ts`，覆盖来源、登录、API Key、停用用户、会话吊销、跨空间、各项上限、房间保留和卸载、开关关闭时健康检查不变。
+
+**依赖**：`@hocuspocus/server`、`yjs`、`y-protocols`、`@tiptap/y-tiptap` 从开发依赖移到运行依赖，新增 `ws`（8.23.4，原来就是间接依赖）和开发依赖 `@types/ws`。运行依赖新增的传递包：`@hocuspocus/common`、`async-mutex`、`crossws`、`kleur`（MIT），`tslib`（0BSD）。`crossws` 的可选依赖 `srvx` 不安装。
+
+**没做的**：服务端保存的归属和参与者列（PR 3）；外部写入接入房间、撤权通知接到各个写入点（PR 4）；浏览器端和发房间名的页面接口（PR 5）；部署文档和压测（PR 6）。保存逻辑沿用 PR 1 原型，开关打开也没有浏览器会连进来。

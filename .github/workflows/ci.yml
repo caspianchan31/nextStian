@@ -218,6 +218,8 @@ jobs:
 
           wait_for 'curl -fsS "$base/api/health/ready"'
           wait_for 'test "$(docker inspect -f "{{.State.Health.Status}}" nextstian-app)" = healthy'
+          # With the switch off the readiness check looks exactly as before.
+          ! curl -fsS "$base/api/health/ready" | grep -q realtime
           curl -fsS "$base/api/health/live" >/dev/null
           curl -fsS http://127.0.0.1:3000/api/stats >/dev/null
           curl -fsS http://127.0.0.1:3000/docs/main >/dev/null
@@ -253,6 +255,71 @@ jobs:
           wait_for 'test "$(status "$base/api/health/ready")" = 503'
           test "$(status "$base/api/health/live")" = 200
           echo "Docker container boot, migration, and HTTP smoke check passed!"
+
+      - name: Boot the realtime start entry and check the WebSocket path
+        run: |
+          set -euo pipefail
+          docker network create nextstian-rt-net
+          trap 'docker logs nextstian-rt || true; docker rm -f nextstian-rt nextstian-rt-pg || true; docker network rm nextstian-rt-net || true' EXIT
+
+          docker run -d --name nextstian-rt-pg --network nextstian-rt-net \
+            -e POSTGRES_DB=nextstian -e POSTGRES_USER=nextstian -e POSTGRES_PASSWORD=nextstian_ci_password \
+            postgres:19-alpine
+          for i in $(seq 1 30); do
+            docker exec nextstian-rt-pg pg_isready -U nextstian -d nextstian >/dev/null 2>&1 && break
+            sleep 1
+          done
+
+          docker run -d --name nextstian-rt --network nextstian-rt-net -p 3001:3000 \
+            -e NEXTSTIAN_REALTIME=1 \
+            -e DATABASE_URL=postgresql://nextstian:nextstian_ci_password@nextstian-rt-pg:5432/nextstian \
+            -e BETTER_AUTH_SECRET=ci-docker-smoke-secret-0123456789abcdef0123456789 \
+            -e BETTER_AUTH_URL=http://127.0.0.1:3001 \
+            -e NEXTSTIAN_SETUP_TOKEN=ci-docker-setup-token-0123456789abcdef \
+            nextstian:ci-smoke
+
+          base=http://127.0.0.1:3001
+          wait_for() {
+            for i in $(seq 1 60); do
+              if eval "$1" >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo "Timed out waiting for: $1"
+            return 1
+          }
+          # Prints the upgrade status (101 when accepted), using the ws package inside the image.
+          upgrade() {
+            docker exec nextstian-rt node -e '
+              const WebSocket = require("ws");
+              const socket = new WebSocket("ws://127.0.0.1:3000/api/realtime", { headers: JSON.parse(process.argv[1]) });
+              socket.on("open", () => { console.log(101); process.exit(0); });
+              socket.on("unexpected-response", (_request, response) => { console.log(response.statusCode); process.exit(0); });
+              socket.on("error", (error) => { console.log(error.message); process.exit(1); });
+            ' "$1"
+          }
+
+          wait_for 'curl -fsS "$base/api/health/ready"'
+          wait_for 'test "$(docker inspect -f "{{.State.Health.Status}}" nextstian-rt)" = healthy'
+          curl -fsS "$base/api/health/ready" | grep -q '"realtime":"ok"'
+          curl -fsS "$base/docs/main" >/dev/null
+
+          cookies="$RUNNER_TEMP/rt-cookies"
+          curl -fsS -c "$cookies" -H 'Content-Type: application/json' "$base/api/auth/setup" -o /dev/null \
+            -d '{"setupToken":"ci-docker-setup-token-0123456789abcdef","email":"owner@example.com","name":"Owner","password":"ci-smoke-owner-password"}'
+
+          cookie="$(awk '/session_token/ { print $6 "=" $7 }' "$cookies")"
+          origin=http://127.0.0.1:3000
+          test "$(upgrade "{\"origin\":\"$origin\"}")" = 401
+          test "$(upgrade "{\"cookie\":\"$cookie\"}")" = 403
+          test "$(upgrade "{\"cookie\":\"$cookie\",\"origin\":\"https://attacker.example\"}")" = 403
+          test "$(upgrade "{\"cookie\":\"$cookie\",\"origin\":\"$origin\"}")" = 101
+
+          # The entry saves open rooms and exits cleanly on SIGTERM.
+          docker stop -t 15 nextstian-rt
+          test "$(docker inspect -f '{{.State.ExitCode}}' nextstian-rt)" = 0
+          echo "Realtime start entry boot and WebSocket entry check passed!"
 
   backup-restore-postgres19:
     name: Backup & Restore Drill (Compose / PG 19)
