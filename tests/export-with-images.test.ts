@@ -171,7 +171,14 @@ describe('export with images — round trip', () => {
   it('still imports old archives and ignores image files without a manifest', async () => {
     const zip = zipSync({ 'a.mdx': strToU8(page('A', '![x](assets/x.png)')), 'assets/x.png': png(4) });
     const result = await importFromZip(zip, { spaceSlug: 'main', principal: owner });
-    expect(result).toEqual({ spaceSlug: 'main', importedDocs: 1, skippedDocs: 0, importedMeta: 0, errors: [] });
+    expect(result).toEqual({
+      spaceSlug: 'main',
+      importedDocs: 1,
+      skippedDocs: 0,
+      importedMeta: 0,
+      skippedFiles: [{ path: 'assets/x.png', reason: 'image_without_manifest' }],
+      errors: [],
+    });
     expect(await db.select().from(schema.assets)).toHaveLength(0);
   });
 });

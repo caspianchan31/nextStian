@@ -136,7 +136,20 @@ export interface ImportResult {
   importedMeta: number;
   /** Present only for an export with images: images the imported pages now link to. */
   importedAssets?: number;
+  /**
+   * Each file that was not imported, with a reason code: `exists` (skip-existing mode kept the
+   * page or `meta.json` already in the space), `unsupported_type` (not `.md`, `.mdx` or `meta.json`),
+   * or `image_without_manifest` (an image outside an export with images).
+   */
+  skippedFiles: SkippedImportFile[];
   errors: Array<{ path: string; message: string }>;
+}
+
+export type SkippedImportReason = 'exists' | 'unsupported_type' | 'image_without_manifest';
+
+export interface SkippedImportFile {
+  path: string;
+  reason: SkippedImportReason;
 }
 
 interface RawEntry {
@@ -600,6 +613,7 @@ async function applyImportNow(
       importedDocs: 0,
       skippedDocs: 0,
       importedMeta: 0,
+      skippedFiles: [],
       errors,
     };
   }
@@ -611,6 +625,7 @@ async function applyImportNow(
   let importedDocs = 0;
   let skippedDocs = 0;
   let importedMeta = 0;
+  const skippedFiles: SkippedImportFile[] = [];
 
   try {
     await plan?.upload();
@@ -750,6 +765,7 @@ async function applyImportNow(
         if (existing) {
           if (mode === 'skip-existing') {
             skippedDocs += 1;
+            skippedFiles.push({ path: doc.path, reason: 'exists' });
             continue;
           }
           const nextVersion = existing.version + 1;
@@ -918,7 +934,13 @@ async function applyImportNow(
       for (const metaEntry of sortedMetas) {
         const existing = lockedMetaByFolder.get(metaEntry.folder);
         if (existing) {
-          if (mode === 'skip-existing') continue;
+          if (mode === 'skip-existing') {
+            skippedFiles.push({
+              path: metaEntry.folder ? `${metaEntry.folder}/meta.json` : 'meta.json',
+              reason: 'exists',
+            });
+            continue;
+          }
           const nextVersion = existing.version + 1;
           const [updated] = await tx
             .update(schema.folderMeta)
@@ -1099,6 +1121,7 @@ async function applyImportNow(
     skippedDocs,
     importedMeta,
     ...(plan ? { importedAssets: plan.count } : {}),
+    skippedFiles,
     errors: [],
   };
 }
@@ -1649,6 +1672,7 @@ async function importFromZipSource(source: ZipSource, options?: ImportOptions): 
   const selected = new Map<string, ZipEntryInfo>();
   const manifests = new Map<string, ZipEntryInfo>();
   const assetEntries = new Map<string, ZipEntryInfo>();
+  const unsupportedNames: string[] = [];
 
   for (const file of scanned) {
     totalZipEntries += 1;
@@ -1718,7 +1742,10 @@ async function importFromZipSource(source: ZipSource, options?: ImportOptions): 
     }
 
     const baseName = file.name.split('/').pop() ?? '';
-    if (!isDocFileName(baseName) && !isMetaFileName(baseName)) continue;
+    if (!isDocFileName(baseName) && !isMetaFileName(baseName)) {
+      unsupportedNames.push(file.name);
+      continue;
+    }
 
     fileCount += 1;
     if (fileCount > MAX_IMPORT_FILES) {
@@ -1814,11 +1841,21 @@ async function importFromZipSource(source: ZipSource, options?: ImportOptions): 
   }
 
   const bundle = findExportBundle(source, manifests, assetEntries, rawEntries);
-  if (bundle) return applyImport(bundle.entries, options, bundle.input);
-
-  const normalizedEntries = unwrapZipRootPrefix(rawEntries);
-  return applyImport(normalizedEntries, options);
+  const skippedInArchive: SkippedImportFile[] = unsupportedNames.map((name) => ({
+    path: name,
+    reason: 'unsupported_type',
+  }));
+  if (!bundle) {
+    for (const name of assetEntries.keys()) {
+      skippedInArchive.push({ path: name, reason: 'image_without_manifest' });
+    }
+  }
+  const result = bundle
+    ? await applyImport(bundle.entries, options, bundle.input)
+    : await applyImport(unwrapZipRootPrefix(rawEntries), options);
+  return { ...result, skippedFiles: [...skippedInArchive, ...result.skippedFiles] };
 }
+
 
 /**
  * Finds an export manifest at the archive root, or inside the one folder that holds everything

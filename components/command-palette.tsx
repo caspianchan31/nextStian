@@ -283,7 +283,7 @@ export function CommandPalette({
         <Command.Input
           value={query}
           onValueChange={setQuery}
-          placeholder="搜索文档内容、页面或快捷指令…"
+          placeholder="搜索页面标题、内容或快捷指令…"
         />
         <span className="lg-kbd pointer-events-none absolute right-4">Esc</span>
       </div>
@@ -361,7 +361,7 @@ export function CommandPalette({
             正文检索失败，请稍后重试
           </div>
         ) : (
-          <Command.Empty>{loading ? '正在检索…' : `没有找到与「${query}」匹配的文档或指令`}</Command.Empty>
+          <Command.Empty>{loading ? '正在检索…' : `没有找到与「${query}」匹配的页面或指令`}</Command.Empty>
         )}
 
         {results.length > 0 && (

@@ -142,7 +142,7 @@ export async function approveProposal(
     return {
       conflict: true,
       proposal: data.proposal,
-      message: data.message ?? '文档版本已变化，请要求 Agent 基于最新版本重新提交。',
+      message: data.message ?? '页面版本已变化，请要求 Agent 基于最新版本重新提交。',
     };
   }
 

@@ -533,7 +533,7 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
         </select>
 
         <select
-          aria-label="目标文档"
+          aria-label="目标页面"
           className="lg-input !w-auto max-w-[240px]"
           value={writing ? (pickedDoc?.path ?? '') : (doc?.path ?? '')}
           disabled={!stats || stats.docs.length === 0}
@@ -547,7 +547,7 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
               </option>
             ))
           ) : writing ? null : (
-            <option value="">该空间暂无文档</option>
+            <option value="">该空间暂无页面</option>
           )}
         </select>
 
