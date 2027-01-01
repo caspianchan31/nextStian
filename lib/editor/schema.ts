@@ -187,8 +187,11 @@ const isWholeAddress = (value: string) => {
   return link?.start === 0 && link.end === value.length;
 };
 
-/** `.md` has no components, so a `.md` page's editor has no callout to make. */
-export function blockExtensions(format: 'md' | 'mdx' = 'mdx'): Extensions {
+/**
+ * `.md` has no components, so a `.md` page's editor has no callout to make. A realtime room brings
+ * its own undo history, which only undoes this writer's changes, so `shared` leaves the stock one out.
+ */
+export function blockExtensions(format: 'md' | 'mdx' = 'mdx', { shared = false }: { shared?: boolean } = {}): Extensions {
   return [
     StarterKit.configure({
       document: false,
@@ -196,6 +199,7 @@ export function blockExtensions(format: 'md' | 'mdx' = 'mdx'): Extensions {
       underline: false,
       bold: false,
       paragraph: false,
+      ...(shared ? { undoRedo: false as const } : {}),
       codeBlock: { enableTabIndentation: true },
       /* Otherwise a file name such as README.md pasted over a selection would become a link. */
       link: { openOnClick: false, autolink: false, linkOnPaste: true, shouldAutoLink: isWholeAddress },
