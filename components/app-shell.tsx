@@ -608,6 +608,7 @@ function SidebarTree({
                     )}
                     <Link
                       href={overviewUrl}
+                      draggable={false}
                       data-tree-row
                       data-folder-title
                       data-active={isOpenPage(pathname, overviewUrl) ? 'true' : 'false'}

@@ -39,6 +39,7 @@ import {
   normalizeSpaceSlug,
 } from './paths';
 import { canReadPageChain, listPagePermissionsForSpace } from './page-permissions';
+import { attachToDirectoryPagesTx } from './directory-pages';
 import {
   assetKeyFor,
   buildExportManifest,
@@ -720,6 +721,7 @@ async function applyImport(
       }
 
       const newlyCreatedDocPaths: string[] = [];
+      const newlyCreatedDocIds: string[] = [];
 
       for (const doc of docs) {
         const existing = existingByLowerPath.get(doc.path.toLowerCase());
@@ -834,10 +836,21 @@ async function applyImport(
           });
 
           newlyCreatedDocPaths.push(doc.path);
+          newlyCreatedDocIds.push(docId);
           importedDocs += 1;
           mutated = true;
         }
       }
+
+      await attachToDirectoryPagesTx(
+        tx,
+        space,
+        newlyCreatedDocIds,
+        options.principal
+          ? { principal: options.principal, memberRole: await getSpaceMemberRole(tx, options.principal, space.id) }
+          : null,
+        { checkRows: false },
+      );
 
       // Collect every folder_meta row we might read, delete, update, or append to, then lock
       // them in strict ascending folder order matching `service.ts` to prevent PG deadlocks.
