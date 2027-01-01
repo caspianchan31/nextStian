@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
+import { generateKeyBetween, generateNKeysBetween } from 'fractional-indexing';
 import type { Principal } from '../auth/types';
 import { ensureDbReady, schema, type AppDbOrTx } from '../db';
 import type { SpaceRow } from '../db/schema';
@@ -7,6 +8,7 @@ import { DocsError } from '../errors';
 import { PROPERTY_EDIT_SUMMARY } from './autosave';
 import {
   applyView,
+  compareOrderKeys,
   MAX_DATABASE_ROWS,
   MAX_DATABASE_VIEWS,
   parseDatabaseDefinition,
@@ -254,6 +256,15 @@ export async function getDatabase(
     });
 
   const ordered = applyView(definition, rows, config);
+  if (view?.type === 'board' && !config.sort?.length && ordered.length > 0) {
+    const positions = await readPositions(db, space.id, view.id);
+    ordered.sort((left, right) => {
+      const a = positions.get(left.id);
+      const b = positions.get(right.id);
+      if (a === undefined || b === undefined) return a === b ? 0 : a === undefined ? 1 : -1;
+      return compareOrderKeys(a, b);
+    });
+  }
   return {
     database: {
       docId: page.id,
@@ -462,7 +473,7 @@ async function openView(principal: Principal, spaceSlug: string, documentId: str
     .limit(1);
   if (!view) throw new DocsError('not_found', 'View not found');
   assertCanEditDatabase(principal, opened);
-  return { db, view };
+  return { db, view, opened };
 }
 
 export async function updateDatabaseView(
@@ -503,4 +514,86 @@ export async function deleteDatabaseView(
   const { db, view } = await openView(principal, spaceSlug, documentId, viewId);
   await db.delete(schema.databaseViews).where(eq(schema.databaseViews.id, view.id));
   return { deleted: true, id: view.id };
+}
+
+/** Order keys of a view. Callers look up only rows the reader can see. */
+async function readPositions(db: AppDbOrTx, spaceId: string, viewId: string): Promise<Map<string, string>> {
+  const rows = await db
+    .select({ documentId: schema.databaseViewPositions.documentId, position: schema.databaseViewPositions.position })
+    .from(schema.databaseViewPositions)
+    .where(and(eq(schema.databaseViewPositions.spaceId, spaceId), eq(schema.databaseViewPositions.viewId, viewId)));
+  return new Map(rows.map((row) => [row.documentId, row.position]));
+}
+
+/**
+ * Saves where a card sits in a board view. `order` is the column as the mover sees it after the
+ * move, `docId` is the moved card. Only the moved card gets a new key when its neighbors already
+ * have keys in that order; otherwise the listed cards get fresh keys. Changing the card's value
+ * is a separate row write with its own permission and version check.
+ */
+export async function moveDatabaseRow(
+  principal: Principal,
+  spaceSlug: string,
+  documentId: string,
+  viewId: string,
+  input: { docId: unknown; order: unknown },
+): Promise<{ moved: string; updated: number }> {
+  const order = input.order;
+  if (
+    !Array.isArray(order) ||
+    order.length === 0 ||
+    order.length > MAX_DATABASE_ROWS ||
+    !order.every((id) => typeof id === 'string' && id.length > 0 && id.length <= 200)
+  ) {
+    throw new DocsError('bad_request', `"order" must be a list of 1 to ${MAX_DATABASE_ROWS} row IDs`);
+  }
+  const ids = order as string[];
+  if (new Set(ids).size !== ids.length) throw new DocsError('bad_request', '"order" must not repeat a row');
+  if (typeof input.docId !== 'string' || !ids.includes(input.docId)) {
+    throw new DocsError('bad_request', '"docId" must be one of the rows in "order"');
+  }
+  const moved = input.docId;
+  for (const id of ids) assertNoNul(id, 'Row ID');
+
+  const { db, view, opened } = await openView(principal, spaceSlug, documentId, viewId);
+  if (view.type !== 'board') throw new DocsError('bad_request', 'Only board views keep a manual order');
+  for (const id of ids) {
+    const row = opened.structure.get(id);
+    if (!row || row.parentId !== opened.page.id || !opened.allows(row, 'read')) {
+      throw new DocsError('not_found', 'Row not found');
+    }
+  }
+
+  const positions = await readPositions(db, opened.space.id, view.id);
+  const others = ids.filter((id) => id !== moved).map((id) => positions.get(id));
+  const keep = others.every(
+    (key, index) => key !== undefined && (index === 0 || compareOrderKeys(others[index - 1]!, key) < 0),
+  );
+  const at = ids.indexOf(moved);
+  const keys = new Map<string, string>();
+  if (keep) {
+    const before = at > 0 ? positions.get(ids[at - 1]!)! : null;
+    const after = at < ids.length - 1 ? positions.get(ids[at + 1]!)! : null;
+    keys.set(moved, generateKeyBetween(before, after));
+  } else {
+    generateNKeysBetween(null, null, ids.length).forEach((key, index) => keys.set(ids[index]!, key));
+  }
+
+  const now = new Date();
+  await db
+    .insert(schema.databaseViewPositions)
+    .values(
+      [...keys].map(([id, position]) => ({
+        viewId: view.id,
+        spaceId: opened.space.id,
+        documentId: id,
+        position,
+        updatedAt: now,
+      })),
+    )
+    .onConflictDoUpdate({
+      target: [schema.databaseViewPositions.viewId, schema.databaseViewPositions.documentId],
+      set: { position: sql`excluded.position`, updatedAt: now },
+    });
+  return { moved, updated: keys.size };
 }

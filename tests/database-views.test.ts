@@ -4,21 +4,23 @@ import { POST as postSetupRoute } from '@/app/api/auth/setup/route';
 import { GET as databaseRoute, POST as queryRoute, PUT as defineRoute } from '@/app/api/spaces/[slug]/databases/[id]/route';
 import { DELETE as deleteViewRoute, PATCH as patchViewRoute } from '@/app/api/spaces/[slug]/databases/[id]/views/[viewId]/route';
 import { POST as createViewRoute } from '@/app/api/spaces/[slug]/databases/[id]/views/route';
+import { PUT as orderRoute } from '@/app/api/spaces/[slug]/databases/[id]/views/[viewId]/order/route';
 import { PATCH as propertiesRoute } from '@/app/api/spaces/[slug]/pages/[id]/properties/route';
 import { resetAuthCache } from '@/lib/auth/better-auth';
 import { issueKey } from '@/lib/auth/keys';
 import { resetRateLimitsForTests } from '@/lib/auth/rate-limit';
-import { ANONYMOUS_PRINCIPAL, createApiKeyPrincipal, createUserPrincipal } from '@/lib/auth/types';
+import { ANONYMOUS_PRINCIPAL, createApiKeyPrincipal, createUserPrincipal, type Principal } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema, type AppDb } from '@/lib/db';
 import {
   createDatabaseView,
   deleteDatabaseView,
   getDatabase,
+  moveDatabaseRow,
   updateDatabaseDefinition,
   updateDatabaseView,
   updatePageProperties,
 } from '@/lib/docs/database';
-import { applyView, rowPropertiesError, type DatabaseDefinition } from '@/lib/docs/database-schema';
+import { applyView, boardGroupProperty, rowPropertiesError, type DatabaseDefinition } from '@/lib/docs/database-schema';
 import { updatePageAccess } from '@/lib/docs/page-permissions';
 import * as docs from '@/lib/docs/service';
 import { createSpace } from '@/lib/spaces/service';
@@ -389,6 +391,80 @@ describe('database views', () => {
   });
 });
 
+describe('database boards', () => {
+  async function makeBoard() {
+    const database = await makeDatabase();
+    const a = await row(database.docId, 'a', { status: '未开始' });
+    const b = await row(database.docId, 'b', { status: '未开始' });
+    const c = await row(database.docId, 'c', { status: '未开始' });
+    const secret = await row(database.docId, 'secret', { status: '未开始' });
+    await restrict(secret.docId);
+    const board = await createDatabaseView(editor, 'main', database.docId, { name: '看板', type: 'board', config: { groupBy: 'status' } });
+    return { database, a, b, c, secret, board };
+  }
+  const titles = async (principal: Principal, databaseId: string, viewId: string, config?: unknown) =>
+    (await getDatabase(principal, 'main', databaseId, { viewId, config })).rows.map((item) => item.title);
+
+  it('saves board views and picks the column property', async () => {
+    const { database, board } = await makeBoard();
+    expect(board).toMatchObject({ type: 'board', config: { groupBy: 'status' } });
+    await expect(
+      createDatabaseView(editor, 'main', database.docId, { name: 'x', type: 'board', config: { groupBy: 3 } }),
+    ).rejects.toMatchObject({ code: 'bad_request' });
+    const definition = { properties: PROPERTIES } as DatabaseDefinition;
+    expect(boardGroupProperty(definition, {})?.key).toBe('status');
+    expect(boardGroupProperty(definition, { groupBy: 'note' })?.key).toBe('status');
+    expect(boardGroupProperty({ properties: [] }, {})).toBeNull();
+  });
+
+  it('keeps a manual card order per view for editors, over readable rows only', async () => {
+    const { database, a, b, c, secret, board } = await makeBoard();
+    expect(await titles(viewer, database.docId, board.id)).toEqual(['a', 'b', 'c']);
+
+    expect(await moveDatabaseRow(editor, 'main', database.docId, board.id, { docId: c.docId, order: [c.docId, a.docId, b.docId] })).toEqual({
+      moved: c.docId,
+      updated: 3,
+    });
+    expect(await titles(viewer, database.docId, board.id)).toEqual(['c', 'a', 'b']);
+    expect(await titles(owner, database.docId, board.id)).toEqual(['c', 'a', 'b', 'secret']);
+    expect(await moveDatabaseRow(editor, 'main', database.docId, board.id, { docId: a.docId, order: [c.docId, b.docId, a.docId] })).toMatchObject({
+      updated: 1,
+    });
+    expect(await titles(viewer, database.docId, board.id)).toEqual(['c', 'b', 'a']);
+    expect(await titles(viewer, database.docId, board.id, { sort: [{ property: 'title', direction: 'asc' }] })).toEqual(['a', 'b', 'c']);
+
+    const move = (principal: Principal, input: { docId: unknown; order: unknown }, viewId = board.id) =>
+      moveDatabaseRow(principal, 'main', database.docId, viewId, input);
+    await expect(move(editor, { docId: a.docId, order: [secret.docId, a.docId] })).rejects.toMatchObject({ code: 'not_found' });
+    await expect(move(editor, { docId: a.docId, order: ['doc_missing', a.docId] })).rejects.toMatchObject({ code: 'not_found' });
+    await expect(move(editor, { docId: a.docId, order: [b.docId] })).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(move(editor, { docId: a.docId, order: [a.docId, a.docId] })).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(move(editor, { docId: a.docId, order: 'a' })).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(move(viewer, { docId: a.docId, order: [a.docId] })).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(
+      move(key('db-board-propose', ['read', 'write'], { writeMode: 'propose' }), { docId: a.docId, order: [a.docId] }),
+    ).rejects.toMatchObject({ code: 'forbidden' });
+    const table = await createDatabaseView(editor, 'main', database.docId, { name: '表格' });
+    await expect(move(editor, { docId: a.docId, order: [a.docId] }, table.id)).rejects.toMatchObject({ code: 'bad_request' });
+
+    await deleteDatabaseView(editor, 'main', database.docId, board.id);
+    expect(await db.select().from(schema.databaseViewPositions).where(eq(schema.databaseViewPositions.viewId, board.id))).toEqual([]);
+  });
+
+  it('does not reorder boards across spaces', async () => {
+    const { a, board } = await makeBoard();
+    await createSpace(owner, { slug: 'team', name: 'Team', visibility: 'private' });
+    const teamDatabase = await makeDatabase('team');
+    await expect(
+      moveDatabaseRow(owner, 'team', teamDatabase.docId, board.id, { docId: a.docId, order: [a.docId] }),
+    ).rejects.toMatchObject({ code: 'not_found' });
+    const teamBoard = await createDatabaseView(owner, 'team', teamDatabase.docId, { name: '看板', type: 'board' });
+    await expect(
+      moveDatabaseRow(owner, 'team', teamDatabase.docId, teamBoard.id, { docId: a.docId, order: [a.docId] }),
+    ).rejects.toMatchObject({ code: 'not_found' });
+  });
+});
+
 describe('database shared rules', () => {
   const definition = { properties: PROPERTIES } as DatabaseDefinition;
 
@@ -499,6 +575,22 @@ describe('database routes', () => {
       params({ slug: 'main', id, viewId: view.id }),
     );
     expect(byReader.status).toBe(403);
+    const boardView = await (
+      await createViewRoute(
+        request(`/api/spaces/main/databases/${id}/views`, { method: 'POST', cookie, body: { name: '看板', type: 'board' } }),
+        params({ slug: 'main', id }),
+      )
+    ).json();
+    expect(boardView.type).toBe('board');
+    const orderPath = `/api/spaces/main/databases/${id}/views/${boardView.id}/order`;
+    const orderBody = { docId: rowPage.docId, order: [rowPage.docId] };
+    const ordered = await orderRoute(request(orderPath, { method: 'PUT', cookie, body: orderBody }), params({ slug: 'main', id, viewId: boardView.id }));
+    expect(ordered.status).toBe(200);
+    const orderedByReader = await orderRoute(
+      request(orderPath, { method: 'PUT', bearer: readKey.token, body: orderBody }),
+      params({ slug: 'main', id, viewId: boardView.id }),
+    );
+    expect(orderedByReader.status).toBe(403);
     const renamed = await patchViewRoute(
       request(`/api/spaces/main/databases/${id}/views/${view.id}`, { method: 'PATCH', cookie, body: { name: '改名', expectedVersion: 1 } }),
       params({ slug: 'main', id, viewId: view.id }),

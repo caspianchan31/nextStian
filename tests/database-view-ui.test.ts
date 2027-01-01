@@ -46,15 +46,28 @@ let root: Root;
 let container: HTMLElement;
 let calls: Array<{ url: string; method: string; body: Record<string, unknown> | null }>;
 
-function mount(canEdit: boolean) {
+function mount(canEdit: boolean, shape: (value: DatabaseResult) => DatabaseResult = (value) => value) {
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     const body = init?.body ? JSON.parse(String(init.body)) : null;
     calls.push({ url, method, body });
     if (method === 'PATCH') return Response.json({ version: 6, path: 'tasks/a.mdx' });
-    return Response.json(result(canEdit));
+    if (method === 'PUT') return Response.json({ moved: body?.docId, updated: 1 });
+    return Response.json(shape(result(canEdit)));
   });
 }
+
+const asBoard = (value: DatabaseResult): DatabaseResult => ({
+  ...value,
+  views: [{ id: 'v1', name: '看板', type: 'board', config: { groupBy: 'status' }, position: 0, version: 1, updatedAt: value.rows[0]!.updatedAt }],
+  viewId: 'v1',
+  config: { groupBy: 'status' },
+  rows: [
+    ...value.rows,
+    { ...value.rows[0]!, docId: 'r2', path: 'tasks/b.mdx', url: '/docs/main/tasks/b', title: '第二行', properties: {}, invalid: { status: '旧选项' } },
+  ],
+  total: 2,
+});
 
 async function render() {
   await act(async () => {
@@ -116,5 +129,47 @@ describe('database table', () => {
     expect(container.textContent).not.toContain('新建一行');
     expect(container.querySelector('button[aria-label="新建视图"]')).toBeNull();
     expect(container.textContent).toContain('完成');
+  });
+});
+
+describe('database board', () => {
+  const column = (name: string) => container.querySelector<HTMLElement>(`[data-board-column="${name}"]`)!;
+
+  it('puts cards in one column per option and moves them with the card select', async () => {
+    mount(true, asBoard);
+    await render();
+    expect([...container.querySelectorAll('[data-board-column]')].map((item) => item.getAttribute('data-board-column'))).toEqual([
+      '未开始',
+      '完成',
+      '',
+    ]);
+    expect(column('完成').textContent).toContain('第一行');
+    expect(column('').textContent).toContain('第二行');
+    expect(column('').getAttribute('aria-label')).toBe('未设置（1）');
+
+    const select = column('').querySelector<HTMLSelectElement>('select[aria-label="状态"]')!;
+    await act(async () => {
+      select.value = '完成';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(column('完成').textContent).toContain('第二行');
+    expect(calls.at(-2)).toMatchObject({
+      url: '/api/spaces/main/pages/r2/properties',
+      method: 'PATCH',
+      body: { set: { status: '完成' }, expectedVersion: 5 },
+    });
+    expect(calls.at(-1)).toMatchObject({
+      url: '/api/spaces/main/databases/db1/views/v1/order',
+      method: 'PUT',
+      body: { docId: 'r2', order: ['r1', 'r2'] },
+    });
+  });
+
+  it('shows readers the board without move controls', async () => {
+    mount(false, asBoard);
+    await render();
+    expect(column('完成').textContent).toContain('第一行');
+    expect(container.querySelector('select[aria-label="状态"]')).toBeNull();
   });
 });
