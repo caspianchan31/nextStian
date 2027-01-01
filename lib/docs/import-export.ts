@@ -2191,6 +2191,7 @@ export async function prepareExportWithAssets(principal: Principal, spaceSlug?: 
             eq(schema.assets.spaceId, collected.spaceId),
             isNull(schema.assets.deletedAt),
             isNull(schema.assets.pendingOwner),
+            isNull(schema.assets.pagePurgedAt),
             inArray(schema.assets.id, ids.slice(index, index + 500)),
           ),
         )),

@@ -187,11 +187,15 @@ export async function linkProposalAssetsTx(
     .onConflictDoNothing();
 }
 
-/** Turns the images of an approved proposal into normal attachments of the page it wrote. */
+/**
+ * Turns the images of an approved proposal into normal attachments of the page it wrote. The
+ * approved page's access rules then apply, even to an image first uploaded for a page that was
+ * deleted permanently later.
+ */
 export async function promoteProposalAssetsTx(tx: AppDbOrTx, proposalId: string, documentId: string): Promise<void> {
   await tx
     .update(schema.assets)
-    .set({ pendingOwner: null, documentId })
+    .set({ pendingOwner: null, documentId, pagePurgedAt: null })
     .where(
       and(
         isNotNull(schema.assets.pendingOwner),
