@@ -59,7 +59,8 @@ for (const width of [1440, 390]) {
     await expect(doing.getByRole('link', { name: '卡片一' })).toBeVisible();
 
     if (width > 1000) {
-      await card('卡片二').dragTo(doing);
+      // The board scrolls sideways in narrow content columns, so pick the card up near its visible corner.
+      await card('卡片二').dragTo(doing, { sourcePosition: { x: 6, y: 6 } });
       await expect(database.getByRole('region', { name: '进行中（2）' })).toBeVisible();
     } else {
       await card('卡片二').getByRole('combobox', { name: '状态' }).selectOption('进行中');
