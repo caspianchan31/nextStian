@@ -140,7 +140,7 @@ describe('the editor', () => {
     open(startCreate);
     await shows('没能载入空间 main 的页面');
     expect(text()).toContain('服务器处理失败');
-    expect(text()).not.toContain('暂无可编辑文档');
+    expect(text()).not.toContain('还没有页面');
     expect(text()).not.toContain('第一篇文档');
 
     broken = false;

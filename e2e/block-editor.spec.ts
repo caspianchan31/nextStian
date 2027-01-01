@@ -97,6 +97,6 @@ test('a change made elsewhere still shows while editing in place', async ({ page
   });
   expect(put.status(), await put.text()).toBe(200);
 
-  await expect(page.getByText('远端文档已更新至')).toBeVisible();
+  await expect(page.getByText('页面已被更新到')).toBeVisible();
   await expect(page.locator('.ns-inline')).toBeVisible();
 });
