@@ -53,7 +53,7 @@ NEXTSTIAN_SETUP_TOKEN=你的高熵一次性令牌
 
 ## 一次性哈希团队邀请（`/invite/[token]`）
 
-管理员可在 `/keys` 页面下方的「团队成员与邀请」区块签发受控邀请链接：
+管理员可在 `/team`（账号菜单里的「团队成员」）签发受控邀请链接，并管理成员与站点角色：
 
 <Steps>
   <Step>
@@ -64,13 +64,13 @@ NEXTSTIAN_SETUP_TOKEN=你的高熵一次性令牌
 
 | 邀请 | 对方能做什么 |
 | --- | --- |
-| `member`，只读（默认） | 能阅读、搜索和评论，不能新建、修改或删除页面 |
-| `member`，可编辑 | 能阅读、评论、新建、修改、移动和删除页面 |
+| `member`，读者（默认） | 能阅读、搜索和评论，不能新建、修改或删除页面 |
+| `member`，编辑者 | 能阅读、评论、新建、修改、移动和删除页面 |
 | `admin` | 能编辑和管理 `main` 空间，还能邀请成员、管理成员账号 |
 
-调用 `POST /api/admin/invitations` 时，用 `spaceRole` 指定 `member` 邀请的权限：`viewer`（只读）或 `editor`（可编辑）。省略时是 `viewer`。之前版本省略它时对方是编辑者，需要可编辑的脚本要加上 `"spaceRole": "editor"`。升级前已发出的邀请和现有成员不受影响。
+调用 `POST /api/admin/invitations` 时，用 `spaceRole` 指定 `member` 邀请的权限：`viewer`（读者）或 `editor`（编辑者）。省略时是 `viewer`。之前版本省略它时对方是编辑者，需要编辑权限的脚本要加上 `"spaceRole": "editor"`。升级前已发出的邀请和现有成员不受影响。
 
-在空间设置里把已有账号加入空间时，角色默认选「只读（Viewer）」，需要对方改页面时再选「可编辑（Editor）」。调用 `POST /api/admin/spaces/<space>/members` 必须写明 `role`，缺少时返回 `400`，不会替你选一个角色。已是成员的人再次添加会返回 `409`，原有角色不变。
+在空间设置里把已有账号加入空间时，角色默认选「读者」，需要对方改页面时再选「编辑者」。空间角色在界面上叫所有者、管理员、编辑者、读者，接口里的值仍是 `owner`、`admin`、`editor`、`viewer`。调用 `POST /api/admin/spaces/<space>/members` 必须写明 `role`，缺少时返回 `400`，不会替你选一个角色。已是成员的人再次添加会返回 `409`，原有角色不变。
 
   </Step>
   <Step>

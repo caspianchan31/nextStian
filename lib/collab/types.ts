@@ -132,7 +132,13 @@ export interface BundleOptions {
   people: Person[];
 }
 
-export type NotificationType = 'mention' | 'review_request' | 'review_decision' | 'proposal' | 'webhook_failure';
+export type NotificationType =
+  | 'mention'
+  | 'review_request'
+  | 'review_decision'
+  | 'proposal'
+  | 'webhook_failure'
+  | 'api_key_expiry';
 
 export interface NotificationItem {
   id: string;

@@ -18,6 +18,8 @@ import {
   type ReviewItem,
   type ReviewSummary,
 } from '@/lib/client/governance';
+import { SPACE_ROLE_LABELS } from '@/lib/client/spaces';
+import type { SpaceRole } from '@/lib/auth/types';
 import { LoadError } from './load-error';
 import { PrimaryActionButton } from './ui/liquid-primitives';
 import { ModalDialog } from './ui/modal-dialog';
@@ -305,7 +307,7 @@ function ReviewRow({
   onDecide: (decision: ReviewDecision) => void;
 }) {
   const details = [
-    `角色 ${item.role}`,
+    `角色 ${item.kind === 'member' ? (SPACE_ROLE_LABELS[item.role as SpaceRole] ?? item.role) : item.role}`,
     item.source ? GRANT_SOURCE_LABELS[item.source] : null,
     item.expiresAt ? `${isExpired(item.expiresAt) ? '已过期' : '到期'} ${formatTime(item.expiresAt)}` : '长期有效',
     item.kind === 'api_key' ? `负责人 ${item.ownerName ?? '未知'}` : null,

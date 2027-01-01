@@ -119,6 +119,7 @@ export function KeyGovernanceDialog<K extends { id: string; name: string; userId
       onConfirm={() => void rotate()}
     >
       <p>旧密钥立即失效，使用它的客户端会中断，直到换上新密钥。新密钥只显示一次。</p>
+      <p>有效期沿用原来的长度，从现在起算；永不过期的 Key 仍永不过期。</p>
     </DangerDialog>
   ) : (
     <DangerDialog

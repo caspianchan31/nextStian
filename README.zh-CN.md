@@ -107,8 +107,8 @@ NextStian 是一个可以自己部署的知识库。人用类似 Notion 的块�
 **和 AI 一起用**
 
 - `/api/mcp` 提供 20 个 MCP 工具、页面资源和 3 个提示词，见[工具清单](docs/reference/mcp-tools.zh-CN.md)。
-- MCP 客户端用 OAuth 2.1 登录；没有浏览器的 AI 用配对码（RFC 8628）；也支持限定范围的 API Key。
-- 提案模式：AI 的写入进 `/proposals`，人批准后生效。直写模式立即生效。
+- MCP 客户端用 OAuth 2.1 登录；没有浏览器的 AI 用配对码（RFC 8628）；也支持限定范围的 API Key，默认 1 年后到期。
+- 提案模式：AI 的写入进 `/proposals`，人批准后生效。新建的 API Key 和 OAuth 授权默认用它。直写模式立即生效。
 - 每次写入都记一个版本；基于旧版本的写入返回 `version_conflict`，不会覆盖别人的修改。
 - 实时的 `/llms.txt`、`/llms-full.txt`，任意页面都能取 Markdown（加 `.md` 后缀或 `Accept: text/markdown`）。
 - 仓库自带 Claude Code 和 Codex 插件。

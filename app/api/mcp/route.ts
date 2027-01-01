@@ -1,5 +1,5 @@
 import { createMcpHandler } from '@modelcontextprotocol/server';
-import { verifyToken } from '@/lib/auth/keys';
+import { API_KEY_EXPIRED_MESSAGE, verifyToken } from '@/lib/auth/keys';
 import { assertTrustedRequest, resolveConfiguredOrigin, resolveRequestOrigin } from '@/lib/auth/network';
 import type { Principal } from '@/lib/auth/types';
 import { DocsError } from '@/lib/errors';
@@ -49,15 +49,30 @@ async function handle(request: Request) {
   }
 
   const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get('authorization') ?? '')?.[1];
-  const principal = token ? await verifyToken(token) : null;
+  let principal: Awaited<ReturnType<typeof verifyToken>> = null;
+  let expired = false;
+  try {
+    principal = token ? await verifyToken(token) : null;
+  } catch (error) {
+    if (!(error instanceof DocsError && error.message === API_KEY_EXPIRED_MESSAGE)) throw error;
+    expired = true;
+  }
   if (!token || !principal) {
     const origin = resolveConfiguredOrigin() ?? resolveRequestOrigin(request.headers, request.url) ?? new URL(request.url).origin;
+    const challenge = `Bearer realm="nextstian", resource_metadata="${origin}/.well-known/oauth-protected-resource"`;
     return Response.json(
-      { error: 'unauthorized', message: 'Send a live API key or OAuth access token in the Authorization Bearer header' },
+      {
+        error: 'unauthorized',
+        message: expired
+          ? API_KEY_EXPIRED_MESSAGE
+          : 'Send a live API key or OAuth access token in the Authorization Bearer header',
+      },
       {
         status: 401,
         headers: {
-          'WWW-Authenticate': `Bearer realm="nextstian", resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
+          'WWW-Authenticate': expired
+            ? `${challenge}, error="invalid_token", error_description="${API_KEY_EXPIRED_MESSAGE}"`
+            : challenge,
           'Cache-Control': PRIVATE_NO_STORE,
         },
       },

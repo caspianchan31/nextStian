@@ -35,7 +35,7 @@ async function token(
   scopes: string[],
   extra: { pathPrefixes?: string[]; writeMode?: 'direct' | 'propose' } = {},
 ) {
-  const issued = await issueKey(creator, { name: 'ext', scopes, pathPrefixes: ['*'], ...extra });
+  const issued = await issueKey(creator, { name: 'ext', scopes, pathPrefixes: ['*'], writeMode: 'direct', ...extra });
   return issued.token;
 }
 

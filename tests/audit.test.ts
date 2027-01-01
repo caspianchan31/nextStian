@@ -126,9 +126,9 @@ describe('v0.7 structured audit events', () => {
     const name = (id: string) => byType.names[id] ?? id;
     expect(describeAuditChanges('page.access_changed', byType.events[0]!.metadata, name)).toEqual([
       '可见范围：跟随空间 → 仅限指定成员',
-      '添加 林美（只读）',
+      '添加 林美（读者）',
     ]);
-    expect(describeAuditChanges('member.role_changed', { from: 'viewer', to: 'editor' }, name)).toEqual(['角色：只读 → 编辑者']);
+    expect(describeAuditChanges('member.role_changed', { from: 'viewer', to: 'editor' }, name)).toEqual(['角色：读者 → 编辑者']);
   });
 
   it('keeps the before and after values of a space settings change', async () => {

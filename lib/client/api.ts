@@ -31,7 +31,7 @@ const SERVER_MESSAGES: Array<[RegExp, string]> = [
   [/^User is already a member of this space$/, '这个人已经是空间成员。'],
   [/^An account with this email already exists$/, '这个邮箱已经有账号了，请直接登录。'],
   [/^An access review is already open for this space$/, '这个空间已经有一个进行中的访问复查。'],
-  [/^Cannot (?:demote|remove) the last active owner of this space$/, '空间至少要保留一个 Owner。'],
+  [/^Cannot (?:demote|remove) the last active owner of this space$/, '空间至少要保留一个所有者。'],
   [/^Cannot (?:demote|disable|remove) the last active owner$/, '站点至少要保留一个 Owner。'],
   [/^Account has been disabled$/, '账号已停用，请联系管理员。'],
   [/^Invalid setup token$/, '初始化令牌不正确。'],
@@ -48,6 +48,8 @@ const SERVER_MESSAGES: Array<[RegExp, string]> = [
   [/^Cannot (?:disable|remove) your own account$/, '不能停用或删除自己的账号。'],
   [/^Only the key owner can rotate it\..*$/, '只有 Key 的负责人能轮换它；紧急情况请直接撤销。'],
   [/^This key was issued by an older version and cannot be recovered$/, '这个 Key 由旧版本签发，无法找回，请重新签发。'],
+  [/^API key has expired$/, '密钥已过期，请轮换或重新签发。'],
+  [/^Invalid "expiresInDays".*$/, '有效期只能选 30 天、90 天、1 年或永不过期。'],
   [/^Host is not allowed\..*$/, '当前访问地址不在允许列表里，请让管理员把它加到 NEXTSTIAN_ALLOWED_HOSTS。'],
   [/^Cross (?:origin|site) request rejected$/, '请求来源不受信任，请从本站地址打开页面后重试。'],
 ];

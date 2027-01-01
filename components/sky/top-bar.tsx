@@ -30,6 +30,7 @@ const SECTION_TITLES: Record<string, string> = {
   playground: '连接测试',
   spaces: '空间设置',
   account: '用户中心',
+  team: '团队成员',
   inbox: '通知',
   reviews: '评审',
   cite: '引用',

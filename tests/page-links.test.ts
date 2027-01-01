@@ -54,6 +54,7 @@ async function apiKey(prefixes: string[] = ['*']) {
     name: `links-${prefixes.join('-')}`,
     scopes: ['read', 'write', 'tree', 'delete'],
     pathPrefixes: prefixes,
+    writeMode: 'direct',
     spaceIds: [DEFAULT_SPACE_ID],
   });
   const db = await ensureDbReady();

@@ -247,6 +247,7 @@ describe('access revoked while the editor is open', () => {
       name: 'editor',
       scopes: ['read', 'write', 'admin'],
       pathPrefixes: ['*'],
+      writeMode: 'direct',
       spaceIds: [DEFAULT_SPACE_ID],
     });
     await revokeKey(owner.principal, key.key.id);

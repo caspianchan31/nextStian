@@ -216,7 +216,7 @@ const issuedTokens = [];
 const secretStringsToScan = [authSecret, setupToken, ownerPassword, memberPassword, memberResetPassword];
 const mcpClients = [];
 
-async function issueMcpClient(sessionCookie, name, scopes, pathPrefixes, spaceIds, writeMode) {
+async function issueMcpClient(sessionCookie, name, scopes, pathPrefixes, spaceIds, writeMode = 'direct') {
   const res = await jsonReq('/api/admin/keys', {
     method: 'POST',
     cookie: sessionCookie,
@@ -225,7 +225,7 @@ async function issueMcpClient(sessionCookie, name, scopes, pathPrefixes, spaceId
       scopes,
       pathPrefixes,
       ...(spaceIds ? { spaceIds } : {}),
-      ...(writeMode ? { writeMode } : {}),
+      writeMode,
     },
   });
   assert.equal(res.status, 200, `issueKey ${name} failed: ${res.text}`);

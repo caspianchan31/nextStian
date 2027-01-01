@@ -15,6 +15,7 @@ const TYPE_LABELS: Record<NotificationType, string> = {
   review_decision: '审阅结论',
   proposal: '提案变化',
   webhook_failure: 'Webhook 失败',
+  api_key_expiry: 'Key 到期',
 };
 
 export function InboxView() {

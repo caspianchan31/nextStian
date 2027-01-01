@@ -1066,6 +1066,7 @@ describe('Webhook CRUD, Secret hygiene, 20-cap, RBAC & 404 private-space isolati
           scopes: ['admin'],
           spaceIds: [DEFAULT_SPACE_ID, secretSpace.id],
           pathPrefixes: ['*'],
+          writeMode: 'direct',
         },
       }),
     );
@@ -1081,6 +1082,7 @@ describe('Webhook CRUD, Secret hygiene, 20-cap, RBAC & 404 private-space isolati
           scopes: ['read', 'write'],
           spaceIds: [DEFAULT_SPACE_ID],
           pathPrefixes: ['*'],
+          writeMode: 'direct',
         },
       }),
     );

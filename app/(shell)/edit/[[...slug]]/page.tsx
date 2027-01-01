@@ -144,9 +144,7 @@ export default async function Page(props: PageProps<'/edit/[[...slug]]'>) {
               <div>
                 <h2 className="text-[16px] font-semibold text-[var(--lg-text)]">当前空间仅限只读访问</h2>
                 <p className="mt-1 text-[13px] leading-relaxed text-[var(--lg-text-2)]">
-                  你在空间 <span title={authSpace.space.slug}>{authSpace.space.name || authSpace.space.slug}</span> 中没有编辑权限（需要{' '}
-                  <code className="lg-mono">editor</code>、<code className="lg-mono">admin</code> 或{' '}
-                  <code className="lg-mono">owner</code> 角色）。
+                  你在空间 <span title={authSpace.space.slug}>{authSpace.space.name || authSpace.space.slug}</span> 中没有编辑权限（需要编辑者、管理员或所有者角色）。
                 </p>
               </div>
               <Link href={initialUrl} className="lg-btn lg-btn-sm">

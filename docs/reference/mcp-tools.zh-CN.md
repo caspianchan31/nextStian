@@ -11,7 +11,7 @@
 **多空间 Key 写入与路径规则：**
 - 每枚 API Key 均显式绑定 `spaceIds`（默认 `['space_main']`）与绑定空间的 `pathPrefixes`，实际权限实时按 `Key 授权 ∩ 创建人空间角色` 计算。
 - 空间开启 `allow_mcp_write = false` 后，API Key 无论通过 MCP 还是 REST 均禁止写入，MCP 只读与人类网页编辑不受影响。
-- Key 设为 `write_mode = 'propose'`（`writeMode: 'propose'`）时，仅允许经 `/api/mcp` 提交内容提案（`create_doc`、`patch_section`、`replace_doc`、`update_frontmatter`、`batch_write` 自动转为待审提案进入 `/proposals` 队列而不改动线上正文）；破坏性 MCP 操作（`move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`）、REST 写接口（`/api/admin/doc`）与附件删除/恢复均返回 `403`。可以上传图片，图片等提案审核（单张不超过 5 MiB，每个 Key 同时最多 20 张、共 50 MiB 待审）；引用它的提案批准后随页面发布，被驳回或一直没用上的会移入附件回收站。
+- 新签发的 API Key 默认 `write_mode = 'propose'`，需要立即写入的 Key 签发时传 `writeMode: 'direct'`；v2.9 之前签发的 Key 保持原有写入方式。Key 为 `write_mode = 'propose'`（`writeMode: 'propose'`）时，仅允许经 `/api/mcp` 提交内容提案（`create_doc`、`patch_section`、`replace_doc`、`update_frontmatter`、`batch_write` 自动转为待审提案进入 `/proposals` 队列而不改动线上正文）；破坏性 MCP 操作（`move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`）、REST 写接口（`/api/admin/doc`）与附件删除/恢复均返回 `403`。可以上传图片，图片等提案审核（单张不超过 5 MiB，每个 Key 同时最多 20 张、共 50 MiB 待审）；引用它的提案批准后随页面发布，被驳回或一直没用上的会移入附件回收站。
 - 当**显式传了 `space` 参数**时，`path`（以及 `folder` / `pathPrefix`）一律按该空间内的纯相对路径原样解析，**不要**重复加 `<space>/` 前缀：例如访问空间 `guide` 根目录的 `intro.mdx` 应传 `{ "space": "guide", "path": "intro.mdx" }`；若传 `{ "space": "guide", "path": "guide/intro.mdx" }`，则指向空间 `guide` 内部的 `guide/intro.mdx` 子目录文档（既不会自动剥离也不会重复拼接空间前缀）。
 - 当**不带 `space` 参数**调用写操作时，裸嵌套路径不再猜测新建 `main` 的顶层目录（防止误向不可见或不存在空间写入时落入 `main`），请显式传 `space` 或使用 `main/...`。
 

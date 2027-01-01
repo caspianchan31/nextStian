@@ -559,7 +559,7 @@ describe('DB-backed API keys, ownership, Key ∩ Creator intersection & resolveP
     const memberKeyRes = await issueKeyRoute(
       makeRequest('/api/admin/keys', {
         cookie: memberCookie,
-        body: { name: 'Member Bot', scopes: ['read', 'write'], pathPrefixes: ['main/mcp/*'] },
+        body: { name: 'Member Bot', scopes: ['read', 'write'], pathPrefixes: ['main/mcp/*'], writeMode: 'direct' },
       }),
     );
     expect(memberKeyRes.status).toBe(200);
@@ -569,7 +569,7 @@ describe('DB-backed API keys, ownership, Key ∩ Creator intersection & resolveP
     const adminKeyRes = await issueKeyRoute(
       makeRequest('/api/admin/keys', {
         cookie: adminCookie,
-        body: { name: 'Admin Bot', scopes: ['admin'], pathPrefixes: ['content/docs/*'] },
+        body: { name: 'Admin Bot', scopes: ['admin'], pathPrefixes: ['content/docs/*'], writeMode: 'direct' },
       }),
     );
     expect(adminKeyRes.status).toBe(200);
@@ -1420,7 +1420,7 @@ describe('Wave R2A: member lifecycle (disable, enable, remove, reset password) &
     const keyRes = await issueKeyRoute(
       makeRequest('/api/admin/keys', {
         cookie: adminCookie,
-        body: { name: 'Admin Key', scopes: ['read', 'write'], pathPrefixes: ['content/docs/*'] },
+        body: { name: 'Admin Key', scopes: ['read', 'write'], pathPrefixes: ['content/docs/*'], writeMode: 'direct' },
       }),
     );
     expect(keyRes.status).toBe(200);
@@ -1601,7 +1601,7 @@ describe('Wave R2A: member lifecycle (disable, enable, remove, reset password) &
     const adminKeyRes = await issueKeyRoute(
       makeRequest('/api/admin/keys', {
         cookie: adminCookie,
-        body: { name: 'Compromised Admin Key', scopes: ['read', 'write'], pathPrefixes: ['content/docs/*'] },
+        body: { name: 'Compromised Admin Key', scopes: ['read', 'write'], pathPrefixes: ['content/docs/*'], writeMode: 'direct' },
       }),
     );
     expect(adminKeyRes.status).toBe(200);

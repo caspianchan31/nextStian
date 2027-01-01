@@ -1,4 +1,4 @@
-import { and, eq, gt, isNull } from 'drizzle-orm';
+import { and, eq, gt, isNull, or } from 'drizzle-orm';
 import {
   createApiKeyPrincipal,
   isValidScope,
@@ -60,7 +60,13 @@ async function liveCredentialsTx(tx: AppTx, now: Date): Promise<ApiKeyPrincipal[
     .select({ key: schema.apiKeys, userRole: schema.user.role })
     .from(schema.apiKeys)
     .innerJoin(schema.user, eq(schema.apiKeys.userId, schema.user.id))
-    .where(and(isNull(schema.apiKeys.revokedAt), isNull(schema.user.disabledAt)));
+    .where(
+      and(
+        isNull(schema.apiKeys.revokedAt),
+        or(isNull(schema.apiKeys.expiresAt), gt(schema.apiKeys.expiresAt, now)),
+        isNull(schema.user.disabledAt),
+      ),
+    );
   const accessTokens = await tx
     .select({ token: schema.oauthAccessTokens, userRole: schema.user.role })
     .from(schema.oauthAccessTokens)

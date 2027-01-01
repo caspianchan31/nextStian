@@ -85,8 +85,34 @@ async function describeSpace(
           .from(schema.webhooks)
           .where(and(eq(schema.webhooks.spaceId, space.id), inArray(schema.webhooks.id, webhookIds)))
       : [];
+  const keyIds = idsOf('api_key_expiry');
+  const keys = keyIds.length
+    ? await db
+        .select({ id: schema.apiKeys.id, name: schema.apiKeys.name, expiresAt: schema.apiKeys.expiresAt })
+        .from(schema.apiKeys)
+        .where(
+          and(
+            inArray(schema.apiKeys.id, keyIds),
+            eq(schema.apiKeys.userId, principal.userId),
+            isNull(schema.apiKeys.revokedAt),
+          ),
+        )
+    : [];
 
   const describe = (row: NotificationRow): { text: string; url: string } | null => {
+    if (row.type === 'api_key_expiry') {
+      // A rotation moves the expiry, so a notice about the old date quietly goes away.
+      const key = keys.find((entry) => entry.id === row.sourceId);
+      if (!key?.expiresAt || key.expiresAt.toISOString() !== row.metadata.expiresAt) return null;
+      const days = Math.ceil((key.expiresAt.getTime() - Date.now()) / 86_400_000);
+      return {
+        text:
+          days <= 0
+            ? `API Key「${key.name}」已过期，REST 和 MCP 已拒绝它。请轮换后换上新密钥`
+            : `API Key「${key.name}」将在 ${days} 天内过期，过期后 REST 和 MCP 会拒绝它。请及时轮换`,
+        url: '/keys',
+      };
+    }
     if (row.type === 'mention') {
       const comment = comments.find((entry) => entry.id === row.sourceId);
       const page = comment && pages.live.get(comment.documentId);

@@ -54,7 +54,8 @@ import { IOSSwitch, PrimaryActionButton } from './ui/liquid-primitives';
 import { ModalDialog } from './ui/modal-dialog';
 import { endOfDayIso, todayInputValue } from '@/lib/client/governance';
 import { loadErrorMessage } from '@/lib/client/api';
-import { describeSpaceAccess, INVITE_ACCESS_TEXT } from '@/lib/client/invite-access';
+import { describeSpaceAccess } from '@/lib/client/invite-access';
+import { TEAM_HREF } from '@/lib/client/team-links';
 import { LoadError } from './load-error';
 import { AccessReviewPanel } from './access-review-panel';
 import { MemberGrantControls } from './member-grant-controls';
@@ -281,8 +282,8 @@ function AddMemberModal({
           {canInvite ? (
             <span>
               邀请新人：到{' '}
-              <Link href="/keys" className="font-medium text-[var(--lg-text)] underline underline-offset-2">
-                API Key 与成员管理
+              <Link href={TEAM_HREF} className="font-medium text-[var(--lg-text)] underline underline-offset-2">
+                团队成员
               </Link>{' '}
               生成邀请链接，对方注册后再回这里添加。
             </span>
@@ -301,9 +302,7 @@ function AddMemberModal({
             >
               {assignableRoles.map((r) => (
                 <option key={r} value={r}>
-                  {r === 'viewer' || r === 'editor'
-                    ? `${INVITE_ACCESS_TEXT[r].label}（${SPACE_ROLE_LABELS[r]}）`
-                    : SPACE_ROLE_LABELS[r]}
+                  {SPACE_ROLE_LABELS[r]}
                 </option>
               ))}
             </select>
@@ -316,7 +315,7 @@ function AddMemberModal({
             {role === 'owner'
               ? '拥有该空间全部治理权，可增删空间与任意角色成员。'
               : role === 'admin'
-                ? '可管理可见性、MCP 策略与 Editor/Viewer 成员。管理别人的 Key 需要站点管理员。'
+                ? '可管理可见性、MCP 策略与编辑者、读者成员。管理别人的 Key 需要站点管理员。'
                 : `对方${describeSpaceAccess(role, spaceSlug)}`}
           </span>
         </label>
@@ -1374,8 +1373,7 @@ export function SpaceSettingsView({
               <span className="lg-chip">
                 {space.myRole ? SPACE_ROLE_LABELS[space.myRole] : '访客（只读）'}
               </span>
-              ，仅空间 <code className="lg-mono">Owner</code> 或{' '}
-              <code className="lg-mono">Admin</code> 可修改空间可见性、MCP 写入策略与成员角色矩阵。
+              ，仅空间所有者或管理员可修改空间可见性、MCP 写入策略与成员角色矩阵。
             </p>
           </div>
         </section>

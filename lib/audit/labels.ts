@@ -47,7 +47,7 @@ const ROLE_LABELS: Record<string, string> = {
   owner: '所有者',
   admin: '管理员',
   editor: '编辑者',
-  viewer: '只读',
+  viewer: '读者',
   manager: '可管理',
   member: '成员',
 };
