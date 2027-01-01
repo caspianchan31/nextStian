@@ -321,6 +321,10 @@ People change their own password, and visitors who reach a page they cannot see 
 
 v2.8.1 keeps a word being typed with an input method intact while someone else types at the same place. See `docs/releases/2027-01-01-v2.8.1-release.md`.
 
+### Next — Page Templates *(Unreleased)*
+
+A new page can start from a template. Meeting notes and proposal templates are built into the code and never written to a space. Any page under a space's `templates/` directory, except its home page, is offered as a template to people who can read it. The new page copies only the template body: it takes the title the writer typed and none of the template page's frontmatter or access settings. Attachments are not copied and keep the access of the page they belong to. Every new-page entry point opens the same form, and creation uses the existing page read and create APIs. MCP tool names and parameters are unchanged.
+
 ## Planned Order
 
 Every item in the order decided on 2026-12-31 has shipped: v2.1.1 off-site database backups (a deployment change, see `docs/planning/2026-12-31-backup-restore-plan.md`) and v2.6 real-time collaboration (see `docs/planning/2027-01-01-realtime-collab-plan.md`). The next releases are not planned yet.

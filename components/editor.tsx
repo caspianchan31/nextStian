@@ -38,6 +38,7 @@ import { pageLink } from '@/lib/client/page-tree';
 import { DEFAULT_SPACE_SLUG, extractSpaceFromPathname, fetchSpace } from '@/lib/client/spaces';
 import { refreshStats, useStats } from '@/lib/client/stats';
 import { leavesPage, useUnsavedGuard } from '@/lib/client/unsaved-guard';
+import { BUILT_IN_TEMPLATES, referencesAssets, spaceTemplates, templateBody } from '@/lib/docs/templates';
 import type { BlockEditorHandle } from './block-editor';
 import { mayLeaveBlocks, removedQuestion } from '@/lib/editor/leave';
 import { isSaveShortcut } from '@/lib/editor/shortcuts';
@@ -481,6 +482,12 @@ export function Editor({
   const [createAdvanced, setCreateAdvanced] = useState(false);
   const [createParentId, setCreateParentId] = useState(parentId ?? '');
   const [createFolder, setCreateFolder] = useState(parentId ? '' : (folder ?? ''));
+  /* `''` is a blank page, `builtin:<id>` a template in code, `page:<path>` a page under `templates/`. */
+  const [createTemplate, setCreateTemplate] = useState('');
+  const [createTemplateBusy, setCreateTemplateBusy] = useState(false);
+  /* The body the chosen template filled in, so replacing it untouched needs no confirmation. */
+  const appliedTemplate = useRef('');
+  const templateRequest = useRef(0);
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   /* `null` until the server says. */
@@ -585,6 +592,8 @@ export function Editor({
     }
     return trail;
   }, [createParentId, docs]);
+
+  const createTemplates = useMemo(() => spaceTemplates(docs), [docs]);
 
   /* Untouched paths are chosen by the server; this mirrors its parent-directory rule for the preview. */
   const previewCreatePath = useMemo(() => {
@@ -865,6 +874,10 @@ export function Editor({
       setCreateAdvanced(false);
       setCreateParentId(parentId ?? '');
       setCreateFolder(parentId ? '' : (folder ?? ''));
+      setCreateTemplate('');
+      setCreateTemplateBusy(false);
+      appliedTemplate.current = '';
+      templateRequest.current += 1;
       setCreateOpen(true);
     },
     [folder, parentId],
@@ -1028,7 +1041,7 @@ export function Editor({
   }
 
   async function createDocument() {
-    if (createBusy) return;
+    if (createBusy || createTemplateBusy) return;
     const relPath = normalizeEditorDocPath(createPath);
     const title = createTitle.trim();
     const selectedParentId = createParentId.trim();
@@ -1524,8 +1537,43 @@ export function Editor({
     }
   }
 
+  /** Fills the initial body from a template. A page template is read like any page, with the reader's access. */
+  async function chooseTemplate(value: string) {
+    const edited = createContent.trim() !== '' && createContent !== appliedTemplate.current;
+    if (edited && !window.confirm('选模板会替换已填写的初始正文。确定替换？')) return;
+    const previous = createTemplate;
+    const request = ++templateRequest.current;
+    const fill = (body: string) => {
+      appliedTemplate.current = body;
+      setCreateContent(body);
+    };
+    setCreateTemplate(value);
+    setCreateTemplateBusy(false);
+    if (!value) {
+      fill('');
+      return;
+    }
+    const builtIn = BUILT_IN_TEMPLATES.find((item) => `builtin:${item.id}` === value);
+    if (builtIn) {
+      fill(builtIn.body);
+      return;
+    }
+    setCreateTemplateBusy(true);
+    try {
+      const template = await api<Doc>(`/api/admin/doc?${buildEditorDocQuery(spaceSlug, value.slice('page:'.length))}`);
+      if (request === templateRequest.current) fill(templateBody(template.content));
+    } catch (error) {
+      if (request !== templateRequest.current) return;
+      setCreateTemplate(previous);
+      fail(error);
+    } finally {
+      if (request === templateRequest.current) setCreateTemplateBusy(false);
+    }
+  }
+
   function cancelCreate() {
-    if (createContent.trim() !== '' && !window.confirm('新页面还没有创建，填写的内容会丢失。确定取消？')) return;
+    const edited = createContent.trim() !== '' && createContent !== appliedTemplate.current;
+    if (edited && !window.confirm('新页面还没有创建，填写的内容会丢失。确定取消？')) return;
     setCreateOpen(false);
     if (!startCreate) return;
     if (returnTo) router.replace(returnTo);
@@ -1608,6 +1656,48 @@ export function Editor({
             />
           </label>
 
+          <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text-2)]" htmlFor="new-doc-template">
+            模板
+            <select
+              id="new-doc-template"
+              className="lg-input"
+              value={createTemplate}
+              aria-busy={createTemplateBusy}
+              onChange={(event) => void chooseTemplate(event.target.value)}
+            >
+              <option value="">空白页面</option>
+              <optgroup label="内置模板">
+                {BUILT_IN_TEMPLATES.map((item) => (
+                  <option key={item.id} value={`builtin:${item.id}`}>
+                    {item.title}
+                  </option>
+                ))}
+              </optgroup>
+              {createTemplates.length > 0 && (
+                <optgroup label="本空间 templates/ 目录">
+                  {createTemplates.map((item) => (
+                    <option key={item.path} value={`page:${item.path}`}>
+                      {item.title || item.path}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
+            <span className="text-[11px] font-normal text-[var(--lg-text-3)]" aria-live="polite">
+              {createTemplateBusy
+                ? '正在读取模板…'
+                : createTemplate
+                  ? '模板正文已填入初始正文，可在“高级设置”里修改。新页面用上面的名称，不带模板页的权限设置。'
+                  : '放进本空间 templates/ 目录的页面会出现在这里。'}
+            </span>
+            {!createTemplateBusy && createTemplate && referencesAssets(createContent) && (
+              <span className="flex items-start gap-1.5 text-[11px] font-normal text-[var(--lg-text-2)]">
+                <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+                模板里的图片和附件仍按它们原来所在页面的权限显示，读不到那个页面的人看不到它们。
+              </span>
+            )}
+          </label>
+
           <div className="rounded-xl border border-[var(--lg-hairline)] bg-[var(--lg-surface)] px-3.5 py-3 text-[12px] text-[var(--lg-text-2)]">
             <div className="flex items-center justify-between gap-3">
               <span>路径预览</span>
@@ -1677,7 +1767,7 @@ export function Editor({
                 取消
               </button>
             )}
-            <PrimaryActionButton type="submit" loading={createBusy}>
+            <PrimaryActionButton type="submit" loading={createBusy} disabled={createTemplateBusy}>
               <Plus className="h-3.5 w-3.5" strokeWidth={2} />
               创建并编辑
             </PrimaryActionButton>
