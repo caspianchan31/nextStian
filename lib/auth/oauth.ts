@@ -32,7 +32,7 @@ export const OAUTH_GRANT_DAYS = [7, 30, 90] as const;
 export type OAuthGrantDays = (typeof OAUTH_GRANT_DAYS)[number];
 export const OAUTH_DEFAULT_GRANT_DAYS: OAuthGrantDays = 30;
 const MAX_GRANT_PATHS = 10;
-const AUTH_CODE_TTL_SECONDS = 60;
+const AUTH_CODE_TTL_SECONDS = 5 * 60;
 
 export type OAuthErrorCode = 'invalid_request' | 'invalid_client' | 'invalid_grant';
 export class OAuthError extends Error {
