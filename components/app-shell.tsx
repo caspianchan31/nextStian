@@ -72,6 +72,7 @@ import {
   type TreePlacement,
 } from '@/lib/client/page-tree';
 import { createFolderHome } from '@/lib/client/folder-home';
+import { fetchBacklinks, type BacklinkListing } from '@/lib/client/links';
 import type { AccessSubject, EffectiveAccess } from '@/lib/docs/effective-access';
 import type { GrantCandidate } from '@/lib/docs/grant-subjects';
 import {
@@ -935,6 +936,66 @@ const readableUrl = (url: string) => {
   }
 };
 
+/** Pages the reader can open that link to the page about to be deleted. Never blocks the delete. */
+function DeleteBacklinks({ space, docId, onNavigate }: { space: string; docId: string; onNavigate: () => void }) {
+  const [listing, setListing] = useState<BacklinkListing | null | undefined>(undefined);
+  useEffect(() => {
+    let active = true;
+    setListing(undefined);
+    fetchBacklinks(space, docId).then(
+      (result) => active && setListing(result),
+      () => active && setListing(null),
+    );
+    return () => {
+      active = false;
+    };
+  }, [space, docId]);
+
+  const count = listing ? listing.pages.length + listing.more : 0;
+  return (
+    <div aria-live="polite" className="flex flex-col gap-1.5 text-[12.5px] text-[var(--lg-text-2)]">
+      {listing === undefined ? (
+        <p className="text-[var(--lg-text-3)]">正在查找链接到这个页面的页面…</p>
+      ) : listing === null ? (
+        <p className="text-[var(--lg-text-3)]">没能查到哪些页面链接到这里，不影响删除。</p>
+      ) : count === 0 ? (
+        <p>
+          你能看到的页面里没有链接到这里的。
+          {!listing.complete && '链接索引还在更新，结果可能不全。'}
+        </p>
+      ) : (
+        <>
+          <p className="font-medium text-[var(--lg-text)]">有 {count} 个页面链接到这里，删除后这些链接会失效：</p>
+          <ul className="flex max-h-[168px] flex-col gap-1 overflow-y-auto">
+            {listing.pages.map((page) => {
+              const trail = [...(page.spaceSlug === space ? [] : [page.spaceName]), ...page.breadcrumbs];
+              return (
+                <li key={page.docId} className="min-w-0">
+                  <Link
+                    href={page.url}
+                    onClick={onNavigate}
+                    className="flex min-w-0 flex-col rounded-[8px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-2.5 py-1.5 transition-colors hover:border-[var(--lg-border-strong)]"
+                  >
+                    <span className="truncate font-medium text-[var(--lg-text)]">{page.title}</span>
+                    {trail.length > 0 && (
+                      <span className="truncate text-[11.5px] text-[var(--lg-text-3)]">{trail.join(' / ')}</span>
+                    )}
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+          <p className="text-[11.5px] text-[var(--lg-text-3)]">
+            {listing.more > 0 && `还有 ${listing.more} 个未列出。`}
+            {!listing.complete && '链接索引还在更新，列表可能不全。'}
+            只列出你能看到的页面。
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
 function PageActionDialog({
   space,
   tree,
@@ -1185,9 +1246,12 @@ function PageActionDialog({
         )}
 
         {action === 'delete' && (
-          <p className="rounded-[10px] bg-[var(--lg-red-soft)] px-3 py-2.5 text-[12.5px] text-[var(--lg-red)]">
-            页面会从目录中移除。删错了可以在编辑器右侧的“已删除页面”里点“恢复”。
-          </p>
+          <div className="flex flex-col gap-3">
+            <p className="rounded-[10px] bg-[var(--lg-red-soft)] px-3 py-2.5 text-[12.5px] text-[var(--lg-red)]">
+              页面会移到本空间的回收站。删错了可以到空间设置里的“回收站”恢复。
+            </p>
+            {node.id && <DeleteBacklinks space={space} docId={node.id} onNavigate={onClose} />}
+          </div>
         )}
 
         {error && <p className="mt-3 text-[12px] text-[var(--lg-red)]">{error}</p>}

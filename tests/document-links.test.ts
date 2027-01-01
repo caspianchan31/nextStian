@@ -4,9 +4,17 @@ import path from 'node:path';
 import { eq, sql } from 'drizzle-orm';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GET as brokenLinksRoute } from '@/app/api/spaces/[slug]/broken-links/route';
+import { GET as backlinksRoute } from '@/app/api/spaces/[slug]/pages/[id]/backlinks/route';
 import { deleteAsset, uploadAsset } from '@/lib/assets/service';
 import { setAssetStorageDriverForTests } from '@/lib/assets/storage';
-import { ANONYMOUS_PRINCIPAL, createApiKeyPrincipal, createUserPrincipal, type Principal } from '@/lib/auth/types';
+import { requireAuthenticated } from '@/lib/auth/principal';
+import {
+  ANONYMOUS_PRINCIPAL,
+  createApiKeyPrincipal,
+  createUserPrincipal,
+  type Principal,
+  type UserPrincipal,
+} from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema, type AppDb } from '@/lib/db';
 import { classifyHref, extractPageLinks, resetLinkFreshness } from '@/lib/docs/link-index';
 import { listBacklinks, listBrokenLinks } from '@/lib/docs/links';
@@ -15,6 +23,11 @@ import * as docs from '@/lib/docs/service';
 import { buildSource } from '@/lib/docs/source';
 import { PLATFORM_MIGRATIONS } from '@/lib/platform/contract';
 import { createSpace } from '@/lib/spaces/service';
+
+vi.mock('@/lib/auth/principal', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/auth/principal')>();
+  return { ...actual, requireAuthenticated: vi.fn(actual.requireAuthenticated) };
+});
 
 const PNG_BYTES = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -221,6 +234,39 @@ describe('backlinks', () => {
     await restrict(parent.docId);
     expect(JSON.stringify(await trails(viewer))).not.toContain('AI 机场');
     expect(JSON.stringify(await trails(ANONYMOUS_PRINCIPAL))).not.toContain('AI 机场');
+  });
+
+  it('answers the delete dialog over the API with only pages the caller can open', async () => {
+    const target = await page('target.mdx', 'Target', 'body');
+    const secret = await page('secret.mdx', 'Secret plan', '[x](/docs/main/target)');
+    await restrict(secret.docId);
+    await page('open.mdx', 'Open', '[x](/docs/main/target) [y](/docs/main/secret)');
+    const call = (principal: Principal | null, docId: string) => {
+      if (principal) vi.mocked(requireAuthenticated).mockResolvedValueOnce(principal as UserPrincipal);
+      return backlinksRoute(
+        new Request(`http://127.0.0.1:3000/api/spaces/main/pages/${docId}/backlinks`, {
+          headers: { host: '127.0.0.1:3000' },
+        }),
+        { params: Promise.resolve({ slug: 'main', id: docId }) },
+      );
+    };
+
+    const anonymous = await call(null, target.docId);
+    expect(anonymous.status).toBe(401);
+
+    const asViewer = await call(viewer, target.docId);
+    expect(asViewer.status).toBe(200);
+    expect(asViewer.headers.get('cache-control')).toContain('no-store');
+    const body = await asViewer.json();
+    expect(body.pages.map((item: { title: string }) => item.title)).toEqual(['Open']);
+    expect(body.more).toBe(0);
+    expect(JSON.stringify(body)).not.toMatch(/Secret|secret/);
+
+    const asOwner = await (await call(owner, target.docId)).json();
+    expect(asOwner.pages.map((item: { title: string }) => item.title)).toEqual(['Open', 'Secret plan']);
+
+    expect((await (await call(owner, secret.docId)).json()).pages).toHaveLength(1);
+    expect(await (await call(viewer, secret.docId)).json()).toEqual({ complete: true, pages: [], more: 0 });
   });
 });
 
