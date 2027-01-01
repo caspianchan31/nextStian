@@ -584,9 +584,14 @@ const INVITE_REASON_TEXT: Record<NonNullable<InviteInspection['reason']>, string
 /** Invitation acceptance card for /invite/[token]. */
 export function AcceptInviteForm({
   token,
+  nextHref = '/keys',
+  loginHref = '/login',
   onSuccess,
 }: {
   token: string;
+  /** Where to go once the account exists. */
+  nextHref?: string;
+  loginHref?: string;
   onSuccess?: () => void;
 }) {
   const [inspection, setInspection] = useState<InviteInspection | null>(null);
@@ -665,8 +670,8 @@ export function AcceptInviteForm({
             正在进入 NextStian 文档工作区…
           </p>
         </div>
-        <Link href="/keys" className="lg-btn lg-btn-ink !h-9 w-full">
-          立即进入控制台
+        <Link href={nextHref} className="lg-btn lg-btn-ink !h-9 w-full">
+          {nextHref === '/keys' ? '立即进入控制台' : '立即前往'}
         </Link>
       </motion.div>
     );
@@ -695,7 +700,7 @@ export function AcceptInviteForm({
           <Link href="/docs" className="lg-btn lg-btn-sm flex-1">
             浏览公开文档
           </Link>
-          <Link href="/login" className="lg-btn lg-btn-sm lg-btn-ink flex-1">
+          <Link href={loginHref} className="lg-btn lg-btn-sm lg-btn-ink flex-1">
             前往登录
           </Link>
         </div>

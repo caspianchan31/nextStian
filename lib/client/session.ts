@@ -23,9 +23,22 @@ export interface SessionSnapshot {
 let currentSession: SessionSnapshot | null = null;
 let inflight: Promise<SessionSnapshot | null> | null = null;
 const listeners = new Set<() => void>();
+const deviceListeners = new Set<() => void>();
 
 function notify() {
   listeners.forEach((listener) => listener());
+}
+
+/** Tells the device list that sessions were ended elsewhere on the page, as by a password change. */
+export function notifySessionDevicesChanged(): void {
+  deviceListeners.forEach((listener) => listener());
+}
+
+export function subscribeSessionDevicesChanged(listener: () => void): () => void {
+  deviceListeners.add(listener);
+  return () => {
+    deviceListeners.delete(listener);
+  };
 }
 
 export function setSessionSnapshot(next: SessionSnapshot | null) {

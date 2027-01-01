@@ -5,6 +5,8 @@ import { useRouter } from 'next/navigation';
 import { Lock, LogOut, ShieldAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { isAdminRole } from '@/lib/auth/types';
+import { safeReturnPath } from '@/lib/auth/return-to';
+import { useCurrentPath } from '@/lib/client/current-path';
 import { refreshSession, signOut, useSessionLoadFailed, useSessionState } from '@/lib/client/session';
 import { SetupOwnerForm, SignInForm } from './auth-forms';
 import { LoadError } from './load-error';
@@ -26,6 +28,8 @@ export function AdminGate({
   const session = useSessionState();
   const sessionFailed = useSessionLoadFailed();
   const router = useRouter();
+  /* Single sign-on leaves the page, so it is told to come back here. */
+  const currentPath = useCurrentPath();
   /* The page around this gate was rendered for a visitor and has to be asked for again. */
   const reloadPage = () => router.refresh();
 
@@ -68,7 +72,11 @@ export function AdminGate({
   if (!session.signedIn || !session.user) {
     return (
       <div className="flex min-h-[460px] flex-1 items-center justify-center p-6">
-        <SignInForm oauthProviders={session.oauthProviders} onSuccess={reloadPage} />
+        <SignInForm
+          oauthProviders={session.oauthProviders}
+          callbackURL={safeReturnPath(currentPath) ?? '/keys'}
+          onSuccess={reloadPage}
+        />
       </div>
     );
   }

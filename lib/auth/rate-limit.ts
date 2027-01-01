@@ -1,5 +1,6 @@
 export type RateLimitScope =
   | 'login'
+  | 'change_password'
   | 'setup'
   | 'invite_verify'
   | 'invite_accept'
@@ -46,6 +47,13 @@ const MAX_BUCKETS = 50_000;
 
 const DEFAULT_RULES: Record<RateLimitScope, RateLimitRule> = {
   login: {
+    ipMax: 10,
+    ipWindowSec: 60,
+    pairMax: 5,
+    pairWindowSec: 60,
+  },
+  // Only wrong current passwords count. The pair bucket is per account.
+  change_password: {
     ipMax: 10,
     ipWindowSec: 60,
     pairMax: 5,

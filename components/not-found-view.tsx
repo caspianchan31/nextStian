@@ -1,5 +1,5 @@
-import Link from 'next/link';
-import { FileQuestion, Home } from 'lucide-react';
+import { FileQuestion } from 'lucide-react';
+import { NotFoundActions } from './not-found-actions';
 
 export function NotFoundView() {
   return (
@@ -11,10 +11,7 @@ export function NotFoundView() {
       <p className="max-w-md text-[13px] leading-relaxed text-[var(--lg-text-2)]">
         链接可能已经改动，页面可能已删除，或者当前账号没有查看权限。
       </p>
-      <Link className="lg-btn lg-btn-primary mt-1" href="/docs">
-        <Home className="h-3.5 w-3.5" strokeWidth={2} />
-        回到文档首页
-      </Link>
+      <NotFoundActions />
     </div>
   );
 }

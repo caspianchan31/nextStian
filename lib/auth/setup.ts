@@ -5,12 +5,11 @@ import { hashPassword } from 'better-auth/crypto';
 import { sql } from 'drizzle-orm';
 import { DEFAULT_SPACE_ID, ensureDbReady, schema } from '@/lib/db';
 import { DocsError } from '../errors';
+import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from './password-rules';
 import { createUserPrincipal, type UserPrincipal } from './types';
 
 const SETUP_ADVISORY_LOCK_KEY = 428910371;
 export const MIN_SETUP_TOKEN_LENGTH = 24;
-const MIN_PASSWORD_LENGTH = 8;
-const MAX_PASSWORD_LENGTH = 128;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function sha256(value: string): Buffer {

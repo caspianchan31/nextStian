@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound, redirect, unstable_rethrow } from 'next/navigation';
-import { ChevronRight, FilePlus2 } from 'lucide-react';
+import { ChevronRight, FilePlus2, LogIn } from 'lucide-react';
 import { flattenTree } from 'fumadocs-core/page-tree';
 import { Backlinks } from '@/components/backlinks';
 import { PageCollaboration } from '@/components/collab/page-collaboration';
@@ -14,6 +14,7 @@ import { PageIcon } from '@/components/page-icon';
 import { PageIconPicker } from '@/components/page-icon-picker';
 import { ReadingEditor } from '@/components/reading-editor';
 import { resolvePrincipal } from '@/lib/auth/principal';
+import { loginHref } from '@/lib/auth/return-to';
 import { canWriteSpaceWithRole, type Principal } from '@/lib/auth/types';
 import { findFolderNode, findPageCrumbs } from '@/lib/client/page-tree';
 import { ensureDbReady, sanitizeDbErrorMessage } from '@/lib/db';
@@ -110,6 +111,12 @@ async function EmptySpace({ principal, spaceSlug }: { principal: Principal; spac
       {canCreate && (
         <Link className="lg-btn lg-btn-primary mt-1" href={`/edit/${encodeURIComponent(space.slug)}?new=1`}>
           创建第一个页面
+        </Link>
+      )}
+      {principal.kind === 'anonymous' && (
+        <Link className="lg-btn lg-btn-primary mt-1" href={loginHref(`/docs/${encodeURIComponent(space.slug)}`)}>
+          <LogIn className="h-3.5 w-3.5" strokeWidth={2} />
+          登录后查看更多
         </Link>
       )}
     </div>

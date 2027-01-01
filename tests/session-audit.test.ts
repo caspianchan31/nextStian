@@ -183,7 +183,7 @@ describe('sign-in and sign-out audit records', () => {
     expect(events[3].metadata.sessionId).toBe(events[1].metadata.sessionId);
   });
 
-  it('does not record a password change as a sign-in or sign-out', async () => {
+  it('records a password change on its own, not as a sign-in or sign-out', async () => {
     const owner = await setupOwner();
     cookiesOf(await signIn(OWNER.email, OWNER.password));
     const before = await sessionEvents();
@@ -196,7 +196,9 @@ describe('sign-in and sign-out audit records', () => {
     );
     expect(changed.status).toBe(200);
     expect(await db.select().from(schema.session)).toHaveLength(1);
-    expect(await sessionEvents()).toEqual(before);
+    const after = await sessionEvents();
+    expect(after.slice(0, before.length)).toEqual(before);
+    expect(after.slice(before.length).map((event) => event.eventType)).toEqual(['auth.password_changed']);
   });
 
   it('lets the sign-in and sign-out succeed when the audit write fails', async () => {

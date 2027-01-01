@@ -15,6 +15,7 @@ import {
   reserveRateLimit,
   type RateLimitReservation,
 } from './rate-limit';
+import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from './password-rules';
 import { normalizeEmail, normalizeUserName } from './setup';
 import { getOidcConfig } from './oidc';
 import { extractOidcGroups, syncOidcGroupMemberships } from './oidc-groups';
@@ -113,6 +114,23 @@ export function createSanitizedAuthLogger() {
 }
 
 const activeSignInReservations = new WeakMap<Request, RateLimitReservation>();
+const activePasswordChangeReservations = new WeakMap<Request, RateLimitReservation>();
+
+function tooManyRequests(retryAfter: number): APIError {
+  return new APIError(
+    'TOO_MANY_REQUESTS',
+    {
+      error: 'too_many_requests',
+      message: 'Too many requests. Please try again later.',
+      retryAfter,
+      retryAfterSeconds: retryAfter,
+    },
+    {
+      'Retry-After': String(retryAfter),
+      'Cache-Control': 'private, no-store',
+    },
+  );
+}
 
 /**
  * Refuses an OIDC callback whose token response has no ID token. Without this the profile comes
@@ -313,8 +331,9 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
       // Public self-registration is strictly disabled; accounts are created only via
       // token-guarded first-run setup (/api/auth/setup) or one-time invitations (/api/auth/invite).
       disableSignUp: true,
-      minPasswordLength: 8,
-      maxPasswordLength: 128,
+      // The same limits as first-run setup, invitations and administrator resets.
+      minPasswordLength: MIN_PASSWORD_LENGTH,
+      maxPasswordLength: MAX_PASSWORD_LENGTH,
     },
     disabledPaths: ['/sign-up/email'],
     socialProviders: Object.keys(socialProviders).length > 0 ? socialProviders : undefined,
@@ -355,6 +374,8 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
         // Handled by our unified failure-only rate limiter in hooks.before / hooks.after
         // so valid logins never consume quota and rightmost XFF proxy resolution is enforced.
         '/sign-in/email': false,
+        // Limited per account in hooks.before / hooks.after; only wrong current passwords count.
+        '/change-password': false,
       },
       customStorage: createBetterAuthRateLimitStorage(),
     },
@@ -422,20 +443,7 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
               targetKey: normalized || undefined,
             });
             if (!reservation.allowed) {
-              const retryAfter = reservation.retryAfterSeconds;
-              throw new APIError(
-                'TOO_MANY_REQUESTS',
-                {
-                  error: 'too_many_requests',
-                  message: 'Too many requests. Please try again later.',
-                  retryAfter,
-                  retryAfterSeconds: retryAfter,
-                },
-                {
-                  'Retry-After': String(retryAfter),
-                  'Cache-Control': 'private, no-store',
-                },
-              );
+              throw tooManyRequests(reservation.retryAfterSeconds);
             }
             activeSignInReservations.set(ctx.request, reservation);
           }
@@ -464,6 +472,24 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
               message: 'Input must not contain NUL bytes',
             });
           }
+          // A changed password always ends the other sessions; the caller cannot opt out.
+          if (ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body)) {
+            ctx.body.revokeOtherSessions = true;
+          }
+          if (ctx.request) {
+            const token = await ctx.getSignedCookie(ctx.context.authCookies.sessionToken.name, ctx.context.secret);
+            const found = token ? await ctx.context.internalAdapter.findSession(token) : null;
+            // Without a session the endpoint answers 401 before it looks at any password.
+            if (found) {
+              const reservation = reserveRateLimit({
+                scope: 'change_password',
+                headers: ctx.request.headers,
+                targetKey: found.user.id,
+              });
+              if (!reservation.allowed) throw tooManyRequests(reservation.retryAfterSeconds);
+              activePasswordChangeReservations.set(ctx.request, reservation);
+            }
+          }
         }
       }),
       after: createAuthMiddleware(async (ctx) => {
@@ -477,6 +503,23 @@ function buildAuthInstance(db: AppDb, baseURL: string, useSecureCookies: boolean
             reservation?.release();
           }
           // All other errors (401/403/etc.): keep the reserved slot consumed as a failure.
+        }
+        if (ctx.path === '/change-password') {
+          const reservation = ctx.request ? activePasswordChangeReservations.get(ctx.request) : undefined;
+          if (ctx.request) activePasswordChangeReservations.delete(ctx.request);
+          const result = isErrorResult(ctx.context.returned);
+          if (!result.isError) reservation?.resetSuccess();
+          else if (result.statusCode === 429) reservation?.release();
+          const kept = ctx.context.newSession;
+          if (!result.isError && kept) {
+            await recordSessionAuditEvent(db, {
+              eventType: 'auth.password_changed',
+              userId: kept.user.id,
+              sessionId: kept.session.id,
+              headers: ctx.request?.headers ?? ctx.headers ?? null,
+              details: { method: 'change_password', otherSessionsRevoked: true },
+            });
+          }
         }
         /* Ended sessions leave realtime rooms at once instead of at the next recheck. */
         if (SESSION_ENDING_PATHS.has(ctx.path) && !isErrorResult(ctx.context.returned).isError) {

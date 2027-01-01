@@ -25,6 +25,7 @@ import {
   CloudSun,
   Image as ImageIcon,
   KeyRound,
+  LockKeyhole,
   LogIn,
   LogOut,
   Moon,
@@ -35,6 +36,9 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { UserRole } from '@/lib/auth/types';
+import { loginHref } from '@/lib/auth/return-to';
+import { useCurrentPath } from '@/lib/client/current-path';
+import { PASSWORD_PANEL_HREF } from '@/lib/client/password-change';
 import { signOut, useSessionState, type SessionUser } from '@/lib/client/session';
 import { DEFAULT_SPACE_SLUG, docReadingHref } from '@/lib/client/spaces';
 import { useStats } from '@/lib/client/stats';
@@ -217,9 +221,18 @@ export function UserAccountMenu({
                       <span>用户中心</span>
                     </Link>
 
+                    <Link
+                      href={PASSWORD_PANEL_HREF}
+                      {...itemProps(4, () => setOpen(false))}
+                      className={MENU_ITEM_CLASS}
+                    >
+                      <LockKeyhole className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                      <span>修改密码</span>
+                    </Link>
+
                     <button
                       type="button"
-                      {...itemProps(4, () => {
+                      {...itemProps(5, () => {
                         setOpen(false);
                         setTheme(sky ? 'light' : SKY_THEME);
                       })}
@@ -231,7 +244,7 @@ export function UserAccountMenu({
 
                     <button
                       type="button"
-                      {...itemProps(5, () => {
+                      {...itemProps(6, () => {
                         setOpen(false);
                         void onSignOut();
                       })}
@@ -323,6 +336,7 @@ export function TopIsland({
   knownSpaces?: readonly string[];
 }) {
   const pathname = usePathname();
+  const currentPath = useCurrentPath();
   const [refract, setRefract] = useState(false);
   const session = useSessionState(initialUser);
   const activeUser = session ? session.user : (initialUser ?? null);
@@ -460,7 +474,7 @@ export function TopIsland({
             </Link>
           ) : (
             <Link
-              href="/login"
+              href={loginHref(currentPath)}
               className="lg-btn lg-btn-pill !h-8 !px-3 max-sm:!h-7 max-sm:!w-7 max-sm:!px-0"
             >
               <LogIn className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
