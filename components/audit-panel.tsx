@@ -17,6 +17,7 @@ const LABELS: Record<string, string> = {
   'editor.block_saved': '块编辑保存',
   'member.revoked': '组同步撤销成员',
   'page.access_changed': '修改页面权限',
+  'page.purged': '彻底删除页面',
   'user.site_role_changed': '修改站点角色',
   'user.access_revoked': '紧急撤销访问',
   'user.disabled': '停用账号',

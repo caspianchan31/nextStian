@@ -60,6 +60,8 @@ import { AuditPanel } from './audit-panel';
 import { SearchIndexPanel } from './search-index-panel';
 import { CollaborationSettingsPanel } from './collab/collaboration-settings-panel';
 import { DeletedAssetsPanel } from './deleted-assets-panel';
+import { DeletedPagesPanel } from './deleted-pages-panel';
+import type { RenderPreview } from './editor-preview';
 
 const MODAL_SPRING = { type: 'spring' as const, stiffness: 420, damping: 32 };
 
@@ -740,6 +742,7 @@ export interface SpaceSettingsViewProps {
   initialAvailableUsers: AvailableUserItem[];
   actorSiteRole: UserRole;
   actorUserId: string;
+  renderPreview: RenderPreview;
 }
 
 export function SpaceSettingsView({
@@ -747,6 +750,7 @@ export function SpaceSettingsView({
   initialMembers,
   initialAvailableUsers,
   actorSiteRole,
+  renderPreview,
 }: SpaceSettingsViewProps) {
   const router = useRouter();
   const [space, setSpace] = useState<SpaceSummary>(initialSpace);
@@ -1492,6 +1496,8 @@ export function SpaceSettingsView({
           </div>
         </section>
       )}
+
+      <DeletedPagesPanel spaceSlug={space.slug} renderPreview={renderPreview} />
 
       <SearchIndexPanel siteRole={actorSiteRole} />
 

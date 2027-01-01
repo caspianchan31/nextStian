@@ -78,6 +78,7 @@ async function openAddMember() {
       initialAvailableUsers: [bob],
       actorSiteRole: 'owner',
       actorUserId: 'u1',
+      renderPreview: async () => ({ ok: false as const, error: 'not in this test' }),
     }),
   );
   (await button('添加空间成员')).click();
