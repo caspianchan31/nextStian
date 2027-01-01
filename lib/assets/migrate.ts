@@ -27,7 +27,7 @@ function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-function contentTypeFor(storageKey: string, recorded?: string): string {
+export function contentTypeFor(storageKey: string, recorded?: string): string {
   if (recorded) return recorded;
   const ext = storageKey.slice(storageKey.lastIndexOf('.') + 1).toLowerCase();
   const byExt: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif' };

@@ -44,6 +44,7 @@
 
 - 一条命令备份和还原，同时覆盖数据库、附件和一份清单（版本、迁移号、附件数量和校验值），PostgreSQL 和 PGlite 都支持。
 - 还原前先校验清单，和现有 `restore-postgres.sh` 一样要求显式确认。
+- 实现：Compose PostgreSQL 用 `scripts/backup.sh` / `scripts/restore.sh`，PGlite 用 `npm run backup` / `npm run restore`，核心在 `lib/backup/bundle.ts`。CI 任务 `backup-restore-postgres19` 和 `tests/backup-bundle.test.ts` 各做一次“备份、清空、还原、对比”。
 
 ### v2.4 带得走
 

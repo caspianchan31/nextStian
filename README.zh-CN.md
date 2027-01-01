@@ -289,6 +289,20 @@ npm run migrate:v01 -- --from /path/to/v01-nextstian --owner-email owner@example
 
 数据库备份要和 `BETTER_AUTH_SECRET` 分开保管：两者同时泄露时，API Key 的加密副本可被解出。
 
+**一条命令备份数据库、附件和清单。** 每次备份生成一个新文件夹，含数据库、通过当前存储（本机或 S3 兼容）读出的全部附件，以及记录版本、迁移号、附件数量和 SHA-256 校验值的 `manifest.json`。还原前先逐项核对，清单被改或文件缺失时拒绝并说明原因，不改任何数据。`BETTER_AUTH_SECRET` 不在备份里，请另外保管。
+
+```bash
+# PostgreSQL（Docker Compose），在宿主机 docker-compose.yml 所在目录执行
+./scripts/backup.sh backups/nextstian-2027-01-01
+./scripts/restore.sh backups/nextstian-2027-01-01 --confirm   # 先停止写入，完成后 docker compose up -d
+
+# 内置 PGlite，先停止服务
+npm run backup -- backups/nextstian-2027-01-01
+npm run restore -- backups/nextstian-2027-01-01 --confirm
+```
+
+下面只备份数据库的命令仍可使用。
+
 ```bash
 # 压缩格式备份（推荐）
 docker compose exec -T postgres \

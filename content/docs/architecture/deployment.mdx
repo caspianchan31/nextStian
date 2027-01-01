@@ -122,6 +122,37 @@ npm run migrate:v01 -- --from /path/to/v01-nextstian --owner-email owner@example
 `BETTER_AUTH_SECRET` 除了签名会话，还派生 API Key 加密副本的密钥。数据库与它同时泄露时，这些 Key 的明文可被解出。更换它之后，旧 Key 仍可鉴权，但无法再从 `/keys` 页面取回明文。
 </Callout>
 
+### 一条命令备份和还原
+
+每次备份生成一个新文件夹，里面有：
+
+- 数据库：PostgreSQL 是 `database.dump`（`pg_dump --format=custom`），PGlite 是 `database.tar.gz`。
+- `assets/`：全部附件，通过当前配置的存储读取，本机目录和 S3 兼容存储都可以。软删除期间的附件和等待清理的文件也在内。
+- `manifest.json`：版本号、迁移号、数据库文件和每个附件的大小与 SHA-256，以及清单自身的校验值。
+
+```bash
+# PostgreSQL（Docker Compose）：在 docker-compose.yml 所在目录、宿主机上执行
+./scripts/backup.sh backups/nextstian-2027-01-01
+./scripts/restore.sh backups/nextstian-2027-01-01 --confirm
+docker compose up -d
+
+# 内置 PGlite：先停止服务
+npm run backup -- backups/nextstian-2027-01-01
+npm run restore -- backups/nextstian-2027-01-01 --confirm
+
+# 只检查一个备份文件夹，不做任何改动
+npx tsx scripts/backup.ts verify backups/nextstian-2027-01-01
+```
+
+- **还原前先核对。** 清单被改过、数据库文件或任何附件缺失、校验值不符、备份来自另一种数据库，或备份的迁移号比当前版本新时，还原直接拒绝，并列出原因，不改任何数据。
+- **必须加 `--confirm`。** 还原会替换当前数据库。附件按存储键写回并逐个读回核对，同名的覆盖，其他附件不删。附件全部写好之后才动数据库。PostgreSQL 的数据库部分由 `restore-postgres.sh` 完成，能处理旧版本的备份；PGlite 原数据目录改名保留。
+- **Compose 脚本要求服务在运行。** 脚本通过 `docker compose exec` 调用应用容器里的 `scripts/backup.ts` 读写附件，临时文件放在容器的 `/tmp`，结束后删除。附件很多时请留足容器磁盘空间。
+- **备份时间点。** PostgreSQL 先导出数据库再复制附件，导出之后新上传的附件也会带上，不影响还原。原本就已缺失的附件会在清单的 `missing` 里列出并给出警告。
+- **`BETTER_AUTH_SECRET` 不在备份里**，请另外保管，不要和备份文件夹放在一起。文件夹含账号和密钥数据，按敏感文件保管。
+- 清单校验值只能发现误改和损坏，不是签名，不能证明来源。
+
+下面是只备份数据库的原始命令。
+
 ```bash
 # 1. PostgreSQL 压缩自定义格式备份（推荐，包含文档、修订、空间、权限与 Webhooks）
 docker compose exec -T postgres \
@@ -159,6 +190,6 @@ npm run pglite:restore -- ./nextstian-pglite.tar.gz --confirm
 - 备份使用 PGlite 自带的数据目录打包（`dumpDataDir` / `loadDataDir`），只能由兼容的 PGlite 版本读取，不能用 `pg_restore` 导入 PostgreSQL。
 - 恢复时先把备份加载到旁边的临时目录，能打开且包含 `documents` 表才会替换。原数据目录改名为 `pglite.before-restore-<时间>` 保留，确认无误后自行删除。
 - 服务或其他命令正在占用数据目录时，备份和恢复都会拒绝执行。
-- **附件不在备份内。** 请单独复制附件目录（`NEXTSTIAN_ASSETS_DIR`，默认 `<NEXTSTIAN_DATA_DIR 或 ./.nextstian>/assets`）。
+- **附件不在备份内。** 请单独复制附件目录（`NEXTSTIAN_ASSETS_DIR`，默认 `<NEXTSTIAN_DATA_DIR 或 ./.nextstian>/assets`），或改用上面的 `npm run backup`。
 - 备份含账号与密钥数据，按敏感文件保管，并与 `BETTER_AUTH_SECRET` 分开存放。
 - 恢复旧版本的备份后，启动服务或执行 `npm run db:migrate` 补齐迁移。

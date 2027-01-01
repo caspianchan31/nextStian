@@ -6,7 +6,8 @@ import { backupPglite, restorePglite } from '../lib/db/pglite-backup';
 const USAGE = `Usage: npm run pglite:backup -- <file.tar.gz>
        npm run pglite:restore -- <file.tar.gz> [--confirm]
 
-Embedded PGlite only; stop the server first. Attachments are not included.`;
+Embedded PGlite only; stop the server first. Attachments are not included;
+use npm run backup / npm run restore for the database and attachments together.`;
 
 async function main(argv: readonly string[]) {
   const [command, ...rest] = argv;

@@ -290,6 +290,20 @@ npm run migrate:v01 -- --from /path/to/v01-nextstian --owner-email owner@example
 
 Store database backups separately from `BETTER_AUTH_SECRET`: anyone holding both can decrypt the stored API key copies.
 
+**One command for the database, attachments and a manifest.** Each backup is a new folder with the database (`database.dump` or `database.tar.gz`), every attachment read through the configured storage (local or S3-compatible), and `manifest.json` listing the version, the migration, the attachment count and SHA-256 checksums. Restoring checks the manifest and every file first and changes nothing if one is edited or missing. `BETTER_AUTH_SECRET` is not in the folder; keep it somewhere else.
+
+```bash
+# PostgreSQL with Docker Compose, run on the host next to docker-compose.yml
+./scripts/backup.sh backups/nextstian-2027-01-01
+./scripts/restore.sh backups/nextstian-2027-01-01 --confirm   # stop writes first, then docker compose up -d
+
+# Embedded PGlite, with the server stopped
+npm run backup -- backups/nextstian-2027-01-01
+npm run restore -- backups/nextstian-2027-01-01 --confirm     # keeps the old data directory under a new name
+```
+
+The database-only commands below still work.
+
 ```bash
 # Compressed custom-format backup
 docker compose exec -T postgres \

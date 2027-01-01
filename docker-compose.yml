@@ -17,6 +17,8 @@
 #     docker compose exec -T postgres pg_dump -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" > nextstian-backup.sql
 #     docker compose exec -T postgres psql -U "${POSTGRES_USER:-nextstian}" -d "${POSTGRES_DB:-nextstian}" < nextstian-backup.sql
 #   Scripted helpers:
+#     ./scripts/backup.sh backups/nextstian-folder              # database + attachments + manifest
+#     ./scripts/restore.sh backups/nextstian-folder --confirm
 #     ./scripts/backup-postgres.sh backups/nextstian.dump
 #     ./scripts/restore-postgres.sh backups/nextstian.dump --confirm
 
