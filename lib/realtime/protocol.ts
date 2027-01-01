@@ -8,6 +8,11 @@ export const REALTIME_PATH = '/api/realtime';
 
 /** The Yjs fragment that holds the block editor document. */
 export const FIELD = 'default';
+/**
+ * A Yjs map only the server writes, once per injected version. A version that only deletes adds
+ * nothing to the server's clock; this entry does, so a client's state vector shows what it saw.
+ */
+export const INJECTION_FIELD = 'nextstian-injections';
 
 /** Close and refusal reasons a client sees. */
 export const CLOSE_REVOKED = 'permission-revoked';
