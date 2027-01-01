@@ -55,15 +55,15 @@ test('the page menu renames, moves and deletes a page', async ({ page, tag }) =>
   await seedPage(page, { path: `e2e-${tag}-destination.mdx`, title: destination });
 
   await page.goto(targetUrl);
-  await (await openPageMenu(page, original)).getByRole('menuitem', { name: '重命名', exact: true }).click();
-  const renameDialog = page.getByRole('dialog', { name: '重命名页面' });
+  await (await openPageMenu(page, original)).getByRole('menuitem', { name: '改标题', exact: true }).click();
+  const renameDialog = page.getByRole('dialog', { name: '修改标题' });
   await renameDialog.getByLabel('页面标题').fill(renamed);
   await renameDialog.getByRole('button', { name: '保存标题' }).click();
-  await expectToast(page, '页面已重命名，链接未变');
+  await expectToast(page, '标题已修改，链接未变');
   await expect(treeLink(page, renamed)).toBeVisible();
   await expect(treeLink(page, original)).toHaveCount(0);
 
-  await (await openPageMenu(page, renamed)).getByRole('menuitem', { name: '移动', exact: true }).click();
+  await (await openPageMenu(page, renamed)).getByRole('menuitem', { name: '移动到…', exact: true }).click();
   const moveDialog = page.getByRole('dialog', { name: '移动页面' });
   const target = moveDialog.getByLabel('目标父页面');
   const destinationValue = await target.getByRole('option', { name: destination }).getAttribute('value');

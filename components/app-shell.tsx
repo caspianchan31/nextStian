@@ -9,6 +9,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type RefObject,
 } from 'react';
@@ -25,13 +26,14 @@ import {
   useDismiss,
   useFloating,
   useInteractions,
+  useListNavigation,
   useRole,
 } from '@floating-ui/react';
 import { AnimatePresence, motion } from 'motion/react';
 import { ChevronRight, FileText, History, MoreHorizontal, PanelLeft, Plus, Search, Star, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { isAdminRole } from '@/lib/auth/types';
-import { api, ApiError } from '@/lib/client/api';
+import { api, ApiError, copyText } from '@/lib/client/api';
 import {
   closeAssetDrawer,
   toggleAssetDrawer,
@@ -73,7 +75,10 @@ import { createFolderHome } from '@/lib/client/folder-home';
 import type { AccessSubject, EffectiveAccess } from '@/lib/docs/effective-access';
 import type { GrantCandidate } from '@/lib/docs/grant-subjects';
 import {
+  adoptFavoriteIds,
   emptyPagePreferences,
+  forgetPage,
+  isFavoritePage,
   pagePreferenceKey,
   readPagePreferences,
   readSidebarCollapsed,
@@ -87,6 +92,7 @@ import {
 import { publishPageIcons } from '@/lib/client/page-icons';
 import { AssetDrawer } from './asset-drawer';
 import { ConflictDialog } from './collab/conflict-dialog';
+import { useSearchShortcutLabel } from './command-palette';
 import { GrantExpiryField } from './grant-expiry-field';
 import { endOfDayIso, todayInputValue } from '@/lib/client/governance';
 import { LiveSync } from './live-sync';
@@ -113,7 +119,7 @@ export type NavNode = PageTreeNode;
 
 export type PageActionKind = 'permissions' | 'rename' | 'link' | 'move' | 'delete';
 export type PageActionNode = Extract<NavNode, { type: 'page' }>;
-type PageLinkNode = Pick<PageActionNode, 'name' | 'url' | 'path'>;
+type PageLinkNode = Pick<PageActionNode, 'id' | 'name' | 'url' | 'path'>;
 
 function docsPathForDocument(space: string, path: string) {
   const withoutExtension = path.replace(/\.(?:md|mdx)$/i, '');
@@ -189,11 +195,40 @@ type SidebarTreeActions = {
 
 const SidebarTreeActionsContext = createContext<SidebarTreeActions | null>(null);
 
+const FOCUSABLE =
+  'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+/** Esc closes the phone drawer, and Tab wraps inside it, like in a modal dialog. */
+function keepDrawerKeys(event: ReactKeyboardEvent<HTMLElement>, close: () => void) {
+  const drawer = event.currentTarget;
+  // Menus and dialogs opened from the drawer live in portals and handle their own keys.
+  if (!drawer.contains(event.target as Node)) return;
+  if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
+    event.preventDefault();
+    close();
+    return;
+  }
+  if (event.key !== 'Tab') return;
+  const focusable = [...drawer.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((element) => element.getClientRects().length > 0);
+  const first = focusable[0];
+  const last = focusable.at(-1);
+  if (!first || !last) return;
+  if (event.shiftKey && (document.activeElement === first || document.activeElement === drawer)) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 type RowMenuItem = { label: string; danger?: boolean; run: () => void };
 
 function RowMenu({ label, items, note }: { label: string; items: RowMenuItem[]; note?: string | null }) {
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const listRef = useRef<Array<HTMLElement | null>>([]);
   const { refs, floatingStyles, context } = useFloating<HTMLButtonElement>({
     open,
     onOpenChange: (next, _event, reason) => {
@@ -204,10 +239,11 @@ function RowMenu({ label, items, note }: { label: string; items: RowMenuItem[]; 
     whileElementsMounted: autoUpdate,
     middleware: [offset(4), flip({ padding: 8 }), shift({ padding: 8 })],
   });
-  const { getReferenceProps, getFloatingProps } = useInteractions([
+  const { getReferenceProps, getFloatingProps, getItemProps } = useInteractions([
     useClick(context),
     useDismiss(context),
     useRole(context, { role: 'menu' }),
+    useListNavigation(context, { listRef, activeIndex, onNavigate: setActiveIndex, loop: true }),
   ]);
 
   useEffect(() => {
@@ -236,22 +272,28 @@ function RowMenu({ label, items, note }: { label: string; items: RowMenuItem[]; 
               className="z-[65] flex min-w-[132px] flex-col gap-0.5 rounded-[10px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] p-1 shadow-[var(--lg-shadow-float)] outline-none"
               {...getFloatingProps()}
             >
-              {items.map((item) => (
+              {items.map((item, index) => (
                 <button
                   key={item.label}
+                  ref={(element) => {
+                    listRef.current[index] = element;
+                  }}
                   type="button"
                   role="menuitem"
-                  className={`rounded-md px-2.5 py-1.5 text-start text-[12px] ${
+                  tabIndex={activeIndex === index ? 0 : -1}
+                  className={`rounded-md px-2.5 py-1.5 text-start text-[12px] outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--lg-ink)] ${
                     item.danger
-                      ? 'text-[var(--lg-red)] hover:bg-[var(--lg-red-soft)]'
-                      : 'text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)]'
+                      ? 'text-[var(--lg-red)] hover:bg-[var(--lg-red-soft)] focus:bg-[var(--lg-red-soft)]'
+                      : 'text-[var(--lg-text)] hover:bg-[var(--lg-accent-soft)] focus:bg-[var(--lg-accent-soft)]'
                   }`}
-                  onClick={() => {
-                    // Focus the trigger first so a dialog opened from here can give focus back.
-                    refs.domReference.current?.focus();
-                    setOpen(false);
-                    item.run();
-                  }}
+                  {...getItemProps({
+                    onClick: () => {
+                      // Focus the trigger first so a dialog opened from here can give focus back.
+                      refs.domReference.current?.focus();
+                      setOpen(false);
+                      item.run();
+                    },
+                  })}
                 >
                   {item.label}
                 </button>
@@ -279,23 +321,31 @@ function PageActionsMenu({
   const dnd = usePageTreeDnd();
   const actions = useContext(SidebarTreeActionsContext);
   const entries: Record<PageMenuAction, RowMenuItem> = {
-    permissions: { label: '分享与权限', run: () => onPageAction('permissions', node) },
+    permissions: { label: '权限设置', run: () => onPageAction('permissions', node) },
     child: { label: '新建子页面', run: () => onCreateChild(node) },
-    rename: { label: '重命名', run: () => onPageAction('rename', node) },
-    link: { label: '修改链接', run: () => onPageAction('link', node) },
-    move: { label: '移动', run: () => onPageAction('move', node) },
+    rename: { label: '改标题', run: () => onPageAction('rename', node) },
+    link: { label: '改链接', run: () => onPageAction('link', node) },
+    move: { label: '移动到…', run: () => onPageAction('move', node) },
     delete: { label: '删除', danger: true, run: () => onPageAction('delete', node) },
+  };
+  const copyLink: RowMenuItem = {
+    label: '复制链接',
+    run: () =>
+      void copyText(new URL(node.url, window.location.origin).href).then(
+        () => toast.success('已复制页面链接'),
+        () => toast.error('复制失败，浏览器拒绝了剪贴板访问'),
+      ),
   };
   const access = pageMenuAccess(node);
   const steps = dnd && actions && node.id ? treeStepPlans(dnd.index, node.id) : {};
-  const items = access.actions.flatMap((action) => {
+  const items = [copyLink, ...access.actions.flatMap((action) => {
     if (action !== 'move') return [entries[action]];
     return [
       ...(steps.up ? [{ label: '上移', run: () => actions!.onStep(node, steps.up!) }] : []),
       ...(steps.down ? [{ label: '下移', run: () => actions!.onStep(node, steps.down!) }] : []),
       entries.move,
     ];
-  });
+  })];
   return <RowMenu label={`页面操作：${node.name}`} items={items} note={access.note} />;
 }
 
@@ -309,7 +359,7 @@ function FolderActionsMenu({ folder }: { folder: PageFolderNode & { path: string
         { label: '在此目录新建页面', run: () => actions.onFolderAction('child', folder) },
         { label: '创建目录首页', run: () => actions.onFolderAction('home', folder) },
       ]}
-      note="创建首页后，目录就能像页面一样重命名、移动和设置权限。"
+      note="创建首页后，目录就能像页面一样改标题、移动和设置权限。"
     />
   );
 }
@@ -377,7 +427,7 @@ function PageRowActions({
         aria-label={isFavorite(node) ? `取消收藏：${node.name}` : `收藏：${node.name}`}
         title={isFavorite(node) ? '取消收藏' : '收藏页面'}
         onClick={() => onToggleFavorite(node)}
-        className="lg-mobile-touch-visible absolute end-7 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 touch-manipulation items-center justify-center rounded-md text-[var(--lg-text-3)] opacity-0 transition focus-visible:opacity-100 group-hover:opacity-100 hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-amber)]"
+        className={`lg-mobile-touch-visible absolute ${canWrite ? 'end-8' : 'end-1'} top-1/2 inline-flex h-7 w-7 -translate-y-1/2 touch-manipulation items-center justify-center rounded-md text-[var(--lg-text-3)] opacity-0 transition focus-visible:opacity-100 group-hover:opacity-100 hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-amber)]`}
       >
         <Star
           className={isFavorite(node) ? 'fill-[var(--lg-amber)] text-[var(--lg-amber)]' : ''}
@@ -446,6 +496,7 @@ function SidebarTree({
                   href={node.url}
                   draggable={canWrite && canDragTreePage(node) ? true : undefined}
                   data-tree-row
+                  data-row-actions={canWrite ? 2 : 1}
                   data-active={active ? 'true' : 'false'}
                   onClick={() => {
                     onPageOpen(node);
@@ -517,6 +568,7 @@ function SidebarTree({
                   draggable={canWrite && canDragTreePage(home) ? true : undefined}
                   data-tree-row
                   data-folder-home
+                  data-row-actions={canWrite ? 2 : 1}
                   data-active={isOpenPage(pathname, home.url) ? 'true' : 'false'}
                   onClick={() => {
                     onPageOpen(home);
@@ -654,6 +706,7 @@ function SidebarBody({
 }) {
   const rootDrop = usePageTreeRootDrop();
   const treeScrollRef = usePageTreeAutoScroll();
+  const shortcut = useSearchShortcutLabel();
   const sky = useContext(SkyShellContext);
   const spaceName = spaces.find((item) => item.slug === activeSpace)?.name || activeSpace;
   const switcher = (
@@ -736,7 +789,7 @@ function SidebarBody({
           <Search className="h-3.5 w-3.5" strokeWidth={1.9} />
           <span>搜索文档</span>
         </span>
-        <span className="lg-kbd">⌘K</span>
+        {shortcut && !isMobile && <span className="lg-kbd">{shortcut}</span>}
       </button>
       )}
 
@@ -749,9 +802,9 @@ function SidebarBody({
                 <span>收藏</span>
               </div>
               <div className="flex flex-col gap-0.5">
-                {favoritePages.slice(0, 6).map((page) => (
+                {favoritePages.map((page) => (
                   <Link
-                    key={page.url}
+                    key={page.id ?? page.url}
                     href={page.url}
                     onClick={() => {
                       onPageOpen(page);
@@ -775,7 +828,7 @@ function SidebarBody({
               <div className="flex flex-col gap-0.5">
                 {recentPages.slice(0, 6).map((page) => (
                   <Link
-                    key={pagePreferenceKey(page.space, page.path)}
+                    key={page.id ?? pagePreferenceKey(page.space, page.path)}
                     href={page.url}
                     onClick={() => {
                       onPageOpen(page);
@@ -857,7 +910,7 @@ type LinkPreview = {
 };
 
 const PAGE_ACTION_TITLES: Record<Exclude<PageActionKind, 'permissions'>, string> = {
-  rename: '重命名页面',
+  rename: '修改标题',
   link: '修改链接',
   move: '移动页面',
   delete: '删除页面',
@@ -947,7 +1000,7 @@ function PageActionDialog({
         onCompleted({ deleted: true });
       } else if (action === 'rename') {
         await api('/api/admin/doc', 'PATCH', { space, path: node.path, title: pageTitle.trim(), ...version });
-        toast.success('页面已重命名，链接未变');
+        toast.success('标题已修改，链接未变');
         onCompleted({ title: pageTitle.trim() });
       } else if (action === 'link' && !preview) {
         setPreview(await api<LinkPreview>('/api/admin/doc', 'PATCH', { ...linkRequest, preview: true, ...version }));
@@ -1051,7 +1104,7 @@ function PageActionDialog({
             页面标题
             <input className="lg-input" value={pageTitle} onChange={(event) => setPageTitle(event.target.value)} data-autofocus />
             <span className="break-all text-[11.5px] font-normal text-[var(--lg-text-3)]">
-              只改标题。链接保持 {readableUrl(pageLink(space, node.path))}，要改链接请用“修改链接”。
+              只改标题。链接保持 {readableUrl(pageLink(space, node.path))}，要改链接请用“改链接”。
             </span>
           </label>
         )}
@@ -1183,7 +1236,7 @@ type PagePermissionGrantState = {
 const ACCESS_LEVELS = { none: '无法访问', viewer: '可查看', editor: '可编辑', manager: '可管理' } as const;
 
 const SELF_LOCKOUT_MESSAGE =
-  '保存后你将无法访问本页。请在页面授权里加上你自己（还要继续管理权限请选 manager），再保存。';
+  '保存后你将无法访问本页。请在页面授权里加上你自己（还要继续管理权限请选“可管理”），再保存。';
 
 function accessReason(subject: AccessSubject): string {
   if (subject.reason === 'space_admin') return '空间管理员，不受页面限制';
@@ -1227,7 +1280,7 @@ function EffectiveAccessSummary({ effective }: { effective: EffectiveAccess }) {
       )}
       <p className="mt-1.5 text-[11px] text-[var(--lg-text-3)]">
         按已保存的设置计算。
-        {subjects && '名单含空间成员和本页授权对象，不含公开访问者和只在父页面授权的对象。API Key 还受 scope 和路径范围限制。'}
+        {subjects && '名单含空间成员和本页授权对象，不含公开访问者和只在父页面授权的对象。API Key 还受授权范围和路径范围限制。'}
       </p>
     </section>
   );
@@ -1251,6 +1304,8 @@ function PagePermissionDialog({
   const [grantSelf, setGrantSelf] = useState<Parameters<typeof locksSelfOut>[0] | null>(null);
   const [loading, setLoading] = useState(true);
   const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const manager = !effective || effective.viewer.level === 'manager';
@@ -1259,12 +1314,13 @@ function PagePermissionDialog({
   useEffect(() => {
     if (!node.id) {
       setLoading(false);
-      setError('当前页面缺少稳定 ID，请刷新后重试');
+      setLoadError('当前页面缺少稳定 ID，请刷新后重试');
       return;
     }
     let cancelled = false;
     setLoading(true);
     setLoaded(false);
+    setLoadError(null);
     void api<{
       accessMode: PageAccessMode;
       grants: PagePermissionGrantState[];
@@ -1285,7 +1341,7 @@ function PagePermissionDialog({
         setError(null);
       })
       .catch((err) => {
-        if (!cancelled) setError((err as Error).message || '读取页面权限失败');
+        if (!cancelled) setLoadError((err as Error).message || '读取页面权限失败');
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -1293,14 +1349,14 @@ function PagePermissionDialog({
     return () => {
       cancelled = true;
     };
-  }, [node.id, space]);
+  }, [node.id, space, attempt]);
 
   function updateGrant(index: number, patch: Partial<PagePermissionGrantState>) {
     setGrants((current) => current.map((grant, position) => (position === index ? { ...grant, ...patch } : grant)));
   }
 
   async function save() {
-    if (!node.id) return;
+    if (!node.id || !loaded) return;
     if (restricted && grants.some((grant) => !grant.subjectId)) {
       setError('请为每条授权选择对象，或移除空白行');
       return;
@@ -1344,13 +1400,13 @@ function PagePermissionDialog({
     <ModalDialog
       labelledBy="page-permission-title"
       className="max-w-[600px]"
-      view={loading ? 'loading' : 'ready'}
+      view={loading ? 'loading' : loaded ? 'ready' : 'failed'}
       busy={busy}
       onClose={onClose}
       onSubmit={() => void save()}
     >
       <div className="mb-5">
-        <div className="text-[11px] text-[var(--lg-text-3)]">分享与权限 · {spaceName}</div>
+        <div className="text-[11px] text-[var(--lg-text-3)]">页面权限 · {spaceName}</div>
         <h2 id="page-permission-title" className="mt-1 text-[17px] font-semibold text-[var(--lg-text)]">
           {node.name}
         </h2>
@@ -1359,6 +1415,11 @@ function PagePermissionDialog({
 
       {loading ? (
         <p className="rounded-[10px] bg-[var(--lg-accent-soft)] px-3 py-3 text-[12.5px] text-[var(--lg-text-2)]">正在读取当前权限…</p>
+      ) : !loaded ? (
+        <div role="alert" className="rounded-[10px] bg-[var(--lg-red-soft)] px-3 py-3 text-[12.5px] text-[var(--lg-text)]">
+          <p>没能读取本页的权限设置，为免误改，暂不显示表单。</p>
+          {loadError && <p className="mt-1 text-[12px] text-[var(--lg-text-2)]">{loadError}</p>}
+        </div>
       ) : (
         <>
           {effective && <EffectiveAccessSummary effective={effective} />}
@@ -1467,9 +1528,9 @@ function PagePermissionDialog({
                     value={grant.role}
                     onChange={(event) => updateGrant(index, { role: event.target.value as PagePermissionRole })}
                   >
-                    <option value="viewer">viewer · 阅读</option>
-                    <option value="editor">editor · 编辑</option>
-                    <option value="manager">manager · 管理</option>
+                    <option value="viewer">可查看</option>
+                    <option value="editor">可编辑</option>
+                    <option value="manager">可管理</option>
                   </select>
                   <button
                     type="button"
@@ -1495,10 +1556,20 @@ function PagePermissionDialog({
 
       {error && <p className="mt-3 text-[12px] text-[var(--lg-red)]">{error}</p>}
       <div className="mt-5 flex justify-end gap-2.5">
-        <button type="button" className="lg-btn" onClick={onClose} disabled={busy}>取消</button>
-        <PrimaryActionButton type="submit" loading={busy} disabled={!loaded || !manager}>
-          保存权限
-        </PrimaryActionButton>
+        <button type="button" className="lg-btn" onClick={onClose} disabled={busy}>
+          {loading || loaded ? '取消' : '关闭'}
+        </button>
+        {loading || loaded ? (
+          <PrimaryActionButton type="submit" loading={busy} disabled={!loaded || !manager}>
+            保存权限
+          </PrimaryActionButton>
+        ) : (
+          node.id && (
+            <button type="button" className="lg-btn" data-autofocus onClick={() => setAttempt((count) => count + 1)}>
+              重试
+            </button>
+          )
+        )}
       </div>
     </ModalDialog>
   );
@@ -1552,7 +1623,7 @@ export function AppShell({
   const updatePagePreferences = useCallback((update: (previous: PagePreferences) => PagePreferences) => {
     setPagePreferences((previous) => {
       const next = update(previous);
-      writePagePreferences(next);
+      if (next !== previous) writePagePreferences(next);
       return next;
     });
   }, []);
@@ -1598,14 +1669,25 @@ export function AppShell({
     signaturesBySpace[activeSpace] ?? (activeSpace === DEFAULT_SPACE_SLUG ? rendered : '');
   const activePages = useMemo(() => collectPageNodes(activeTree), [activeTree]);
   const activeSpaceName = spaces.find((item) => item.slug === activeSpace)?.name || activeSpace;
-  const recentPages = useMemo(
-    () => visibleRecentPages(pagePreferences.recent, activeSpace, activePages),
-    [activePages, activeSpace, pagePreferences.recent],
-  );
+  const openPage = useMemo(() => activePages.find((page) => isOpenPage(pathname, page.url)), [activePages, pathname]);
   const favoritePages = useMemo(
-    () => activePages.filter((page) => pagePreferences.favorites.includes(pagePreferenceKey(activeSpace, page.path))),
-    [activePages, activeSpace, pagePreferences.favorites],
+    () => activePages.filter((page) => isFavoritePage(pagePreferences, activeSpace, page)),
+    [activePages, activeSpace, pagePreferences],
   );
+  const recentPages = useMemo(
+    () =>
+      visibleRecentPages(
+        pagePreferences.recent,
+        activeSpace,
+        activePages,
+        (page) => page === openPage || favoritePages.includes(page),
+      ),
+    [activePages, activeSpace, favoritePages, openPage, pagePreferences.recent],
+  );
+
+  useEffect(() => {
+    updatePagePreferences((previous) => adoptFavoriteIds(previous, activeSpace, activePages));
+  }, [activePages, activeSpace, updatePagePreferences]);
   const breadcrumbs = useMemo(
     () => findPageCrumbs(activeTree, pathname),
     [activeTree, pathname],
@@ -1638,13 +1720,13 @@ export function AppShell({
   );
 
   const isFavorite = useCallback(
-    (node: PageLinkNode) => pagePreferences.favorites.includes(pagePreferenceKey(activeSpace, node.path)),
-    [activeSpace, pagePreferences.favorites],
+    (node: PageLinkNode) => isFavoritePage(pagePreferences, activeSpace, node),
+    [activeSpace, pagePreferences],
   );
 
   const handleToggleFavorite = useCallback(
     (node: PageLinkNode) => {
-      updatePagePreferences((previous) => toggleFavorite(previous, activeSpace, node.path));
+      updatePagePreferences((previous) => toggleFavorite(previous, activeSpace, node));
     },
     [activeSpace, updatePagePreferences],
   );
@@ -1657,6 +1739,7 @@ export function AppShell({
           path: node.path,
           name: node.name,
           url: node.url,
+          ...(node.id ? { id: node.id } : {}),
         }),
       );
     },
@@ -1664,13 +1747,8 @@ export function AppShell({
   );
 
   useEffect(() => {
-    const currentPage = activePages.find((page) => {
-      const editUrl = `/edit${page.url.replace(/^\/docs/, '')}`;
-      return pathname === page.url || pathname === editUrl;
-    });
-    if (!currentPage) return;
-    handlePageOpen(currentPage);
-  }, [activePages, handlePageOpen, pathname]);
+    if (openPage) handlePageOpen(openPage);
+  }, [handlePageOpen, openPage]);
 
   const handleToggleFolder = useCallback(
     (key: string, open: boolean) => {
@@ -1761,6 +1839,25 @@ export function AppShell({
   useEffect(() => {
     setMobileOpen(false);
   }, [pathname]);
+
+  const drawerRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const drawer = drawerRef.current;
+    (drawer?.querySelector<HTMLElement>('[aria-label="关闭导航抽屉"]') ?? drawer)?.focus();
+    const desktop = window.matchMedia('(min-width: 1024px)');
+    const closeOnDesktop = () => {
+      if (desktop.matches) setMobileOpen(false);
+    };
+    desktop.addEventListener('change', closeOnDesktop);
+    return () => {
+      desktop.removeEventListener('change', closeOnDesktop);
+      // A dialog or the search opened from the drawer keeps the focus.
+      const other = document.querySelector('[role="dialog"]:not([data-mobile-drawer]), [role="alertdialog"]');
+      if (opener?.isConnected && !other) opener.focus();
+    };
+  }, [mobileOpen]);
 
   useEffect(() => {
     if (typeof document === 'undefined' || !mobileOpen) return;
@@ -1859,12 +1956,18 @@ export function AppShell({
               className="fixed inset-0 z-40 bg-black/25 backdrop-blur-[4px] lg:hidden"
             />
             <motion.aside
+              ref={drawerRef}
+              role="dialog"
+              aria-modal="true"
+              data-mobile-drawer
               aria-label="移动端文档目录"
+              tabIndex={-1}
+              onKeyDown={(event) => keepDrawerKeys(event, () => setMobileOpen(false))}
               initial={{ x: '-100%' }}
               animate={{ x: 0 }}
               exit={{ x: '-100%' }}
               transition={APPLE_SPRING}
-              className="lg-mobile-drawer fixed inset-y-0 left-0 z-50 border-r border-[var(--lg-border)] bg-[var(--lg-canvas)] shadow-[var(--lg-shadow-float)] lg:hidden"
+              className="lg-mobile-drawer fixed inset-y-0 left-0 z-50 border-r border-[var(--lg-border)] bg-[var(--lg-canvas)] shadow-[var(--lg-shadow-float)] outline-none lg:hidden"
             >
               <PageTreeDragOff>
               <SidebarBody
@@ -1897,7 +2000,7 @@ export function AppShell({
       </AnimatePresence>
 
       {/* Right Zone: Single Unified Architectural Workspace Sheet */}
-      <div data-sky="stage" className="flex min-w-0 flex-1 flex-col p-2 sm:p-3 lg:ps-1">
+      <div data-sky="stage" inert={mobileOpen} className="flex min-w-0 flex-1 flex-col p-2 sm:p-3 lg:ps-1">
         <div className="lg-sheet flex min-h-[calc(100dvh-16px)] flex-1 flex-col sm:min-h-[calc(100dvh-24px)]">
           {sky ? (
             <SkyTopBar
@@ -1955,32 +2058,24 @@ export function AppShell({
             onCompleted={({ nextPath, title, deleted }) => {
               const currentPage = pageAction.node;
               updatePagePreferences((previous) => {
+                if (deleted) return forgetPage(previous, activeSpace, currentPage);
                 const fromKey = pagePreferenceKey(activeSpace, currentPage.path);
+                const isCurrent = (item: RecentPagePreference) =>
+                  item.id && currentPage.id ? item.id === currentPage.id : pagePreferenceKey(item.space, item.path) === fromKey;
                 if (title) {
                   return {
                     ...previous,
-                    recent: previous.recent.map((item) =>
-                      pagePreferenceKey(item.space, item.path) === fromKey ? { ...item, name: title } : item,
-                    ),
+                    recent: previous.recent.map((item) => (isCurrent(item) ? { ...item, name: title } : item)),
                   };
                 }
-                if (nextPath) {
-                  const toKey = pagePreferenceKey(activeSpace, nextPath);
-                  return {
-                    ...previous,
-                    favorites: previous.favorites.map((item) => (item === fromKey ? toKey : item)),
-                    recent: previous.recent.map((item) =>
-                      pagePreferenceKey(item.space, item.path) === fromKey
-                        ? { ...item, path: nextPath, url: docsPathForDocument(activeSpace, nextPath) }
-                        : item,
-                    ),
-                  };
-                }
-                if (!deleted) return previous;
+                if (!nextPath) return previous;
+                const toKey = pagePreferenceKey(activeSpace, nextPath);
                 return {
                   ...previous,
-                  favorites: previous.favorites.filter((item) => item !== fromKey),
-                  recent: previous.recent.filter((item) => pagePreferenceKey(item.space, item.path) !== fromKey),
+                  favorites: previous.favorites.map((item) => (item === fromKey ? toKey : item)),
+                  recent: previous.recent.map((item) =>
+                    isCurrent(item) ? { ...item, path: nextPath, url: docsPathForDocument(activeSpace, nextPath) } : item,
+                  ),
                 };
               });
               const editedPath = `/edit${currentPage.url.replace(/^\/docs/, '')}`;

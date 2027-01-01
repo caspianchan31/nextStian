@@ -143,4 +143,21 @@ describe('search in ⌘K', () => {
     });
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
+
+  it('leaves Ctrl+K alone while another modal dialog is open', async () => {
+    await act(async () => root.render(createElement(CommandPalette, { open: false, onOpenChange })));
+    const press = () =>
+      act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+      });
+    const modal = document.body.appendChild(document.createElement('div'));
+    modal.setAttribute('aria-modal', 'true');
+
+    await press();
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    modal.remove();
+    await press();
+    expect(onOpenChange).toHaveBeenCalledWith(true);
+  });
 });
