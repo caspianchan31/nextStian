@@ -1055,6 +1055,7 @@ export function CreateDatabaseButton({ space, documentId, version }: { space: st
     <button
       type="button"
       className="lg-btn"
+      data-sky-keep
       disabled={busy}
       onClick={async () => {
         setBusy(true);
