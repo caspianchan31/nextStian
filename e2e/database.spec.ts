@@ -122,6 +122,8 @@ for (const width of [1440, 390]) {
       await expect(listed).toHaveCount(0);
       const day = Number(today.slice(8));
       const target = `${today.slice(0, 8)}${String(day < 28 ? day + 1 : day - 1).padStart(2, '0')}`;
+      // Bring the week into the middle of the screen so the fixed top bar does not cover it.
+      await cell.evaluate((element) => element.scrollIntoView({ block: 'center' }));
       const from = await cell.getByText('会议').boundingBox();
       const to = await page.locator(`.nx-calendar [data-date="${target}"]`).first().boundingBox();
       expect(from && to).toBeTruthy();
