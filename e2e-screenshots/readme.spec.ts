@@ -164,7 +164,7 @@ test('README screenshots', async ({ browser, baseURL, playwright }) => {
     await setup.context().storageState({ path: OWNER_STATE });
 
     await setup.getByLabel('绑定邮箱').fill(EDITOR.email);
-    await setup.getByRole('group', { name: '选择对方能做什么' }).getByRole('button', { name: '可编辑' }).click();
+    await setup.getByRole('group', { name: '选择对方能做什么' }).getByRole('button', { name: '编辑者' }).click();
     await setup.getByRole('button', { name: '生成邀请链接' }).click();
     const inviteLink = setup.locator('code').filter({ hasText: '/invite/' });
     await expect(inviteLink).toBeVisible();

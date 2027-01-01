@@ -7,7 +7,7 @@ test('a read-only invitee signs up and sees no write controls', async ({ page, n
 
   await page.goto('/keys');
   await page.getByLabel('绑定邮箱').fill(`viewer-${tag}@example.com`);
-  await page.getByRole('group', { name: '选择对方能做什么' }).getByRole('button', { name: '只读' }).click();
+  await page.getByRole('group', { name: '选择对方能做什么' }).getByRole('button', { name: '读者' }).click();
   await page.getByRole('button', { name: '生成邀请链接' }).click();
   const inviteLink = page.locator('code').filter({ hasText: '/invite/' });
   await expect(inviteLink).toBeVisible();
@@ -15,7 +15,7 @@ test('a read-only invitee signs up and sees no write controls', async ({ page, n
 
   const viewer = await newGuestPage();
   await viewer.goto(inviteUrl);
-  await expect(viewer.getByText('受邀权限 · 只读')).toBeVisible();
+  await expect(viewer.getByText('受邀权限 · 读者')).toBeVisible();
   await viewer.getByLabel('你的姓名').fill(`Viewer ${tag}`);
   await viewer.getByPlaceholder('设置高强度密码…').fill(`Viewer-${randomBytes(9).toString('hex')}`);
   await viewer.getByRole('button', { name: '创建账号并登录' }).click();

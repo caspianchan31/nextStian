@@ -784,6 +784,7 @@ describe('HTTP asset routes, strict 404 cross-space isolation, security headers 
       name: 'Blocked Upload Key',
       scopes: ['read', 'write'],
       pathPrefixes: ['*'],
+      writeMode: 'direct',
       spaceSlugs: ['main'],
     });
     await updateSpace(owner.principal, 'main', { allowMcpWrite: false });
@@ -842,6 +843,7 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
       name: 'MCP Uploader',
       scopes: ['read', 'write'],
       pathPrefixes: ['*'],
+      writeMode: 'direct',
       spaceSlugs: ['main'],
     });
     const apiPrincipal = await verifyToken(apiToken);
@@ -1028,6 +1030,7 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
       name: 'Revocable Key',
       scopes: ['read', 'write'],
       pathPrefixes: ['*'],
+      writeMode: 'direct',
       spaceSlugs: ['eng'],
     });
     const principal1 = (await verifyToken(issuedKey1.token))!;
@@ -1049,6 +1052,7 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
       name: 'MCP Toggle Key',
       scopes: ['read', 'write'],
       pathPrefixes: ['*'],
+      writeMode: 'direct',
       spaceSlugs: ['eng'],
     });
     const principal2 = (await verifyToken(issuedKey2.token))!;
@@ -1100,6 +1104,7 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
       name: 'MCP Subtree Only Key',
       scopes: ['read', 'write', 'delete'],
       pathPrefixes: ['main/mcp/*'],
+      writeMode: 'direct',
       spaceSlugs: ['main'],
     });
     const scopedPrincipal = (await verifyToken(scopedKey.token))!;
@@ -1132,6 +1137,7 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
       name: 'Full Main Key',
       scopes: ['read', 'write', 'delete'],
       pathPrefixes: ['*'],
+      writeMode: 'direct',
       spaceSlugs: ['main'],
     });
     const fullPrincipal = (await verifyToken(fullKey.token))!;

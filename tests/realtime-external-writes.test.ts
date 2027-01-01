@@ -75,6 +75,7 @@ beforeEach(async () => {
     name: 'Room bot',
     scopes: ['read', 'write'],
     pathPrefixes: ['*'],
+    writeMode: 'direct',
     spaceIds: [DEFAULT_SPACE_ID],
   }));
   bot = (await verifyToken(token))!;

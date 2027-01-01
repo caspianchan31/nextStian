@@ -112,10 +112,10 @@ export const VISIBILITY_META: Record<
 };
 
 export const SPACE_ROLE_LABELS: Record<SpaceRole, string> = {
-  owner: 'Owner',
-  admin: 'Admin',
-  editor: 'Editor',
-  viewer: 'Viewer',
+  owner: '所有者',
+  admin: '管理员',
+  editor: '编辑者',
+  viewer: '读者',
 };
 
 export function validateClientSpaceSlug(raw: string): string | null {

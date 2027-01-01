@@ -1091,8 +1091,13 @@ async function loadLiveKeyPrincipal(db: AppDbOrTx, principalId: string) {
     const oauthPrincipal = await loadOAuthPrincipalByTokenId(principalId);
     if (oauthPrincipal) return oauthPrincipal;
   }
-  if (!found || found.key.revokedAt !== null || found.ownerDisabledAt !== null) {
-    throw new DocsError('forbidden', 'API key has been revoked or its owner is disabled');
+  if (
+    !found ||
+    found.key.revokedAt !== null ||
+    found.ownerDisabledAt !== null ||
+    (found.key.expiresAt !== null && found.key.expiresAt.getTime() <= Date.now())
+  ) {
+    throw new DocsError('forbidden', 'API key has been revoked or has expired, or its owner is disabled');
   }
 
   const ownerRole = isValidUserRole(found.ownerRole) ? found.ownerRole : 'member';

@@ -1449,6 +1449,7 @@ describe('Wave R2B hardening: stem conflict, strict meta, prefix case bypass, si
       name: 'MCP Header Test Key',
       scopes: ['read', 'write'],
       pathPrefixes: ['content/docs/*'],
+      writeMode: 'direct',
     });
     await docs.createDoc(adminUser, {
       path: 'main/mcp/overview.mdx',
@@ -3050,6 +3051,7 @@ describe('Wave R1B hardening: bound key prefixes, no-guess write fallback, REST 
       name: 'Priv Call Key',
       scopes: ['read', 'write'],
       pathPrefixes: ['content/docs/*'],
+      writeMode: 'direct',
       spaceIds: ['space_priv_calls'],
     });
     const mainKey = await issueKey(ownerUser, {
@@ -3204,12 +3206,14 @@ describe('v0.4 Wave 3: MCP media tools (create_asset_upload & list_assets) and p
         name: 'Private Media Bot',
         scopes: ['read', 'write'],
         pathPrefixes: ['priv-media/*'],
+        writeMode: 'direct',
         spaceIds: ['space_priv_media'],
       });
       const mainOnlyIssued = await issueKey(ownerUser, {
         name: 'Main Only Bot',
         scopes: ['read', 'write'],
         pathPrefixes: ['main/*'],
+        writeMode: 'direct',
         spaceIds: [DEFAULT_SPACE_ID],
       });
 
@@ -3367,6 +3371,7 @@ describe('v0.4 Wave 3: MCP media tools (create_asset_upload & list_assets) and p
           name: 'Prefix Restricted Media Bot',
           scopes: ['read', 'write'],
           pathPrefixes: ['main/mcp/*'],
+          writeMode: 'direct',
           spaceIds: [DEFAULT_SPACE_ID],
         });
         const prefixPrincipal = createApiKeyPrincipal({

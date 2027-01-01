@@ -65,6 +65,7 @@ async function scopedKey(prefixes: string[]) {
     name: `scoped-${prefixes.join('-')}`,
     scopes: ['read', 'write', 'tree', 'delete'],
     pathPrefixes: prefixes,
+    writeMode: 'direct',
     spaceIds: [DEFAULT_SPACE_ID],
   });
   const db = await ensureDbReady();

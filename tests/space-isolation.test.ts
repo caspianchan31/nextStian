@@ -184,7 +184,7 @@ async function issueUserKey(
   const res = await issueKeyRoute(
     makeReq('/api/admin/keys', {
       cookie,
-      body: input,
+      body: { writeMode: 'direct', ...input },
     }),
   );
   expect(res.status).toBe(200);

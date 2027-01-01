@@ -182,6 +182,29 @@ curl -sS https://<你的域名>/.well-known/oauth-authorization-server
 
 生产 HTTPS 回调地址需要配置在 `NEXTSTIAN_OAUTH_ALLOWED_REDIRECT_URIS`。HTTP 回调只允许 localhost、127.0.0.1 和 ::1，避免开放重定向。
 
+## API Key 签发与有效期
+
+在 `/keys` 页面签发，或调用 `POST /api/admin/keys`：
+
+```json
+{
+  "name": "CI bot",
+  "scopes": ["read", "write"],
+  "pathPrefixes": ["*"],
+  "spaceIds": ["space_main"],
+  "writeMode": "direct",
+  "expiresInDays": 90
+}
+```
+
+- `writeMode`：`propose` 或 `direct`，不传时为 `propose`，写入先进 `/proposals` 等人批准。需要立即写入的 Key 要显式传 `"direct"`。升级前签发的 Key 保持原来的写入方式。空间的 `allow_mcp_write` 默认值不受影响。
+- `expiresInDays`：`30`、`90`、`365` 或 `null`（永不过期），不传时为 `365`。升级前签发的 Key 都是永不过期。
+- 响应和 `GET /api/admin/keys` 列表里的 Key 带 `expiresAt`（ISO 时间，永不过期时没有这个字段）和 `expired`（布尔值）。`/keys` 列表显示到期日，已过期的会标出来。
+- 到期前 7 天，Key 负责人会在站内通知里收到一次提醒，不会重复发。
+- 过期后 REST 和 MCP 都拒绝这把 Key，返回 `401`：`{"error":"unauthorized","message":"API key has expired"}`。
+- 轮换时新密钥沿用原 Key 的有效期长度，从轮换时起算；永不过期的 Key 轮换后仍永不过期。过期的 Key 也可以轮换后继续使用。
+- OAuth 授权和配对码令牌的有效期规则不变，见上文。
+
 ## API Key 取回
 
 API Key 的校验使用 SHA-256 哈希。服务端另外保存一份加密副本：AES-256-GCM，密钥经 HKDF 从 `BETTER_AUTH_SECRET` 按独立用途标签派生，附加认证数据绑定 Key `id`。创建者本人登录后，可以在任何浏览器的 `/keys` 页面复制自己的 Key。
@@ -197,7 +220,7 @@ API Key 的校验使用 SHA-256 哈希。服务端另外保存一份加密副本
 
 在 `/keys` 页面点击活跃 Key 的“编辑权限”，可以原地修改名称、scope、路径范围、授权空间和写入模式。保存不会重新签发密钥，原来的 Key、`id` 和 Agent 配置继续有效。
 
-HTTP 客户端可以调用 `PUT /api/admin/keys`，请求体需要包含 `id`、`name`、`scopes`、`pathPrefixes` 和 `spaceIds`，`writeMode` 可选为 `direct` 或 `propose`。服务端仍会执行成员角色、空间管理权和路径范围校验。
+HTTP 客户端可以调用 `PUT /api/admin/keys`，请求体需要包含 `id`、`name`、`scopes`、`pathPrefixes` 和 `spaceIds`，`writeMode` 可选为 `direct` 或 `propose`，不传时保持 Key 当前的写入方式。编辑不改变有效期。服务端仍会执行成员角色、空间管理权和路径范围校验。
 
 签发和编辑时，每个授权空间都要有能匹配到它的路径前缀，否则返回 400，`spacesWithoutPaths` 列出缺路径的空间。填 `*` 放行所选空间的全部路径，或按空间填写，例如 `main/*, team/docs/*`。只选一个空间时可以省略空间 slug。早先保存的 Key 只要空间和路径不变，仍可改名和修改 scope。
 
@@ -213,6 +236,6 @@ API Key 的有效权限在每个请求边界重新计算，结果同时受以下
 | `editor` | `read`、`write`、`tree`、`delete` |
 | `admin`、`owner` | `read`、`write`、`tree`、`delete`、`admin` |
 
-`writeMode` 默认为 `direct`。`propose` 下，MCP 的 `create_doc`、`patch_section`、`replace_doc`、`update_frontmatter`、`batch_write` 和 REST 的 `POST`、`PUT /api/v1/pages` 会改为提交提案（REST 新建返回 `201` 和一条提案），由人审核后生效；`move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`、REST 删除页面、恢复版本、删除和恢复附件不会进入审批队列，直接返回 `403`。图片可以上传，批准提案前不公开。OAuth 授权选择“先提交提案”时规则相同。空间关闭 `allow_mcp_write` 后，API Key 在该空间只保留 `read`。
+新签发的 API Key `writeMode` 默认为 `propose`，升级前签发的 Key 保持原值。`propose` 下，MCP 的 `create_doc`、`patch_section`、`replace_doc`、`update_frontmatter`、`batch_write` 和 REST 的 `POST`、`PUT /api/v1/pages` 会改为提交提案（REST 新建返回 `201` 和一条提案），由人审核后生效；`move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`、REST 删除页面、恢复版本、删除和恢复附件不会进入审批队列，直接返回 `403`。图片可以上传，批准提案前不公开。OAuth 授权选择“先提交提案”时规则相同。空间关闭 `allow_mcp_write` 后，API Key 在该空间只保留 `read`。
 
 权限变更、Key 吊销、成员移除、角色降级和 `allow_mcp_write` 变更会影响下一次请求。成员关系变化会按当前空间可见性和角色重新收窄权限，令牌本身不会因为每一次成员变化而重签发。已建立的 Streamable HTTP 连接不会缓存旧的授权结果。

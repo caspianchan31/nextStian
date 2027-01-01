@@ -919,7 +919,7 @@ export function ProposalsView({
               <div data-sky="actions-note" className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--lg-text-3)]">
                 <span>
                   {!canReviewActiveSpace
-                    ? '你在这个空间只读，编辑者或管理员才能审批。'
+                    ? '你在这个空间是读者，编辑者或管理员才能审批。'
                     : detail.status === 'pending' && !versionMismatch && !targetDeleted
                       ? typeof detail.rebasedContent === 'string'
                         ? `页面在提交后有了新版本，但这一节没变；合并时只把这一节套到当前版本，生成 v${nextVersionPreview} 快照并刷新 /llms.txt`

@@ -316,6 +316,8 @@ export const apiKeys = pgTable(
     pathPrefixes: jsonb('path_prefixes').$type<string[]>().notNull(),
     spaceIds: jsonb('space_ids').$type<string[]>().notNull().default(['space_main']),
     writeMode: text('write_mode').$type<ApiKeyWriteMode>().notNull().default('direct'),
+    /** Null never expires, which is what every key issued before expiry existed keeps. */
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
     lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
@@ -950,7 +952,7 @@ export const notifications = pgTable(
       .notNull()
       .references(() => spaces.id, { onDelete: 'cascade' }),
     type: text('type')
-      .$type<'mention' | 'review_request' | 'review_decision' | 'proposal' | 'webhook_failure'>()
+      .$type<'mention' | 'review_request' | 'review_decision' | 'proposal' | 'webhook_failure' | 'api_key_expiry'>()
       .notNull(),
     sourceId: text('source_id').notNull(),
     actorName: text('actor_name').notNull().default(''),

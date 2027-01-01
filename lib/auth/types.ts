@@ -149,6 +149,15 @@ export function isValidApiKeyWriteMode(value: unknown): value is ApiKeyWriteMode
   return typeof value === 'string' && (API_KEY_WRITE_MODES as readonly string[]).includes(value);
 }
 
+/** Lifetimes a new API key may be issued with; `null` never expires. */
+export const API_KEY_LIFETIME_DAYS = [30, 90, 365] as const;
+export type ApiKeyLifetimeDays = (typeof API_KEY_LIFETIME_DAYS)[number];
+export const DEFAULT_API_KEY_LIFETIME_DAYS: ApiKeyLifetimeDays = 365;
+
+export function isValidApiKeyLifetime(value: unknown): value is ApiKeyLifetimeDays | null {
+  return value === null || (API_KEY_LIFETIME_DAYS as readonly unknown[]).includes(value);
+}
+
 export function isValidProposalAction(value: unknown): value is ProposalAction {
   return typeof value === 'string' && (PROPOSAL_ACTIONS as readonly string[]).includes(value);
 }

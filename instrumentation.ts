@@ -10,6 +10,8 @@ export async function register() {
     startAuditRetentionSweeper();
     const { startAssetPurgeSweeper } = await import('./lib/assets/retention');
     startAssetPurgeSweeper();
+    const { startKeyExpiryReminder } = await import('./lib/auth/key-expiry');
+    startKeyExpiryReminder();
     const { startWebhookOutboxWorker } = await import('./lib/webhooks/dispatcher');
     startWebhookOutboxWorker();
     if (process.env.NEXTSTIAN_REALTIME?.trim() === '1') {

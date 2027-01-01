@@ -274,6 +274,7 @@ describe('expired grants stop working immediately', () => {
       name: 'writer key',
       scopes: ['read', 'write'],
       pathPrefixes: ['*'],
+      writeMode: 'direct',
       spaceSlugs: ['gov'],
     });
 
@@ -536,7 +537,7 @@ describe('audit export', () => {
     await pageAccess(vault.id, 'restricted', []);
     for (const page of [open, vault, child]) await note(SPACE, { marker: `page-${page.title}` }, 'document', page.id);
 
-    const { token } = await issueKey(owner, { name: 'siem', scopes: ['read', 'admin'], pathPrefixes: ['*'], spaceSlugs: ['gov'] });
+    const { token } = await issueKey(owner, { name: 'siem', scopes: ['read', 'admin'], pathPrefixes: ['*'], writeMode: 'direct', spaceSlugs: ['gov'] });
     const exported = await (
       await auditExportGet(request('/api/admin/spaces/gov/audit/export', { token }), { params: Promise.resolve({ slug: 'gov' }) })
     ).text();
@@ -544,7 +545,7 @@ describe('audit export', () => {
     expect(exported).not.toMatch(/page-Vault|page-Child/);
     await expectCode(exportSpaceAudit((await verifyToken(token))!, 'gov', { pageId: vault.id }), 'not_found');
 
-    const narrowed = await issueKey(owner, { name: 'narrow', scopes: ['admin', 'read'], pathPrefixes: ['gov/open'], spaceSlugs: ['gov'] });
+    const narrowed = await issueKey(owner, { name: 'narrow', scopes: ['admin', 'read'], pathPrefixes: ['gov/open'], writeMode: 'direct', spaceSlugs: ['gov'] });
     const scoped = await exportSpaceAudit((await verifyToken(narrowed.token))!, 'gov');
     expect(scoped.events.every((event) => event.targetType === 'document' && event.targetId === open.id)).toBe(true);
 

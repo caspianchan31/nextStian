@@ -12,6 +12,7 @@ import {
   type OidcStatus,
 } from '@/lib/client/governance';
 import { useSessionState } from '@/lib/client/session';
+import { SPACE_ROLE_LABELS } from '@/lib/client/spaces';
 import { ModalDialog } from './ui/modal-dialog';
 
 const CHANGE_META: Record<OidcChange['change'], { label: string; tone?: 'green' | 'amber' | 'red' }> = {
@@ -144,7 +145,7 @@ function OidcSyncSection() {
               <ul className="mt-2 flex flex-col gap-1 text-[var(--lg-text-2)]">
                 {status.mappings.map((item) => (
                   <li key={`${item.groupName}:${item.spaceSlug}:${item.role}`} className="break-all">
-                    <code className="lg-mono">{item.groupName}</code> → {item.spaceSlug} · {item.role}
+                    <code className="lg-mono">{item.groupName}</code> → {item.spaceSlug} · {SPACE_ROLE_LABELS[item.role]}
                   </li>
                 ))}
               </ul>
@@ -227,7 +228,7 @@ function OidcSyncSection() {
                         <span className="lg-mono break-all text-[11.5px] text-[var(--lg-text-3)]">{item.email}</span>
                       </div>
                       <div className="mt-1 break-words text-[11.5px] text-[var(--lg-text-2)]">
-                        空间 {item.spaceSlug} · {item.fromRole ?? '无'} → {item.toRole ?? '无'}
+                        空间 {item.spaceSlug} · {item.fromRole ? SPACE_ROLE_LABELS[item.fromRole] : '无'} → {item.toRole ? SPACE_ROLE_LABELS[item.toRole] : '无'}
                         {item.groups.length > 0 ? ` · 组 ${item.groups.join('、')}` : ''}
                       </div>
                       {item.affectedKeys.length > 0 && (
@@ -251,7 +252,7 @@ function OidcSyncSection() {
                 {status.revocations.map((item) => (
                   <li key={item.id} className="break-words py-2 text-[12px] text-[var(--lg-text-2)]">
                     <span className="font-medium text-[var(--lg-text)]">{item.userName}</span> 失去空间 {item.spaceSlug} 的{' '}
-                    {item.role}
+                    {SPACE_ROLE_LABELS[item.role] ?? item.role}
                     <div className="text-[11px] text-[var(--lg-text-3)]">
                       {formatTime(item.createdAt)}
                       {item.groups.length > 0 ? ` · 当时的组 ${item.groups.join('、')}` : ''}

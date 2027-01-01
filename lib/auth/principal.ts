@@ -68,8 +68,15 @@ export async function resolvePrincipal(request?: Request | Headers): Promise<Pri
     if (!bearer) {
       return createPrivateAnonymousPrincipal();
     }
-    const keyPrincipal = await verifyToken(bearer);
-    return keyPrincipal ?? createPrivateAnonymousPrincipal();
+    try {
+      return (await verifyToken(bearer)) ?? createPrivateAnonymousPrincipal();
+    } catch (error) {
+      // An expired key is refused with its reason on API requests; pages and sockets just see no one.
+      if (error instanceof DocsError && error.code === 'unauthorized' && !(request instanceof Request)) {
+        return createPrivateAnonymousPrincipal();
+      }
+      throw error;
+    }
   }
 
   // 2. Better Auth session cookie -> re-fetch live user role from DB.

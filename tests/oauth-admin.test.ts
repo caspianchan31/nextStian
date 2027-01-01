@@ -123,7 +123,7 @@ describe('OAuth client administration', () => {
     const client = await register('Bearer Check');
     const grant = await authorize(client.clientId, client.redirectUris[0], owner);
     const tokens = await grant.redeem();
-    const key = await issueKey(owner, { name: 'admin key', scopes: ['read', 'admin'], pathPrefixes: ['*'] });
+    const key = await issueKey(owner, { name: 'admin key', scopes: ['read', 'admin'], pathPrefixes: ['*'], writeMode: 'direct' });
     const attempts: Record<string, string>[] = [
       {},
       { authorization: `Bearer ${tokens.access_token}` },

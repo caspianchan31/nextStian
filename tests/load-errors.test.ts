@@ -95,7 +95,7 @@ describe('the wording of a refused request', () => {
       '「发布流程.mdx」已经存在，请换一个名称或路径。',
     );
     expect(apiErrorMessage(400, { error: 'bad_request', message: 'Cannot remove the last active owner of this space' })).toBe(
-      '空间至少要保留一个 Owner。',
+      '空间至少要保留一个所有者。',
     );
     expect(apiErrorMessage(422, { error: 'invalid_content', message: 'Frontmatter needs a non-empty string "title"' })).toBe(
       '内容格式不符合要求，没有保存。（详情：Frontmatter needs a non-empty string "title"）',

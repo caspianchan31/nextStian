@@ -60,6 +60,7 @@ export const PLATFORM_MIGRATIONS = [
   '0026_proposal_assets',
   '0027_oauth_device_codes',
   '0028_asset_page_purged',
+  '0029_api_key_expiry',
 ] as const;
 
 export function platformContractPayload(origin: string) {

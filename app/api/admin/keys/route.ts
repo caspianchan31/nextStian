@@ -1,6 +1,6 @@
 import { asUser, readBody, str } from '@/lib/auth/guard';
 import { issueKey, listKeys, revokeKey, rotateKey, transferKey, updateKey } from '@/lib/auth/keys';
-import { isValidApiKeyWriteMode, type ApiKeyWriteMode } from '@/lib/auth/types';
+import { isValidApiKeyLifetime, isValidApiKeyWriteMode, type ApiKeyWriteMode } from '@/lib/auth/types';
 import { DocsError } from '@/lib/errors';
 
 const strings = (value: unknown, key: string): string[] => {
@@ -28,6 +28,10 @@ export async function POST(request: Request) {
       }
       writeMode = rawWriteMode;
     }
+    const expiresInDays = body.expiresInDays;
+    if (expiresInDays !== undefined && !isValidApiKeyLifetime(expiresInDays)) {
+      throw new DocsError('bad_request', 'Invalid "expiresInDays": expected 30, 90, 365 or null for no expiry');
+    }
     return issueKey(user, {
       name: str(body, 'name'),
       scopes: strings(body.scopes, 'scopes'),
@@ -35,6 +39,7 @@ export async function POST(request: Request) {
       ...(spaceIds !== undefined ? { spaceIds } : {}),
       ...(spaceSlugs !== undefined ? { spaceSlugs } : {}),
       ...(writeMode !== undefined ? { writeMode } : {}),
+      ...(expiresInDays !== undefined ? { expiresInDays } : {}),
     });
   });
 }

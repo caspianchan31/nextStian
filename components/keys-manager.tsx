@@ -85,6 +85,8 @@ interface Key {
   lastUsedAt?: string;
   revokedAt?: string;
   rotatedAt?: string;
+  expiresAt?: string;
+  expired?: boolean;
   pendingRotation?: boolean;
 }
 
@@ -148,6 +150,17 @@ export function spaceWriteBlock(
   }
   return null;
 }
+
+type KeyLifetimeOption = '30' | '90' | '365' | 'never';
+
+const KEY_LIFETIME_OPTIONS: { id: KeyLifetimeOption; label: string }[] = [
+  { id: '30', label: '30 天' },
+  { id: '90', label: '90 天' },
+  { id: '365', label: '1 年' },
+  { id: 'never', label: '永不过期' },
+];
+
+const formatDate = (iso: string) => new Date(iso).toLocaleDateString('zh-CN');
 
 const ROLE_LABELS: Record<UserRole, string> = { owner: '站点所有者', admin: '管理员', member: '成员' };
 
@@ -1100,7 +1113,8 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
   const [name, setName] = useState('Claude Code');
   const [prefixes, setPrefixes] = useState('*');
   const [scopes, setScopes] = useState<string[]>(['read']);
-  const [writeMode, setWriteMode] = useState<ApiKeyWriteMode>('direct');
+  const [writeMode, setWriteMode] = useState<ApiKeyWriteMode>('propose');
+  const [lifetime, setLifetime] = useState<KeyLifetimeOption>('365');
   // `manual` marks an existing key shown for selecting by hand because the clipboard refused the write.
   const [issued, setIssued] = useState<{ token: string; key: Key; manual?: boolean } | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
@@ -1195,7 +1209,8 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
     setEditingId(null);
     setName('Claude Code');
     setScopes(['read']);
-    setWriteMode('direct');
+    setWriteMode('propose');
+    setLifetime('365');
     setPrefixes('*');
     const main = spaces.find((space) => space.slug === DEFAULT_SPACE_SLUG) ?? spaces[0];
     setSelectedSpaceIds(main ? [main.id] : []);
@@ -1322,7 +1337,12 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span className="truncate font-semibold text-[var(--lg-text)]">{key.name}</span>
-                  {!revoked && <span className="lg-status-dot !h-1.5 !w-1.5" title="活跃中" />}
+                  {!revoked && !key.expired && <span className="lg-status-dot !h-1.5 !w-1.5" title="活跃中" />}
+                  {!revoked && key.expired && (
+                    <span className="lg-chip whitespace-nowrap !text-[10px]" data-tone="red">
+                      已过期
+                    </span>
+                  )}
                   {!revoked && key.pendingRotation && (
                     <span className="lg-chip whitespace-nowrap !text-[10px]" data-tone="amber">
                       待负责人轮换
@@ -1419,7 +1439,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
         },
       }),
       columnHelper.accessor('createdAt', {
-        header: '签发时间',
+        header: '签发 / 到期',
         cell: (info) => {
           const key = info.row.original;
           return (
@@ -1430,6 +1450,19 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               {key.lastUsedAt && !key.revokedAt && (
                 <span className="whitespace-nowrap text-[11px] text-[var(--lg-text-3)]">
                   最近 {formatTime(key.lastUsedAt)}
+                </span>
+              )}
+              {!key.revokedAt && (
+                <span
+                  className={`whitespace-nowrap text-[11px] ${
+                    key.expired ? 'font-semibold text-[var(--lg-red)]' : 'text-[var(--lg-text-3)]'
+                  }`}
+                >
+                  {!key.expiresAt
+                    ? '永不过期'
+                    : key.expired
+                      ? `已于 ${formatDate(key.expiresAt)} 过期`
+                      : `${formatDate(key.expiresAt)} 到期`}
                 </span>
               )}
             </div>
@@ -1554,7 +1587,10 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               setSelected(result.key.id);
               toast.success('Key 权限已更新', { description: `${result.key.name}（原 Key 继续有效）` });
             } else {
-              const result = await api<{ token: string; key: Key }>('/api/admin/keys', 'POST', payload);
+              const result = await api<{ token: string; key: Key }>('/api/admin/keys', 'POST', {
+                ...payload,
+                expiresInDays: lifetime === 'never' ? null : Number(lifetime),
+              });
               setIssued(result);
               setSelected(result.key.id);
               toast.success('API Key 已签发', { description: `${result.key.name}（${result.key.scopes.join(', ')}）` });
@@ -1681,11 +1717,31 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
             layoutId="key-write-mode-pill"
             ariaLabel="切换 API Key 写入策略"
             options={[
-              { id: 'direct', label: '直接写入' },
               { id: 'propose', label: '先提交提案' },
+              { id: 'direct', label: '直接写入' },
             ]}
           />
         </div>
+
+        {!editingKey && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-[11px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] px-3.5 py-2.5 shadow-[var(--lg-shadow-xs)]">
+            <div className="min-w-0">
+              <div className="text-[12px] font-semibold text-[var(--lg-text)]">有效期</div>
+              <p className="mt-0.5 text-[11.5px] text-[var(--lg-text-3)]">
+                {lifetime === 'never'
+                  ? '永不过期：一直有效，直到被吊销。'
+                  : '到期后 REST 和 MCP 都会拒绝这把 Key，到期前 7 天站内通知提醒你。轮换时沿用同样的有效期。'}
+              </p>
+            </div>
+            <SegmentedControl
+              value={lifetime}
+              onChange={setLifetime}
+              layoutId="key-lifetime-pill"
+              ariaLabel="选择 API Key 有效期"
+              options={KEY_LIFETIME_OPTIONS}
+            />
+          </div>
+        )}
 
         <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
           {scopeHelp.map((scope) => {
