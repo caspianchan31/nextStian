@@ -277,16 +277,20 @@ Adds the sky theme as an opt-in appearance; the default appearance is unchanged.
 
 Deleted attachments can be restored for 30 days. Adds a read cache for S3-compatible storage, a storage migration command and a clear upload error when storage is unavailable. The editor preview now matches the published page. See `docs/releases/2026-12-31-v2.1.2-release.md`.
 
-### v2.2 — Writing and Navigation *(Current Release: v2.2.4)*
+### v2.2 — Writing and Navigation *(Released)*
 
 Autosave with merged revisions, image paste and drop, aligned page tree rows with page icons, and less duplicated navigation. v2.2.1 turns block editing on by default. v2.2.2 leaves one entry point for each feature, puts Ask AI inside search, opens folder groups as pages and adds drag sorting. v2.2.3 edits a page in place on the reading page. See the `docs/releases/2026-12-31-v2.2.*-release.md` notes.
+
+### v2.3 — Recovery and AI Control *(Current Release: v2.3.0)*
+
+v2.3.0 lets people choose the spaces, permissions, write mode, page scope and lifetime when they authorize an app, and edit or revoke it later on `/keys`. See `docs/releases/2026-12-31-v2.3.0-release.md`.
 
 ## Planned Order
 
 Order decided on 2026-12-31 and revised the same day. Dates and detailed scope are set per release.
 
 1. **v2.1.1 — Off-site database backups.** Scheduled off-site database backups with a restore drill. This is a deployment change, not a code release. See `docs/planning/2026-12-31-backup-restore-plan.md`.
-2. **v2.3 — Recovery and AI control.** Space recycle bin, clearer restore previews, stale proposal marking, one place to review and revoke keys and apps. One command to back up and restore the database and attachments on both engines.
+2. **v2.3.x — Rest of recovery and AI control.** Space recycle bin, clearer restore previews, stale proposal marking. One command to back up and restore the database and attachments on both engines.
 3. **v2.4 — Take content with you.** Export with images, backlinks and broken link checks.
 4. **v2.5 — Database views.** Table, board and calendar views over page properties.
 5. **v2.6 — Real-time collaboration.** Simultaneous editing on top of the existing revision history.
