@@ -224,6 +224,44 @@ describe('OAuth consent page', () => {
     const html = await response.text();
     expect(html).toContain('<html lang="zh-CN" class="sky">');
     expect(html).toContain('name="color-scheme" content="light"');
+    expect(html).toContain(':root.sky{');
+    expect(html).toContain('.remote{');
+  });
+
+  it('warns before approval that a loopback callback fails when the app runs elsewhere', async () => {
+    const { url } = await authorizeUrl();
+    const { html } = await openConsent(url);
+    expect(html).toContain('这台电脑上的本地程序');
+    const hint = html.indexOf('<p class="remote">');
+    expect(hint).toBeGreaterThan(-1);
+    expect(hint).toBeLessThan(html.indexOf('value="approve"'));
+    expect(html).toContain('应用如果运行在云端或别的电脑上，点允许后会打不开 <code>127.0.0.1</code>');
+    expect(html).toContain('请改用 API Key，见<a href="/keys#connect">接入页</a>');
+  });
+
+  it('shows no loopback hint for a hosted callback', async () => {
+    const hosted = 'https://agent.example.com/oauth/callback';
+    vi.stubEnv('NEXTSTIAN_OAUTH_ALLOWED_REDIRECT_URIS', hosted);
+    try {
+      const client = await registerOAuthClient({ name: 'Hosted Agent', redirectUris: [hosted] });
+      const query = new URLSearchParams({
+        client_id: client.clientId,
+        redirect_uri: hosted,
+        response_type: 'code',
+        code_challenge: createHash('sha256').update(VERIFIER).digest('base64url'),
+        code_challenge_method: 'S256',
+        scope: 'read',
+        state: 'st',
+      });
+      const { response, html } = await openConsent(`${ORIGIN}/api/oauth/authorize?${query}`);
+      expect(response.status).toBe(200);
+      expect(html).toContain('<p class="host">agent.example.com</p>');
+      expect(html).toContain('外部网站');
+      expect(html).not.toContain('<p class="remote">');
+      expect(html).not.toContain('请改用 API Key');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('shows Chinese error pages to browsers and keeps JSON for other clients', async () => {

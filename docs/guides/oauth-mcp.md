@@ -106,6 +106,7 @@ owner 和 admin 可以在 `/keys` 页面查看已注册的客户端、授权账�
 - Claude Code 使用项目 `.mcp.json` 中的通用配置。若当前版本不自动处理 OAuth，可继续使用 API Key 作为兼容方式，命令见仓库 README 的接入章节。
 - Cursor 使用 `.cursor/mcp.json` 中的同一 URL。选择支持 OAuth 的 HTTP MCP 客户端模式后首次连接会打开浏览器授权。
 - Codex 或其他 MCP Agent 使用同一个 `/api/mcp` URL。客户端需要支持 MCP Protected Resource Metadata、OAuth 2.1 Authorization Code + PKCE 和 refresh token。支持这些协议的客户端不需要手工填写 client secret。
+- Codex 或其他 Agent 运行在云端、沙箱或别的电脑上时，OAuth 回调发往的是它那台机器的 `127.0.0.1`，你的浏览器连不上，点「允许访问」后会报拒绝连接，一直是未登录。这种环境请改用 API Key 接入，命令在 `/keys` 页的接入面板里。
 
 ### 手工验证 OAuth 端点
 

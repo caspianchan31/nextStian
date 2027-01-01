@@ -43,6 +43,7 @@ code{font-family:ui-monospace,Consolas,monospace;font-size:.9em}
 .muted{color:var(--muted);font-size:.85rem}
 .target{background:var(--mark);border:2px solid var(--mark-line)}
 .host{font-size:1.35rem;font-weight:700;line-height:1.35}
+.remote{margin-top:.5rem;padding-top:.5rem;border-top:1px solid var(--mark-line)}
 .row{display:flex;gap:.75rem;align-items:center;justify-content:space-between;flex-wrap:wrap}
 .error{background:var(--error-bg);border-color:var(--error);color:var(--error);font-weight:600}
 .option{display:flex;gap:.6rem;align-items:flex-start;padding:.45rem 0;min-height:2.75rem;cursor:pointer}
@@ -89,6 +90,12 @@ const SCOPE_LABELS: Record<string, string> = {
   admin: '管理级操作（包含恢复版本，等同以上全部读写能力）',
 };
 
+const CONNECT_HREF = '/keys#connect';
+
+function remoteHint(hostname: string): string {
+  return `<p class="remote">应用如果运行在云端或别的电脑上，点允许后会打不开 <code>${escapeHtml(hostname)}</code>，一直是未登录。这种情况请改用 API Key，见<a href="${escapeHtml(CONNECT_HREF)}">接入页</a>。</p>`;
+}
+
 export function renderConsentPage(input: {
   clientName: string;
   redirectUri: string;
@@ -128,7 +135,7 @@ export function renderConsentPage(input: {
     '<p class="muted">应用名称由应用自己填写，请以下面的回调地址判断它是谁。</p>',
     input.error ? `<section class="error" role="alert">${escapeHtml(input.error)}</section>` : '',
     `<form method="post">${hiddenInputs(input.hidden)}`,
-    `<section class="target"><h2>授权结果会发送到</h2><p class="host">${escapeHtml(target.host)}</p><p>${local ? '这台电脑上的本地程序' : '外部网站'}</p><p class="muted">回调地址：<code>${escapeHtml(input.redirectUri)}</code></p></section>`,
+    `<section class="target"><h2>授权结果会发送到</h2><p class="host">${escapeHtml(target.host)}</p><p>${local ? '这台电脑上的本地程序' : '外部网站'}</p><p class="muted">回调地址：<code>${escapeHtml(input.redirectUri)}</code></p>${local ? remoteHint(target.hostname) : ''}</section>`,
     accountSection(input.account),
     `<fieldset><legend>可访问的空间（至少选一个）</legend>${spaces}<p class="muted">之后新建的空间不包含在内。页面权限和你的空间角色仍然生效。</p></fieldset>`,
     `<fieldset><legend>权限</legend>${scopes}</fieldset>`,
