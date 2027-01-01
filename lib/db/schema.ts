@@ -973,7 +973,7 @@ export const databaseViews = pgTable(
       .notNull()
       .references(() => documents.id, { onDelete: 'cascade' }),
     name: text('name').notNull(),
-    type: text('type').$type<'table' | 'board'>().notNull().default('table'),
+    type: text('type').$type<'table' | 'board' | 'calendar'>().notNull().default('table'),
     config: jsonb('config').$type<Record<string, unknown>>().notNull().default({}),
     position: integer('position').notNull().default(0),
     version: integer('version').notNull().default(1),

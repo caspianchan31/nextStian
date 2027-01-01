@@ -1,0 +1,52 @@
+/*
+ * FullCalendar's classic theme, with its palette taken from the app's own variables so the
+ * default and sky themes (light and dark) style the calendar without a second palette.
+ * `nx-calendar` is the calendar's scopeClass, so the "+N" popover and the drag copy get it too.
+ */
+.nx-calendar {
+  --fc-classic-button: var(--lg-glass);
+  --fc-classic-button-border: var(--lg-border);
+  --fc-classic-button-strong: var(--lg-accent-soft);
+  --fc-classic-button-strong-border: var(--lg-border-strong);
+  --fc-classic-button-outline: var(--lg-focus-ring);
+  --fc-classic-button-foreground: var(--lg-text);
+
+  --fc-classic-primary: var(--lg-ink);
+  --fc-classic-primary-foreground: var(--lg-ink-fg);
+
+  --fc-classic-event: var(--lg-accent-soft);
+  --fc-classic-event-contrast: var(--lg-text);
+  --fc-classic-background-event: var(--lg-green);
+  --fc-classic-background-event-opacity: 15%;
+  --fc-classic-background-event-foreground-opacity: 50%;
+  --fc-classic-highlight: var(--lg-accent-soft);
+  --fc-classic-today: var(--lg-amber-soft);
+  --fc-classic-now: var(--lg-red);
+
+  --fc-classic-background: var(--lg-glass);
+  --fc-classic-faint: var(--lg-surface-subtle);
+  --fc-classic-muted: var(--lg-accent-soft);
+  --fc-classic-strong: var(--lg-border-strong);
+
+  --fc-classic-foreground: var(--lg-text);
+  --fc-classic-faint-foreground: var(--lg-text-3);
+  --fc-classic-muted-foreground: var(--lg-text-2);
+
+  --fc-classic-border: var(--lg-hairline);
+  --fc-classic-strong-border: var(--lg-border-strong);
+
+  --fc-classic-toolbar-title-font-size: 15px;
+  --fc-classic-toolbar-gap: 8px;
+  --fc-classic-button-font-size: 12.5px;
+  --fc-classic-button-padding: 5px 10px;
+  --fc-classic-icon-button-padding: 5px 8px;
+  --fc-classic-button-radius: 999px;
+  --fc-classic-view-radius: 12px;
+  --fc-classic-day-header-font-size: 11.5px;
+  --fc-classic-day-number-font-size: 12px;
+  --fc-classic-event-font-size: 12px;
+  --fc-classic-event-radius: 6px;
+  --fc-classic-popover-radius: 12px;
+  --fc-classic-popover-shadow: var(--lg-shadow-float);
+  font-size: 13px;
+}

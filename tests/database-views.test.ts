@@ -20,7 +20,13 @@ import {
   updateDatabaseView,
   updatePageProperties,
 } from '@/lib/docs/database';
-import { applyView, boardGroupProperty, rowPropertiesError, type DatabaseDefinition } from '@/lib/docs/database-schema';
+import {
+  applyView,
+  boardGroupProperty,
+  calendarDateProperty,
+  rowPropertiesError,
+  type DatabaseDefinition,
+} from '@/lib/docs/database-schema';
 import { updatePageAccess } from '@/lib/docs/page-permissions';
 import * as docs from '@/lib/docs/service';
 import { createSpace } from '@/lib/spaces/service';
@@ -466,6 +472,26 @@ describe('database boards', () => {
 });
 
 describe('database shared rules', () => {
+  it('saves calendar views and picks the date property', async () => {
+    const database = await makeDatabase();
+    await row(database.docId, 'open', { due: '2027-01-15' });
+    const secret = await row(database.docId, 'secret', { due: '2027-01-15' });
+    await restrict(secret.docId);
+    const calendar = await createDatabaseView(editor, 'main', database.docId, { name: '日历', type: 'calendar', config: { dateProperty: 'due' } });
+    expect(calendar).toMatchObject({ type: 'calendar', config: { dateProperty: 'due' } });
+    const shown = await getDatabase(viewer, 'main', database.docId, { viewId: calendar.id });
+    expect(shown.rows.map((item) => [item.title, item.properties.due])).toEqual([['open', '2027-01-15']]);
+    expect(shown.total).toBe(1);
+    await expect(
+      createDatabaseView(editor, 'main', database.docId, { name: 'x', type: 'calendar', config: { dateProperty: ['due'] } }),
+    ).rejects.toMatchObject({ code: 'bad_request' });
+
+    const definition = { properties: PROPERTIES } as DatabaseDefinition;
+    expect(calendarDateProperty(definition, {})?.key).toBe('due');
+    expect(calendarDateProperty(definition, { dateProperty: 'status' })?.key).toBe('due');
+    expect(calendarDateProperty({ properties: [] }, {})).toBeNull();
+  });
+
   const definition = { properties: PROPERTIES } as DatabaseDefinition;
 
   it('checks only changed values', () => {

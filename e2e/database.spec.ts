@@ -80,4 +80,65 @@ for (const width of [1440, 390]) {
     const box = await reloaded.boundingBox();
     expect(box && box.x >= 0 && box.x + box.width <= width).toBe(true);
   });
+
+  test(`a calendar view places rows by a date property at ${width}px`, async ({ page, tag, theme }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const slug = `e2e-calendar-${tag}-${width}`;
+    const title = `E2E Calendar ${tag}-${width}`;
+    const url = await seedPage(page, { path: `${slug}.mdx`, title });
+
+    await page.goto(url);
+    await expectTheme(page, theme);
+    await page.getByRole('button', { name: '转为数据库' }).click();
+    await expectToast(page, '已转为数据库');
+    const database = page.getByRole('region', { name: `${title} 数据库` });
+
+    await database.getByRole('button', { name: '属性', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: '添加属性' }).click();
+    await dialog.getByRole('textbox', { name: '属性名称' }).last().fill('截止');
+    await dialog.getByRole('combobox', { name: '属性类型' }).last().selectOption('date');
+    await dialog.getByRole('button', { name: '保存' }).click();
+    await expect(dialog).toBeHidden();
+
+    await database.getByRole('button', { name: '新建视图' }).click();
+    await database.getByRole('button', { name: '日历', exact: true }).click();
+    await expect(database.getByRole('tab', { name: '日历 1' })).toHaveAttribute('aria-selected', 'true');
+    await database.getByRole('button', { name: '新建一行' }).click();
+    await database.getByRole('textbox', { name: '新页面的标题' }).fill('会议');
+    await database.getByRole('button', { name: '创建', exact: true }).click();
+
+    const today = await page.evaluate(() => {
+      const now = new Date();
+      return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    });
+    const listed = database.locator('[data-calendar-row]').filter({ hasText: '会议' });
+    await listed.getByLabel('截止').fill(today);
+    const calendar = database.locator('[data-calendar]');
+
+    if (width > 1000) {
+      const cell = page.locator(`.nx-calendar [data-date="${today}"]`).first();
+      await expect(cell.getByText('会议')).toBeVisible();
+      await expect(listed).toHaveCount(0);
+      const day = Number(today.slice(8));
+      const target = `${today.slice(0, 8)}${String(day < 28 ? day + 1 : day - 1).padStart(2, '0')}`;
+      const from = await cell.getByText('会议').boundingBox();
+      const to = await page.locator(`.nx-calendar [data-date="${target}"]`).first().boundingBox();
+      expect(from && to).toBeTruthy();
+      await page.mouse.move(from!.x + from!.width / 2, from!.y + from!.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(to!.x + to!.width / 2, to!.y + to!.height / 2, { steps: 12 });
+      await page.mouse.up();
+      await expect(page.locator(`.nx-calendar [data-date="${target}"]`).first().getByText('会议')).toBeVisible();
+      await page.reload();
+      await expect(page.locator(`.nx-calendar [data-date="${target}"]`).first().getByText('会议')).toBeVisible();
+    } else {
+      await expect(calendar.getByText('会议').first()).toBeVisible();
+      await page.reload();
+      const again = page.getByRole('region', { name: `${title} 数据库` }).locator('[data-calendar-row]').filter({ hasText: '会议' });
+      await expect(again.getByLabel('截止')).toHaveValue(today);
+    }
+    const box = await page.getByRole('region', { name: `${title} 数据库` }).boundingBox();
+    expect(box && box.x >= 0 && box.x + box.width <= width).toBe(true);
+  });
 }

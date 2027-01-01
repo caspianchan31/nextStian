@@ -173,3 +173,63 @@ describe('database board', () => {
     expect(container.querySelector('select[aria-label="状态"]')).toBeNull();
   });
 });
+
+const localToday = () => {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+};
+
+const asCalendar = (value: DatabaseResult): DatabaseResult => ({
+  ...value,
+  database: { ...value.database, properties: [...value.database.properties, { key: 'due', name: '截止', type: 'date' }] },
+  views: [{ id: 'v2', name: '日历', type: 'calendar', config: { dateProperty: 'due' }, position: 0, version: 1, updatedAt: value.rows[0]!.updatedAt }],
+  viewId: 'v2',
+  config: { dateProperty: 'due' },
+  rows: [
+    { ...value.rows[0]!, properties: { status: '完成', due: localToday() } },
+    { ...value.rows[0]!, docId: 'r2', path: 'tasks/b.mdx', url: '/docs/main/tasks/b', title: '第二行', properties: {}, invalid: { due: '不是日期' } },
+  ],
+  total: 2,
+});
+
+describe('database calendar', () => {
+  it('lists rows by date and changes a date without dragging on touch screens', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.includes('max-width'),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    mount(true, asCalendar);
+    await render();
+    for (let tries = 0; tries < 100 && !container.querySelector('[data-calendar]'); tries += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+    }
+    const calendar = container.querySelector('[data-calendar]')!;
+    expect(calendar.textContent).toContain('第一行');
+    const list = container.querySelector('section[aria-label="改日期"]')!;
+    expect(list.querySelector('[data-calendar-row="r1"]')).not.toBeNull();
+    expect(list.querySelector('[data-calendar-row="r2"]')).not.toBeNull();
+
+    const input = list.querySelector<HTMLInputElement>('[data-calendar-row="r2"] input[aria-label="截止"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '2027-03-04');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(calls.at(-1)).toMatchObject({
+      url: '/api/spaces/main/pages/r2/properties',
+      method: 'PATCH',
+      body: { set: { due: '2027-03-04' }, expectedVersion: 5 },
+    });
+  });
+
+  it('asks for a date property when there is none', async () => {
+    mount(false, (value) => ({ ...asCalendar(value), database: value.database }));
+    await render();
+    expect(container.textContent).toContain('这个数据库还没有日期属性');
+    expect(container.querySelector('[data-calendar]')).toBeNull();
+  });
+});
