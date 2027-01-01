@@ -38,6 +38,23 @@ export function calendarDateOf(row: DatabaseRowInfo, property: DatabaseProperty)
 }
 
 /**
+ * What a dropped event does: saves its new day on the row, and puts the event back when the row
+ * is unknown or the save did not go through.
+ */
+export async function dropEventOnDay(
+  info: { event: { id: string; startStr: string }; revert: () => void },
+  rows: Map<string, DatabaseRowInfo>,
+  onChangeDate: (row: DatabaseRowInfo, date: string | null) => Promise<boolean>,
+): Promise<void> {
+  const row = rows.get(info.event.id);
+  if (!row || !row.canEdit) {
+    info.revert();
+    return;
+  }
+  if (!(await onChangeDate(row, info.event.startStr.slice(0, 10)))) info.revert();
+}
+
+/**
  * Rows on a month grid by a date property. Dragging an event to another day changes the date.
  * On phones and narrow screens the calendar becomes a month list, and a list of date fields
  * below it changes dates instead. Rows without a date are listed below on every screen.
@@ -96,16 +113,7 @@ export function CalendarView({
           const row = byId.get(info.event.id);
           if (row) router.push(row.url);
         }}
-        eventDrop={(info) => {
-          const row = byId.get(info.event.id);
-          if (!row) {
-            info.revert();
-            return;
-          }
-          void onChangeDate(row, info.event.startStr.slice(0, 10)).then((saved) => {
-            if (!saved) info.revert();
-          });
-        }}
+        eventDrop={(info) => void dropEventOnDay(info, byId, onChangeDate)}
       />
       {listed.length > 0 && (
         <section

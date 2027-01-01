@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DatabaseView } from '@/components/database/database-view';
+import { dropEventOnDay } from '@/components/database/calendar-view';
 import type { DatabaseResult } from '@/lib/docs/database';
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -193,6 +194,33 @@ const asCalendar = (value: DatabaseResult): DatabaseResult => ({
 });
 
 describe('database calendar', () => {
+  it('saves a dropped event on its new day and puts it back when the save fails', async () => {
+    const row = result(true).rows[0]!;
+    const rows = new Map([[row.docId, row]]);
+    const drop = (id: string) => ({ event: { id, startStr: '2027-01-09' }, revert: vi.fn() });
+
+    const saved = drop('r1');
+    const change = vi.fn(async () => true);
+    await dropEventOnDay(saved, rows, change);
+    expect(change).toHaveBeenCalledWith(row, '2027-01-09');
+    expect(saved.revert).not.toHaveBeenCalled();
+
+    const failed = drop('r1');
+    await dropEventOnDay(failed, rows, async () => false);
+    expect(failed.revert).toHaveBeenCalledOnce();
+
+    const unknown = drop('missing');
+    const untouched = vi.fn(async () => true);
+    await dropEventOnDay(unknown, rows, untouched);
+    expect(unknown.revert).toHaveBeenCalledOnce();
+    expect(untouched).not.toHaveBeenCalled();
+
+    const readOnly = drop('r1');
+    await dropEventOnDay(readOnly, new Map([[row.docId, { ...row, canEdit: false }]]), untouched);
+    expect(readOnly.revert).toHaveBeenCalledOnce();
+    expect(untouched).not.toHaveBeenCalled();
+  });
+
   it('lists rows by date and changes a date without dragging on touch screens', async () => {
     vi.stubGlobal('matchMedia', (query: string) => ({
       matches: query.includes('max-width'),
