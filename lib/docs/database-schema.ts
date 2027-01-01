@@ -210,7 +210,7 @@ export function rowPropertiesError(definition: DatabaseDefinition, before: unkno
 
 /* ---------------------------------------------------------------- views */
 
-export const VIEW_TYPES = ['table'] as const;
+export const VIEW_TYPES = ['table', 'board'] as const;
 export type ViewType = (typeof VIEW_TYPES)[number];
 
 export const FILTER_OPERATORS = ['eq', 'neq', 'contains', 'not_contains', 'empty', 'not_empty', 'gt', 'lt'] as const;
@@ -243,6 +243,8 @@ export const ViewConfigSchema = z
     columns: z.array(columnId).max(MAX_DATABASE_PROPERTIES + 2).optional(),
     sort: z.array(ViewSortSchema).max(MAX_VIEW_SORTS).optional(),
     filters: z.array(ViewFilterSchema).max(MAX_VIEW_FILTERS).optional(),
+    /** Board views: the select property whose options are the columns. */
+    groupBy: columnId.optional(),
   })
   .strict();
 
@@ -263,6 +265,17 @@ export function parseViewConfig(raw: unknown): ViewConfig {
 export function readViewConfig(raw: unknown): ViewConfig {
   const parsed = ViewConfigSchema.safeParse(raw ?? {});
   return parsed.success ? parsed.data : {};
+}
+
+/** The select property a board groups by: the configured one, else the first select property. */
+export function boardGroupProperty(definition: { properties: DatabaseProperty[] }, config: ViewConfig): DatabaseProperty | null {
+  const selects = definition.properties.filter((property) => property.type === 'select');
+  return selects.find((property) => property.key === config.groupBy) ?? selects[0] ?? null;
+}
+
+/** Fractional order keys compare by code unit, not by locale. */
+export function compareOrderKeys(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 export interface QueryRow {

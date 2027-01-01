@@ -39,7 +39,7 @@ export function usePageTreeDnd() {
 }
 
 /** Mice and trackpads only: a long press on a phone must keep opening the link. */
-function useFinePointer() {
+export function useFinePointer() {
   const [fine, setFine] = useState(false);
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;

@@ -169,6 +169,13 @@
       "when": 1799040000000,
       "tag": "0023_database_views",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1799100000000,
+      "tag": "0024_database_view_positions",
+      "breakpoints": true
     }
   ]
 }

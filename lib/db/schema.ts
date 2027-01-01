@@ -973,7 +973,7 @@ export const databaseViews = pgTable(
       .notNull()
       .references(() => documents.id, { onDelete: 'cascade' }),
     name: text('name').notNull(),
-    type: text('type').$type<'table'>().notNull().default('table'),
+    type: text('type').$type<'table' | 'board'>().notNull().default('table'),
     config: jsonb('config').$type<Record<string, unknown>>().notNull().default({}),
     position: integer('position').notNull().default(0),
     version: integer('version').notNull().default(1),
@@ -982,6 +982,28 @@ export const databaseViews = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [index('database_views_page_idx').on(table.spaceId, table.documentId, table.position)],
+);
+
+/**
+ * Manual card order of a board view, as fractional index keys. Only rows someone has moved have
+ * a key; the rest follow them. Keys are read only for rows the reader can see.
+ */
+export const databaseViewPositions = pgTable(
+  'database_view_positions',
+  {
+    viewId: text('view_id')
+      .notNull()
+      .references(() => databaseViews.id, { onDelete: 'cascade' }),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    documentId: text('document_id')
+      .notNull()
+      .references(() => documents.id, { onDelete: 'cascade' }),
+    position: text('position').notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.viewId, table.documentId] })],
 );
 
 /** Table names that are views, so test truncation skips them. */
@@ -1032,6 +1054,7 @@ export const schema = {
   accessReviews,
   accessReviewItems,
   databaseViews,
+  databaseViewPositions,
 };
 
 export type Schema = typeof schema;

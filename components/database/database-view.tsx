@@ -4,11 +4,12 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNod
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { flexRender, getCoreRowModel, useReactTable, type ColumnDef } from '@tanstack/react-table';
-import { ArrowDownUp, Columns3, ExternalLink, Filter, Plus, Settings2, Table, Trash2, X } from 'lucide-react';
+import { ArrowDownUp, Columns3, ExternalLink, Filter, Kanban, Plus, Settings2, Table, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { ModalDialog } from '@/components/ui/modal-dialog';
 import type { DatabaseResult, DatabaseRowInfo, DatabaseViewInfo } from '@/lib/docs/database';
 import {
+  boardGroupProperty,
   DATABASE_PROPERTY_TYPES,
   FILTER_OPERATORS,
   MAX_DATABASE_PROPERTIES,
@@ -20,7 +21,10 @@ import {
   type FilterOperator,
   type ViewConfig,
   type ViewFilter,
+  type ViewType,
 } from '@/lib/docs/database-schema';
+import { boardGroupOf, BoardView, type BoardGroup } from './board-view';
+import { valueText } from './format';
 
 const TYPE_LABELS: Record<DatabasePropertyType, string> = {
   text: '文本',
@@ -42,6 +46,9 @@ const OPERATOR_LABELS: Record<FilterOperator, string> = {
   gt: '大于',
   lt: '小于',
 };
+
+const VIEW_LABELS: Record<ViewType, string> = { table: '表格', board: '看板' };
+const VIEW_ICONS: Record<ViewType, typeof Table> = { table: Table, board: Kanban };
 
 /** Default property of a page that becomes a database. */
 export const STARTER_PROPERTIES: DatabaseProperty[] = [
@@ -78,15 +85,46 @@ function formatUpdated(value: string): string {
     : date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 }
 
-function valueText(value: unknown): string {
-  if (value === undefined || value === null) return '';
-  if (Array.isArray(value)) return value.join(', ');
-  if (typeof value === 'boolean') return value ? '是' : '否';
-  return String(value);
+/** Moves a row next to its new neighbors in `order` and applies `set` locally. `null` clears a value. */
+function placeRow(rows: DatabaseRowInfo[], id: string, order: string[], set: Record<string, unknown>): DatabaseRowInfo[] {
+  const moving = rows.find((row) => row.docId === id);
+  if (!moving) return rows;
+  const properties = { ...moving.properties };
+  const invalid = { ...moving.invalid };
+  for (const [key, value] of Object.entries(set)) {
+    delete invalid[key];
+    if (value === null) delete properties[key];
+    else properties[key] = value;
+  }
+  const rest = rows.filter((row) => row.docId !== id);
+  const at = order.indexOf(id);
+  const next = order[at + 1];
+  const previous = order[at - 1];
+  let index = rest.length;
+  if (next !== undefined) index = rest.findIndex((row) => row.docId === next);
+  else if (previous !== undefined) index = rest.findIndex((row) => row.docId === previous) + 1;
+  rest.splice(index < 0 ? rest.length : index, 0, { ...moving, properties, invalid });
+  return rest;
 }
 
 /** A button with a panel below it. Outside clicks and Esc close it. */
-function Popover({ label, icon, active, children }: { label: string; icon: ReactNode; active?: boolean; children: ReactNode }) {
+function Popover({
+  label,
+  ariaLabel,
+  icon,
+  active,
+  disabled,
+  panelClassName = 'w-[min(340px,calc(100vw-2.5rem))]',
+  children,
+}: {
+  label: string;
+  ariaLabel?: string;
+  icon: ReactNode;
+  active?: boolean;
+  disabled?: boolean;
+  panelClassName?: string;
+  children: ReactNode | ((close: () => void) => ReactNode);
+}) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const panelId = useId();
@@ -109,20 +147,22 @@ function Popover({ label, icon, active, children }: { label: string; icon: React
     <div ref={root} className="relative">
       <button
         type="button"
-        className={`lg-btn lg-btn-sm ${active ? '!text-[var(--lg-text)] !font-semibold' : ''}`}
+        className={`lg-btn lg-btn-sm ${label ? '' : 'lg-btn-icon'} ${active ? '!text-[var(--lg-text)] !font-semibold' : ''}`}
+        aria-label={ariaLabel}
         aria-expanded={open}
         aria-controls={panelId}
+        disabled={disabled}
         onClick={() => setOpen((value) => !value)}
       >
         {icon}
-        <span>{label}</span>
+        {label && <span>{label}</span>}
       </button>
       {open && (
         <div
           id={panelId}
-          className="lg-float absolute left-0 top-[calc(100%+6px)] z-[60] w-[min(340px,calc(100vw-2.5rem))] p-3 text-[12.5px]"
+          className={`lg-float absolute left-0 top-[calc(100%+6px)] z-[60] p-3 text-[12.5px] ${panelClassName}`}
         >
-          {children}
+          {typeof children === 'function' ? children(() => setOpen(false)) : children}
         </div>
       )}
     </div>
@@ -621,9 +661,9 @@ export function DatabaseView({ space, documentId }: { space: string; documentId:
   }, [load]);
 
   const saveValue = useCallback(
-    (row: DatabaseRowInfo, change: { set?: Record<string, unknown>; title?: string }) => {
+    (row: DatabaseRowInfo, change: { set?: Record<string, unknown>; title?: string }): Promise<'saved' | 'proposed' | 'failed'> => {
       const previous = queues.current.get(row.docId) ?? Promise.resolve();
-      const next = previous.then(async () => {
+      const next = previous.then(async (): Promise<'saved' | 'proposed' | 'failed'> => {
         try {
           const result = await send<{ version?: number; proposed?: boolean }>(
             `${apiBase(space)}/pages/${encodeURIComponent(row.docId)}/properties`,
@@ -632,7 +672,7 @@ export function DatabaseView({ space, documentId }: { space: string; documentId:
           );
           if (result.proposed) {
             toast.success('已提交修改提议，等待审批');
-            return;
+            return 'proposed';
           }
           if (typeof result.version === 'number') versions.current.set(row.docId, result.version);
           setData((current) =>
@@ -651,26 +691,31 @@ export function DatabaseView({ space, documentId }: { space: string; documentId:
               }),
             },
           );
+          return 'saved';
         } catch (cause) {
           const failure = cause as Error & { code?: string };
           toast.error(failure.code === 'version_conflict' ? '这一行刚被别人改过，已重新加载' : '保存失败', {
             description: failure.code === 'version_conflict' ? undefined : failure.message,
           });
           await load(viewId, localConfig);
+          return 'failed';
         }
       });
       queues.current.set(row.docId, next);
+      return next;
     },
     [space, load, viewId, localConfig],
   );
 
   const properties = useMemo(() => data?.database.properties ?? [], [data]);
   const config = data?.config ?? {};
+  const viewType: ViewType = data?.views.find((view) => view.id === viewId)?.type ?? 'table';
   const visibleColumns = useMemo(() => {
     const all = [TITLE_COLUMN, ...properties.map((property) => property.key), UPDATED_COLUMN];
-    const chosen = (config.columns ?? all).filter((column) => all.includes(column) && column !== TITLE_COLUMN);
+    const fallback = viewType === 'board' ? [] : all;
+    const chosen = (config.columns ?? fallback).filter((column) => all.includes(column) && column !== TITLE_COLUMN);
     return [TITLE_COLUMN, ...chosen];
-  }, [config.columns, properties]);
+  }, [config.columns, properties, viewType]);
 
   const columns = useMemo<ColumnDef<DatabaseRowInfo>[]>(
     () =>
@@ -716,6 +761,9 @@ export function DatabaseView({ space, documentId }: { space: string; documentId:
 
   const canEdit = data.database.canEdit;
   const currentView: DatabaseViewInfo | undefined = data.views.find((view) => view.id === viewId);
+  const selectProperties = properties.filter((property) => property.type === 'select');
+  const groupProperty = viewType === 'board' ? boardGroupProperty(data.database, config) : null;
+  const manualOrder = canEdit && currentView?.type === 'board' && !config.sort?.length;
 
   async function changeConfig(next: ViewConfig) {
     if (!canEdit) {
@@ -740,15 +788,40 @@ export function DatabaseView({ space, documentId }: { space: string; documentId:
     }
   }
 
-  async function addView() {
+  async function addView(type: ViewType) {
     setBusy(true);
     try {
-      const created = await send<DatabaseViewInfo>(`${base}/views`, 'POST', { name: `表格 ${data!.views.length + 1}`, config: {} });
+      const groupBy = type === 'board' ? boardGroupProperty(data!.database, {})?.key : undefined;
+      const created = await send<DatabaseViewInfo>(`${base}/views`, 'POST', {
+        name: `${VIEW_LABELS[type]} ${data!.views.filter((view) => view.type === type).length + 1}`,
+        type,
+        config: groupBy ? { groupBy } : {},
+      });
       await load(created.id, null);
     } catch (cause) {
       toast.error('新建视图失败', { description: (cause as Error).message });
     } finally {
       setBusy(false);
+    }
+  }
+
+  /** Shows a board move at once, then saves the value and, for a manual order, the card's place. */
+  async function moveCard(row: DatabaseRowInfo, group: BoardGroup, order: string[]) {
+    if (!groupProperty || !currentView) return;
+    const key = groupProperty.key;
+    const valueChanges = boardGroupOf(row, groupProperty) !== group;
+    setData((current) => current && { ...current, rows: placeRow(current.rows, row.docId, order, valueChanges ? { [key]: group } : {}) });
+    if (valueChanges) {
+      const outcome = await saveValue(row, { set: { [key]: group } });
+      if (outcome === 'proposed') await load(viewId, localConfig);
+      if (outcome !== 'saved') return;
+    }
+    if (!manualOrder) return;
+    try {
+      await send(`${base}/views/${encodeURIComponent(currentView.id)}/order`, 'PUT', { docId: row.docId, order });
+    } catch (cause) {
+      toast.error('排序保存失败', { description: (cause as Error).message });
+      await load(viewId, null);
     }
   }
 
@@ -807,41 +880,96 @@ export function DatabaseView({ space, documentId }: { space: string; documentId:
   }
 
   const allColumns = [...properties.map((property) => property.key), UPDATED_COLUMN];
+  const columnChoices = viewType === 'board' ? properties.map((property) => property.key) : allColumns;
   const sort = config.sort?.[0];
 
   return (
     <section data-database aria-label={`${data.database.title} 数据库`} className="not-prose mt-8">
       <div className="mb-2 flex flex-wrap items-center gap-2">
         <div className="lg-tabs max-w-full" role="tablist" aria-label="视图">
-          {(data.views.length ? data.views : [null]).map((view) => (
-            <button
-              key={view?.id ?? 'default'}
-              type="button"
-              role="tab"
-              className="lg-tab !px-3 !py-1 !text-[12.5px]"
-              aria-selected={(view?.id ?? null) === viewId}
-              aria-current={(view?.id ?? null) === viewId ? 'page' : undefined}
-              onClick={() => {
-                setLocalConfig(null);
-                void load(view?.id ?? null, null);
-              }}
-            >
-              <Table className="h-3.5 w-3.5" />
-              <span className="max-w-[140px] truncate">{view?.name ?? '表格'}</span>
-            </button>
-          ))}
+          {(data.views.length ? data.views : [null]).map((view) => {
+            const Icon = VIEW_ICONS[view?.type ?? 'table'];
+            return (
+              <button
+                key={view?.id ?? 'default'}
+                type="button"
+                role="tab"
+                className="lg-tab !px-3 !py-1 !text-[12.5px]"
+                aria-selected={(view?.id ?? null) === viewId}
+                aria-current={(view?.id ?? null) === viewId ? 'page' : undefined}
+                onClick={() => {
+                  setLocalConfig(null);
+                  void load(view?.id ?? null, null);
+                }}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span className="max-w-[140px] truncate">{view?.name ?? '表格'}</span>
+              </button>
+            );
+          })}
         </div>
         {canEdit && (
-          <button type="button" className="lg-btn lg-btn-sm lg-btn-icon" aria-label="新建视图" disabled={busy || data.views.length >= 20} onClick={addView}>
-            <Plus className="h-3.5 w-3.5" />
-          </button>
+          <Popover
+            label=""
+            ariaLabel="新建视图"
+            icon={<Plus className="h-3.5 w-3.5" />}
+            disabled={busy || data.views.length >= 20}
+            panelClassName="w-40 !p-1.5"
+          >
+            {(close) => (
+              <div className="flex flex-col gap-0.5">
+                {(Object.keys(VIEW_LABELS) as ViewType[]).map((type) => {
+                  const Icon = VIEW_ICONS[type];
+                  return (
+                    <button
+                      key={type}
+                      type="button"
+                      className="flex min-h-9 items-center gap-2 rounded-lg px-2.5 text-start hover:bg-[var(--lg-accent-soft)]"
+                      onClick={() => {
+                        close();
+                        void addView(type);
+                      }}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      <span>{VIEW_LABELS[type]}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </Popover>
         )}
       </div>
 
       <div className="mb-3 flex flex-wrap items-center gap-1.5">
-        <Popover label="列" icon={<Columns3 className="h-3.5 w-3.5" />} active={config.columns !== undefined}>
+        {viewType === 'board' && (
+          <Popover label={groupProperty ? `按${groupProperty.name}分列` : '分列'} icon={<Kanban className="h-3.5 w-3.5" />}>
+            {selectProperties.length ? (
+              <select
+                className="lg-input !h-8 !w-full !px-2 !text-[12px]"
+                aria-label="分列的属性"
+                disabled={busy}
+                value={groupProperty?.key ?? ''}
+                onChange={(event) => void changeConfig({ ...config, groupBy: event.target.value })}
+              >
+                {selectProperties.map((property) => (
+                  <option key={property.key} value={property.key}>
+                    {property.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="text-[var(--lg-text-3)]">还没有单选属性</span>
+            )}
+          </Popover>
+        )}
+        <Popover
+          label={viewType === 'board' ? '卡片' : '列'}
+          icon={<Columns3 className="h-3.5 w-3.5" />}
+          active={config.columns !== undefined}
+        >
           <div className="flex flex-col gap-1.5">
-            {allColumns.map((column) => (
+            {columnChoices.map((column) => (
               <label key={column} className="flex cursor-pointer items-center gap-2">
                 <input
                   type="checkbox"
@@ -850,7 +978,7 @@ export function DatabaseView({ space, documentId }: { space: string; documentId:
                   onChange={(event) => {
                     const current = visibleColumns.filter((item) => item !== TITLE_COLUMN);
                     const chosen = event.target.checked
-                      ? allColumns.filter((item) => item === column || current.includes(item))
+                      ? columnChoices.filter((item) => item === column || current.includes(item))
                       : current.filter((item) => item !== column);
                     void changeConfig({ ...config, columns: [TITLE_COLUMN, ...chosen] });
                   }}
@@ -858,7 +986,7 @@ export function DatabaseView({ space, documentId }: { space: string; documentId:
                 <span>{columnName(properties, column)}</span>
               </label>
             ))}
-            {allColumns.length === 1 && <span className="text-[var(--lg-text-3)]">还没有属性</span>}
+            {properties.length === 0 && <span className="text-[var(--lg-text-3)]">还没有属性</span>}
           </div>
         </Popover>
         <Popover label={sort ? `按${columnName(properties, sort.property)}` : '排序'} icon={<ArrowDownUp className="h-3.5 w-3.5" />} active={Boolean(sort)}>
@@ -951,50 +1079,74 @@ export function DatabaseView({ space, documentId }: { space: string; documentId:
         )}
       </div>
 
-      <div className="overflow-x-auto rounded-xl border border-[var(--lg-border)] bg-[var(--lg-glass)]">
-        <table className="w-full min-w-[480px] border-separate border-spacing-0 text-[12.5px]">
-          <thead>
-            {table.getHeaderGroups().map((group) => (
-              <tr key={group.id} className="bg-[var(--lg-surface-subtle)]">
-                {group.headers.map((header) => (
-                  <th
-                    key={header.id}
-                    scope="col"
-                    className={`whitespace-nowrap border-b border-[var(--lg-hairline)] px-3 py-2 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)] ${
-                      header.id === TITLE_COLUMN ? 'sticky left-0 z-[1] min-w-[160px] bg-[var(--lg-surface-subtle)]' : ''
-                    }`}
-                  >
-                    {flexRender(header.column.columnDef.header, header.getContext())}
-                  </th>
-                ))}
-              </tr>
-            ))}
-          </thead>
-          <tbody>
-            {table.getRowModel().rows.map((row) => (
-              <tr key={row.id} className="hover:bg-[var(--lg-surface-subtle)]/60">
-                {row.getVisibleCells().map((cell) => (
-                  <td
-                    key={cell.id}
-                    className={`max-w-[320px] border-b border-[var(--lg-hairline)] px-3 py-1.5 align-middle text-[var(--lg-text-2)] ${
-                      cell.column.id === TITLE_COLUMN ? 'sticky left-0 z-[1] min-w-[160px] bg-[var(--lg-glass)]' : ''
-                    }`}
-                  >
-                    {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                  </td>
-                ))}
-              </tr>
-            ))}
-            {data.rows.length === 0 && (
-              <tr>
-                <td colSpan={visibleColumns.length} className="px-3 py-6 text-center text-[var(--lg-text-3)]">
-                  {config.filters?.length ? '没有符合筛选条件的行' : '还没有行'}
-                </td>
-              </tr>
+      {viewType === 'board' ? (
+        groupProperty ? (
+          <BoardView
+            rows={data.rows}
+            property={groupProperty}
+            cardProperties={visibleColumns
+              .map((column) => properties.find((property) => property.key === column))
+              .filter((property): property is DatabaseProperty => Boolean(property))}
+            canReorder={manualOrder}
+            onMove={(row, group, order) => void moveCard(row, group, order)}
+          />
+        ) : (
+          <div className="rounded-xl border border-dashed border-[var(--lg-border)] px-4 py-6 text-center text-[13px] text-[var(--lg-text-3)]">
+            <p>看板按单选属性分列，这个数据库还没有单选属性。</p>
+            {canEdit && (
+              <button type="button" className="lg-btn lg-btn-sm mt-3" onClick={() => setEditingProperties(true)}>
+                <Settings2 className="h-3.5 w-3.5" />
+                <span>添加属性</span>
+              </button>
             )}
-          </tbody>
-        </table>
-      </div>
+          </div>
+        )
+      ) : (
+        <div className="overflow-x-auto rounded-xl border border-[var(--lg-border)] bg-[var(--lg-glass)]">
+          <table className="w-full min-w-[480px] border-separate border-spacing-0 text-[12.5px]">
+            <thead>
+              {table.getHeaderGroups().map((group) => (
+                <tr key={group.id} className="bg-[var(--lg-surface-subtle)]">
+                  {group.headers.map((header) => (
+                    <th
+                      key={header.id}
+                      scope="col"
+                      className={`whitespace-nowrap border-b border-[var(--lg-hairline)] px-3 py-2 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)] ${
+                        header.id === TITLE_COLUMN ? 'sticky left-0 z-[1] min-w-[160px] bg-[var(--lg-surface-subtle)]' : ''
+                      }`}
+                    >
+                      {flexRender(header.column.columnDef.header, header.getContext())}
+                    </th>
+                  ))}
+                </tr>
+              ))}
+            </thead>
+            <tbody>
+              {table.getRowModel().rows.map((row) => (
+                <tr key={row.id} className="hover:bg-[var(--lg-surface-subtle)]/60">
+                  {row.getVisibleCells().map((cell) => (
+                    <td
+                      key={cell.id}
+                      className={`max-w-[320px] border-b border-[var(--lg-hairline)] px-3 py-1.5 align-middle text-[var(--lg-text-2)] ${
+                        cell.column.id === TITLE_COLUMN ? 'sticky left-0 z-[1] min-w-[160px] bg-[var(--lg-glass)]' : ''
+                      }`}
+                    >
+                      {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+              {data.rows.length === 0 && (
+                <tr>
+                  <td colSpan={visibleColumns.length} className="px-3 py-6 text-center text-[var(--lg-text-3)]">
+                    {config.filters?.length ? '没有符合筛选条件的行' : '还没有行'}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--lg-text-3)]">
         {canEdit ? (
