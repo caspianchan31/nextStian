@@ -271,7 +271,7 @@ describe('OAuth client administration', () => {
     expect(remaining.sort()).toEqual(
       [used.clientId, pending.clientId, revoked.clientId, manual.clientId, fresh.clientId].sort(),
     );
-    expect(await pruneUnusedOAuthClients(new Date(Date.now() + 120_000))).toBe(1);
+    expect(await pruneUnusedOAuthClients(new Date(Date.now() + 6 * 60_000))).toBe(1);
   });
 
   it('runs cleanup during registration', async () => {
