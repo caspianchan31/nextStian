@@ -277,6 +277,7 @@ describe('import and export panel', () => {
     expect(renderToStaticMarkup(createElement(ImportExportPanel, { spaces: [] }))).toBe('');
     const html = renderToStaticMarkup(createElement(ImportExportPanel, { spaces: [{ slug: 'team', name: '产品团队' }] }));
     expect(html).toContain('不能当作备份');
-    expect(html).toContain('不含图片和附件、版本历史、页面权限');
+    expect(html).toContain('包含图片');
+    expect(html).toContain('不含版本历史、页面权限和没有被页面引用的图片');
   });
 });

@@ -1,3 +1,6 @@
+import { mkdtemp, open, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { and, eq, inArray } from 'drizzle-orm';
 import {
   assertContentLengthWithin,
@@ -15,13 +18,48 @@ import {
   type UserPrincipal,
 } from '@/lib/auth/types';
 import { ensureDbReady, schema } from '@/lib/db';
-import { importFromZip, type ImportMode } from '@/lib/docs/import-export';
+import { MAX_BUNDLE_ASSET_BYTES } from '@/lib/docs/bundle-assets';
+import { importFromZip, importFromZipFile, type ImportMode, type ImportResult } from '@/lib/docs/import-export';
 import { DEFAULT_SPACE_SLUG, normalizeSpaceSlug } from '@/lib/docs/paths';
 import { getPrincipalMemberRole, NOT_FOUND_MESSAGE } from '@/lib/docs/service';
 import { DocsError } from '@/lib/errors';
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MiB
 const MAX_MULTIPART_UPLOAD_BYTES = MAX_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES;
+/** Raw ZIP bodies go to a temporary file, so they may also carry the images of an export with images. */
+const MAX_RAW_UPLOAD_BYTES = MAX_UPLOAD_BYTES + MAX_BUNDLE_ASSET_BYTES;
+
+/** Writes the request body to a private temporary file, stopping as soon as it passes `maxBytes`. */
+async function spoolRequestBody(request: Request, maxBytes: number): Promise<{ dir: string; file: string; bytes: number }> {
+  const dir = await mkdtemp(path.join(tmpdir(), 'nextstian-import-'));
+  const file = path.join(dir, 'upload.zip');
+  let bytes = 0;
+  try {
+    const handle = await open(file, 'wx', 0o600);
+    try {
+      const reader = request.body?.getReader();
+      while (reader) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        bytes += value.byteLength;
+        if (bytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw payloadTooLargeError(maxBytes);
+        }
+        for (let offset = 0; offset < value.byteLength; ) {
+          offset += (await handle.write(value, offset, value.byteLength - offset)).bytesWritten;
+        }
+      }
+    } finally {
+      await handle.close();
+    }
+    return { dir, file, bytes };
+  } catch (error) {
+    await rm(dir, { recursive: true, force: true });
+    throw error;
+  }
+}
 
 function parseMode(raw: string | null | undefined): ImportMode {
   const value = raw?.trim() || 'merge';
@@ -112,7 +150,8 @@ export async function POST(request: Request): Promise<Response> {
       await assertCanManageAnySpace(user);
     }
 
-    let zipBytes: Uint8Array;
+    let zipBytes: Uint8Array | null = null;
+    let spooled: { dir: string; file: string; bytes: number } | null = null;
     let mode: ImportMode;
     let confirmReplace = false;
 
@@ -173,12 +212,12 @@ export async function POST(request: Request): Promise<Response> {
       mode = parseMode(url.searchParams.get('mode'));
       confirmReplace = parseConfirmFlag(url.searchParams.get('confirmReplace'));
 
-      assertContentLengthWithin(request.headers, MAX_UPLOAD_BYTES, MAX_UPLOAD_BYTES);
-      const rawBytes = await readBoundedRequestBytes(request, MAX_UPLOAD_BYTES, MAX_UPLOAD_BYTES);
-      if (rawBytes.byteLength === 0) {
+      assertContentLengthWithin(request.headers, MAX_RAW_UPLOAD_BYTES, MAX_RAW_UPLOAD_BYTES);
+      spooled = await spoolRequestBody(request, MAX_RAW_UPLOAD_BYTES);
+      if (spooled.bytes === 0) {
+        await rm(spooled.dir, { recursive: true, force: true });
         throw new DocsError('bad_request', 'Request body is empty');
       }
-      zipBytes = rawBytes;
     } else {
       throw new DocsError(
         'bad_request',
@@ -186,24 +225,30 @@ export async function POST(request: Request): Promise<Response> {
       );
     }
 
-    if (!space) {
-      throw new DocsError('not_found', NOT_FOUND_MESSAGE);
-    }
+    let result: ImportResult;
+    try {
+      if (!space) {
+        throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      }
 
-    if (mode === 'replace' && !confirmReplace) {
-      throw new DocsError(
-        'bad_request',
-        'Replace mode requires explicit confirmation (confirmReplace=true)',
-      );
-    }
+      if (mode === 'replace' && !confirmReplace) {
+        throw new DocsError(
+          'bad_request',
+          'Replace mode requires explicit confirmation (confirmReplace=true)',
+        );
+      }
 
-    const result = await importFromZip(zipBytes, {
-      spaceSlug: space.slug,
-      mode,
-      confirmReplace,
-      principal: user,
-      actor: user.actor,
-    });
+      const options = {
+        spaceSlug: space.slug,
+        mode,
+        confirmReplace,
+        principal: user,
+        actor: user.actor,
+      };
+      result = spooled ? await importFromZipFile(spooled.file, options) : await importFromZip(zipBytes!, options);
+    } finally {
+      if (spooled) await rm(spooled.dir, { recursive: true, force: true });
+    }
 
     if (result.errors.length > 0) {
       return Response.json(
