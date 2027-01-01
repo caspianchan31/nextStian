@@ -570,6 +570,8 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
       room.base = base;
       if (roomSource(room) === base.source) {
         room.injections.push(Y.getState(doc.store, doc.clientID));
+        /* Hocuspocus batches document updates but sends stateless messages at once. */
+        doc.flush();
         doc.broadcastStateless(`${INJECTED}:${room.injections.length}`);
         return;
       }

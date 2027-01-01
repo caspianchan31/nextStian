@@ -3,7 +3,16 @@ import { HocuspocusProvider, WebSocketStatus } from '@hocuspocus/provider';
 import type { Schema } from '@tiptap/pm/model';
 import { yXmlFragmentToProseMirrorRootNode } from '@tiptap/y-tiptap';
 import * as Y from 'yjs';
-import { CLOSE_DELETED, CLOSE_REBUILT, CLOSE_REVOKED, DENY_STALE, FIELD, INJECTED, INJECTED_ACK } from '@/lib/realtime/protocol';
+import {
+  CLOSE_DELETED,
+  CLOSE_REBUILT,
+  CLOSE_REVOKED,
+  DENY_STALE,
+  FIELD,
+  INJECTED,
+  INJECTED_ACK,
+  INJECTION_FIELD,
+} from '@/lib/realtime/protocol';
 import { socketWith } from './realtime-server';
 
 export type ClientState = 'connecting' | 'synced' | 'stale' | 'revoked' | 'deleted' | 'denied';
@@ -32,6 +41,8 @@ export class TestClient {
   closedAt = 0;
   /** The last injected version this client has applied and confirmed. */
   injected = 0;
+  /** Injections the server announced before their content had arrived; must stay empty. */
+  announcedEarly: number[] = [];
   /**
    * The document as it was before each remote change that arrived while this client still had
    * unconfirmed edits. A merge can drop those edits, so the hand back diff reads these too.
@@ -65,6 +76,8 @@ export class TestClient {
       onStateless: ({ payload }) => {
         const [kind, id] = payload.split(':');
         if (kind !== INJECTED) return;
+        const applied = Number(this.ydoc.getMap(INJECTION_FIELD).get('count') ?? 0);
+        if (applied < Number(id)) this.announcedEarly.push(Number(id));
         this.provider.sendStateless(`${INJECTED_ACK}:${id}`);
         this.injected = Number(id);
         this.ready = true;

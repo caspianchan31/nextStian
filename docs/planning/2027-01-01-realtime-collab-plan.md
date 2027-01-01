@@ -243,3 +243,8 @@ PR 1 的门槛任一项不过，就停在单人编辑，不继续后面的 PR。
 **没验证的**：真实 Safari 和真机、真实中文输入法（浏览器测试只是模拟组字事件）、断网后重连、反向代理下的 WebSocket；房间重建和撤权后的差异界面没有自动化测试。
 
 **留给 PR 6**：部署文档、压测、一键关闭演练、测试站真实反向代理下的 WebSocket，以及上面的人工清单：iOS Safari 和 Android 两人同时编辑；macOS、iOS 拼音和 Windows 微软拼音组字时对方输入；手机上的光标标签和在线名单；断网重连；重建或撤权后的差异交还；两套主题。
+
+**PR 4 之后的两个 CI 偶发失败（2027-01-01）**
+
+- `tests/realtime-sequences.test.ts` 的“restores the original over typing the restore had to save first, saved in time”（run 53108174078）：房间逻辑的真问题。Hocuspocus 4.11 把文档更新攒到下一轮事件循环再发，`broadcastStateless` 却立刻发。服务端把新版本写进房间后，`injected:n` 会先于内容到达客户端，客户端在内容没到时就确认了这次写入。测试里表现为客户端还显示恢复前的字；真实场景里，客户端在这段空隙里打的字会被当成“已经看到新版本”。现在写入房间后先 `doc.flush()` 再发 `injected:n`。测试客户端会记下内容没到就收到的通知（`announcedEarly`），恢复用例和随机序列测试都断言它为空；不修时这个断言每次都失败，修后同一序列本机连跑 150 次全过。协议的消息名和格式没变，只是现在保证 `injected:n` 到达时对应内容已经到了。
+- `tests/realtime-external-writes.test.ts` 的“access revoked while someone is offline keeps their backlog out”（job 164465316474）：测试时序问题，服务端没错。客户端调用 `close()` 后，服务端可能还没读到关闭帧，撤权时仍把 `permission-revoked` 发给这个连接。浏览器按规范会丢掉关闭中的 socket 收到的消息，测试用的 `ws` 却照样交给客户端，所以偶尔先看到 `permission-revoked`。测试 socket 现在按浏览器的规则丢弃这些消息，这个用例拆成三种顺序：服务端已读到关闭、还没读到关闭（暂停服务端 socket 做成固定用例，不模拟浏览器规则时每次都复现 CI 的报错）、撤权先于断线到达。三种情况重连都被 `forbidden` 拒绝，离线时打的字都没进任何保存版本，也没到另一个人那里。同时发现，按 `ws` 的行为，上一条修复会让“AI 在有人离线时写入”用例里关闭中的客户端收到并确认新版本，它离线时打的字随后被合并进房间；浏览器不会这样，测试 socket 改成浏览器规则后该用例通过。

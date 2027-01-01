@@ -208,6 +208,7 @@ describe('writes from outside the room', () => {
 
     await until(() => mine.injected === 1, 5_000, 'the restored version to reach the room');
     expect(mine.state).toBe('synced');
+    expect(mine.announcedEarly).toEqual([]);
     expect(mine.text()).not.toContain('Typed before the restore.');
     expect((await saved()).content).not.toContain('Typed before the restore.');
     expect((await everSaved()).some((content) => content.includes('Typed before the restore.'))).toBe(true);
@@ -453,16 +454,36 @@ describe('offline and conflict cases from the v2.0 evaluation', () => {
     expect((await everSaved()).some((content) => content.includes('typed offline'))).toBe(false);
   });
 
-  it('access revoked while someone is offline keeps their backlog out', async () => {
+  /*
+   * The server may not have read the close frame yet when the role changes; it then still sends
+   * the revocation, which a browser drops because its socket is closing. Revoked first, the
+   * client is told before it goes offline. Either way the reconnect is refused.
+   */
+  it.each([
+    ['after the server saw the socket close', 'seen', [DENY_FORBIDDEN]],
+    ['before the server saw the socket close', 'unread', [DENY_FORBIDDEN]],
+    ['just before the socket closed', 'revoked', [CLOSE_REVOKED, DENY_FORBIDDEN]],
+  ] as const)('access revoked while someone is offline keeps their backlog out, %s', async (_when, order, reasons) => {
     const realtime = await start();
     const mine = await connect(alice);
     const theirs = await connect(bob);
+    const socket = server!.socketOf(bob.userId)!;
+    if (order === 'revoked') {
+      await updateSpaceMemberRole(owner, 'main', bob.userId, 'viewer');
+      await until(() => theirs.state === 'revoked', 5_000, 'the revocation to arrive');
+    }
+    if (order === 'unread') socket.pause();
     theirs.offline();
     theirs.appendToParagraph(0, ' typed offline');
-    await updateSpaceMemberRole(owner, 'main', bob.userId, 'viewer');
+    if (order === 'seen') await until(() => realtime.status().connections === 1, 5_000, 'the server to drop the socket');
+    if (order !== 'revoked') await updateSpaceMemberRole(owner, 'main', bob.userId, 'viewer');
+    if (order === 'unread') {
+      expect(realtime.status().connections).toBe(2);
+      socket.resume();
+    }
     await theirs.online();
-    await until(() => theirs.state !== 'connecting', 10_000, 'the reconnect to be refused');
-    expect(theirs.reasons).toEqual([DENY_FORBIDDEN]);
+    await until(() => theirs.reasons.includes(DENY_FORBIDDEN), 10_000, 'the reconnect to be refused');
+    expect(theirs.reasons).toEqual(reasons);
 
     await type(mine, 'Alice keeps going.');
     await realtime.flush(pageId);
