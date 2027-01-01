@@ -320,6 +320,7 @@ describe('space settings that cannot be refreshed', () => {
         initialAvailableUsers: [],
         actorSiteRole: 'owner',
         actorUserId: 'u1',
+        renderPreview: async () => ({ ok: false as const, error: 'not in this test' }),
       }),
     );
     const notice = () =>

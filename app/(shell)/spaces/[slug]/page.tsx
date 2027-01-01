@@ -18,6 +18,7 @@ import type {
 } from '@/lib/client/spaces';
 import { DEFAULT_SPACE_SLUG, ensureDbReady, schema } from '@/lib/db';
 import { normalizeSpaceSlug } from '@/lib/docs/paths';
+import { renderDraftPreview } from '@/lib/docs/preview-action';
 import { listSpaceMembers } from '@/lib/spaces/service';
 
 async function loadSpacePageData(rawSlug: string) {
@@ -174,6 +175,7 @@ export default async function SpaceSettingsPage({
           initialAvailableUsers={data.initialAvailableUsers}
           actorSiteRole={data.principal.role}
           actorUserId={data.principal.userId}
+          renderPreview={renderDraftPreview}
         />
       </AdminGate>
     </ViewPage>

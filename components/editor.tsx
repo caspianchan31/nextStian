@@ -2107,6 +2107,12 @@ export function Editor({
                   <div className="mb-2 flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--lg-text-2)]">
                     <Trash2 className="h-3.5 w-3.5 text-[var(--lg-red)]" />
                     已删除页面
+                    <Link
+                      href={`/spaces/${encodeURIComponent(spaceSlug)}#trash`}
+                      className="ml-auto font-normal underline underline-offset-4"
+                    >
+                      在回收站里预览
+                    </Link>
                   </div>
                   <div className="flex flex-col gap-2">
                     {deleted.map((item) => (

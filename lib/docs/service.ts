@@ -129,7 +129,7 @@ function isDeadlockError(error: unknown): boolean {
  * mutations never deadlock on lock upgrades when `bumpSpaceStatsTx` updates `spaces.version`,
  * and remain strictly ordered against `deleteSpace` (FOR UPDATE) and `updateSpace` (FOR NO KEY UPDATE).
  */
-async function lockSpaceForWriteTx(tx: AppTx, spaceId: string): Promise<void> {
+export async function lockSpaceForWriteTx(tx: AppTx, spaceId: string): Promise<void> {
   const [row] = await tx
     .select({ id: schema.spaces.id })
     .from(schema.spaces)
