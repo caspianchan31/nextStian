@@ -1,0 +1,59 @@
+name: README Screenshots
+
+# Takes the README screenshots and social preview from demo data (playwright.screenshots.config.ts)
+# and uploads them as an artifact. Nothing is committed from CI.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - e2e-screenshots/**
+      - playwright.screenshots.config.ts
+      - .github/workflows/screenshots.yml
+
+concurrency:
+  group: screenshots-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  screenshots:
+    name: Take README screenshots (PGlite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Chromium and fonts
+        run: |
+          npx playwright install --with-deps chromium
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk fonts-inter
+
+      - name: Production build
+        run: npm run build
+
+      - name: Take screenshots
+        run: npx playwright test -c playwright.screenshots.config.ts
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: readme-screenshots
+          path: |
+            screenshots/
+            test-results/screenshots/
+          retention-days: 14
