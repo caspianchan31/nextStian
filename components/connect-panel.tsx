@@ -106,7 +106,7 @@ export function ConnectPanel({
 
       <p className="text-[12px] text-[var(--lg-text-2)]">
         {auth === 'oauth'
-          ? '不需要签发 Key。首次连接在浏览器登录本站账号，在授权页上核对回调地址，选好空间、权限、写入方式（默认先提交提案）、页面范围和有效期后再点「允许访问」。授权后可在下方「我授权的应用」里修改或撤销。'
+          ? '不需要签发 Key。首次连接在浏览器登录本站账号，在授权页上核对回调地址（配对码方式核对短码），选好空间、权限、写入方式（默认先提交提案）、页面范围和有效期后再点「允许访问」。授权后可在下方「我授权的应用」里修改或撤销。'
           : token
             ? '屏幕上的 Key 已打码，复制按钮会复制完整配置。配置里含 Key 明文，不要提交到仓库。'
             : (missingTokenNote ?? '权限以所选 Key 为准。在密钥列表点「接入」选一把 Key，下面的占位符换成它的明文。')}
@@ -116,9 +116,9 @@ export function ConnectPanel({
           登录失败（例如授权页提示回调地址和应用注册的地址不一致）时，改用「API Key」方式接入。
         </p>
       )}
-      {auth === 'oauth' && client === 'codex' && (
+      {auth === 'oauth' && (client === 'codex' || client === 'claude') && (
         <p className="rounded-[10px] border border-[var(--lg-border-strong)] bg-[var(--lg-sheet)] px-3 py-2 text-[12px] text-[var(--lg-text)]">
-          Codex 运行在云端、SSH、容器或沙箱里时，登录命令加 --no-browser，并在交互终端里运行、保持不退出。点「允许访问」后页面打不开 127.0.0.1 没关系，把地址栏整条网址粘回命令并按回车，5 分钟内完成。还不行再切到「API Key」方式接入。
+          AI 运行在云端、SSH、容器或沙箱里时，浏览器登录后回不到它那台机器。这时把下面的提示词交给它，它会改用配对码：给你一个短码和链接，你在本站核对短码、来源和时间后点允许，它自己取回令牌。只批准你自己刚让它发起的请求。
         </p>
       )}
 

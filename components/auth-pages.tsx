@@ -23,7 +23,7 @@ export function LoginPageView() {
     if (!raw) return;
     try {
       const target = new URL(raw, window.location.origin);
-      if (target.origin === window.location.origin && target.pathname === '/api/oauth/authorize') {
+      if (target.origin === window.location.origin && (target.pathname === '/api/oauth/authorize' || target.pathname === '/device')) {
         setCallbackURL(target.toString());
       }
     } catch {

@@ -398,6 +398,39 @@ export const oauthGrants = pgTable(
   (table) => [index('oauth_grants_user_idx').on(table.userId), index('oauth_grants_client_idx').on(table.clientId)],
 );
 
+/**
+ * Pairing-code requests (RFC 8628). Only hashes of the device code and the user code are kept.
+ * The user's choices are written on approval; redeeming creates the grant and its access token.
+ */
+export const oauthDeviceCodes = pgTable(
+  'oauth_device_codes',
+  {
+    id: text('id').primaryKey(),
+    deviceCodeHash: text('device_code_hash').notNull().unique(),
+    userCodeHash: text('user_code_hash').notNull().unique(),
+    clientId: text('client_id')
+      .notNull()
+      .references(() => oauthClients.id, { onDelete: 'cascade' }),
+    requestedScopes: jsonb('requested_scopes').$type<string[]>().notNull(),
+    requestedPathPrefixes: jsonb('requested_path_prefixes').$type<string[]>().notNull().default([]),
+    requestedWriteMode: text('requested_write_mode').$type<ApiKeyWriteMode>().notNull().default('direct'),
+    /** `pending`, `approved`, `denied` or `redeemed`. */
+    status: text('status').notNull().default('pending'),
+    userId: text('user_id').references(() => user.id, { onDelete: 'cascade' }),
+    scopes: jsonb('scopes').$type<string[]>(),
+    spaceIds: jsonb('space_ids').$type<string[]>(),
+    pathPrefixes: jsonb('path_prefixes').$type<string[]>(),
+    writeMode: text('write_mode').$type<ApiKeyWriteMode>(),
+    grantExpiresAt: timestamp('grant_expires_at', { withTimezone: true }),
+    requestIp: text('request_ip'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    lastPolledAt: timestamp('last_polled_at', { withTimezone: true }),
+    decidedAt: timestamp('decided_at', { withTimezone: true }),
+  },
+  (table) => [index('oauth_device_codes_expires_idx').on(table.expiresAt), index('oauth_device_codes_client_idx').on(table.clientId)],
+);
+
 export const oauthAccessTokens = pgTable(
   'oauth_access_tokens',
   {
@@ -1059,6 +1092,7 @@ export const schema = {
   oauthClients,
   oauthAuthorizationCodes,
   oauthGrants,
+  oauthDeviceCodes,
   oauthAccessTokens,
   oauthRefreshTokens,
   invitations,
@@ -1110,6 +1144,7 @@ export type NewApiKeyRow = typeof apiKeys.$inferInsert;
 export type OAuthClientRow = typeof oauthClients.$inferSelect;
 export type OAuthAuthorizationCodeRow = typeof oauthAuthorizationCodes.$inferSelect;
 export type OAuthGrantRow = typeof oauthGrants.$inferSelect;
+export type OAuthDeviceCodeRow = typeof oauthDeviceCodes.$inferSelect;
 export type OAuthAccessTokenRow = typeof oauthAccessTokens.$inferSelect;
 export type OAuthRefreshTokenRow = typeof oauthRefreshTokens.$inferSelect;
 export type InvitationRow = typeof invitations.$inferSelect;
