@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -10,13 +10,16 @@ import { GET as getAssetRoute } from '@/app/api/spaces/[slug]/assets/[id]/route'
 import { POST as uploadAssetRoute } from '@/app/api/spaces/[slug]/assets/route';
 import { AssetReadCache, CachingAssetStorageDriver } from '@/lib/assets/cache';
 import { buildAssetMarkdownRef, detectAssetMagic, maxVideoBytes, MAX_ASSET_BYTES } from '@/lib/assets/magic';
-import { PENDING_VIDEO_MAX_COUNT } from '@/lib/assets/pending';
+import { PENDING_VIDEO_MAX_COUNT, submitterIdOf } from '@/lib/assets/pending';
 import { parseRangeHeader } from '@/lib/assets/range';
 import { deleteAsset, issueAssetUploadToken, restoreAsset } from '@/lib/assets/service';
+import { abortStaleMultipartUploads } from '@/lib/assets/retention';
+import { acquireVideoUploadSlot, activeVideoUploads, MAX_VIDEO_UPLOADS_PER_ACCOUNT, type UploadSlot } from '@/lib/assets/upload-slots';
 import {
   chunkInto,
   createLocalAssetStorageDriver,
   createS3AssetStorageDriver,
+  removeStaleTempFiles,
   S3_PART_BYTES,
   setAssetStorageDriverForTests,
   type AssetStorageDriver,
@@ -72,15 +75,15 @@ describe('video magic bytes', () => {
     expect(detectAssetMagic(MP4_HEAD)).toEqual({ mimeType: 'video/mp4', ext: 'mp4' });
     expect(detectAssetMagic(ftyp('mp42', ['mp42', 'isom']))).toEqual({ mimeType: 'video/mp4', ext: 'mp4' });
     expect(detectAssetMagic(MOV_HEAD)).toEqual({ mimeType: 'video/quicktime', ext: 'mov' });
-    const legacyMov = concat(new Uint8Array([0, 0, 0, 8]), ascii('wide'), new Uint8Array([0, 0, 0, 16]), ascii('mdat'));
-    expect(detectAssetMagic(legacyMov)).toEqual({ mimeType: 'video/quicktime', ext: 'mov' });
     expect(detectAssetMagic(WEBM_HEAD)).toEqual({ mimeType: 'video/webm', ext: 'webm' });
     expect(detectAssetMagic(PNG_HEAD)).toEqual({ mimeType: 'image/png', ext: 'png' });
     expect(detectAssetMagic(ftyp('avif', ['mif1', 'miaf']))).toEqual({ mimeType: 'image/avif', ext: 'avif' });
   });
 
-  it('refuses still-image HEIF, Matroska, markup and unknown containers', () => {
+  it('refuses still-image HEIF, Matroska, QuickTime without ftyp, markup and unknown containers', () => {
     for (const sample of [
+      concat(new Uint8Array([0, 0, 0, 8]), ascii('wide'), new Uint8Array([0, 0, 0, 16]), ascii('mdat')),
+      concat(new Uint8Array([0, 0, 0, 16]), ascii('moov'), new Uint8Array(8)),
       ftyp('heic', ['mif1', 'heic']),
       ftyp('mif1', ['mif1', 'iso8']),
       ftyp('M4A ', ['M4A ']),
@@ -139,13 +142,15 @@ interface FakeS3 {
   objects: Map<string, Buffer>;
   calls: Array<{ method: string; url: URL; bytes: number; range: string | null }>;
   uploads: Map<string, Map<number, Buffer>>;
+  uploadInfo: Map<string, { key: string; initiated: string }>;
+  listPageSize?: number;
   failPart?: number;
   ignoreRange?: boolean;
 }
 
-/** Just enough of S3 for the driver: PUT/GET/DELETE objects, single Range, multipart upload. */
+/** Just enough of S3 for the driver: PUT/GET/DELETE objects, single Range, multipart upload and listing. */
 function createFakeS3(): FakeS3 {
-  const state: FakeS3 = { objects: new Map(), calls: [], uploads: new Map(), fetch: undefined as never };
+  const state: FakeS3 = { objects: new Map(), calls: [], uploads: new Map(), uploadInfo: new Map(), fetch: undefined as never };
   let nextUpload = 0;
   state.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
@@ -159,9 +164,24 @@ function createFakeS3(): FakeS3 {
     const uploadId = url.searchParams.get('uploadId');
 
     if (method === 'POST' && url.searchParams.has('uploads')) {
-      const id = `upload-${(nextUpload += 1)}`;
+      const id = `upload-${String((nextUpload += 1)).padStart(4, '0')}`;
       state.uploads.set(id, new Map());
+      state.uploadInfo.set(id, { key, initiated: new Date().toISOString() });
       return new Response(`<InitiateMultipartUploadResult><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
+    }
+    if (method === 'GET' && url.searchParams.has('uploads')) {
+      expect(url.pathname).toBe('/bucket');
+      const after = `${url.searchParams.get('key-marker') ?? ''}\n${url.searchParams.get('upload-id-marker') ?? ''}`;
+      const all = [...state.uploadInfo].sort(([a, infoA], [b, infoB]) => `${infoA.key}\n${a}`.localeCompare(`${infoB.key}\n${b}`));
+      const rest = all.filter(([id, info]) => after === '\n' || `${info.key}\n${id}` > after);
+      const page = rest.slice(0, state.listPageSize ?? 1000);
+      const last = page.at(-1);
+      const more = rest.length > page.length && last;
+      const uploads = page
+        .map(([id, info]) => `<Upload><Key>${info.key}</Key><UploadId>${id}</UploadId><Initiated>${info.initiated}</Initiated></Upload>`)
+        .join('');
+      const paging = more ? `<IsTruncated>true</IsTruncated><NextKeyMarker>${last[1].key}</NextKeyMarker><NextUploadIdMarker>${last[0]}</NextUploadIdMarker>` : '';
+      return new Response(`<ListMultipartUploadsResult><Bucket>bucket</Bucket>${paging}${uploads}</ListMultipartUploadsResult>`);
     }
     if (method === 'PUT' && uploadId) {
       const partNumber = Number(url.searchParams.get('partNumber'));
@@ -174,10 +194,12 @@ function createFakeS3(): FakeS3 {
       const numbers = [...body.toString('utf8').matchAll(/<PartNumber>(\d+)<\/PartNumber>/g)].map((match) => Number(match[1]));
       state.objects.set(key, Buffer.concat(numbers.map((number) => parts.get(number)!)));
       state.uploads.delete(uploadId);
+      state.uploadInfo.delete(uploadId);
       return new Response('<CompleteMultipartUploadResult></CompleteMultipartUploadResult>');
     }
     if (method === 'DELETE' && uploadId) {
       state.uploads.delete(uploadId);
+      state.uploadInfo.delete(uploadId);
       return new Response(null, { status: 204 });
     }
     if (method === 'PUT') {
@@ -224,9 +246,12 @@ describe('streaming storage drivers', () => {
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
   it('regroups a stream into fixed-size parts', async () => {
-    const parts: number[] = [];
-    for await (const part of chunkInto(chunked(new Uint8Array(25), 7), 10)) parts.push(part.byteLength);
-    expect(parts).toEqual([10, 10, 5]);
+    const parts: Array<[number, boolean]> = [];
+    for await (const part of chunkInto(chunked(new Uint8Array(25), 7), 10)) parts.push([part.bytes.byteLength, part.last]);
+    expect(parts).toEqual([[10, false], [10, false], [5, true]]);
+    const exact: Array<[number, boolean]> = [];
+    for await (const part of chunkInto(chunked(new Uint8Array(20), 5), 10)) exact.push([part.bytes.byteLength, part.last]);
+    expect(exact).toEqual([[10, false], [10, true]]);
   });
 
   it('puts a small stream with one PUT and a large one as a multipart upload', async () => {
@@ -236,6 +261,10 @@ describe('streaming storage drivers', () => {
     await driver.putStream('space/small.mp4', chunked(small), 'video/mp4');
     expect(fake.calls.map((call) => call.method)).toEqual(['PUT']);
     expect(sha256(fake.objects.get('space/small.mp4')!)).toBe(sha256(small));
+
+    fake.calls.length = 0;
+    await driver.putStream('space/exact.mp4', chunked(fakeVideo(S3_PART_BYTES)), 'video/mp4');
+    expect(fake.calls.map((call) => [call.method, call.bytes])).toEqual([['PUT', S3_PART_BYTES]]);
 
     fake.calls.length = 0;
     const large = fakeVideo(2 * S3_PART_BYTES + 123_456);
@@ -303,6 +332,62 @@ describe('streaming storage drivers', () => {
     expect(readdirSync(path.join(dir, 'space'))).toEqual(['v.mp4']);
   });
 
+  it('removes upload temp files older than an hour and keeps everything else', async () => {
+    mkdirSync(path.join(dir, 'space'), { recursive: true });
+    const old = path.join(dir, 'space', 'ast_1.mp4.0123456789ab.tmp');
+    const fresh = path.join(dir, 'space', 'ast_2.mp4.ba9876543210.tmp');
+    const other = path.join(dir, 'space', 'notes.tmp');
+    const stored = path.join(dir, 'space', 'ast_3.mp4');
+    for (const file of [old, fresh, other, stored]) writeFileSync(file, 'x');
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    for (const file of [old, other, stored]) utimesSync(file, twoHoursAgo, twoHoursAgo);
+    expect(await removeStaleTempFiles(dir)).toBe(1);
+    expect(readdirSync(path.join(dir, 'space')).sort()).toEqual(['ast_2.mp4.ba9876543210.tmp', 'ast_3.mp4', 'notes.tmp']);
+    expect(await removeStaleTempFiles(path.join(dir, 'missing'))).toBe(0);
+  });
+  it('streams every video past the read cache and caches small images', async () => {
+    const fake = createFakeS3();
+    const cacheDir = path.join(dir, 'cache-put');
+    const cache = new AssetReadCache(cacheDir, 64 * 1024 * 1024, createLocalAssetStorageDriver(cacheDir));
+    const driver = new CachingAssetStorageDriver(s3Driver(fake), cache);
+    const small = fakeVideo(100_000);
+    await driver.putStream('space/small.mp4', chunked(small), 'video/mp4');
+    expect(cache.has('space/small.mp4')).toBe(false);
+    expect(sha256(new Uint8Array(fake.objects.get('space/small.mp4')!))).toBe(sha256(small));
+    const image = concat(PNG_HEAD, randomBytes(2048));
+    await driver.putStream('space/small.png', chunked(image), 'image/png');
+    expect(cache.has('space/small.png')).toBe(true);
+  });
+
+  it('aborts only this app’s unfinished uploads older than the cutoff, across list pages', async () => {
+    const fake = createFakeS3();
+    fake.listPageSize = 2;
+    const stale = '2026-12-01T00:00:00.000Z';
+    const uploads: Array<[string, string, string]> = [
+      ['upload-a', 'sp1/ast_0123456789abcdef.mp4', stale],
+      ['upload-b', 'sp1/ast_1111111111111111.webm', stale],
+      ['upload-c', 'sp2/ast_2222222222222222.mp4', new Date().toISOString()],
+      ['upload-d', 'other/backup.tar', stale],
+      ['upload-e', 'sp3/ast_3333333333333333.mov', stale],
+      ['upload-f', 'sp3/ast_4444444444444444.mp4', 'not a date'],
+    ];
+    for (const [id, key, initiated] of uploads) {
+      fake.uploads.set(id, new Map());
+      fake.uploadInfo.set(id, { key, initiated });
+    }
+    const cacheDir = path.join(dir, 'cache-abort');
+    setAssetStorageDriverForTests(
+      new CachingAssetStorageDriver(s3Driver(fake), new AssetReadCache(cacheDir, 1024 * 1024, createLocalAssetStorageDriver(cacheDir))),
+    );
+    try {
+      expect(await abortStaleMultipartUploads()).toBe(3);
+    } finally {
+      setAssetStorageDriverForTests(null);
+    }
+    expect([...fake.uploads.keys()].sort()).toEqual(['upload-c', 'upload-d', 'upload-f']);
+    expect(fake.calls.filter((call) => call.method === 'GET' && call.url.searchParams.has('uploads')).length).toBe(3);
+  });
+
   it('keeps images in the read cache but never videos or ranges', async () => {
     const fake = createFakeS3();
     const cacheDir = path.join(dir, 'cache');
@@ -327,12 +412,54 @@ describe('streaming storage drivers', () => {
   });
 });
 
+function catchError(run: () => unknown): DocsError {
+  try {
+    run();
+  } catch (error) {
+    if (error instanceof DocsError) return error;
+    throw error;
+  }
+  throw new Error('expected an error');
+}
+
+describe('video upload slots', () => {
+  const held: UploadSlot[] = [];
+  afterEach(() => {
+    held.splice(0).forEach((slot) => slot.release());
+    delete process.env.NEXTSTIAN_ASSET_MAX_CONCURRENT_UPLOADS;
+  });
+
+  it('limits video uploads per account and per process and asks the client to retry later', () => {
+    for (let index = 0; index < MAX_VIDEO_UPLOADS_PER_ACCOUNT; index += 1) held.push(acquireVideoUploadSlot('user:a'));
+    const perAccount = catchError(() => acquireVideoUploadSlot('user:a'));
+    expect(perAccount.status).toBe(429);
+    expect(perAccount.responseHeaders).toEqual({ 'Retry-After': '30' });
+    expect(perAccount.toJSON()).toMatchObject({ error: 'upload_busy', retryAfterSeconds: 30, maxConcurrentUploadsPerAccount: 2 });
+
+    held.push(acquireVideoUploadSlot('user:b'), acquireVideoUploadSlot('user:b'));
+    const perProcess = catchError(() => acquireVideoUploadSlot('user:c'));
+    expect(perProcess.status).toBe(429);
+    expect(perProcess.toJSON()).toMatchObject({ error: 'upload_busy', maxConcurrentUploads: 4 });
+
+    held.shift()!.release();
+    held.push(acquireVideoUploadSlot('user:c'));
+    expect(activeVideoUploads()).toBe(4);
+  });
+
+  it('reads the process limit from NEXTSTIAN_ASSET_MAX_CONCURRENT_UPLOADS', () => {
+    process.env.NEXTSTIAN_ASSET_MAX_CONCURRENT_UPLOADS = '1';
+    held.push(acquireVideoUploadSlot('user:a'));
+    expect(catchError(() => acquireVideoUploadSlot('user:b')).status).toBe(429);
+  });
+});
+
 const ENV_KEYS = [
   'BETTER_AUTH_SECRET',
   'NEXTSTIAN_SETUP_TOKEN',
   'NEXTSTIAN_SKIP_STARTER_SEED',
   'NEXTSTIAN_ASSETS_DIR',
   'NEXTSTIAN_ASSET_MAX_VIDEO_MB',
+  'NEXTSTIAN_ASSET_MAX_CONCURRENT_UPLOADS',
   'NEXTSTIAN_S3_BUCKET',
 ] as const;
 const savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> = {};
@@ -622,6 +749,75 @@ describe.each(['local', 's3'] as const)('video upload and playback routes (%s st
     );
     expect(own.status).toBe(206);
     await own.body?.cancel();
+  });
+
+  it('counts videos still uploading against the review quota', async () => {
+    const owner = await setupOwner();
+    const issued = await issueKey(owner.principal, {
+      name: 'Propose Video Key',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['*'],
+      spaceSlugs: ['main'],
+      writeMode: 'propose',
+    });
+    const principal = (await verifyToken(issued.token))!;
+    if (principal.kind !== 'api_key') throw new Error('expected an API key principal');
+    const upload = (name: string) =>
+      uploadAssetRoute(multipartRequest('/api/spaces/main/assets', { bytes: fakeVideo(100_000), filename: name, bearer: issued.token }), {
+        params: Promise.resolve({ slug: 'main' }),
+      });
+    for (let index = 0; index < PENDING_VIDEO_MAX_COUNT - 1; index += 1) expect((await upload(`v${index}.mp4`)).status).toBe(201);
+
+    const uploading = acquireVideoUploadSlot(`user:${principal.userId}`);
+    uploading.holdPending(submitterIdOf(principal), 0);
+    try {
+      const over = await upload('over.mp4');
+      expect(over.status).toBe(413);
+      expect(await over.json()).toMatchObject({ error: 'pending_quota_exceeded' });
+    } finally {
+      uploading.release();
+    }
+    expect((await upload('last.mp4')).status).toBe(201);
+  });
+
+  it('answers 429 with Retry-After while the account is busy, keeps the upload link, and frees slots after failures', async () => {
+    const owner = await setupOwner();
+    const account = `user:${owner.principal.userId}`;
+    const token = await issueAssetUploadToken(owner.principal, 'main', { filename: 'clip.mp4' });
+    const tokenParams = { params: Promise.resolve({ token: token.uploadToken }) };
+    const before = objectCount();
+    const held = Array.from({ length: MAX_VIDEO_UPLOADS_PER_ACCOUNT }, () => acquireVideoUploadSlot(account));
+    try {
+      const busy = await uploadAssetRoute(
+        multipartRequest('/api/spaces/main/assets', { bytes: fakeVideo(100_000), filename: 'busy.mp4', cookie: owner.cookie }),
+        { params: Promise.resolve({ slug: 'main' }) },
+      );
+      expect(busy.status).toBe(429);
+      expect(busy.headers.get('retry-after')).toBe('30');
+      expect(await busy.json()).toMatchObject({ error: 'upload_busy', retryAfterSeconds: 30 });
+
+      const viaLink = await putTokenUploadRoute(streamingPut(token.uploadUrl, fakeVideo(100_000)), tokenParams);
+      expect(viaLink.status).toBe(429);
+      expect(viaLink.headers.get('retry-after')).toBe('30');
+      expect(objectCount()).toBe(before);
+
+      const image = await uploadAssetRoute(
+        multipartRequest('/api/spaces/main/assets', { bytes: concat(PNG_HEAD, new Uint8Array(64)), filename: 'shot.png', cookie: owner.cookie }),
+        { params: Promise.resolve({ slug: 'main' }) },
+      );
+      expect(image.status).toBe(201);
+    } finally {
+      held.forEach((slot) => slot.release());
+    }
+
+    expect((await putTokenUploadRoute(streamingPut(token.uploadUrl, fakeVideo(100_000)), tokenParams)).status).toBe(201);
+    process.env.NEXTSTIAN_ASSET_MAX_VIDEO_MB = '1';
+    const tooBig = await uploadAssetRoute(
+      multipartRequest('/api/spaces/main/assets', { bytes: fakeVideo(1024 * 1024 + 1), filename: 'big.mp4', cookie: owner.cookie }),
+      { params: Promise.resolve({ slug: 'main' }) },
+    );
+    expect(tooBig.status).toBe(413);
+    expect(activeVideoUploads()).toBe(0);
   });
 });
 

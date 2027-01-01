@@ -22,6 +22,9 @@ const statusByCode: Record<ErrorCode, number> = {
 };
 
 export class DocsError extends Error {
+  /** Extra HTTP response headers, such as `Retry-After`. */
+  responseHeaders?: Record<string, string>;
+
   constructor(
     readonly code: ErrorCode,
     message: string,

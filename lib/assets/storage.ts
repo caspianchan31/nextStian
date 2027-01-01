@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { constants, createReadStream, createWriteStream } from 'node:fs';
-import { access, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -41,6 +41,8 @@ export interface AssetStorageDriver {
   evict?(key: string): Promise<void>;
   /** Throws when the store cannot be reached. Must stop when `signal` aborts. */
   probe?(signal: AbortSignal): Promise<void>;
+  /** Aborts this app's unfinished multipart uploads started before `startedBefore`. Returns how many. */
+  abortStaleUploads?(startedBefore: Date): Promise<number>;
 }
 
 export interface S3StorageConfig {
@@ -65,6 +67,9 @@ const S3_COMPLETE_MS_PER_MIB = 200;
 /** A download may pause this long between chunks before the store request is dropped. */
 const S3_READ_IDLE_TIMEOUT_MS = 60_000;
 const PROBE_KEY = 'nextstian-health/probe';
+/** Keys this app writes (`<spaceId>/<assetId>.<ext>`); other unfinished uploads in the bucket are left alone. */
+const APP_ASSET_KEY = /^[A-Za-z0-9_-]+\/ast_[0-9a-f]{16}\.(?:mp4|webm|mov|png|jpg|webp|gif|avif)$/;
+const LIST_UPLOADS_MAX_PAGES = 50;
 
 /**
  * Validates an asset storage key to prevent path traversal, NUL injection, or illegal characters.
@@ -156,6 +161,45 @@ async function writeStreamAtomic(filePath: string, body: AsyncIterable<Uint8Arra
     throw error;
   }
   await renameIntoPlace(tempPath, filePath);
+}
+
+/** Temp files written by {@link writeBytesAtomic} and {@link writeStreamAtomic}. */
+const TEMP_FILE = /\.[0-9a-f]{12}\.tmp$/;
+export const STALE_TEMP_FILE_MS = 60 * 60 * 1000;
+
+/**
+ * Removes temp files older than `olderThanMs` under `rootDir`, left behind when the process stopped
+ * in the middle of a write. A write in progress keeps touching its file, so it is not removed.
+ */
+export async function removeStaleTempFiles(
+  rootDir: string,
+  olderThanMs = STALE_TEMP_FILE_MS,
+  now = Date.now(),
+): Promise<number> {
+  let removed = 0;
+  const walk = async (dir: string) => {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+      } else if (entry.isFile() && TEMP_FILE.test(entry.name)) {
+        const info = await stat(full).catch(() => null);
+        if (info && now - info.mtimeMs > olderThanMs) {
+          await rm(full, { force: true });
+          removed += 1;
+        }
+      }
+    }
+  };
+  await walk(path.resolve(rootDir));
+  return removed;
 }
 
 function nodeToWebStream(stream: Readable): ReadableStream<Uint8Array> {
@@ -267,25 +311,55 @@ function decodeXmlText(value: string): string {
     .replace(/&amp;/g, '&');
 }
 
-/** Regroups a byte stream into pieces of exactly `size` bytes, the last one shorter. */
-export async function* chunkInto(body: AsyncIterable<Uint8Array>, size: number): AsyncGenerator<Uint8Array> {
-  let buffer = new Uint8Array(size);
+/** Text of the first `<name>` element in `xml`, decoded; empty when there is none. */
+function xmlField(xml: string, name: string): string {
+  const match = new RegExp(`<${name}>\\s*([^<]*?)\\s*</${name}>`).exec(xml);
+  return match ? decodeXmlText(match[1]) : '';
+}
+
+/** The `<Upload>` entries of a ListMultipartUploads response. */
+export function parseMultipartUploads(xml: string): Array<{ key: string; uploadId: string; initiated: string }> {
+  const uploads: Array<{ key: string; uploadId: string; initiated: string }> = [];
+  for (const match of xml.matchAll(/<Upload>([\s\S]*?)<\/Upload>/g)) {
+    const key = xmlField(match[1], 'Key');
+    const uploadId = xmlField(match[1], 'UploadId');
+    if (key && uploadId) uploads.push({ key, uploadId, initiated: xmlField(match[1], 'Initiated') });
+  }
+  return uploads;
+}
+
+/**
+ * Regroups a byte stream into pieces of exactly `size` bytes, the last one shorter. A full piece is
+ * handed on once the next bytes arrive, so `last` is known without reading another whole piece.
+ */
+export async function* chunkInto(
+  body: AsyncIterable<Uint8Array>,
+  size: number,
+): AsyncGenerator<{ bytes: Uint8Array<ArrayBuffer>; last: boolean }> {
+  let buffer: Uint8Array<ArrayBuffer> | null = null;
   let filled = 0;
+  let full: Uint8Array<ArrayBuffer> | null = null;
   for await (const chunk of body) {
     let offset = 0;
     while (offset < chunk.byteLength) {
+      if (full) {
+        yield { bytes: full, last: false };
+        full = null;
+      }
+      buffer ??= new Uint8Array(size);
       const take = Math.min(size - filled, chunk.byteLength - offset);
       buffer.set(chunk.subarray(offset, offset + take), filled);
       filled += take;
       offset += take;
       if (filled === size) {
-        yield buffer;
-        buffer = new Uint8Array(size);
+        full = buffer;
+        buffer = null;
         filled = 0;
       }
     }
   }
-  if (filled > 0) yield buffer.subarray(0, filled);
+  if (full) yield { bytes: full, last: true };
+  else if (buffer && filled > 0) yield { bytes: buffer.subarray(0, filled), last: true };
 }
 
 /** Passes on only bytes `start` to `end` (inclusive) of a stream. */
@@ -371,12 +445,12 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
 
   private buildSignedRequest(
     method: 'PUT' | 'GET' | 'DELETE' | 'POST',
-    key: string,
+    key: string | null,
     options: { payloadHash: string; contentType?: string; query?: Record<string, string>; headers?: Record<string, string> },
   ): { url: string; headers: Record<string, string> } {
-    const cleanKey = validateStorageKey(key);
-    const encodedKey = cleanKey.split('/').map(encodeRfc3986).join('/');
-    const canonicalUri = `${this.basePath}/${encodeRfc3986(this.bucket)}/${encodedKey}`;
+    const bucketPath = `${this.basePath}/${encodeRfc3986(this.bucket)}`;
+    const canonicalUri =
+      key === null ? bucketPath : `${bucketPath}/${validateStorageKey(key).split('/').map(encodeRfc3986).join('/')}`;
     const canonicalQuery = Object.entries(options.query ?? {})
       .map(([name, value]) => [encodeRfc3986(name), encodeRfc3986(value)] as const)
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
@@ -460,7 +534,7 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
     const res = await this.fetchImpl(url, {
       method: 'PUT',
       headers,
-      body: Buffer.from(bytes),
+      body: bytes.buffer instanceof ArrayBuffer ? (bytes as Uint8Array<ArrayBuffer>) : Buffer.from(bytes),
       signal: withTimeout(timeoutMs, signal),
     });
     if (!res.ok) {
@@ -470,8 +544,9 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
   }
 
   /**
-   * Objects up to {@link S3_PART_BYTES} go up in one PUT; larger ones as a multipart upload, one
-   * part in memory at a time. A failed multipart upload is aborted so no parts are left behind.
+   * Objects up to {@link S3_PART_BYTES} go up in one PUT; larger ones as a multipart upload. Each
+   * upload holds one part plus the network chunk that follows it; parts are sent without copying.
+   * A failed multipart upload is aborted so no parts are left behind.
    */
   async putStream(
     key: string,
@@ -481,13 +556,9 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
   ): Promise<void> {
     const parts = chunkInto(body, S3_PART_BYTES);
     const first = await parts.next();
-    if (first.done) {
-      await this.putWithTimeout(key, new Uint8Array(0), mimeType, S3_REQUEST_TIMEOUT_MS, options?.signal);
-      return;
-    }
-    const second = await parts.next();
-    if (second.done) {
-      await this.putWithTimeout(key, first.value, mimeType, S3_PART_TIMEOUT_MS, options?.signal);
+    if (first.done || first.value.last) {
+      const bytes = first.done ? new Uint8Array(0) : first.value.bytes;
+      await this.putWithTimeout(key, bytes, mimeType, S3_PART_TIMEOUT_MS, options?.signal);
       return;
     }
 
@@ -495,13 +566,11 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
     const etags: string[] = [];
     let total = 0;
     try {
-      let pending: IteratorResult<Uint8Array> = first;
-      let next: IteratorResult<Uint8Array> | null = second;
-      while (!pending.done) {
-        total += pending.value.byteLength;
-        etags.push(await this.uploadPart(key, uploadId, etags.length + 1, pending.value, options?.signal));
-        pending = next ?? (await parts.next());
-        next = null;
+      let part: IteratorResult<{ bytes: Uint8Array<ArrayBuffer>; last: boolean }> = first;
+      while (!part.done) {
+        total += part.value.bytes.byteLength;
+        etags.push(await this.uploadPart(key, uploadId, etags.length + 1, part.value.bytes, options?.signal));
+        part = await parts.next();
       }
       await this.completeMultipartUpload(key, uploadId, etags, total, options?.signal);
     } catch (error) {
@@ -525,7 +594,7 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
     return decodeXmlText(uploadId);
   }
 
-  private async uploadPart(key: string, uploadId: string, partNumber: number, bytes: Uint8Array, signal?: AbortSignal): Promise<string> {
+  private async uploadPart(key: string, uploadId: string, partNumber: number, bytes: Uint8Array<ArrayBuffer>, signal?: AbortSignal): Promise<string> {
     const { url, headers } = this.buildSignedRequest('PUT', key, {
       payloadHash: sha256Hex(bytes),
       query: { partNumber: String(partNumber), uploadId },
@@ -533,7 +602,7 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
     const res = await this.fetchImpl(url, {
       method: 'PUT',
       headers,
-      body: Buffer.from(bytes),
+      body: bytes,
       signal: withTimeout(S3_PART_TIMEOUT_MS, signal),
     });
     await res.body?.cancel().catch(() => undefined);
@@ -567,6 +636,38 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
     const { url, headers } = this.buildSignedRequest('DELETE', key, { payloadHash: EMPTY_SHA256, query: { uploadId } });
     const res = await this.fetchImpl(url, { method: 'DELETE', headers, signal: AbortSignal.timeout(S3_REQUEST_TIMEOUT_MS) });
     await res.body?.cancel().catch(() => undefined);
+  }
+
+  /**
+   * Lists the bucket's unfinished multipart uploads and aborts those of this app's keys started
+   * before `startedBefore`. Covers stores without lifecycle rules for incomplete uploads.
+   */
+  async abortStaleUploads(startedBefore: Date): Promise<number> {
+    let aborted = 0;
+    let keyMarker = '';
+    let uploadIdMarker = '';
+    for (let page = 0; page < LIST_UPLOADS_MAX_PAGES; page += 1) {
+      const query: Record<string, string> = { uploads: '' };
+      if (keyMarker) query['key-marker'] = keyMarker;
+      if (uploadIdMarker) query['upload-id-marker'] = uploadIdMarker;
+      const { url, headers } = this.buildSignedRequest('GET', null, { payloadHash: EMPTY_SHA256, query });
+      const res = await this.fetchImpl(url, { method: 'GET', headers, signal: AbortSignal.timeout(S3_REQUEST_TIMEOUT_MS) });
+      const text = await res.text().catch(() => '');
+      if (!res.ok) throw new Error(`S3 ListMultipartUploads failed with HTTP ${res.status}`);
+      for (const upload of parseMultipartUploads(text)) {
+        if (!APP_ASSET_KEY.test(upload.key)) continue;
+        const initiated = Date.parse(upload.initiated);
+        if (!Number.isFinite(initiated) || initiated >= startedBefore.getTime()) continue;
+        await this.abortMultipartUpload(upload.key, upload.uploadId);
+        aborted += 1;
+      }
+      const nextKey = xmlField(text, 'NextKeyMarker');
+      const nextUploadId = xmlField(text, 'NextUploadIdMarker');
+      if (xmlField(text, 'IsTruncated') !== 'true' || !nextKey || (nextKey === keyMarker && nextUploadId === uploadIdMarker)) break;
+      keyMarker = nextKey;
+      uploadIdMarker = nextUploadId;
+    }
+    return aborted;
   }
 
   /**

@@ -1,7 +1,7 @@
 import { readdir, rm, stat, utimes } from 'node:fs/promises';
 import path from 'node:path';
 import { LRUCache } from 'lru-cache';
-import { MAX_IMAGE_BYTES } from './magic';
+import { isVideoMimeType, MAX_IMAGE_BYTES } from './magic';
 import type { AssetByteRange, AssetPutStreamOptions, AssetReadStream, AssetStorageDriver } from './storage';
 
 function describeError(error: unknown): string {
@@ -178,10 +178,14 @@ export class CachingAssetStorageDriver implements AssetStorageDriver {
   }
 
   /**
-   * Objects up to the cache's object limit (images) are collected and stored like {@link put},
-   * so they are cached. Larger ones stream straight to the store and are not cached.
+   * Videos stream straight to the store and are not cached. Other objects up to the cache's object
+   * limit (images) are collected and stored like {@link put}, so they are cached; larger ones stream.
    */
   async putStream(key: string, body: AsyncIterable<Uint8Array>, mimeType: string, options?: AssetPutStreamOptions): Promise<void> {
+    if (isVideoMimeType(mimeType)) {
+      if (!this.remote.putStream) throw new Error('Remote asset store cannot stream uploads');
+      return this.remote.putStream(key, body, mimeType, options);
+    }
     const iterator = body[Symbol.asyncIterator]();
     const head: Uint8Array[] = [];
     let total = 0;
@@ -250,5 +254,9 @@ export class CachingAssetStorageDriver implements AssetStorageDriver {
 
   async probe(signal: AbortSignal): Promise<void> {
     await this.remote.probe?.(signal);
+  }
+
+  async abortStaleUploads(startedBefore: Date): Promise<number> {
+    return (await this.remote.abortStaleUploads?.(startedBefore)) ?? 0;
   }
 }

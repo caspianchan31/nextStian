@@ -112,9 +112,14 @@ server {
 
 - `client_max_body_size` 要比 `NEXTSTIAN_ASSET_MAX_VIDEO_MB`（默认 500）多出约 20 MiB，留给表单边界。改了视频上限就同步改这里。
 - `proxy_request_buffering off` 让上传边收边转给应用，Nginx 不先把整个视频写进临时文件；`proxy_buffering off` 和 `proxy_max_temp_file_size 0` 让下载同样不落盘。
-- 应用把上传边收边写进存储，单个进程只持有几 MiB；S3 存储超过 8 MiB 的文件走分片上传。
+- 应用把上传边收边写进存储。S3 存储超过 8 MiB 的文件走分片上传，每个视频上传最多持有一个 8 MiB 分片加一块网络数据；一个进程同时最多 4 个视频上传（`NEXTSTIAN_ASSET_MAX_CONCURRENT_UPLOADS`），每个账号最多 2 个，上传缓冲合计约 40 MiB。超出时返回 `429` 和 `Retry-After`。
 - 超时按最慢的上传来定：500 MiB 在 20 Mbit/s 上行约 3.5 分钟，S3 网关合并分片还要几十秒。
 - 下载支持 `Range`（206、416），播放器拖动进度条和 Safari、iPhone 播放都靠它。Nginx 默认原样转发 `Range` 和 `If-Range`，不要另加规则去掉它们。
+
+上传中途断开或进程重启留下的残余会自动清理：
+
+- 本地存储和本地读缓存里没写完的 `*.tmp` 临时文件，启动时删除超过 1 小时的。
+- S3 存储上没完成的分片上传：AWS S3、Cloudflare R2 等支持生命周期规则的存储，建议给桶加一条 `AbortIncompleteMultipartUpload` 规则（例如 1 天）。有的 S3 兼容网关（例如 OpenList）不支持生命周期规则，所以应用启动 1 分钟后和之后每 6 小时会列出本应用的未完成分片上传，中止开始超过 6 小时的；只处理本应用写入格式的对象键，不碰桶里的其他上传。访问密钥需要 `ListBucketMultipartUploads` 和 `AbortMultipartUpload` 权限。
 
 打开实时协作（`NEXTSTIAN_REALTIME=1`）时，还要给 `/api/realtime` 加一段放行 WebSocket 升级的 `location`，并把读写超时调到 120 秒，配置见仓库里的 `docs/guides/realtime.md`。Caddy 不用改。
 

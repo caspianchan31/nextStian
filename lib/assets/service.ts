@@ -25,6 +25,7 @@ import {
   buildAssetUrl,
   detectAssetMagic,
   isAllowedAssetMimeType,
+  isVideoMimeType,
   MAX_ASSET_BYTES,
   maxBytesForMime,
   maxUploadBytes,
@@ -54,6 +55,7 @@ import {
   pendingOwnerFor,
   submitterIdOf,
 } from './pending';
+import { acquireVideoUploadSlot, inFlightPendingVideos, type UploadSlot } from './upload-slots';
 import { MeteredUpload, peekHead, type AssetUploadSource } from './upload-stream';
 
 export { ALLOWED_ASSET_MIME_TYPES, MAX_ASSET_BYTES, type AllowedAssetMimeType };
@@ -162,10 +164,46 @@ async function streamToStorage(
   return { sizeBytes: metered.bytes, sha256: metered.sha256 };
 }
 
-/** Fails before any bytes are stored when the uploader is already at its review limit. */
-async function precheckPendingQuota(db: AppDbOrTx, owner: string | null, upload: SniffedUpload): Promise<void> {
+/**
+ * Fails before any bytes are stored when the uploader is already at its review limit, counting its
+ * other videos still streaming in. A video's slot then holds its place until the upload ends.
+ */
+async function precheckPendingQuota(
+  db: AppDbOrTx,
+  owner: string | null,
+  upload: SniffedUpload,
+  slot: UploadSlot | null,
+): Promise<void> {
   if (!owner) return;
-  await db.transaction((tx) => assertPendingQuotaTx(tx, owner, upload.declaredBytes ?? 0, upload.magic.mimeType));
+  const bytes = upload.declaredBytes ?? 0;
+  slot?.holdPending(owner, bytes);
+  const inFlight = slot ? inFlightPendingVideos(owner, slot) : undefined;
+  await db.transaction((tx) => assertPendingQuotaTx(tx, owner, bytes, upload.magic.mimeType, inFlight));
+}
+
+/** Video uploads are limited per account: all keys and OAuth grants of one user share the limit. */
+function uploadAccountOf(userId: string): string {
+  return `user:${userId}`;
+}
+
+/** The account behind an upload link, read without spending it. */
+async function tokenUploadAccount(db: AppDbOrTx, tokenHash: string): Promise<string> {
+  const [row] = await db
+    .select({ creatorUserId: schema.assetUploadTokens.creatorUserId, principalId: schema.assetUploadTokens.principalId })
+    .from(schema.assetUploadTokens)
+    .where(eq(schema.assetUploadTokens.tokenHash, tokenHash))
+    .limit(1);
+  return uploadAccountOf(row?.creatorUserId ?? row?.principalId ?? 'unknown');
+}
+
+/** Runs a video upload in one of the limited upload slots (HTTP 429 when none is free). Images need none. */
+async function withVideoSlot<T>(account: string, mimeType: string, run: (slot: UploadSlot | null) => Promise<T>): Promise<T> {
+  const slot = isVideoMimeType(mimeType) ? acquireVideoUploadSlot(account) : null;
+  try {
+    return await run(slot);
+  } finally {
+    slot?.release();
+  }
 }
 
 function singleChunk(bytes: Uint8Array): AsyncIterable<Uint8Array> {
@@ -480,75 +518,77 @@ export async function uploadAssetStream(
 
   const upload = await sniffUpload(input);
   const { magic } = upload;
-  const pendingOwner = pendingOwnerFor(principal);
-  const limit = uploadLimitFor(magic.mimeType, pendingOwner);
-  if (upload.declaredBytes !== undefined && upload.declaredBytes > limit) throw payloadTooLargeError(limit);
-  await precheckPendingQuota(db, pendingOwner, upload);
-  const assetId = `ast_${randomBytes(8).toString('hex')}`;
-  // Strictly isolate storage keys by spaceId and assetId (never deduplicate across spaces by sha256).
-  const storageKey = `${space.id}/${assetId}.${magic.ext}`;
+  return withVideoSlot(uploadAccountOf(principal.userId), magic.mimeType, async (slot) => {
+    const pendingOwner = pendingOwnerFor(principal);
+    const limit = uploadLimitFor(magic.mimeType, pendingOwner);
+    if (upload.declaredBytes !== undefined && upload.declaredBytes > limit) throw payloadTooLargeError(limit);
+    await precheckPendingQuota(db, pendingOwner, upload, slot);
+    const assetId = `ast_${randomBytes(8).toString('hex')}`;
+    // Strictly isolate storage keys by spaceId and assetId (never deduplicate across spaces by sha256).
+    const storageKey = `${space.id}/${assetId}.${magic.ext}`;
 
-  const driver = getAssetStorageDriver();
-  const stored = await streamToStorage(driver, storageKey, upload, limit);
+    const driver = getAssetStorageDriver();
+    const stored = await streamToStorage(driver, storageKey, upload, limit);
 
-  let documentId = input.documentId;
-  let alt = input.alt;
-  let inserted: AssetRow;
-  try {
-    if (input.lateFields) {
-      const late = await input.lateFields();
-      if (late.alt !== undefined) alt = late.alt;
-      if (late.documentId !== undefined && late.documentId !== documentId) {
-        documentId = late.documentId;
-        await assertAssetPageAccess(db, principal, space, memberRole, documentId, 'edit');
+    let documentId = input.documentId;
+    let alt = input.alt;
+    let inserted: AssetRow;
+    try {
+      if (input.lateFields) {
+        const late = await input.lateFields();
+        if (late.alt !== undefined) alt = late.alt;
+        if (late.documentId !== undefined && late.documentId !== documentId) {
+          documentId = late.documentId;
+          await assertAssetPageAccess(db, principal, space, memberRole, documentId, 'edit');
+        }
       }
+      const filename = sanitizeAssetFilename(input.filename, magic.ext);
+      inserted = await db.transaction(async (tx) => {
+        // Lock space row FOR NO KEY UPDATE to ensure the space still exists and obey global lock order.
+        const [lockedSpace] = await tx
+          .select()
+          .from(schema.spaces)
+          .where(eq(schema.spaces.id, space.id))
+          .for('no key update')
+          .limit(1);
+
+        if (!lockedSpace) {
+          throw notFoundError();
+        }
+
+        if (principal.kind === 'api_key' && !lockedSpace.allowMcpWrite) {
+          throw new DocsError('forbidden', 'MCP/API key writes are disabled for this space');
+        }
+        if (pendingOwner) await assertPendingQuotaTx(tx, pendingOwner, stored.sizeBytes, magic.mimeType);
+
+        const [row] = await tx
+          .insert(schema.assets)
+          .values({
+            id: assetId,
+            spaceId: lockedSpace.id,
+            documentId: documentId ?? null,
+            filename,
+            mimeType: magic.mimeType,
+            sizeBytes: stored.sizeBytes,
+            sha256: stored.sha256,
+            storageKey,
+            uploadedByType: principal.actor.type,
+            uploadedById: principal.actor.id,
+            uploadedByName: principal.actor.name,
+            pendingOwner,
+          })
+          .returning();
+
+        return row;
+      });
+    } catch (error) {
+      await driver.delete(storageKey).catch(() => undefined);
+      throw error;
     }
-    const filename = sanitizeAssetFilename(input.filename, magic.ext);
-    inserted = await db.transaction(async (tx) => {
-      // Lock space row FOR NO KEY UPDATE to ensure the space still exists and obey global lock order.
-      const [lockedSpace] = await tx
-        .select()
-        .from(schema.spaces)
-        .where(eq(schema.spaces.id, space.id))
-        .for('no key update')
-        .limit(1);
 
-      if (!lockedSpace) {
-        throw notFoundError();
-      }
-
-      if (principal.kind === 'api_key' && !lockedSpace.allowMcpWrite) {
-        throw new DocsError('forbidden', 'MCP/API key writes are disabled for this space');
-      }
-      if (pendingOwner) await assertPendingQuotaTx(tx, pendingOwner, stored.sizeBytes, magic.mimeType);
-
-      const [row] = await tx
-        .insert(schema.assets)
-        .values({
-          id: assetId,
-          spaceId: lockedSpace.id,
-          documentId: documentId ?? null,
-          filename,
-          mimeType: magic.mimeType,
-          sizeBytes: stored.sizeBytes,
-          sha256: stored.sha256,
-          storageKey,
-          uploadedByType: principal.actor.type,
-          uploadedById: principal.actor.id,
-          uploadedByName: principal.actor.name,
-          pendingOwner,
-        })
-        .returning();
-
-      return row;
-    });
-  } catch (error) {
-    await driver.delete(storageKey).catch(() => undefined);
-    throw error;
-  }
-
-  const asset = toAssetItem(inserted, space.slug, { altOverride: alt });
-  return { asset, markdownRef: asset.markdownRef };
+    const asset = toAssetItem(inserted, space.slug, { altOverride: alt });
+    return { asset, markdownRef: asset.markdownRef };
+  });
 }
 
 /** The asset row, once the caller has been checked against the space, the page and any review hold. */
@@ -1114,95 +1154,98 @@ export async function consumeAssetUploadTokenStream(
 
   const db = await ensureDbReady();
   const tokenHash = sha256Hex(rawToken.trim());
+  // Take a video slot before the link is spent, so a busy server does not use it up.
+  const account = isVideoMimeType(magic.mimeType) ? await tokenUploadAccount(db, tokenHash) : '';
+  return withVideoSlot(account, magic.mimeType, async (slot) => {
+    // Single atomic SQL UPDATE guarantees strictly at most ONE concurrent caller consumes this token.
+    const consumedRows = await db
+      .update(schema.assetUploadTokens)
+      .set({ usedAt: sql`NOW()` })
+      .where(
+        and(
+          eq(schema.assetUploadTokens.tokenHash, tokenHash),
+          isNull(schema.assetUploadTokens.usedAt),
+          sql`${schema.assetUploadTokens.expiresAt} > NOW()`,
+        ),
+      )
+      .returning();
 
-  // Single atomic SQL UPDATE guarantees strictly at most ONE concurrent caller consumes this token.
-  const consumedRows = await db
-    .update(schema.assetUploadTokens)
-    .set({ usedAt: sql`NOW()` })
-    .where(
-      and(
-        eq(schema.assetUploadTokens.tokenHash, tokenHash),
-        isNull(schema.assetUploadTokens.usedAt),
-        sql`${schema.assetUploadTokens.expiresAt} > NOW()`,
-      ),
-    )
-    .returning();
-
-  const token = consumedRows[0];
-  if (!token) {
-    const [existing] = await db
-      .select({
-        usedAt: schema.assetUploadTokens.usedAt,
-        expiresAt: schema.assetUploadTokens.expiresAt,
-      })
-      .from(schema.assetUploadTokens)
-      .where(eq(schema.assetUploadTokens.tokenHash, tokenHash))
-      .limit(1);
-
-    if (!existing) {
-      throw new DocsError('not_found', 'Upload token not found');
-    }
-    if (existing.usedAt !== null) {
-      throw tokenGoneError('token_used', 'Upload token has already been used');
-    }
-    throw tokenGoneError('token_expired', 'Upload token has expired');
-  }
-
-  // Re-verify live issuer & space permissions after atomic consumption.
-  const { space, pendingOwner } = await verifyLiveTokenIssuer(db, token);
-  const limit = uploadLimitFor(magic.mimeType, pendingOwner, token.maxBytes);
-  if (upload.declaredBytes !== undefined && upload.declaredBytes > limit) throw payloadTooLargeError(limit);
-  await precheckPendingQuota(db, pendingOwner, upload);
-
-  const filename = sanitizeAssetFilename(token.filename, magic.ext);
-  const storageKey = `${space.id}/${token.assetId}.${magic.ext}`;
-
-  const driver = getAssetStorageDriver();
-  const stored = await streamToStorage(driver, storageKey, upload, limit);
-
-  let inserted: AssetRow;
-  try {
-    inserted = await db.transaction(async (tx) => {
-      const [lockedSpace] = await tx
-        .select()
-        .from(schema.spaces)
-        .where(eq(schema.spaces.id, space.id))
-        .for('no key update')
+    const token = consumedRows[0];
+    if (!token) {
+      const [existing] = await db
+        .select({
+          usedAt: schema.assetUploadTokens.usedAt,
+          expiresAt: schema.assetUploadTokens.expiresAt,
+        })
+        .from(schema.assetUploadTokens)
+        .where(eq(schema.assetUploadTokens.tokenHash, tokenHash))
         .limit(1);
 
-      if (!lockedSpace) {
-        throw notFoundError();
+      if (!existing) {
+        throw new DocsError('not_found', 'Upload token not found');
       }
-      if (token.principalType === 'api_key' && !lockedSpace.allowMcpWrite) {
-        throw new DocsError('forbidden', 'MCP/API key writes are disabled for this space');
+      if (existing.usedAt !== null) {
+        throw tokenGoneError('token_used', 'Upload token has already been used');
       }
-      if (pendingOwner) await assertPendingQuotaTx(tx, pendingOwner, stored.sizeBytes, magic.mimeType);
+      throw tokenGoneError('token_expired', 'Upload token has expired');
+    }
 
-      const [row] = await tx
-        .insert(schema.assets)
-        .values({
-          id: token.assetId,
-          spaceId: lockedSpace.id,
-          documentId: token.documentId ?? null,
-          filename,
-          mimeType: magic.mimeType,
-          sizeBytes: stored.sizeBytes,
-          sha256: stored.sha256,
-          storageKey,
-          uploadedByType: token.principalType,
-          uploadedById: token.principalId,
-          uploadedByName: token.principalName,
-          pendingOwner,
-        })
-        .returning();
+    // Re-verify live issuer & space permissions after atomic consumption.
+    const { space, pendingOwner } = await verifyLiveTokenIssuer(db, token);
+    const limit = uploadLimitFor(magic.mimeType, pendingOwner, token.maxBytes);
+    if (upload.declaredBytes !== undefined && upload.declaredBytes > limit) throw payloadTooLargeError(limit);
+    await precheckPendingQuota(db, pendingOwner, upload, slot);
 
-      return row;
-    });
-  } catch (error) {
-    await driver.delete(storageKey).catch(() => undefined);
-    throw error;
-  }
+    const filename = sanitizeAssetFilename(token.filename, magic.ext);
+    const storageKey = `${space.id}/${token.assetId}.${magic.ext}`;
 
-  const asset = toAssetItem(inserted, space.slug);
-  return { asset, markdownRef: asset.markdownRef };
+    const driver = getAssetStorageDriver();
+    const stored = await streamToStorage(driver, storageKey, upload, limit);
+
+    let inserted: AssetRow;
+    try {
+      inserted = await db.transaction(async (tx) => {
+        const [lockedSpace] = await tx
+          .select()
+          .from(schema.spaces)
+          .where(eq(schema.spaces.id, space.id))
+          .for('no key update')
+          .limit(1);
+
+        if (!lockedSpace) {
+          throw notFoundError();
+        }
+        if (token.principalType === 'api_key' && !lockedSpace.allowMcpWrite) {
+          throw new DocsError('forbidden', 'MCP/API key writes are disabled for this space');
+        }
+        if (pendingOwner) await assertPendingQuotaTx(tx, pendingOwner, stored.sizeBytes, magic.mimeType);
+
+        const [row] = await tx
+          .insert(schema.assets)
+          .values({
+            id: token.assetId,
+            spaceId: lockedSpace.id,
+            documentId: token.documentId ?? null,
+            filename,
+            mimeType: magic.mimeType,
+            sizeBytes: stored.sizeBytes,
+            sha256: stored.sha256,
+            storageKey,
+            uploadedByType: token.principalType,
+            uploadedById: token.principalId,
+            uploadedByName: token.principalName,
+            pendingOwner,
+          })
+          .returning();
+
+        return row;
+      });
+    } catch (error) {
+      await driver.delete(storageKey).catch(() => undefined);
+      throw error;
+    }
+
+    const asset = toAssetItem(inserted, space.slug);
+    return { asset, markdownRef: asset.markdownRef };
+  });
 }

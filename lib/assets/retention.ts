@@ -3,10 +3,12 @@ import { sanitizeErrorForLog } from '../auth/guard';
 import { ensureDbReady, schema, type AppDbOrTx } from '../db';
 import { expireUnusedPendingAssets } from './pending';
 import { ASSET_TRASH_DAYS } from './service';
-import { getAssetStorageDriver } from './storage';
+import { getAssetStorageDriver, removeStaleTempFiles, resolveAssetCacheDir, resolveAssetsDir } from './storage';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
+/** Unfinished multipart uploads older than this are aborted; a live upload finishes well within it. */
+export const STALE_MULTIPART_UPLOAD_MS = 6 * 60 * 60 * 1000;
 const PURGE_BATCH = 200;
 
 /**
@@ -71,12 +73,30 @@ export async function purgeDeletedAssets(now = new Date()): Promise<{ expired: n
   return { expired, removed, failed };
 }
 
+/** Aborts unfinished multipart uploads left by uploads that were cut off, for stores without lifecycle rules. */
+export async function abortStaleMultipartUploads(now = new Date()): Promise<number> {
+  const driver = getAssetStorageDriver();
+  return (await driver.abortStaleUploads?.(new Date(now.getTime() - STALE_MULTIPART_UPLOAD_MS))) ?? 0;
+}
+
 export function startAssetPurgeSweeper(): void {
+  // Uploads cut off by a restart leave temp files in the local store and cache; clear those over an hour old.
+  void Promise.all([removeStaleTempFiles(resolveAssetsDir()), removeStaleTempFiles(resolveAssetCacheDir())])
+    .then(([stored, cached]) => {
+      const removed = stored + cached;
+      if (removed > 0) console.log(`[assets] removed ${removed} stale upload temp file(s)`);
+    })
+    .catch((error) => console.error('[assets] temp_sweep_failed', sanitizeErrorForLog(error)));
   const run = () =>
     void ensureDbReady()
       .then((db) => expireUnusedPendingAssets(db))
       .then(() => purgeDeletedAssets())
-      .catch((error) => console.error('[assets] purge_sweep_failed', sanitizeErrorForLog(error)));
+      .catch((error) => console.error('[assets] purge_sweep_failed', sanitizeErrorForLog(error)))
+      .then(() => abortStaleMultipartUploads())
+      .then((aborted) => {
+        if (aborted) console.log(`[assets] aborted ${aborted} stale multipart upload(s)`);
+      })
+      .catch((error) => console.error('[assets] multipart_sweep_failed', sanitizeErrorForLog(error)));
   setInterval(run, SWEEP_INTERVAL_MS).unref();
   setTimeout(run, 60_000).unref();
 }

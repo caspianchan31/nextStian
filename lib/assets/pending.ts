@@ -80,13 +80,15 @@ export async function canReviewPendingAsset(
 /**
  * Rejects an upload that would take the owner over the unreviewed limits for its type (images and
  * videos are counted apart). Call inside the transaction that inserts the asset; the lock keeps
- * parallel uploads from passing together.
+ * parallel uploads from passing together. `inFlight` adds uploads still streaming in, for checks
+ * made before a file is stored.
  */
 export async function assertPendingQuotaTx(
   tx: AppDbOrTx,
   owner: string,
   addBytes: number,
   mimeType: string = 'image/png',
+  inFlight: { count: number; bytes: number } = { count: 0, bytes: 0 },
 ): Promise<void> {
   const video = isVideoMimeType(mimeType);
   const maxBytes = pendingMaxBytesFor(mimeType);
@@ -107,8 +109,8 @@ export async function assertPendingQuotaTx(
         video ? sql`${schema.assets.mimeType} like 'video/%'` : sql`${schema.assets.mimeType} not like 'video/%'`,
       ),
     );
-  const count = Number(usage?.count ?? 0);
-  const bytes = Number(usage?.bytes ?? 0);
+  const count = Number(usage?.count ?? 0) + inFlight.count;
+  const bytes = Number(usage?.bytes ?? 0) + inFlight.bytes;
   const maxCount = video ? PENDING_VIDEO_MAX_COUNT : PENDING_ASSET_MAX_COUNT;
   const maxTotalBytes = video ? PENDING_VIDEO_MAX_TOTAL_BYTES : PENDING_ASSET_MAX_TOTAL_BYTES;
   const noun = video ? 'videos' : 'images';

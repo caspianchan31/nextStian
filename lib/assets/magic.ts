@@ -86,11 +86,11 @@ export function maxUploadBytes(): number {
  * (410 Gone for expired/used upload tokens, 413 Payload Too Large, 503 when the store is unreachable).
  */
 export class AssetStatusError extends DocsError {
-  readonly httpStatus: 410 | 413 | 415 | 503;
+  readonly httpStatus: 410 | 413 | 415 | 429 | 503;
   readonly errorKey: string;
 
   constructor(
-    httpStatus: 410 | 413 | 415 | 503,
+    httpStatus: 410 | 413 | 415 | 429 | 503,
     errorKey: string,
     code: ErrorCode,
     message: string,
@@ -229,21 +229,20 @@ const MP4_BRANDS = new Set([
 ]);
 /** Brands of HEIF/AVIF still images, which also start with `ftyp`. */
 const STILL_IMAGE_BRANDS = new Set(['mif1', 'msf1', 'heic', 'heix', 'heim', 'heis', 'hevc', 'hevx', 'avif', 'avis', 'miaf', 'avci', 'avcs', 'jpeg', 'jpgs']);
-/** Top-level atoms an old QuickTime file may start with instead of `ftyp`. */
-const QUICKTIME_LEADING_ATOMS = new Set(['moov', 'mdat', 'wide', 'free', 'skip', 'pnot']);
 
 function uint32At(bytes: Uint8Array, offset: number): number {
   return ((bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]) >>> 0;
 }
 
-/** MP4 or QuickTime (ISO base media file format), told apart by the `ftyp` brands. */
+/**
+ * MP4 or QuickTime, told apart by the brands of the `ftyp` box the file must start with. Old QuickTime
+ * files without `ftyp` are refused: their first atoms say too little about what follows.
+ */
 function isoVideoType(bytes: Uint8Array): 'video/mp4' | 'video/quicktime' | null {
   if (bytes.byteLength < 12) return null;
   const atom = readAscii(bytes, 4, 4);
   const size = uint32At(bytes, 0);
-  if (atom !== 'ftyp') {
-    return QUICKTIME_LEADING_ATOMS.has(atom) && (size === 1 || size >= 8) ? 'video/quicktime' : null;
-  }
+  if (atom !== 'ftyp') return null;
   if (size < 16 && size !== 0) return null;
   const end = Math.min(size === 0 ? bytes.byteLength : size, bytes.byteLength, 1024);
   const major = readAscii(bytes, 8, 4);

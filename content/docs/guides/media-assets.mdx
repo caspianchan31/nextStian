@@ -16,10 +16,10 @@ NextStian 为每个知识空间提供独立的附件媒体库，所有上传（�
 | `AVIF` | ISO BMFF `ftypavif` / `ftypavis` | `10 MiB` | 允许 |
 | `MP4` | ISO BMFF `ftyp` + MP4 品牌（`isom`、`mp42`、`avc1` 等） | 默认 `500 MiB` | 允许 |
 | `WebM` | EBML 头，DocType 为 `webm` | 默认 `500 MiB` | 允许 |
-| `MOV` | ISO BMFF `ftypqt` 或 QuickTime 原子 | 默认 `500 MiB` | 允许 |
+| `MOV` | ISO BMFF `ftyp` + QuickTime 品牌（`qt`） | 默认 `500 MiB` | 允许 |
 | `SVG` / 其他 | XML 脚本载体 | — | **严格禁止**（防止内联 XSS 攻击） |
 
-视频上限由 `NEXTSTIAN_ASSET_MAX_VIDEO_MB` 调整（整数 MiB，最大 `2047`），图片上限固定 `10 MiB`。HEIC、MKV 等其他容器不接受。
+视频上限由 `NEXTSTIAN_ASSET_MAX_VIDEO_MB` 调整（整数 MiB，最大 `2047`），图片上限固定 `10 MiB`。HEIC、MKV 等其他容器不接受。MOV 必须以 `ftyp` 头开头，近年的 QuickTime 和手机录像都带；没有 `ftyp` 的老式 MOV 请先转成 MP4。
 
 <Callout type="warn" title="附件下载响应沙箱">
 所有附件读取路由（`GET /api/spaces/<space>/assets/<id>`）均强制附加 `X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: default-src 'none'; sandbox`；对于非 `public` 空间或携带鉴权凭据的请求，同时下发 `Cache-Control: private, no-store` 且对无权主体统一返回 `404`。
@@ -39,8 +39,9 @@ NextStian 为每个知识空间提供独立的附件媒体库，所有上传（�
 - 页面里显示带控制条的原生播放器，只先读取元数据，不会一打开页面就下载整段视频；
 - 下载接口支持 `Range` 请求（`206 Partial Content`），拖动进度条和 iPhone、iPad、Safari 播放都依赖它；
 - 上传和下载都是流式的，服务器不会把整段视频读进内存，本地读缓存也不保存大视频；
+- 同一账号（含它的全部 API Key 和 OAuth 授权）同时最多上传 2 个视频，整个服务同时最多 4 个（`NEXTSTIAN_ASSET_MAX_CONCURRENT_UPLOADS` 可调）。超出时返回 `429`（`upload_busy`）和 `Retry-After: 30`，上传链接不会被用掉，30 秒后重试即可。图片不受这个限制；
 - `src` 只接受相对地址或 `http`/`https` 地址，`<Video>` 只有 `src` 和 `title` 两个属性。
-- AI 提案模式（`write_mode = 'propose'`）也能上传视频：单个不超过视频上限（默认 500 MiB），每个 Key / OAuth 授权同时最多 3 个、共 1 GiB 待审视频，和图片的 20 张 / 50 MiB 分开计算，超出返回 `413`（`pending_quota_exceeded`）。
+- AI 提案模式（`write_mode = 'propose'`）也能上传视频：单个不超过视频上限（默认 500 MiB），每个 Key / OAuth 授权同时最多 3 个、共 1 GiB 待审视频（正在上传的也算），和图片的 20 张 / 50 MiB 分开计算，超出返回 `413`（`pending_quota_exceeded`）。
 
 ## 存储后端配置：本地卷 vs S3 / Cloudflare R2
 
@@ -149,6 +150,8 @@ paths:
           description: 不支持的格式（如 SVG）或魔数不匹配
         '413':
           description: 超出该类型的大小上限
+        '429':
+          description: 同时上传的视频太多（upload_busy），按 Retry-After 秒数等待后重试，令牌不会被消费
         '404':
           description: 令牌不存在、已过期或已被消费
 ```
