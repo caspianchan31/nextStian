@@ -810,7 +810,7 @@ export function materializeFolderPages(
 ): string[] {
   const prefix = folder ? `${folder}/` : '';
   const files = new Map<string, string>();
-  const directories = new Map<string, { path: string; onlyIndex: boolean }>();
+  const directories = new Map<string, { path: string; onlyIndex: boolean; hasIndex: boolean }>();
   for (const docPath of docPaths) {
     if (prefix && !docPath.startsWith(prefix)) continue;
     const rest = docPath.slice(prefix.length);
@@ -821,8 +821,10 @@ export function materializeFolderPages(
       continue;
     }
     const name = rest.slice(0, slash);
-    const directory = directories.get(name) ?? { path: `${prefix}${name}`, onlyIndex: true };
-    if (!isIndexPage(rest.slice(slash + 1)) || rest.slice(slash + 1).includes('/')) directory.onlyIndex = false;
+    const directory = directories.get(name) ?? { path: `${prefix}${name}`, onlyIndex: true, hasIndex: false };
+    const inner = rest.slice(slash + 1);
+    if (!isIndexPage(inner) || inner.includes('/')) directory.onlyIndex = false;
+    else directory.hasIndex = true;
     directories.set(name, directory);
   }
   const entries = new Map<string, { key: string; folder: boolean }>();
@@ -832,8 +834,9 @@ export function materializeFolderPages(
       folder: !(directory.onlyIndex && !metaFolders.has(directory.path)),
     });
   }
+  // `x.mdx` next to a directory `x/` without a home page is a page with subpages: it sorts as a page.
   for (const [name, filePath] of files) {
-    if (!entries.has(name)) entries.set(name, { key: filePath, folder: false });
+    if (!directories.get(name)?.hasIndex) entries.set(name, { key: filePath, folder: false });
   }
 
   const base = pages ?? ['...'];

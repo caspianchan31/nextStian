@@ -4,6 +4,7 @@ import { unstable_rethrow } from 'next/navigation';
 import { connection } from 'next/server';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { loader, llms, type MetaData, type PageData, type StaticSource } from 'fumadocs-core/source';
+import type * as PageTree from 'fumadocs-core/page-tree';
 import { createFromSource } from 'fumadocs-core/search/server';
 import { hasScope, isPathAllowedInSpace, type Principal, type SpaceRole } from '../auth/types';
 import { DEFAULT_SPACE_SLUG, ensureDbReady, sanitizeDbErrorMessage, schema, type AppDbOrTx } from '../db';
@@ -104,6 +105,53 @@ export function getSourceMeta(source: Loader): SourceMeta | undefined {
   return sourceMetaMap.get(source);
 }
 
+const PAGE_EXTENSIONS = ['.mdx', '.md'] as const;
+
+/**
+ * The `pages` of `folder` as Fumadocs must read them to show the saved order.
+ * Fumadocs reads an entry `x` as the directory `x/` before the page `x.mdx`. A page with
+ * subpages is both, with a directory that has no home page, so the page is listed at that spot
+ * and the directory right after it. The space home page always comes first in the root folder.
+ */
+export function resolveMetaPages(
+  pages: readonly string[],
+  folder: string,
+  docPaths: ReadonlySet<string>,
+  directories: ReadonlySet<string>,
+): string[] {
+  const prefix = folder ? `${folder}/` : '';
+  const pageFile = (name: string) =>
+    PAGE_EXTENSIONS.map((ext) => `${name}${ext}`).find((file) => docPaths.has(`${prefix}${file}`));
+  const result: string[] = [];
+  for (const entry of pages) {
+    const file = pageFile(entry);
+    const withSubpages = file && directories.has(`${prefix}${entry}`) && !pageFile(`${entry}/index`);
+    result.push(...(withSubpages ? [file, entry] : [entry]));
+  }
+  const home = folder ? undefined : pageFile('index');
+  if (!home || result.includes('!index')) return result;
+  return [home, ...result.filter((entry) => entry !== 'index' && entry !== home)];
+}
+
+/**
+ * Keeps the directory `x/` of a page `x.mdx` with subpages right after that page, so every reader
+ * of the Fumadocs tree (sidebar nesting, `/llms.txt`, breadcrumbs) sees the subpages in one place.
+ */
+export function keepSubpagesNextToPage(children: PageTree.Node[]): PageTree.Node[] {
+  const result = [...children];
+  for (const node of children) {
+    if (node.type !== 'folder' || node.index || !node.$ref?.folder) continue;
+    const folder = node.$ref.folder;
+    const page = result.find(
+      (item) => item.type === 'page' && PAGE_EXTENSIONS.some((ext) => item.$ref === `${folder}${ext}`),
+    );
+    if (!page) continue;
+    result.splice(result.indexOf(node), 1);
+    result.splice(result.indexOf(page) + 1, 0, node);
+  }
+  return result;
+}
+
 /**
  * Builds a Fumadocs loader over DB rows for a single space, strictly scoped to `principal`.
  * `principal` is MANDATORY (no default admin fallback) to guarantee private space isolation.
@@ -197,6 +245,7 @@ export async function buildSource(
       visibleFolders.add(parts.slice(0, i).join('/'));
     }
   }
+  const visiblePaths = new Set(visibleDocs.map((doc) => doc.path));
 
   const files: Source['files'] = [];
 
@@ -204,6 +253,9 @@ export async function buildSource(
     if (!visibleFolders.has(metaRow.folder)) continue;
     const metaPath = metaRow.folder ? `${metaRow.folder}/meta.json` : 'meta.json';
     const cleanMeta = sanitizeFolderMeta(metaRow.meta);
+    if (Array.isArray(cleanMeta.pages)) {
+      cleanMeta.pages = resolveMetaPages(cleanMeta.pages, metaRow.folder, visiblePaths, visibleFolders);
+    }
     files.push({
       type: 'meta',
       path: metaPath,
@@ -260,7 +312,19 @@ export async function buildSource(
     });
   }
 
-  const built = loader({ files } satisfies Source, { baseUrl: `/docs/${space.slug}` });
+  const built = loader({ files } satisfies Source, {
+    baseUrl: `/docs/${space.slug}`,
+    pageTree: {
+      transformers: [
+        {
+          folder(node) {
+            node.children = keepSubpagesNextToPage(node.children);
+            return node;
+          },
+        },
+      ],
+    },
+  });
   sourceMetaMap.set(built, {
     spaceId: space.id,
     spaceSlug: space.slug,

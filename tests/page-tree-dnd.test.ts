@@ -60,6 +60,17 @@ describe('sidebar drop planning', () => {
     expect(planRootDrop(index, 'home')).toBeNull();
   });
 
+  it('places pages after the space home page by the next page', () => {
+    expect(planTreeDrop(index, 'b', key(tree[0]!), 'reorder-before')).toBeNull();
+    expect(planTreeDrop(index, 'b', key(tree[0]!), 'reorder-after')).toEqual({ type: 'reorder', beforeId: 'a' });
+    expect(planTreeDrop(index, 'a', key(tree[0]!), 'reorder-after')).toBeNull();
+    expect(planTreeDrop(index, 'a1', key(tree[0]!), 'reorder-after')).toEqual({ type: 'move', parentId: null, beforeId: 'a' });
+    expect(treeStepPlans(index, 'a')).toEqual({ down: { afterId: 'b' } });
+    const onlyHome = indexTree([page('home', 'index.mdx'), { ...loose, children: [page('l1', 'loose/l1.mdx')] }, a]);
+    expect(planRootDrop(onlyHome, 'a1')).toEqual({ type: 'move', parentId: null, afterId: 'a' });
+    expect(planTreeDrop(onlyHome, 'a', key(loose), 'reorder-before')).toBeNull();
+  });
+
   it('only reorders inside a directory without a home page', () => {
     expect(planTreeDrop(index, 'l2', key(loose.children[0]), 'reorder-before')).toEqual({ type: 'reorder', beforeId: 'l1' });
     expect(planTreeDrop(index, 'b', key(loose.children[0]), 'reorder-before')).toBeNull();
