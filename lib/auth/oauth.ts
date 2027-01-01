@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, max, notExists, or, sql } from 'drizzle-orm';
+import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, max, notExists, or, sql, type SQL } from 'drizzle-orm';
 import { ensureDbReady, schema } from '@/lib/db';
 import type { AppDbOrTx } from '@/lib/db/types';
 import { normalizePathPrefix } from '@/lib/docs/paths';
@@ -221,17 +221,25 @@ function choiceError(field: string, code: 'bad_request' | 'forbidden', message: 
   return new DocsError(code, message, { field });
 }
 
-function normalizeGrantPath(raw: unknown): string {
+/** `exact` is for what a user types: a directory is then kept as written, and forms the path rules would rewrite are refused. */
+function normalizeGrantPath(raw: unknown, exact = false): string {
   if (typeof raw !== 'string' || raw.length > 512 || raw.includes('\0')) {
     throw choiceError('pathPrefixes', 'bad_request', 'path_prefix must be a directory path');
   }
   const trimmed = raw.trim();
   if (trimmed === '' || trimmed === '*') return '';
+  let normalized: string;
   try {
-    return normalizePathPrefix(trimmed);
+    normalized = normalizePathPrefix(trimmed);
   } catch {
     throw choiceError('pathPrefixes', 'bad_request', 'path_prefix must be a directory path');
   }
+  if (!exact) return normalized;
+  const written = trimmed.normalize('NFC').replace(/\/?\*+$/, '').replace(/^\/+|\/+$/g, '');
+  if (normalized === '' || normalized !== written) {
+    throw choiceError('pathPrefixes', 'bad_request', 'path_prefix must be a directory inside the space, such as guides/api');
+  }
+  return normalized;
 }
 
 /** The directories in space-bound prefixes; empty when any of them covers every page. */
@@ -247,7 +255,7 @@ export function directoriesOf(boundPrefixes: readonly string[]): string[] {
 }
 
 export function grantLimits(input: { scopes: readonly string[]; pathPrefixes?: readonly string[] | null; writeMode?: string | null }): OAuthGrantLimits {
-  const directories = [...new Set((input.pathPrefixes ?? []).map(normalizeGrantPath))];
+  const directories = [...new Set((input.pathPrefixes ?? []).map((path) => normalizeGrantPath(path)))];
   return {
     scopes: SCOPES.filter((scope) => input.scopes.includes(scope)),
     pathPrefixes: directories.includes('') ? [] : directories,
@@ -307,7 +315,7 @@ export function resolveGrantChoice(
   if (!Array.isArray(rawPaths) || rawPaths.length > MAX_GRANT_PATHS) {
     throw choiceError('pathPrefixes', 'bad_request', `pathPrefixes must list at most ${MAX_GRANT_PATHS} directories`);
   }
-  const picked = [...new Set(rawPaths.map(normalizeGrantPath))];
+  const picked = [...new Set(rawPaths.map((path) => normalizeGrantPath(path, true)))];
   const directories = picked.length === 0 || picked.includes('')
     ? (limits.pathPrefixes.length > 0 ? [...limits.pathPrefixes] : [''])
     : picked;
@@ -557,6 +565,21 @@ async function lockGrant(db: AppDbOrTx, id: string) {
   return grant ?? null;
 }
 
+/**
+ * Updates refresh tokens after their grant has been locked. A row held by a rotation in progress is skipped: that
+ * token is being spent, and the tokens replacing it copy the grant when they are written.
+ */
+export async function updateRefreshTokens(
+  db: AppDbOrTx,
+  where: SQL | undefined,
+  values: Partial<typeof schema.oauthRefreshTokens.$inferInsert>,
+): Promise<{ id: string }[]> {
+  const refresh = schema.oauthRefreshTokens;
+  const rows = await db.select({ id: refresh.id }).from(refresh).where(where).for('update', { skipLocked: true });
+  if (rows.length === 0) return [];
+  return db.update(refresh).set(values).where(inArray(refresh.id, rows.map((row) => row.id))).returning({ id: refresh.id });
+}
+
 export async function refreshOAuthToken(input: { refreshToken: string; clientId: string; clientSecret?: string }) {
   const db = await ensureDbReady();
   const result = await db.transaction(async (tx) => {
@@ -630,11 +653,11 @@ export async function revokeUserOAuthGrants(db: AppDbOrTx, userId: string, now =
     .set({ revokedAt: now })
     .where(and(eq(schema.oauthAccessTokens.userId, userId), isNull(schema.oauthAccessTokens.revokedAt)))
     .returning({ id: schema.oauthAccessTokens.id });
-  const refresh = await db
-    .update(schema.oauthRefreshTokens)
-    .set({ revokedAt: now })
-    .where(and(eq(schema.oauthRefreshTokens.userId, userId), isNull(schema.oauthRefreshTokens.revokedAt)))
-    .returning({ id: schema.oauthRefreshTokens.id });
+  const refresh = await updateRefreshTokens(
+    db,
+    and(eq(schema.oauthRefreshTokens.userId, userId), isNull(schema.oauthRefreshTokens.revokedAt)),
+    { revokedAt: now },
+  );
   await db
     .update(schema.oauthAuthorizationCodes)
     .set({ consumedAt: now })
@@ -811,7 +834,8 @@ function assertGrantId(id: unknown): string {
  * Replaces what a grant allows. The app's next request uses the new choice. The same values are
  * written onto the family's tokens so that a version without the grant table enforces them too.
  */
-export async function updateOAuthGrant(user: UserPrincipal, rawId: unknown, choice: OAuthGrantChoice): Promise<OAuthGrantSummary> {
+/** A field left out of `choice` keeps its current value; `pathPrefixes: []` still means everything the app asked for. */
+export async function updateOAuthGrant(user: UserPrincipal, rawId: unknown, choice: Partial<OAuthGrantChoice>): Promise<OAuthGrantSummary> {
   const id = assertGrantId(rawId);
   const db = await ensureDbReady();
   await backfillUserGrants(db, user.userId);
@@ -824,7 +848,15 @@ export async function updateOAuthGrant(user: UserPrincipal, rawId: unknown, choi
     const limits = grantLimits({ scopes: grant.requestedScopes, pathPrefixes: grant.requestedPathPrefixes, writeMode: grant.requestedWriteMode });
     const spaces = await readableSpacesFor(tx, user);
     const keepExpiry = choice.expiresInDays === undefined && grant.expiresAt !== null;
-    const next = resolveGrantChoice(user, limits, spaces, choice, now);
+    const readable = new Set(spaces.map((option) => option.space.id));
+    const choosable = choosableScopes(limits, user.role);
+    const next = resolveGrantChoice(user, limits, spaces, {
+      spaceIds: choice.spaceIds ?? grant.spaceIds.filter((spaceId) => readable.has(spaceId)),
+      scopes: choice.scopes ?? grant.scopes.filter((scope) => choosable.includes(scope as Scope)),
+      writeMode: choice.writeMode ?? grant.writeMode ?? undefined,
+      pathPrefixes: choice.pathPrefixes ?? directoriesOf(grant.pathPrefixes),
+      expiresInDays: choice.expiresInDays,
+    }, now);
     const expiresAt = keepExpiry ? grant.expiresAt! : next.expiresAt;
     const offline = grant.scopes.includes('offline_access') || grant.requestedScopes.includes('offline_access');
     const values = {
@@ -838,7 +870,7 @@ export async function updateOAuthGrant(user: UserPrincipal, rawId: unknown, choi
     const refresh = schema.oauthRefreshTokens;
     const cap = expiresAt.toISOString();
     await tx.update(access).set({ ...values, expiresAt: sql`least(${access.expiresAt}, ${cap}::timestamptz)` }).where(eq(access.familyId, id));
-    await tx.update(refresh).set({ ...values, expiresAt }).where(eq(refresh.familyId, id));
+    await updateRefreshTokens(tx, eq(refresh.familyId, id), { ...values, expiresAt });
     console.info(`[oauth] grant_updated grant=${id} by=${user.userId}`);
     const [summary] = await loadGrantSummaries(tx, user, id);
     if (!summary) throw new DocsError('not_found', 'OAuth grant not found');
@@ -860,7 +892,7 @@ export async function revokeOAuthGrant(user: UserPrincipal, rawId: unknown): Pro
     const access = schema.oauthAccessTokens;
     const refresh = schema.oauthRefreshTokens;
     await tx.update(access).set({ revokedAt: now }).where(and(eq(access.familyId, id), isNull(access.revokedAt)));
-    await tx.update(refresh).set({ revokedAt: now }).where(and(eq(refresh.familyId, id), isNull(refresh.revokedAt)));
+    await updateRefreshTokens(tx, and(eq(refresh.familyId, id), isNull(refresh.revokedAt)), { revokedAt: now });
     console.info(`[oauth] grant_revoked grant=${id} by=${user.userId}`);
     return { id, revokedAt: revokedAt.toISOString() };
   });

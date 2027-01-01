@@ -162,6 +162,15 @@ describe('OAuth consent page', () => {
     expect(principal!.pathPrefixes).toEqual(['space:space_team:guides/api']);
   });
 
+  it('refuses a directory the path rules would rewrite instead of widening it', async () => {
+    const { url } = await authorizeUrl();
+    for (const grant_path of ['content/docs', 'content/docs/guides']) {
+      const refused = await approve(url, { grant_space: 'space_team', grant_path });
+      expect(refused.status).toBe(400);
+      expect(await refused.text()).toContain('不要带 content/docs');
+    }
+  });
+
   it('rejects choices beyond the request or the account', async () => {
     const { url } = await authorizeUrl({ scope: 'read write' });
     const extraScope = await approve(url, { grant_space: 'space_team', grant_scope: 'delete' });

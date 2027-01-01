@@ -5,8 +5,9 @@ import { DocsError } from '@/lib/errors';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const strings = (body: Record<string, unknown>, key: string): string[] => {
+const strings = (body: Record<string, unknown>, key: string): string[] | undefined => {
   const value = body[key];
+  if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
     throw new DocsError('bad_request', `"${key}" must be a list of strings`);
   }
@@ -32,7 +33,7 @@ export async function PATCH(request: Request) {
         spaceIds: strings(body, 'spaceIds'),
         scopes: strings(body, 'scopes'),
         writeMode: body.writeMode as string | undefined,
-        pathPrefixes: body.pathPrefixes === undefined ? [] : strings(body, 'pathPrefixes'),
+        pathPrefixes: strings(body, 'pathPrefixes'),
         expiresInDays: body.expiresInDays as number | undefined,
       }),
     };

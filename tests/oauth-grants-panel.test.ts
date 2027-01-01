@@ -2,8 +2,9 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { OAuthGrantList, parseDirectories } from '@/components/oauth-grants-panel';
+import { OAuthGrantList, parseDirectories, saveErrorMessage } from '@/components/oauth-grants-panel';
 import type { OAuthGrantSummary } from '@/lib/auth/oauth';
+import { ApiError } from '@/lib/client/api';
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
@@ -151,5 +152,12 @@ describe('OAuth grants panel', () => {
   it('parses directory lists', () => {
     expect(parseDirectories(' /guides/, api，guides\nteam/notes ')).toEqual(['guides', 'api', 'team/notes']);
     expect(parseDirectories('  ')).toEqual([]);
+  });
+
+  it('explains a refused directory in plain words', () => {
+    const format = new ApiError(400, { error: 'bad_request', message: 'path_prefix must be a directory inside the space', field: 'pathPrefixes' } as never);
+    expect(saveErrorMessage(format)).toContain('不要带 content/docs');
+    const outside = new ApiError(403, { error: 'forbidden', message: 'outside', field: 'pathPrefixes' } as never);
+    expect(saveErrorMessage(outside)).toBe('目录超出了应用申请的页面范围。');
   });
 });

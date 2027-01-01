@@ -1,6 +1,7 @@
 import { and, count, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, max, notExists, or, sql } from 'drizzle-orm';
 import { ensureDbReady, schema, type AppDb } from '@/lib/db';
 import { DocsError } from '@/lib/errors';
+import { updateRefreshTokens } from './oauth';
 import type { UserPrincipal } from './types';
 
 export const OAUTH_CLIENT_PAGE_SIZE = 50;
@@ -154,11 +155,11 @@ export async function revokeOAuthClient(admin: UserPrincipal, clientId: string) 
       .set({ revokedAt: now })
       .where(and(eq(schema.oauthAccessTokens.clientId, clientId), isNull(schema.oauthAccessTokens.revokedAt)))
       .returning({ id: schema.oauthAccessTokens.id });
-    const refreshTokens = await tx
-      .update(schema.oauthRefreshTokens)
-      .set({ revokedAt: now })
-      .where(and(eq(schema.oauthRefreshTokens.clientId, clientId), isNull(schema.oauthRefreshTokens.revokedAt)))
-      .returning({ id: schema.oauthRefreshTokens.id });
+    const refreshTokens = await updateRefreshTokens(
+      tx,
+      and(eq(schema.oauthRefreshTokens.clientId, clientId), isNull(schema.oauthRefreshTokens.revokedAt)),
+      { revokedAt: now },
+    );
     return {
       id: clientId,
       revokedAt: revokedAt.toISOString(),

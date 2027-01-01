@@ -4,7 +4,7 @@ import { type FormEvent, useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import type { OAuthGrantSummary } from '@/lib/auth/oauth';
 import type { ApiKeyWriteMode, Scope } from '@/lib/auth/types';
-import { api, formatTime } from '@/lib/client/api';
+import { api, ApiError, formatTime } from '@/lib/client/api';
 import { useSessionState } from '@/lib/client/session';
 
 const SCOPE_LABELS: Record<Scope, string> = {
@@ -30,6 +30,16 @@ export const parseDirectories = (text: string) =>
 
 const describeDirectories = (directories: string[]) =>
   directories.length === 0 ? '全部页面' : directories.map((directory) => `${directory}/`).join('、');
+
+/** Field-specific text for a rejected edit; the server's own message otherwise. */
+export function saveErrorMessage(cause: unknown): string {
+  if (cause instanceof ApiError && (cause.body as { field?: string }).field === 'pathPrefixes') {
+    return cause.status === 403
+      ? '目录超出了应用申请的页面范围。'
+      : '目录格式不对：请填空间里的目录，例如 guides/api，不要带 content/docs 或网址前缀。';
+  }
+  return cause instanceof Error ? cause.message : '保存失败';
+}
 
 export function OAuthGrantsPanel() {
   const session = useSessionState();
@@ -247,7 +257,7 @@ export function GrantEditor({
       toast.success('已保存，应用下一次请求按新范围生效', { description: grant.client.name });
       onSaved(result.grant);
     } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : '保存失败');
+      toast.error(saveErrorMessage(cause));
     } finally {
       setBusy(false);
     }

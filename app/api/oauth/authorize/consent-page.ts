@@ -172,7 +172,9 @@ export function choiceErrorMessage(field: string, code: string): string {
     case 'writeMode':
       return '这个应用申请的是提案方式，不能改成直接写入。';
     case 'pathPrefixes':
-      return code === 'forbidden' ? '目录超出了应用申请的页面范围。' : '目录格式不对，例如 guides/api。';
+      return code === 'forbidden'
+        ? '目录超出了应用申请的页面范围。'
+        : '目录格式不对：请填空间里的目录，例如 guides/api，不要带 content/docs 或网址前缀。';
     case 'expiresInDays':
       return `有效期请选择 ${OAUTH_GRANT_DAYS.join('、')} 天之一。`;
     default:

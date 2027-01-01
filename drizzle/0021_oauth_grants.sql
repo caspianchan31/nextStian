@@ -56,7 +56,8 @@ BEGIN
   SELECT "scopes", "space_ids", "path_prefixes", "write_mode", "expires_at", "revoked_at"
     INTO grant_row
     FROM "public"."oauth_grants"
-    WHERE "id" = NEW."family_id";
+    WHERE "id" = NEW."family_id"
+    FOR SHARE;
   IF FOUND THEN
     NEW."scopes" := grant_row."scopes";
     NEW."space_ids" := grant_row."space_ids";

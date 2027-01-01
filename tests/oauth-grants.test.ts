@@ -243,6 +243,56 @@ describe('OAuth grant choices', () => {
     const byBobDelete = await asSession(bob, () => grantsDelete(request('/api/admin/oauth-grants', { method: 'DELETE', body: { id: grantId } })));
     expect(byBobDelete.status).toBe(404);
   });
+
+  it('keeps fields left out of an edit and refuses directories that would be rewritten', async () => {
+    const { grantId } = await connect(alice, { spaceIds: ['space_a', 'space_b'], scopes: ['read', 'write'], writeMode: 'direct', pathPrefixes: ['guides'] });
+
+    const narrowed = await patchGrant(alice, { id: grantId, scopes: ['read'] });
+    expect(narrowed.status).toBe(200);
+    expect((await narrowed.json()).grant).toMatchObject({ spaceIds: ['space_a', 'space_b'], scopes: ['read'], writeMode: 'direct', pathPrefixes: ['guides'] });
+
+    for (const pathPrefixes of [['content/docs'], ['content/docs/guides'], ['/']]) {
+      const refused = await patchGrant(alice, { id: grantId, pathPrefixes });
+      expect(refused.status).toBe(400);
+      expect((await refused.json()).field).toBe('pathPrefixes');
+    }
+    const [unchanged] = await db.select().from(schema.oauthGrants).where(eq(schema.oauthGrants.id, grantId));
+    expect(unchanged.pathPrefixes).toEqual(['space:space_a:guides', 'space:space_b:guides']);
+
+    await docs.createDoc(owner, { space: 'alpha', path: 'docs/inside.mdx', title: 'Inside', content: 'x' });
+    const kept = await patchGrant(alice, { id: grantId, pathPrefixes: ['docs'] });
+    expect((await kept.json()).grant.pathPrefixes).toEqual(['docs']);
+    const token = (await connect(alice, { spaceIds: ['space_a'], scopes: ['read'], pathPrefixes: ['docs'] })).tokens.access_token;
+    expect((await restList(token, 'alpha')).paths).toEqual(['docs/inside.mdx']);
+  });
+
+  it('keeps an edit or revocation that races a refresh', async () => {
+    for (let round = 0; round < 6; round += 1) {
+      const { tokens, grantId, clientId } = await connect(alice, { spaceIds: ['space_a', 'space_b'], scopes: ['read', 'write'], writeMode: 'direct' });
+      const [refreshed, edited] = await Promise.allSettled([
+        refreshOAuthToken({ refreshToken: tokens.refresh_token, clientId }),
+        patchGrant(alice, { id: grantId, spaceIds: ['space_a'], scopes: ['read'], pathPrefixes: ['guides'] }),
+      ]);
+      expect(edited.status).toBe('fulfilled');
+      expect(edited.status === 'fulfilled' && edited.value.status).toBe(200);
+      const next = refreshed.status === 'fulfilled' ? refreshed.value : tokens;
+      expect(await verifyOAuthAccessToken(next.access_token)).toMatchObject({ scopes: ['read'], spaceIds: ['space_a'], pathPrefixes: ['space:space_a:guides'] });
+      for (const row of await db.select().from(schema.oauthRefreshTokens).where(eq(schema.oauthRefreshTokens.familyId, grantId))) {
+        expect(row.spaceIds).toEqual(['space_a']);
+      }
+
+      const [rotated, revoked] = await Promise.allSettled([
+        refreshOAuthToken({ refreshToken: next.refresh_token, clientId }),
+        asSession(alice, () => grantsDelete(request('/api/admin/oauth-grants', { method: 'DELETE', body: { id: grantId } }))),
+      ]);
+      expect(revoked.status === 'fulfilled' && revoked.value.status).toBe(200);
+      if (rotated.status === 'fulfilled') {
+        expect(await verifyOAuthAccessToken(rotated.value.access_token)).toBeNull();
+        await expect(refreshOAuthToken({ refreshToken: rotated.value.refresh_token, clientId })).rejects.toThrow();
+      }
+      expect(await verifyOAuthAccessToken(next.access_token)).toBeNull();
+    }
+  });
 });
 
 async function listClient(grantId: string): Promise<string> {
@@ -346,5 +396,37 @@ describe('OAuth grants made before grant choices', () => {
     const [row] = await db.select().from(schema.oauthRefreshTokens).where(eq(schema.oauthRefreshTokens.id, 'oauth_refresh_old_build'));
     expect(row).toMatchObject({ scopes: grant.scopes, spaceIds: ['space_a'], pathPrefixes: grant.pathPrefixes, writeMode: grant.writeMode });
     expect(row.expiresAt.getTime()).toBe(grant.expiresAt!.getTime());
+  });
+
+  it('keeps an edit when an older build rotates the same family at the same time', async () => {
+    const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    // Both orders: the older build writes its new token before the edit starts, or after the edit has locked the grant.
+    for (const insertFirst of [true, false]) {
+      const { grantId, clientId } = await connect(alice, { spaceIds: ['space_a', 'space_b'], scopes: ['read', 'write'], writeMode: 'direct' });
+      const id = `oauth_refresh_old_${insertFirst ? 'a' : 'b'}`;
+      const olderBuild = db.transaction(async (tx) => {
+        await tx.update(schema.oauthRefreshTokens).set({ usedAt: new Date() }).where(eq(schema.oauthRefreshTokens.familyId, grantId));
+        if (!insertFirst) await pause(150);
+        await tx.insert(schema.oauthRefreshTokens).values({
+          id,
+          tokenHash: (insertFirst ? 'a' : 'b').repeat(64),
+          familyId: grantId,
+          clientId,
+          userId: alice.userId,
+          scopes: ['read', 'write', 'offline_access'],
+          spaceIds: ['space_a', 'space_b'],
+          pathPrefixes: ['space:space_a:', 'space:space_b:'],
+          writeMode: 'direct',
+          expiresAt: new Date(Date.now() + 30 * 86_400_000),
+        });
+        if (insertFirst) await pause(150);
+      });
+      const edit = pause(50).then(() => patchGrant(alice, { id: grantId, spaceIds: ['space_a'], scopes: ['read'] }));
+      const [rotation, edited] = await Promise.allSettled([olderBuild, edit]);
+      expect(rotation.status).toBe('fulfilled');
+      expect(edited.status === 'fulfilled' && edited.value.status).toBe(200);
+      const [row] = await db.select().from(schema.oauthRefreshTokens).where(eq(schema.oauthRefreshTokens.id, id));
+      expect(row).toMatchObject({ spaceIds: ['space_a'], scopes: ['read', 'offline_access'] });
+    }
   });
 });
