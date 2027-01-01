@@ -25,6 +25,7 @@ export const PLATFORM_CAPABILITIES = [
   'webhook_envelope_v1',
   'collaboration_review',
   'access_governance',
+  'database_views',
 ] as const;
 
 export type PlatformCapability = (typeof PLATFORM_CAPABILITIES)[number];
@@ -53,6 +54,7 @@ export const PLATFORM_MIGRATIONS = [
   '0020_block_editor_default',
   '0021_oauth_grants',
   '0022_document_links',
+  '0023_database_views',
 ] as const;
 
 export function platformContractPayload(origin: string) {

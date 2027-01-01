@@ -52,11 +52,14 @@ import {
 import { assertNoNul, firstSubheading, splitFrontmatter } from './validate';
 import { searchStructure } from './search-structure';
 import { canReadPageChain, listPagePermissionsForSpace } from './page-permissions';
+import { readDatabaseDefinition } from './database-schema';
 
 export interface DocPageData extends PageData {
   title: string;
   description?: string;
   full?: boolean;
+  /** The page has property definitions, so its child pages show as a table. */
+  isDatabase?: boolean;
   body: string;
   format: 'md' | 'mdx';
   summary: DocSummary;
@@ -249,6 +252,7 @@ export async function buildSource(
         description: summary.description,
         icon: pageIconOf(doc.frontmatter?.icon),
         full,
+        isDatabase: readDatabaseDefinition(doc.frontmatter) !== null,
         body,
         format: doc.path.endsWith('.md') ? 'md' : 'mdx',
         summary,

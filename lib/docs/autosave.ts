@@ -5,6 +5,8 @@ import type { DocumentRow, RevisionRow } from '../db/schema';
 
 /** Summary of every revision the web editor's autosave writes. Only these are merged into. */
 export const AUTOSAVE_SUMMARY = '自动保存';
+/** Summary of property edits from a database table. Same merge rule as autosaves. */
+export const PROPERTY_EDIT_SUMMARY = '更新属性';
 /** Saves by the same author within this time of a revision's first save become part of it. */
 export const AUTOSAVE_MERGE_WINDOW_MS = 10 * 60_000;
 /** `doc.updated` for autosaves waits this long after the last save, so one event covers a burst. */
@@ -17,9 +19,17 @@ export const AUTOSAVE_WEBHOOK_DELAY_MS = 30_000;
  */
 export async function findAutosaveRunTx(
   tx: AppTx,
-  input: { row: DocumentRow; actor: ActorInfo; blockSaved: boolean; now: Date },
+  input: {
+    row: DocumentRow;
+    actor: ActorInfo;
+    blockSaved: boolean;
+    now: Date;
+    /** The kind of revision to merge into. Defaults to editor autosaves. */
+    run?: { action: 'replace' | 'update_frontmatter'; summary: string };
+  },
 ): Promise<RevisionRow | undefined> {
   const { row, actor, blockSaved, now } = input;
+  const run = input.run ?? { action: 'replace', summary: AUTOSAVE_SUMMARY };
   if (actor.type !== 'user' || !actor.id) return undefined;
   const [revision] = await tx
     .select()
@@ -34,8 +44,8 @@ export async function findAutosaveRunTx(
     .limit(1);
   if (
     !revision ||
-    revision.action !== 'replace' ||
-    revision.summary !== AUTOSAVE_SUMMARY ||
+    revision.action !== run.action ||
+    revision.summary !== run.summary ||
     revision.actorType !== 'user' ||
     revision.actorId !== actor.id ||
     revision.blockSaved !== blockSaved ||

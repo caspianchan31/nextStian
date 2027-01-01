@@ -958,6 +958,32 @@ export const accessReviewItems = pgTable(
   (table) => [index('access_review_items_review_idx').on(table.reviewId)],
 );
 
+/**
+ * Saved views of a database page (v2.5). The page is the database and its child pages are the
+ * rows, so a view only stores how to show them. Visibility always follows the page.
+ */
+export const databaseViews = pgTable(
+  'database_views',
+  {
+    id: text('id').primaryKey(),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    documentId: text('document_id')
+      .notNull()
+      .references(() => documents.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    type: text('type').$type<'table'>().notNull().default('table'),
+    config: jsonb('config').$type<Record<string, unknown>>().notNull().default({}),
+    position: integer('position').notNull().default(0),
+    version: integer('version').notNull().default(1),
+    createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('database_views_page_idx').on(table.spaceId, table.documentId, table.position)],
+);
+
 /** Table names that are views, so test truncation skips them. */
 export const VIEW_TABLE_NAMES = ['space_members', 'document_permissions'];
 
@@ -1005,6 +1031,7 @@ export const schema = {
   collaborationSettings,
   accessReviews,
   accessReviewItems,
+  databaseViews,
 };
 
 export type Schema = typeof schema;

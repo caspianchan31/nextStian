@@ -162,6 +162,13 @@
       "when": 1798980000000,
       "tag": "0022_document_links",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1799040000000,
+      "tag": "0023_database_views",
+      "breakpoints": true
     }
   ]
 }

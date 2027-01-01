@@ -5,6 +5,7 @@ import { ChevronRight, FilePlus2 } from 'lucide-react';
 import { flattenTree } from 'fumadocs-core/page-tree';
 import { Backlinks } from '@/components/backlinks';
 import { PageCollaboration } from '@/components/collab/page-collaboration';
+import { CreateDatabaseButton, DatabaseView } from '@/components/database/database-view';
 import { DocActions } from '@/components/doc-actions';
 import { EmbeddedToc } from '@/components/embedded-toc';
 import { FolderOverview } from '@/components/folder-overview';
@@ -255,6 +256,11 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
           <DocActions
             markdownUrl={`${page.url}.md`}
             editUrl={principal.kind === 'user' && !summary.canEdit ? null : `/edit${slugPath}`}
+            extra={
+              principal.kind === 'user' && summary.canEdit && !page.data.isDatabase ? (
+                <CreateDatabaseButton space={parsed.spaceSlug} documentId={summary.docId} version={summary.version} />
+              ) : undefined
+            }
           />
 
           {/* Single-line crisp hairline live-sync bar (Masters 01 & 02) */}
@@ -280,6 +286,8 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
             {content}
           </HighlightTerms>
         </ReadingEditor>
+
+        {page.data.isDatabase && <DatabaseView key={summary.docId} space={parsed.spaceSlug} documentId={summary.docId} />}
 
         {backlinks && <Backlinks listing={backlinks} spaceSlug={parsed.spaceSlug} />}
 
