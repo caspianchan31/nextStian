@@ -6,6 +6,7 @@ const ROUTE_PREFIXES: ReadonlyArray<readonly [string, string]> = [
   ['/api/mcp', 'api_mcp'],
   ['/api/oauth', 'oauth'],
   ['/.well-known', 'oauth'],
+  ['/device', 'oauth'],
   ['/api/auth', 'api_auth'],
   ['/api/admin/metrics', 'api_metrics'],
   ['/api/admin', 'api_admin'],

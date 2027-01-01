@@ -1,38 +1,33 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { requireUser } from '@/lib/auth/principal';
 import {
   createAuthorizationCode,
   describeAuthorization,
   getOAuthClient,
-  OAUTH_DEFAULT_GRANT_DAYS,
   parseOAuthScopes,
   resolveAuthorization,
-  type OAuthGrantChoice,
 } from '@/lib/auth/oauth';
 import { copySetCookieHeaders, getAuth } from '@/lib/auth/better-auth';
-import { assertTrustedRequest, resolveConfiguredOrigin, resolveRequestOrigin } from '@/lib/auth/network';
+import { assertTrustedRequest } from '@/lib/auth/network';
+import { consentCookie as makeConsentCookie, htmlResponse, loginUrl, prefersSky, readCookie, sameSecret } from '@/lib/auth/oauth-http';
 import { sanitizeErrorForLog } from '@/lib/auth/guard';
 import type { UserPrincipal } from '@/lib/auth/types';
-import { SKY_THEME, SKY_THEME_COOKIE } from '@/lib/client/theme';
 import { DocsError } from '@/lib/errors';
 import {
   choiceErrorMessage,
   defaultSelection,
+  parseConsentChoice,
   renderConsentPage,
   renderErrorPage,
   renderNoAccessPage,
-  type ConsentSelection,
   type HiddenFields,
+  type ConsentSelection,
 } from './consent-page';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 const CONSENT_COOKIE = 'nextstian_oauth_consent';
 const CONSENT_TTL_SECONDS = 300;
-
-function htmlResponse(html: string, status: number, headers: Record<string, string> = {}): Response {
-  return new Response(html, { status, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...headers } });
-}
 
 function prefersHtml(request: Request): boolean {
   return request.headers.get('accept')?.includes('text/html') ?? false;
@@ -52,42 +47,8 @@ function oauthError(error: unknown, request: Request): Response {
   return Response.json({ error: code, error_description: known?.message ?? 'OAuth request failed' }, { status, headers });
 }
 
-/** `/login` on the public origin, returning to `authorizeUrl` afterwards. */
-function loginUrl(request: Request, authorizeUrl: URL): URL {
-  const origin = resolveConfiguredOrigin() ?? resolveRequestOrigin(request.headers, request.url) ?? new URL(request.url).origin;
-  const login = new URL('/login', origin);
-  const oauthReturn = new URL(authorizeUrl);
-  const publicOrigin = new URL(origin);
-  oauthReturn.protocol = publicOrigin.protocol;
-  oauthReturn.hostname = publicOrigin.hostname;
-  oauthReturn.port = publicOrigin.port;
-  login.searchParams.set('oauth_return', oauthReturn.toString());
-  return login;
-}
-
-function readCookie(request: Request, name: string): string | null {
-  const raw = request.headers.get('cookie') ?? '';
-  for (const part of raw.split(';')) {
-    const [key, ...value] = part.trim().split('=');
-    if (key === name) return value.join('=') || null;
-  }
-  return null;
-}
-
-function prefersSky(request: Request): boolean {
-  return readCookie(request, SKY_THEME_COOKIE) === SKY_THEME;
-}
-
-function sameSecret(left: string | null, right: string | null): boolean {
-  if (!left || !right) return false;
-  const a = Buffer.from(left);
-  const b = Buffer.from(right);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
 function consentCookie(value: string, request: Request, maxAge = CONSENT_TTL_SECONDS): string {
-  const secure = new URL(request.url).protocol === 'https:' ? '; Secure' : '';
-  return `${CONSENT_COOKIE}=${value}; Max-Age=${maxAge}; Path=/api/oauth/authorize; HttpOnly; SameSite=Lax${secure}`;
+  return makeConsentCookie(CONSENT_COOKIE, '/api/oauth/authorize', value, request, maxAge);
 }
 
 function parseRequest(url: URL) {
@@ -105,32 +66,6 @@ function parseRequest(url: URL) {
     throw new DocsError('bad_request', 'OAuth authorization requires response_type=code and PKCE S256');
   }
   return { clientId, redirectUri, challenge, state, scopes, pathPrefixes, writeMode };
-}
-
-/** The user's picks on the consent form. Fields are prefixed `grant_` so they never mix with the app's request. */
-function parseChoice(form: FormData): { choice: OAuthGrantChoice; selection: ConsentSelection } {
-  const text = (name: string) => form.getAll(name).map((value) => String(value));
-  const path = text('grant_path').join(',');
-  const rawDays = form.get('grant_days');
-  const days = rawDays === null ? OAUTH_DEFAULT_GRANT_DAYS : Number(rawDays);
-  const writeMode = form.get('grant_write_mode');
-  const choice: OAuthGrantChoice = {
-    spaceIds: text('grant_space'),
-    scopes: text('grant_scope'),
-    writeMode: writeMode === null ? undefined : String(writeMode),
-    pathPrefixes: path.split(',').map((value) => value.trim()).filter(Boolean),
-    expiresInDays: days,
-  };
-  return {
-    choice,
-    selection: {
-      spaceIds: [...choice.spaceIds],
-      scopes: [...choice.scopes],
-      writeMode: choice.writeMode === 'direct' ? 'direct' : 'propose',
-      path,
-      days,
-    },
-  };
 }
 
 function requestFields(input: ReturnType<typeof parseRequest>): HiddenFields {
@@ -168,7 +103,7 @@ async function consentPage(
   return htmlResponse(
     renderConsentPage({
       clientName: resolved.client.name,
-      redirectUri: input.redirectUri,
+      target: { kind: 'redirect', redirectUri: input.redirectUri },
       account,
       offer,
       selection: picked?.selection ?? defaultSelection(offer),
@@ -245,7 +180,7 @@ export async function POST(request: Request) {
     const user = await requireUser(request);
     const shownAccount = form.get('account');
     if (shownAccount !== null && shownAccount !== user.userId) throw new DocsError('forbidden', 'OAuth account changed since the consent page was shown');
-    const { choice, selection } = parseChoice(form);
+    const { choice, selection } = parseConsentChoice(form);
     let code: string;
     try {
       code = await createAuthorizationCode({ clientId: input.clientId, user, redirectUri: input.redirectUri, codeChallenge: input.challenge, scopes: input.scopes, pathPrefixes: input.pathPrefixes, writeMode: input.writeMode as 'direct' | 'propose', choice });

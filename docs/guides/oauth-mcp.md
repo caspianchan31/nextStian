@@ -1,6 +1,6 @@
 # MCP OAuth 授权
 
-NextStian 的 HTTP MCP 端点支持 OAuth 2.1 Authorization Code + PKCE。MCP 客户端首次连接时可以在浏览器完成授权，之后使用 refresh token 续期，不需要每次退出并重新粘贴 API Key。
+NextStian 的 HTTP MCP 端点支持 OAuth 2.1 Authorization Code + PKCE。MCP 客户端首次连接时可以在浏览器完成授权，之后使用 refresh token 续期，不需要每次退出并重新粘贴 API Key。运行在云端、SSH、容器或沙箱里的 Agent 改用[配对码授权](#配对码授权远端-agent)（RFC 8628 设备授权）。
 
 ## 发现地址
 
@@ -106,8 +106,68 @@ owner 和 admin 可以在 `/keys` 页面查看已注册的客户端、授权账�
 - Claude Code 使用项目 `.mcp.json` 中的通用配置。若当前版本不自动处理 OAuth，可继续使用 API Key 作为兼容方式，命令见仓库 README 的接入章节。
 - Cursor 使用 `.cursor/mcp.json` 中的同一 URL。选择支持 OAuth 的 HTTP MCP 客户端模式后首次连接会打开浏览器授权。
 - Codex 或其他 MCP Agent 使用同一个 `/api/mcp` URL。客户端需要支持 MCP Protected Resource Metadata、OAuth 2.1 Authorization Code + PKCE 和 refresh token。支持这些协议的客户端不需要手工填写 client secret。
-- Agent 运行在云端、SSH、容器或沙箱里时，OAuth 回调发往的是它那台机器的 `127.0.0.1`，你的浏览器连不上，点「允许访问」后会报拒绝连接。这时用 `--no-browser` 登录：Codex 运行 `codex mcp login nextstian --no-browser`，Claude Code 运行 `claude mcp login nextstian --no-browser`（需要交互终端，也可以在会话里用 `/mcp`）。命令打印授权链接后保持运行；在浏览器打开链接、点允许，页面打不开时把地址栏整条网址粘回命令。这串网址只含一次性授权码，离开正在等待的命令没有用；整个过程 5 分钟内完成。仍然不行再改用 API Key，命令在 `/keys` 页的接入面板里。
-- 让 Agent 代跑 Codex 登录命令时，它必须开交互终端（TTY）运行并让命令一直挂着，例如 `exec_command` 设 `tty=true`。不开终端时输入是关的，命令打印链接后几十毫秒就退出，报 `No OAuth callback URL received before input closed`，链接随即作废。把回调网址写回终端时用回车符 `\r` 结束，不要只发 `\n`。
+- Agent 运行在云端、SSH、容器或沙箱里时，OAuth 回调发往的是它那台机器的 `127.0.0.1`，你的浏览器连不上。这时改用下面的配对码授权。`/keys` 页接入面板里的提示词已经包含这套步骤，交给 Agent 即可。仍然不行再改用 API Key。
+
+## 配对码授权（远端 Agent）
+
+配对码按 RFC 8628 设备授权的形状实现。Agent 用 curl 发起请求，用户在已登录的网站上核对短码并点允许，Agent 轮询取回令牌、自己写进客户端配置。不需要浏览器能连到 Agent 的机器，也不需要交互终端或复制回调网址。
+
+### 流程
+
+1. Agent 发起：
+
+   ```bash
+   curl -sS -X POST https://<你的域名>/api/oauth/device_authorization \
+     -d client_name="Codex（远端）" -d scope="read write tree delete"
+   ```
+
+   表单参数：`client_name`（显示在授权页）、`scope`（必须含 `read`）；可选 `client_id`（复用上次配对的客户端）、多个 `path_prefix`、`write_mode=propose`。这些和浏览器授权一样只是上限。响应：
+
+   ```json
+   {
+     "device_code": "…",
+     "user_code": "BCDF-GHJK",
+     "verification_uri": "https://<你的域名>/device",
+     "verification_uri_complete": "https://<你的域名>/device?code=BCDF-GHJK",
+     "expires_in": 600,
+     "interval": 5,
+     "client_id": "client_…"
+   }
+   ```
+
+2. Agent 只把 `user_code` 和链接告诉用户。`device_code` 用来换令牌，不要显示。
+3. 用户打开链接（或打开 `/device` 手动输入短码），核对页面上的短码、应用名、来源 IP 和发起时间，在授权页上选好空间、权限、写入方式、页面范围和有效期后点「允许访问」。选项和默认值与浏览器授权页相同。
+4. Agent 每 `interval` 秒轮询一次：
+
+   ```bash
+   curl -sS -X POST https://<你的域名>/api/oauth/token \
+     -d grant_type=urn:ietf:params:oauth:grant-type:device_code \
+     -d device_code=<device_code> -d client_id=<client_id>
+   ```
+
+   未批准时返回 400 和 `authorization_pending`；轮询太快返回 `slow_down`，间隔加 5 秒；用户拒绝返回 `access_denied`；超过 10 分钟返回 `expired_token`；已兑换或无效返回 `invalid_grant`。批准后返回 `access_token`、`token_type: "Bearer"`、`expires_in` 和 `scope`，只能兑换一次。
+5. Agent 把 `access_token` 写进客户端配置的 `Authorization: Bearer` 请求头，然后重启客户端或新开会话：
+   - Codex 写 `config.toml`：
+
+     ```toml
+     [mcp_servers.nextstian]
+     url = "https://<你的域名>/api/mcp"
+     http_headers = { Authorization = "Bearer <access_token>" }
+     ```
+
+   - Claude Code：`claude mcp add --transport http nextstian https://<你的域名>/api/mcp --header "Authorization: Bearer <access_token>"`。
+
+### 有效期和管理
+
+- 配对码只发 access token，不发 refresh token。令牌有效期等于用户选的授权有效期（7、30 或 90 天，默认 30），不会续期。到期或返回 401 时重新配对。
+- 配对授权和浏览器授权一样出现在 `/keys` 的「我授权的应用」里。修改和撤销在下一次请求时生效，延长或缩短有效期也会同步到令牌。
+- 短码约 10 分钟有效，只能用一次。服务端只保存 `device_code` 和令牌的哈希。发起、轮询和输入短码都有限流，发起超限返回 `429` 和 `Retry-After`。
+
+### 安全提示
+
+- 只批准你自己刚让 Agent 发起的请求。别人发来的链接或短码，就算页面上的应用名看着眼熟，也点「拒绝」。
+- 令牌等同你的授权。让 Agent 把响应直接写进只有它能读的文件，不要打印到聊天或日志里；写了令牌的配置文件不要提交到仓库。
+- 怀疑令牌泄露时，在 `/keys` 里撤销这条授权。
 
 ### 手工验证 OAuth 端点
 
@@ -117,6 +177,8 @@ curl -sS https://<你的域名>/.well-known/oauth-authorization-server
 ```
 
 看到 `authorization_endpoint`、`token_endpoint` 和 `code_challenge_methods_supported: ["S256"]` 后，说明服务端已准备好 OAuth 接入。手工授权仍需由 MCP 客户端生成 PKCE verifier、保存 state，并监听注册时使用的 localhost 回调端口。
+
+配对码授权看 `device_authorization_endpoint`，`grant_types_supported` 里会有 `urn:ietf:params:oauth:grant-type:device_code`。
 
 生产 HTTPS 回调地址需要配置在 `NEXTSTIAN_OAUTH_ALLOWED_REDIRECT_URIS`。HTTP 回调只允许 localhost、127.0.0.1 和 ::1，避免开放重定向。
 

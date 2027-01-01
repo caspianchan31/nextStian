@@ -1,4 +1,4 @@
-import { OAUTH_ACCESS_TOKEN_TTL_SECONDS, OAUTH_DEFAULT_GRANT_DAYS, OAUTH_GRANT_DAYS, type describeAuthorization } from '@/lib/auth/oauth';
+import { OAUTH_ACCESS_TOKEN_TTL_SECONDS, OAUTH_DEFAULT_GRANT_DAYS, OAUTH_GRANT_DAYS, type describeAuthorization, type OAuthGrantChoice } from '@/lib/auth/oauth';
 
 type Offer = ReturnType<typeof describeAuthorization>;
 export type HiddenFields = [name: string, value: string][];
@@ -19,6 +19,32 @@ export function defaultSelection(offer: Offer): ConsentSelection {
     writeMode: 'propose',
     path: '',
     days: OAUTH_DEFAULT_GRANT_DAYS,
+  };
+}
+
+/** The user's picks on the consent form. Fields are prefixed `grant_` so they never mix with the app's request. */
+export function parseConsentChoice(form: FormData): { choice: OAuthGrantChoice; selection: ConsentSelection } {
+  const text = (name: string) => form.getAll(name).map((value) => String(value));
+  const path = text('grant_path').join(',');
+  const rawDays = form.get('grant_days');
+  const days = rawDays === null ? OAUTH_DEFAULT_GRANT_DAYS : Number(rawDays);
+  const writeMode = form.get('grant_write_mode');
+  const choice: OAuthGrantChoice = {
+    spaceIds: text('grant_space'),
+    scopes: text('grant_scope'),
+    writeMode: writeMode === null ? undefined : String(writeMode),
+    pathPrefixes: path.split(',').map((value) => value.trim()).filter(Boolean),
+    expiresInDays: days,
+  };
+  return {
+    choice,
+    selection: {
+      spaceIds: [...choice.spaceIds],
+      scopes: [...choice.scopes],
+      writeMode: choice.writeMode === 'direct' ? 'direct' : 'propose',
+      path,
+      days,
+    },
   };
 }
 
@@ -43,6 +69,8 @@ code{font-family:ui-monospace,Consolas,monospace;font-size:.9em}
 .muted{color:var(--muted);font-size:.85rem}
 .target{background:var(--mark);border:2px solid var(--mark-line)}
 .host{font-size:1.35rem;font-weight:700;line-height:1.35}
+.code{font-family:ui-monospace,Consolas,monospace;font-size:1.9rem;font-weight:700;letter-spacing:.14em;line-height:1.3}
+input.code-input{font-family:ui-monospace,Consolas,monospace;font-size:1.4rem;letter-spacing:.14em;text-transform:uppercase;text-align:center}
 .remote{margin-top:.5rem;padding-top:.5rem;border-top:1px solid var(--mark-line)}
 .row{display:flex;gap:.75rem;align-items:center;justify-content:space-between;flex-wrap:wrap}
 .error{background:var(--error-bg);border-color:var(--error);color:var(--error);font-weight:600}
@@ -96,9 +124,37 @@ function remoteHint(hostname: string): string {
   return `<p class="remote">点允许后如果打不开 <code>${escapeHtml(hostname)}</code>，把地址栏整条网址复制给应用。应用运行在云端或别的电脑上时会这样，这串网址只含一次性授权码，5 分钟内有效。仍然登录不上时改用 API Key，见<a href="${escapeHtml(CONNECT_HREF)}">接入页</a>。</p>`;
 }
 
+/** Where the grant goes: a redirect URI for the browser flow, or the agent that asked for a pairing code. */
+export type ConsentTarget =
+  | { kind: 'redirect'; redirectUri: string }
+  | { kind: 'device'; userCode: string; requestIp: string | null; createdAt: Date; now?: Date };
+
+function requestTime(createdAt: Date, now: Date): string {
+  const minutes = Math.floor((now.getTime() - createdAt.getTime()) / 60_000);
+  const ago = minutes < 1 ? '不到 1 分钟前' : `${minutes} 分钟前`;
+  return `${ago}（${createdAt.toISOString().slice(0, 16).replace('T', ' ')} UTC）`;
+}
+
+function targetSection(target: ConsentTarget): string {
+  if (target.kind === 'device') {
+    const ip = target.requestIp ? `<code>${escapeHtml(target.requestIp)}</code>` : '未知';
+    return [
+      '<section class="target"><h2>核对配对码</h2>',
+      `<p class="code">${escapeHtml(target.userCode)}</p>`,
+      '<p>和 agent 给你的配对码一致才继续。</p>',
+      `<p class="muted">发起时间：${requestTime(target.createdAt, target.now ?? new Date())}<br>来源 IP：${ip}</p>`,
+      '<p class="remote"><strong>只批准你自己刚让 agent 发起的请求。</strong>别人发来的链接或配对码不要批准：批准后，发起请求的程序会以你的身份访问文档。</p>',
+      '</section>',
+    ].join('');
+  }
+  const url = new URL(target.redirectUri);
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  return `<section class="target"><h2>授权结果会发送到</h2><p class="host">${escapeHtml(url.host)}</p><p>${local ? '运行这个应用的那台电脑' : '外部网站'}</p><p class="muted">回调地址：<code>${escapeHtml(target.redirectUri)}</code></p>${local ? remoteHint(url.hostname) : ''}</section>`;
+}
+
 export function renderConsentPage(input: {
   clientName: string;
-  redirectUri: string;
+  target: ConsentTarget;
   account: { name: string; email: string };
   offer: Offer;
   selection: ConsentSelection;
@@ -107,8 +163,7 @@ export function renderConsentPage(input: {
   sky?: boolean;
 }): string {
   const { offer, selection } = input;
-  const target = new URL(input.redirectUri);
-  const local = ['localhost', '127.0.0.1', '[::1]'].includes(target.hostname);
+  const device = input.target.kind === 'device';
   const asksWrite = offer.scopes.some((scope) => scope !== 'read');
   const spaces = offer.spaces
     .map((space) => option('checkbox', 'grant_space', space.id, selection.spaceIds.includes(space.id), `<strong>${escapeHtml(space.name)}</strong> <span class="muted">${escapeHtml(space.slug)} · ${spaceNote(space, offer)}</span>`))
@@ -130,19 +185,27 @@ export function renderConsentPage(input: {
     ? `应用申请的页面范围：${limitedPaths.map((prefix) => `<code>${escapeHtml(prefix)}</code>`).join('、')}。留空表示这个范围内的全部页面。`
     : '留空表示全部页面。多个目录用逗号分隔。';
   const days = OAUTH_GRANT_DAYS.map((value) => option('radio', 'grant_days', String(value), selection.days === value, `${value} 天`)).join('');
+  const validity = device
+    ? '到期后令牌失效，agent 需要重新配对。'
+    : '到期后需要重新授权，期间续期不会延长到期时间。';
+  const footnote = device
+    ? '令牌在有效期内一直可用，不会自动续期。授权后可以在 <a href="/keys">API Key 页</a>修改或撤销，agent 的下一次请求就按新设置执行。配对码 10 分钟内有效。'
+    : `访问令牌 ${OAUTH_ACCESS_TOKEN_TTL_SECONDS / 3600} 小时有效，应用在有效期内自动续期。授权后可以在 <a href="/keys">API Key 页</a>修改或撤销。本页 5 分钟内有效。`;
   const body = [
     `<h1>授权“${escapeHtml(input.clientName)}”访问你的 NextStian</h1>`,
-    '<p class="muted">应用名称由应用自己填写，请以下面的回调地址判断它是谁。</p>',
+    device
+      ? '<p class="muted">应用名称由发起请求的程序自己填写，请以配对码、发起时间和来源判断是不是你的 agent。</p>'
+      : '<p class="muted">应用名称由应用自己填写，请以下面的回调地址判断它是谁。</p>',
     input.error ? `<section class="error" role="alert">${escapeHtml(input.error)}</section>` : '',
     `<form method="post">${hiddenInputs(input.hidden)}`,
-    `<section class="target"><h2>授权结果会发送到</h2><p class="host">${escapeHtml(target.host)}</p><p>${local ? '运行这个应用的那台电脑' : '外部网站'}</p><p class="muted">回调地址：<code>${escapeHtml(input.redirectUri)}</code></p>${local ? remoteHint(target.hostname) : ''}</section>`,
+    targetSection(input.target),
     accountSection(input.account),
     `<fieldset><legend>可访问的空间（至少选一个）</legend>${spaces}<p class="muted">之后新建的空间不包含在内。页面权限和你的空间角色仍然生效。</p></fieldset>`,
     `<fieldset><legend>权限</legend>${scopes}</fieldset>`,
     writeMode,
     `<fieldset><legend>页面范围</legend><label for="grant_path" class="muted">限定到目录（可选）</label><input type="text" id="grant_path" name="grant_path" value="${escapeHtml(selection.path)}" placeholder="例如 guides/api" autocomplete="off"><p class="muted">${pathHint}</p></fieldset>`,
-    `<fieldset><legend>有效期</legend><div class="choices">${days}</div><p class="muted">到期后需要重新授权，期间续期不会延长到期时间。</p></fieldset>`,
-    `<p class="muted">访问令牌 ${OAUTH_ACCESS_TOKEN_TTL_SECONDS / 3600} 小时有效，应用在有效期内自动续期。授权后可以在 <a href="/keys">API Key 页</a>修改或撤销。本页 5 分钟内有效。</p>`,
+    `<fieldset><legend>有效期</legend><div class="choices">${days}</div><p class="muted">${validity}</p></fieldset>`,
+    `<p class="muted">${footnote}</p>`,
     '<div class="actions"><button type="submit" name="decision" value="deny">拒绝</button><button class="primary" type="submit" name="decision" value="approve">允许访问</button></div>',
     '</form>',
   ].join('\n');
@@ -155,6 +218,28 @@ export function renderNoAccessPage(input: { account: { name: string; email: stri
     `<h1>这个账号无法授权</h1><p>当前账号没有任何可读取的空间。请换一个账号，或请管理员把你加入空间。</p><form method="post">${hiddenInputs(input.hidden)}${accountSection(input.account)}<div class="actions"><button type="submit" name="decision" value="deny">取消授权</button></div></form>`,
     input.sky,
   );
+}
+
+/** The page where a user types the pairing code an agent gave them. */
+export function renderDeviceCodePage(input: { value?: string; error?: string; sky?: boolean }): string {
+  const body = [
+    '<h1>输入配对码</h1>',
+    '<p>输入 agent 给你的 8 位配对码，下一步核对请求并选择权限。</p>',
+    input.error ? `<section class="error" role="alert">${escapeHtml(input.error)}</section>` : '',
+    '<form method="get" action="/device"><section>',
+    '<label for="code" class="muted">配对码</label>',
+    `<input type="text" class="code-input" id="code" name="code" value="${escapeHtml(input.value ?? '')}" placeholder="XXXX-XXXX" maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false" required autofocus>`,
+    '</section><p class="muted"><strong>只输入你自己刚让 agent 发起的配对码。</strong>别人发给你的配对码不要输入。</p>',
+    '<div class="actions"><button class="primary" type="submit">继续</button></div></form>',
+  ].join('\n');
+  return htmlDocument('输入配对码 · NextStian', body, input.sky);
+}
+
+export function renderDeviceDonePage(input: { approved: boolean; sky?: boolean }): string {
+  const body = input.approved
+    ? '<h1>已允许访问</h1><p>agent 会在几秒内自动拿到令牌，回到它那边看结果即可。这个页面可以关掉。</p><p class="muted">之后可以在 <a href="/keys">API Key 页</a>的“我授权的应用”里修改或撤销。</p>'
+    : '<h1>已拒绝</h1><p>这个配对码已作废，agent 拿不到令牌。</p><p class="muted">如果这是你自己发起的，让 agent 重新发起配对。</p>';
+  return htmlDocument(input.approved ? '已允许 · NextStian' : '已拒绝 · NextStian', body, input.sky);
 }
 
 const ERROR_MESSAGES: [pattern: RegExp, message: string][] = [

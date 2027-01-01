@@ -1,4 +1,12 @@
-export type RateLimitScope = 'login' | 'setup' | 'invite_verify' | 'invite_accept' | 'oauth_register';
+export type RateLimitScope =
+  | 'login'
+  | 'setup'
+  | 'invite_verify'
+  | 'invite_accept'
+  | 'oauth_register'
+  | 'device_request'
+  | 'device_poll'
+  | 'device_verify';
 
 export type TrustProxyHeader = 'x-forwarded-for' | 'x-real-ip';
 
@@ -67,9 +75,30 @@ const DEFAULT_RULES: Record<RateLimitScope, RateLimitRule> = {
     pairMax: 30,
     pairWindowSec: 600,
   },
+  device_request: {
+    ipMax: 10,
+    ipWindowSec: 600,
+    pairMax: 30,
+    pairWindowSec: 600,
+  },
+  // Agents poll every 5 seconds; without a trusted proxy every poller shares one bucket.
+  device_poll: {
+    ipMax: 60,
+    ipWindowSec: 60,
+    pairMax: 600,
+    pairWindowSec: 60,
+  },
+  // Only wrong codes count. Without a trusted proxy the pair bucket is per account.
+  device_verify: {
+    ipMax: 20,
+    ipWindowSec: 600,
+    pairMax: 10,
+    pairWindowSec: 600,
+  },
 };
 
 export const OAUTH_REGISTER_GLOBAL_MAX = 100;
+export const DEVICE_REQUEST_GLOBAL_MAX = 100;
 
 const globalRateLimit = globalThis as typeof globalThis & {
   __nextstianRateLimitStore?: Map<string, BucketEntry>;
@@ -421,6 +450,19 @@ export function reserveOAuthRegistration(headers: Headers): RateLimitResult {
     'oauth_register:global',
     OAUTH_REGISTER_GLOBAL_MAX,
     DEFAULT_RULES.oauth_register.ipWindowSec,
+  );
+  if (!overall.allowed) perSource.release();
+  return overall.allowed ? perSource : overall;
+}
+
+/** Counts every pairing-code request, per source and against a process-wide ceiling. */
+export function reserveDeviceAuthorization(headers: Headers): RateLimitResult {
+  const perSource = reserveRateLimit({ scope: 'device_request', headers });
+  if (!perSource.allowed) return perSource;
+  const overall = consumeRateLimitBucket(
+    'device_request:global',
+    DEVICE_REQUEST_GLOBAL_MAX,
+    DEFAULT_RULES.device_request.ipWindowSec,
   );
   if (!overall.allowed) perSource.release();
   return overall.allowed ? perSource : overall;

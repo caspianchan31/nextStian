@@ -115,6 +115,9 @@ function OAuthClientList() {
                   {uri}
                 </p>
               ))}
+              {client.redirectUris.length === 0 && (
+                <p className="text-[11px] text-[var(--lg-text-2)]">配对码客户端（没有回调地址）</p>
+              )}
               <p className="mt-1 text-[11.5px] text-[var(--lg-text-3)]">
                 权限 {client.allowedScopes.join(' ')} · 注册于 {formatTime(client.createdAt)}
                 {client.lastUsedAt && ` · 最近使用 ${formatTime(client.lastUsedAt)}`}

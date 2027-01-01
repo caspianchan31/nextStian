@@ -40,7 +40,8 @@ describe('MCP install links and steps', () => {
   it('gives the user a prompt for their AI that carries this instance and no credential', () => {
     const prompt = agentSetupPrompt(ORIGIN);
     for (const needed of [URL_, 'OAuth', '允许访问', 'search_docs', '手动']) expect(prompt).toContain(needed);
-    expect(prompt).not.toMatch(/sk_doc_|Bearer|NEXTSTIAN_API_KEY/);
+    expect(prompt).not.toMatch(/sk_doc_|nt_oat_|NEXTSTIAN_API_KEY/);
+    for (const match of prompt.matchAll(/Bearer ([^"\n]+)/g)) expect(match[1]).toMatch(/^(\$\(jq -r \.access_token |<access_token>)/);
   });
 
   it('has the AI warn before consent, the write mode choice and user-wide config, and fall back to an API key', () => {
@@ -52,26 +53,32 @@ describe('MCP install links and steps', () => {
     expect(prompt).toContain('.codex/config.toml');
   });
 
-  it('has a remote AI log in without a browser and take the callback URL back from the user', () => {
+  it('has a remote AI pair with a short code instead of a browser callback', () => {
     const prompt = agentSetupPrompt(ORIGIN);
     for (const needed of [
-      'codex mcp login nextstian --no-browser',
-      'claude mcp login nextstian --no-browser',
-      '命令保持运行',
-      '交互终端（TTY）',
-      'tty=true',
-      'No OAuth callback URL received before input closed',
-      '用回车符 \\r 结束',
-      '地址栏里的整条网址复制给我',
-      '只有一次性授权码',
-      '密钥和密码仍然不要发',
-      '5 分钟内完成',
+      `${ORIGIN}/api/oauth/device_authorization`,
+      `${ORIGIN}/api/oauth/token -d grant_type=urn:ietf:params:oauth:grant-type:device_code`,
+      'chmod 700',
+      '不要打印 device_code 和 access_token',
+      'user_code 和 verification_uri_complete',
+      '核对页面上的短码和我给的一致',
+      '只批准你自己刚让我发起的请求',
+      '不要替我点',
+      'authorization_pending',
+      'slow_down',
+      'expired_token',
+      '--header "Authorization: Bearer $(jq -r .access_token',
+      'http_headers = { Authorization = "Bearer <access_token>" }',
+      '不要提交到仓库',
+      '不会自动续期',
+      '重新配对',
     ]) {
       expect(prompt).toContain(needed);
     }
-    expect(prompt).not.toContain('\r');
-    expect(prompt.indexOf('--no-browser，必须在交互终端')).toBeLessThan(prompt.indexOf('告诉我改用 API Key'));
-    expect(installSteps('codex', 'oauth', ORIGIN).map((step) => step.code)).toContain('codex mcp login nextstian --no-browser');
+    expect(prompt).not.toMatch(/--no-browser|tty=true|整条网址/);
+    expect(prompt.indexOf('二、不在我的电脑上：配对码')).toBeLessThan(prompt.indexOf('告诉我改用 API Key'));
+    expect(JSON.stringify(installSteps('codex', 'oauth', ORIGIN))).toContain('配对码');
+    expect(JSON.stringify(installSteps('codex', 'oauth', ORIGIN))).not.toContain('--no-browser');
   });
 });
 

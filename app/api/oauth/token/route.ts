@@ -1,10 +1,12 @@
 import { OAuthError, redeemAuthorizationCode, refreshOAuthToken } from '@/lib/auth/oauth';
+import { DEVICE_GRANT_TYPE, redeemDeviceCode } from '@/lib/auth/oauth-device';
 import { sanitizeErrorForLog } from '@/lib/auth/guard';
+import { reserveRateLimit } from '@/lib/auth/rate-limit';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const SECRET_FIELDS = ['code', 'code_verifier', 'client_secret', 'refresh_token'];
+const SECRET_FIELDS = ['code', 'code_verifier', 'client_secret', 'refresh_token', 'device_code'];
 
 function errorResponse(error: unknown, secrets: string[]): Response {
   const headers = { 'Cache-Control': 'no-store' };
@@ -38,6 +40,14 @@ export async function POST(request: Request) {
       const refreshToken = String(form.get('refresh_token') ?? '');
       if (!refreshToken) throw new OAuthError('invalid_request', 'refresh_token is required');
       return Response.json(await refreshOAuthToken({ refreshToken, clientId, clientSecret: secret }), { headers: { 'Cache-Control': 'no-store' } });
+    }
+    if (grantType === DEVICE_GRANT_TYPE) {
+      const deviceCode = String(form.get('device_code') ?? '');
+      if (!deviceCode) throw new OAuthError('invalid_request', 'device_code is required');
+      if (!reserveRateLimit({ scope: 'device_poll', headers: request.headers }).allowed) {
+        throw new OAuthError('slow_down', 'Too many polls, wait longer between them');
+      }
+      return Response.json(await redeemDeviceCode({ deviceCode, clientId }), { headers: { 'Cache-Control': 'no-store' } });
     }
     throw new OAuthError('invalid_request', 'Unsupported grant_type');
   } catch (error) {

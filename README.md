@@ -346,7 +346,7 @@ npm run assets:migrate -- --to s3          # or --to local; exits 1 unless every
 
 ### Plugins and one-step setup
 
-Sign in to your instance and open `/keys`. The "接入 AI 客户端" (Connect AI clients) panel has a copyable setup prompt for your AI, one-click install links for Cursor and VS Code, and commands for Claude Code and Codex. The default is OAuth, and neither the prompt nor the links contain a key. On the consent page, check the callback address, then choose the spaces, permissions, write mode (proposals by default), page scope, and validity period. You can change or revoke the grant later in `/keys`. Use an API key if OAuth sign-in fails. OAuth sign-in from Cursor and VS Code has not been verified in the editors themselves.
+Sign in to your instance and open `/keys`. The "接入 AI 客户端" (Connect AI clients) panel has a copyable setup prompt for your AI, one-click install links for Cursor and VS Code, and commands for Claude Code and Codex. The default is OAuth, and neither the prompt nor the links contain a key. An AI running in the cloud, over SSH, or in a container or sandbox pairs with a short code instead: it shows you a code and a link, you approve on the site, and it fetches its own token (RFC 8628 device authorization, see [`docs/guides/oauth-mcp.md`](docs/guides/oauth-mcp.md)). On the consent page, check the callback address or the code, then choose the spaces, permissions, write mode (proposals by default), page scope, and validity period. You can change or revoke the grant later in `/keys`. Use an API key if OAuth sign-in fails. OAuth sign-in from Cursor and VS Code has not been verified in the editors themselves.
 
 ```bash
 # Claude Code: the plugin brings the MCP server and two skills. Run /mcp in a session to sign in.

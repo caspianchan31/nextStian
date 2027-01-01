@@ -153,6 +153,9 @@ function GrantCard({
               回调地址 {uri}
             </p>
           ))}
+          {grant.client.redirectUris.length === 0 && (
+            <p className="mt-0.5 text-[11px] text-[var(--lg-text-2)]">配对码授权 · 令牌不自动续期，到期后 agent 需要重新配对</p>
+          )}
           <p className="mt-1 text-[11.5px] text-[var(--lg-text-3)]">
             授权于 {formatTime(grant.createdAt)}
             {grant.lastUsedAt ? ` · 最近使用 ${formatTime(grant.lastUsedAt)}` : ' · 尚未使用'}

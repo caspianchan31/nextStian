@@ -190,6 +190,13 @@
       "when": 1799280000000,
       "tag": "0026_proposal_assets",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1799340000000,
+      "tag": "0027_oauth_device_codes",
+      "breakpoints": true
     }
   ]
 }

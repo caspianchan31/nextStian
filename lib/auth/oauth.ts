@@ -34,7 +34,14 @@ export const OAUTH_DEFAULT_GRANT_DAYS: OAuthGrantDays = 30;
 const MAX_GRANT_PATHS = 10;
 const AUTH_CODE_TTL_SECONDS = 5 * 60;
 
-export type OAuthErrorCode = 'invalid_request' | 'invalid_client' | 'invalid_grant';
+export type OAuthErrorCode =
+  | 'invalid_request'
+  | 'invalid_client'
+  | 'invalid_grant'
+  | 'authorization_pending'
+  | 'slow_down'
+  | 'access_denied'
+  | 'expired_token';
 export class OAuthError extends Error {
   constructor(readonly oauthCode: OAuthErrorCode, message: string) {
     super(message);
@@ -42,16 +49,21 @@ export class OAuthError extends Error {
   }
 }
 
-const digestHex = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex');
+export const digestHex = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex');
 
-function constantTimeHexEqual(left: string, right: string): boolean {
+export function constantTimeHexEqual(left: string, right: string): boolean {
   const a = Buffer.from(left, 'hex');
   const b = Buffer.from(right, 'hex');
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function randomToken(prefix: string): string {
+export function randomToken(prefix: string): string {
   return `${prefix}${randomBytes(32).toString('base64url')}`;
+}
+
+/** A client made by the pairing-code flow. It has no redirect URI, so the browser flow cannot use it. */
+export function isPairingClient(client: { redirectUris: readonly string[] }): boolean {
+  return client.redirectUris.length === 0;
 }
 
 function normalizeRedirectUri(raw: unknown): string {
@@ -122,16 +134,21 @@ export function parseOAuthScopes(value: unknown, allowed: readonly string[] = OA
   return normalizeScopes(value, allowed);
 }
 
+export function validateClientName(value: unknown): string {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (name.length < 1 || name.length > 120 || /[\u0000-\u001f]/.test(name)) {
+    throw new DocsError('bad_request', 'client_name must be 1 to 120 printable characters');
+  }
+  return name;
+}
+
 export async function registerOAuthClient(input: {
   name: string;
   redirectUris: unknown;
   allowedScopes?: unknown;
   createdBy?: string;
 }): Promise<{ clientId: string; clientSecret?: string; redirectUris: string[]; allowedScopes: string[] }> {
-  const name = typeof input.name === 'string' ? input.name.trim() : '';
-  if (name.length < 1 || name.length > 120 || /[\u0000-\u001f]/.test(name)) {
-    throw new DocsError('bad_request', 'client_name must be 1 to 120 printable characters');
-  }
+  const name = validateClientName(input.name);
   const redirectUris = validateRedirectUris(input.redirectUris);
   const allowedScopes = normalizeScopes(input.allowedScopes ?? ['read', 'write', 'tree', 'delete', 'offline_access']);
   const db = await ensureDbReady();
@@ -364,7 +381,10 @@ export async function resolveAuthorization(input: AuthorizationRequest) {
 }
 
 /** What the consent page offers: the choosable scopes and whether each space would allow writes. */
-export function describeAuthorization(user: UserPrincipal, request: Awaited<ReturnType<typeof resolveAuthorization>>) {
+export function describeAuthorization(
+  user: UserPrincipal,
+  request: { choosableScopes: Scope[]; limits: OAuthGrantLimits; spaces: OAuthSpaceOption[] },
+) {
   const principal = createApiKeyPrincipal({
     keyId: 'oauth-consent',
     keyName: 'oauth-consent',
@@ -432,8 +452,7 @@ function verifyPkce(codeVerifier: string, challenge: string): boolean {
   return computed === challenge;
 }
 
-/** Issues a token pair for `grant`. A database trigger also copies the grant onto both rows. */
-async function issueTokenPair(db: AppDbOrTx, grant: {
+interface IssuableGrant {
   id: string;
   clientId: string;
   userId: string;
@@ -442,24 +461,35 @@ async function issueTokenPair(db: AppDbOrTx, grant: {
   pathPrefixes: string[];
   writeMode: ApiKeyWriteMode;
   expiresAt: Date | null;
-}) {
-  const now = new Date();
+}
+
+function grantCopy(grant: IssuableGrant, now: Date) {
+  return { familyId: grant.id, clientId: grant.clientId, userId: grant.userId, scopes: grant.scopes, spaceIds: grant.spaceIds, pathPrefixes: grant.pathPrefixes, writeMode: grant.writeMode, createdAt: now };
+}
+
+async function insertAccessToken(db: AppDbOrTx, grant: IssuableGrant, expiresAt: Date, now: Date): Promise<string> {
   const accessToken = randomToken('nt_oat_');
-  const refreshToken = randomToken('nt_ort_');
-  const accessExpiresAt = new Date(Math.min(now.getTime() + OAUTH_ACCESS_TOKEN_TTL_SECONDS * 1000, grant.expiresAt?.getTime() ?? Infinity));
-  const refreshExpiresAt = grant.expiresAt ?? new Date(now.getTime() + OAUTH_REFRESH_TOKEN_TTL_SECONDS * 1000);
-  const copied = { familyId: grant.id, clientId: grant.clientId, userId: grant.userId, scopes: grant.scopes, spaceIds: grant.spaceIds, pathPrefixes: grant.pathPrefixes, writeMode: grant.writeMode, createdAt: now };
   await db.insert(schema.oauthAccessTokens).values({
     id: `oauth_access_${randomUUID()}`,
     tokenHash: digestHex(accessToken),
     tokenPrefix: accessToken.slice(0, 14),
-    ...copied,
-    expiresAt: accessExpiresAt,
+    ...grantCopy(grant, now),
+    expiresAt,
   });
+  return accessToken;
+}
+
+/** Issues a token pair for `grant`. A database trigger also copies the grant onto both rows. */
+async function issueTokenPair(db: AppDbOrTx, grant: IssuableGrant) {
+  const now = new Date();
+  const refreshToken = randomToken('nt_ort_');
+  const accessExpiresAt = new Date(Math.min(now.getTime() + OAUTH_ACCESS_TOKEN_TTL_SECONDS * 1000, grant.expiresAt?.getTime() ?? Infinity));
+  const refreshExpiresAt = grant.expiresAt ?? new Date(now.getTime() + OAUTH_REFRESH_TOKEN_TTL_SECONDS * 1000);
+  const accessToken = await insertAccessToken(db, grant, accessExpiresAt, now);
   await db.insert(schema.oauthRefreshTokens).values({
     id: `oauth_refresh_${randomUUID()}`,
     tokenHash: digestHex(refreshToken),
-    ...copied,
+    ...grantCopy(grant, now),
     expiresAt: refreshExpiresAt,
   });
   return {
@@ -467,6 +497,21 @@ async function issueTokenPair(db: AppDbOrTx, grant: {
     token_type: 'Bearer',
     expires_in: Math.max(1, Math.floor((accessExpiresAt.getTime() - now.getTime()) / 1000)),
     refresh_token: refreshToken,
+    scope: grant.scopes.join(' '),
+  };
+}
+
+/**
+ * Issues the one access token of a pairing-code grant. It lives until the grant expires and has no
+ * refresh token: the agent pairs again afterwards.
+ */
+export async function issuePairingAccessToken(db: AppDbOrTx, grant: IssuableGrant & { expiresAt: Date }) {
+  const now = new Date();
+  const accessToken = await insertAccessToken(db, grant, grant.expiresAt, now);
+  return {
+    access_token: accessToken,
+    token_type: 'Bearer',
+    expires_in: Math.max(1, Math.floor((grant.expiresAt.getTime() - now.getTime()) / 1000)),
     scope: grant.scopes.join(' '),
   };
 }
@@ -640,7 +685,8 @@ export async function refreshOAuthToken(input: { refreshToken: string; clientId:
 }
 
 /**
- * Ends every OAuth delegation a user has given: grants, access and refresh tokens and unredeemed codes.
+ * Ends every OAuth delegation a user has given: grants, access and refresh tokens, unredeemed codes
+ * and approved pairing requests the agent has not picked up yet.
  * Returns the number of tokens revoked.
  */
 export async function revokeUserOAuthGrants(db: AppDbOrTx, userId: string, now = new Date()): Promise<number> {
@@ -662,6 +708,10 @@ export async function revokeUserOAuthGrants(db: AppDbOrTx, userId: string, now =
     .update(schema.oauthAuthorizationCodes)
     .set({ consumedAt: now })
     .where(and(eq(schema.oauthAuthorizationCodes.userId, userId), isNull(schema.oauthAuthorizationCodes.consumedAt)));
+  await db
+    .update(schema.oauthDeviceCodes)
+    .set({ status: 'denied', decidedAt: now })
+    .where(and(eq(schema.oauthDeviceCodes.userId, userId), eq(schema.oauthDeviceCodes.status, 'approved')));
   return access.length + refresh.length;
 }
 
@@ -890,7 +940,10 @@ export async function updateOAuthGrant(user: UserPrincipal, rawId: unknown, choi
     const access = schema.oauthAccessTokens;
     const refresh = schema.oauthRefreshTokens;
     const cap = expiresAt.toISOString();
-    await tx.update(access).set({ ...values, expiresAt: sql`least(${access.expiresAt}, ${cap}::timestamptz)` }).where(eq(access.familyId, id));
+    const [client] = await tx.select({ redirectUris: schema.oauthClients.redirectUris }).from(schema.oauthClients).where(eq(schema.oauthClients.id, grant.clientId)).limit(1);
+    // A pairing token has no refresh, so it follows the new validity either way; other access tokens only shorten.
+    const accessExpiresAt = client && isPairingClient(client) ? expiresAt : sql`least(${access.expiresAt}, ${cap}::timestamptz)`;
+    await tx.update(access).set({ ...values, expiresAt: accessExpiresAt }).where(eq(access.familyId, id));
     await updateRefreshTokens(tx, eq(refresh.familyId, id), { ...values, expiresAt });
     console.info(`[oauth] grant_updated grant=${id} by=${user.userId}`);
     const [summary] = await loadGrantSummaries(tx, user, id);
