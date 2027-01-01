@@ -291,7 +291,7 @@ v2.3.1 adds a space recycle bin with restore preview, marks outdated proposals i
 
 v2.4.0 exports a space with its images, shows which pages link to a page, lists broken links, and adds database pages with a table view (the first part of v2.5). See `docs/releases/2027-01-01-v2.4.0-release.md`.
 
-### v2.5 — Database Views *(Current Release: v2.5.4)*
+### v2.5 — Database Views *(Released: v2.5.4)*
 
 v2.5.0 adds board and calendar views to database pages. See `docs/releases/2027-01-01-v2.5.0-release.md`.
 
@@ -303,12 +303,13 @@ v2.5.3 lets proposal-mode keys upload images that are published when the proposa
 
 v2.5.4 adds pairing-code authorization for agents that run on another machine. See `docs/releases/2027-01-01-v2.5.4-release.md`.
 
+### v2.6 — Real-time Collaboration *(Current Release: v2.6.0)*
+
+Several people can edit a page at the same time in the block editor. Off unless `NEXTSTIAN_REALTIME=1`. See `docs/releases/2027-01-01-v2.6.0-release.md`.
+
 ## Planned Order
 
-Order decided on 2026-12-31 and revised the same day. Dates and detailed scope are set per release.
-
-1. **v2.1.1 — Off-site database backups.** Scheduled off-site database backups with a restore drill. This is a deployment change, not a code release. See `docs/planning/2026-12-31-backup-restore-plan.md`.
-2. **v2.6 — Real-time collaboration.** Simultaneous editing on top of the existing revision history. See `docs/planning/2027-01-01-realtime-collab-plan.md`.
+Every item in the order decided on 2026-12-31 has shipped: v2.1.1 off-site database backups (a deployment change, see `docs/planning/2026-12-31-backup-restore-plan.md`) and v2.6 real-time collaboration (see `docs/planning/2027-01-01-realtime-collab-plan.md`). The next releases are not planned yet.
 
 ## Cross-release commitments
 
