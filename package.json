@@ -129,9 +129,12 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@hocuspocus/provider": "^4.11.0",
+    "@hocuspocus/server": "^4.11.0",
     "@modelcontextprotocol/client": "^2.6.0",
     "@playwright/test": "^1.66.1",
     "@tailwindcss/postcss": "^4.3.5",
+    "@tiptap/y-tiptap": "^3.3.3",
     "@types/hast": "^3.0.5",
     "@types/mdast": "^4.0.4",
     "@types/node": "^26.6.12",
@@ -140,11 +143,14 @@
     "@types/react-dom": "^19.3.0",
     "ajv": "^8.21.0",
     "drizzle-kit": "^0.31.11",
+    "fast-check": "^5.0.1",
     "happy-dom": "^21.0.4",
     "json-schema-to-typescript": "^18.2.0",
     "postcss": "^8.5.35",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.1.2",
-    "vitest": "^5.1.2"
+    "vitest": "^5.1.2",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6.33"
   }
 }
