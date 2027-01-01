@@ -94,6 +94,59 @@ jobs:
             test-results/
           retention-days: 7
 
+  browser-realtime:
+    name: Browser Flows (Realtime / PGlite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Read Playwright version
+        id: playwright
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        id: browser-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium-webkit
+
+      - name: Install Chromium and WebKit
+        if: steps.browser-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium webkit
+
+      - name: Install Chromium and WebKit system dependencies
+        if: steps.browser-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium webkit
+
+      - name: Production build
+        run: npm run build
+
+      - name: Run realtime browser flows against the realtime start entry
+        run: npx playwright test -c playwright.realtime.config.ts
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-realtime
+          path: |
+            playwright-report/realtime/
+            test-results/realtime/
+          retention-days: 7
+
   verify-postgres19:
     name: PostgreSQL 19 Migration, Tests & E2E Verify
     runs-on: ubuntu-latest

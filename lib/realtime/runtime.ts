@@ -14,7 +14,11 @@ export async function startRealtimeRuntime(): Promise<void> {
     const realtime = await startRealtime();
     const upgrade = createUpgradeHandler(realtime);
     realtimeGlobals.__nextstianRealtimeUpgrade = (request, socket, head) => void upgrade(request, socket, head);
-    realtimeGlobals.__nextstianRealtimeStop = () => realtime.stop();
+    realtimeGlobals.__nextstianRealtimeJoin = (principal, pageId) => realtime.join(principal, pageId);
+    realtimeGlobals.__nextstianRealtimeStop = () => {
+      delete realtimeGlobals.__nextstianRealtimeJoin;
+      return realtime.stop();
+    };
   } catch (error) {
     console.error('[realtime] start_failed', error instanceof Error ? error.message : String(error));
   }

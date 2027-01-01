@@ -21,6 +21,7 @@ export function ReadingEditor({
   editable,
   pageUrl,
   renderPreview,
+  realtime = false,
   children,
 }: {
   /** Decided by the server: a signed-in member who may edit this page. Every write is checked again. */
@@ -28,6 +29,8 @@ export function ReadingEditor({
   pageUrl: string;
   /** Server action handed down by the page, as on the editor page. */
   renderPreview: RenderPreview;
+  /** The realtime switch is on, so the block editor may edit together with others. */
+  realtime?: boolean;
   children: ReactNode;
 }) {
   const router = useRouter();
@@ -45,7 +48,9 @@ export function ReadingEditor({
   );
 
   if (editing && editable) {
-    return <Editor inline initialUrl={pageUrl} canRollback={false} renderPreview={renderPreview} onDone={done} />;
+    return (
+      <Editor inline initialUrl={pageUrl} canRollback={false} renderPreview={renderPreview} onDone={done} realtime={realtime} />
+    );
   }
   return <StartEditing.Provider value={editable ? start : null}>{children}</StartEditing.Provider>;
 }
