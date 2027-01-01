@@ -279,7 +279,7 @@ test('README screenshots', async ({ browser, baseURL, playwright }) => {
     } finally {
       await agent.dispose();
     }
-    await owner.goto('/proposals');
+    await owner.goto(`/proposals?space=${SPACE}`);
     await owner.getByRole('button', { name: /发布流程/ }).first().click();
     await expect(owner.getByRole('button', { name: '批准并合并' })).toBeVisible();
     await shoot(owner, 'proposals');
@@ -298,9 +298,6 @@ test('README screenshots', async ({ browser, baseURL, playwright }) => {
     expect(pairing.status(), await pairing.text()).toBe(200);
     const { verification_uri_complete: verify } = (await pairing.json()) as { verification_uri_complete: string };
     await owner.goto(new URL(verify).pathname + new URL(verify).search);
-    await expect(owner.getByRole('heading', { level: 1 })).toBeVisible();
-    const confirm = owner.getByRole('button', { name: /继续|下一步|确认/ });
-    if (await confirm.count()) await confirm.first().click();
     await expect(owner.getByRole('heading', { level: 1 })).toContainText('Codex');
     await shoot(owner, 'device-pairing', { fullPage: true });
 
