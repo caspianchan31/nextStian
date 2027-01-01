@@ -99,7 +99,7 @@ owner 和 admin 可以在 `/keys` 页面查看已注册的客户端、授权账�
 }
 ```
 
-把 `<你的域名>` 换成 `nextstian.hedgly.si` 或自托管实例域名。首次连接时，Agent 应在浏览器打开授权页。登录后选择允许访问，回调完成后 Agent 会保存 refresh token，后续自动续期。Agent 需要支持 Protected Resource Metadata、Authorization Code + PKCE 和 refresh token。
+把 `<你的域名>` 换成 `nextstian.yyds.party` 或自托管实例域名。首次连接时，Agent 应在浏览器打开授权页。登录后选择允许访问，回调完成后 Agent 会保存 refresh token，后续自动续期。Agent 需要支持 Protected Resource Metadata、Authorization Code + PKCE 和 refresh token。授权码 5 分钟内有效且只能用一次，手工粘贴回调地址时请在这个时间内完成。
 
 ### Claude Code、Cursor 和 Codex
 
