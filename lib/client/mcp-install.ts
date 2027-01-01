@@ -32,7 +32,7 @@ export function agentSetupPrompt(origin: string): string {
 地址：${url}
 传输方式：Streamable HTTP
 授权方式：OAuth，在浏览器里登录。不需要 API Key：不要向我索要密钥或密码，配置里也不要写 Authorization 请求头。
-写入方式：OAuth 连接的写入直接生效，没有人工审批。动手前把这一点告诉我；如果我想让修改先经审批，停止 OAuth 接入，让我到 ${origin}/keys 签发提案模式的 API Key，按页面上“API Key”方式的步骤接入。
+写入方式：授权页上由我选择空间、权限、写入方式、页面范围和有效期。写入方式默认“先提交提案”，审核通过后才生效；我也可以改成“直接写入”。动手前把这一点告诉我。授权以后我可以在 ${origin}/keys 修改或撤销。
 
 先检查有没有同名的 ${SERVER}：地址相同就跳过添加，地址不同先问我。修改配置文件时只增加这一项，保留其他服务器。
 

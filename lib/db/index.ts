@@ -467,7 +467,7 @@ async function truncatePgTestSchema(target: DbTarget): Promise<void> {
        FROM pg_trigger t
        JOIN pg_class c ON c.oid = t.tgrelid
        JOIN pg_namespace n ON n.oid = c.relnamespace
-       WHERE n.nspname = $1 AND NOT t.tgisinternal AND t.tgname NOT LIKE '%drop_lapsed'`,
+       WHERE n.nspname = $1 AND NOT t.tgisinternal AND t.tgname NOT LIKE '%drop_lapsed' AND t.tgname NOT LIKE '%follow_grant'`,
       [pgSchema],
     );
     for (const trig of triggers.rows) {
@@ -492,7 +492,7 @@ async function truncatePgliteMemory(target: DbTarget): Promise<void> {
      FROM pg_trigger t
      JOIN pg_class c ON c.oid = t.tgrelid
      JOIN pg_namespace n ON n.oid = c.relnamespace
-     WHERE n.nspname = 'public' AND NOT t.tgisinternal AND t.tgname NOT LIKE '%drop_lapsed'`,
+     WHERE n.nspname = 'public' AND NOT t.tgisinternal AND t.tgname NOT LIKE '%drop_lapsed' AND t.tgname NOT LIKE '%follow_grant'`,
   );
   for (const trig of triggers.rows) {
     const safeTrig = trig.tgname.replace(/"/g, '""');

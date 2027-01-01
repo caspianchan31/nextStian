@@ -221,6 +221,7 @@ describe('OAuth 2.1 API authorization for MCP', () => {
         scope: 'read',
         state: 'consent-state',
         consent_token: consentToken!,
+        grant_space: 'space_main',
         decision: 'approve',
       });
       const response = await authorizePOST(new Request(url, {

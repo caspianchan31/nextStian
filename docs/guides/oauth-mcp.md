@@ -36,6 +36,30 @@ Docker Compose 部署在 `.env` 里设置即可，`docker-compose.yml` 会把它
 
 OAuth access token 和 API Key 使用同一个权限交集模型。用户角色、空间角色、页面 ACL、路径前缀和 `allow_mcp_write` 都继续生效。服务端只保存授权码、access token 和 refresh token 的 SHA-256 哈希，不保存这些值的明文。
 
+## 授权页选项
+
+应用在授权请求里申请的 `scope`、`path_prefix` 和 `write_mode` 只是上限。用户在授权页上可以在这个范围内收窄：
+
+- 空间（`grant_space`，可多选）：默认不选，至少选一个，只列出账号能读的空间。
+- 权限（`grant_scope`，可多选）：读必选；写、目录操作按应用申请显示，删除默认不勾。
+- 写入方式（`grant_write_mode`）：`propose` 先提交提案（默认）或 `direct` 直接写入。只有应用申请了写入才显示；应用申请 `write_mode=propose` 时只能选提案。
+- 页面范围（`grant_path`）：默认全部（或应用申请的目录），可以限定到某些目录，多个目录用逗号分隔。
+- 有效期（`grant_days`）：7、30 或 90 天，默认 30。到期后 refresh token 不能再续期，需要重新授权；续期不会顺延有效期。
+
+服务端会重新校验提交的选项，不能超出应用申请的范围和用户当前角色。实际权限始终是授权范围和用户当前角色的交集。
+
+## 管理自己的授权
+
+登录后在 `/keys` 的「我授权的应用」里可以看到自己授权过的每个应用，修改上面的选项或撤销授权。修改和撤销在下一次请求时生效。修改同样不能超出应用当初申请的范围和用户当前角色。
+
+对应接口只接受本人的登录会话，OAuth token 和 API Key 不能调用：
+
+- `GET /api/admin/oauth-grants` 返回 `{"grants":[...]}`。
+- `PATCH /api/admin/oauth-grants`，请求体 `{"id","spaceIds":[],"scopes":[],"writeMode":"propose|direct","pathPrefixes":[],"expiresInDays":7|30|90}`。`pathPrefixes` 为空表示应用申请的全部范围；不传 `expiresInDays` 时保留原有效期。
+- `DELETE /api/admin/oauth-grants`，请求体 `{"id":"..."}`。
+
+升级前已有的授权保持原来的范围，refresh 照旧续期，直到用户在 `/keys` 里修改它。
+
 ### 动态注册示例
 
 ```bash

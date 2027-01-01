@@ -352,11 +352,45 @@ export const oauthAuthorizationCodes = pgTable(
     pathPrefixes: jsonb('path_prefixes').$type<string[]>().notNull(),
     writeMode: text('write_mode').$type<ApiKeyWriteMode>().notNull().default('direct'),
     codeChallenge: text('code_challenge').notNull(),
+    requestedScopes: jsonb('requested_scopes').$type<string[]>(),
+    requestedPathPrefixes: jsonb('requested_path_prefixes').$type<string[]>(),
+    requestedWriteMode: text('requested_write_mode').$type<ApiKeyWriteMode>(),
+    grantExpiresAt: timestamp('grant_expires_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
     consumedAt: timestamp('consumed_at', { withTimezone: true }),
   },
   (table) => [index('oauth_codes_expires_idx').on(table.expiresAt)],
+);
+
+/**
+ * One row per OAuth token family: what the user granted the app and what the app asked for.
+ * `id` is the token family id. Tokens in the family follow the current row.
+ */
+export const oauthGrants = pgTable(
+  'oauth_grants',
+  {
+    id: text('id').primaryKey(),
+    clientId: text('client_id')
+      .notNull()
+      .references(() => oauthClients.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    requestedScopes: jsonb('requested_scopes').$type<string[]>().notNull(),
+    requestedPathPrefixes: jsonb('requested_path_prefixes').$type<string[]>().notNull().default([]),
+    requestedWriteMode: text('requested_write_mode').$type<ApiKeyWriteMode>().notNull().default('direct'),
+    scopes: jsonb('scopes').$type<string[]>().notNull(),
+    spaceIds: jsonb('space_ids').$type<string[]>().notNull(),
+    pathPrefixes: jsonb('path_prefixes').$type<string[]>().notNull(),
+    writeMode: text('write_mode').$type<ApiKeyWriteMode>().notNull().default('direct'),
+    /** `null` for grants made before choices existed: refresh keeps sliding until the user edits it. */
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+  },
+  (table) => [index('oauth_grants_user_idx').on(table.userId), index('oauth_grants_client_idx').on(table.clientId)],
 );
 
 export const oauthAccessTokens = pgTable(
@@ -902,6 +936,7 @@ export const schema = {
   apiKeys,
   oauthClients,
   oauthAuthorizationCodes,
+  oauthGrants,
   oauthAccessTokens,
   oauthRefreshTokens,
   invitations,
@@ -949,6 +984,7 @@ export type ApiKeyRow = typeof apiKeys.$inferSelect;
 export type NewApiKeyRow = typeof apiKeys.$inferInsert;
 export type OAuthClientRow = typeof oauthClients.$inferSelect;
 export type OAuthAuthorizationCodeRow = typeof oauthAuthorizationCodes.$inferSelect;
+export type OAuthGrantRow = typeof oauthGrants.$inferSelect;
 export type OAuthAccessTokenRow = typeof oauthAccessTokens.$inferSelect;
 export type OAuthRefreshTokenRow = typeof oauthRefreshTokens.$inferSelect;
 export type InvitationRow = typeof invitations.$inferSelect;

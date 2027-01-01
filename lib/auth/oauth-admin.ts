@@ -145,6 +145,10 @@ export async function revokeOAuthClient(admin: UserPrincipal, clientId: string) 
     }
     // Codes go first: this waits for an in-flight exchange, so the updates below see its tokens.
     await tx.delete(schema.oauthAuthorizationCodes).where(eq(schema.oauthAuthorizationCodes.clientId, clientId));
+    await tx
+      .update(schema.oauthGrants)
+      .set({ revokedAt: now })
+      .where(and(eq(schema.oauthGrants.clientId, clientId), isNull(schema.oauthGrants.revokedAt)));
     const accessTokens = await tx
       .update(schema.oauthAccessTokens)
       .set({ revokedAt: now })

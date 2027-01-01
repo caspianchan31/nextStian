@@ -323,7 +323,7 @@ npm run assets:migrate -- --to s3          # 或 --to local；有任何一个没
 
 ### 一键接入与插件
 
-登录实例后打开 `/keys`，在「接入 AI 客户端」面板复制提示词交给你的 AI，或使用 Cursor、VS Code 一键安装链接。默认走 OAuth，提示词和链接里都没有密钥。授权页上先核对权限和回调地址；OAuth 写入直接生效，想走审批或登录失败时改用 API Key。Cursor 与 VS Code 的 OAuth 登录尚未在真机上验证。
+登录实例后打开 `/keys`，在「接入 AI 客户端」面板复制提示词交给你的 AI，或使用 Cursor、VS Code 一键安装链接。默认走 OAuth，提示词和链接里都没有密钥。授权页上先核对回调地址，再选择允许的空间、权限、写入方式（默认先提交提案）、页面范围和有效期；之后可以在 `/keys` 修改或撤销。登录失败时改用 API Key。Cursor 与 VS Code 的 OAuth 登录尚未在真机上验证。
 
 ```bash
 # Claude Code：插件自带 MCP 配置和两个技能，安装后在会话里输入 /mcp 登录

@@ -1,36 +1,67 @@
-import { OAUTH_ACCESS_TOKEN_TTL_SECONDS, OAUTH_REFRESH_TOKEN_TTL_SECONDS, type describeAuthorization } from '@/lib/auth/oauth';
+import { OAUTH_ACCESS_TOKEN_TTL_SECONDS, OAUTH_DEFAULT_GRANT_DAYS, OAUTH_GRANT_DAYS, type describeAuthorization } from '@/lib/auth/oauth';
 
-type Grant = ReturnType<typeof describeAuthorization>;
+type Offer = ReturnType<typeof describeAuthorization>;
 export type HiddenFields = [name: string, value: string][];
+
+/** What the form shows as picked: the defaults on first view, the submitted values after an error. */
+export interface ConsentSelection {
+  spaceIds: string[];
+  scopes: string[];
+  writeMode: 'direct' | 'propose';
+  path: string;
+  days: number;
+}
+
+export function defaultSelection(offer: Offer): ConsentSelection {
+  return {
+    spaceIds: [],
+    scopes: offer.scopes.filter((scope) => scope === 'write' || scope === 'tree'),
+    writeMode: 'propose',
+    path: '',
+    days: OAUTH_DEFAULT_GRANT_DAYS,
+  };
+}
 
 export function escapeHtml(value: string): string {
   return value.replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[char] ?? char);
 }
 
 const STYLE = `
-:root{color-scheme:light dark;--bg:#f5f5f7;--card:#fff;--text:#1d1d1f;--muted:#5f5f66;--line:#d9d9de;--accent:#1d1d1f;--accent-text:#fff;--mark:#fff4d6;--mark-line:#d99a00}
-@media (prefers-color-scheme:dark){:root{--bg:#111113;--card:#1c1c1f;--text:#f2f2f4;--muted:#a8a8b0;--line:#36363c;--accent:#f2f2f4;--accent-text:#111113;--mark:#33290f;--mark-line:#b9860f}}
+:root{color-scheme:light dark;--bg:#f5f5f7;--card:#fff;--text:#1d1d1f;--muted:#5f5f66;--line:#d9d9de;--accent:#1d1d1f;--accent-text:#fff;--mark:#fff4d6;--mark-line:#d99a00;--error:#b42318;--error-bg:#fef3f2}
+@media (prefers-color-scheme:dark){:root{--bg:#111113;--card:#1c1c1f;--text:#f2f2f4;--muted:#a8a8b0;--line:#36363c;--accent:#f2f2f4;--accent-text:#111113;--mark:#33290f;--mark-line:#b9860f;--error:#fda29b;--error-bg:#3a1512}}
+:root.sky{color-scheme:light;--bg:#fafafa;--card:#fff;--text:#0a0a0c;--muted:#71717a;--line:rgba(10,10,12,.1);--accent:#2f6bff;--accent-text:#fff;--mark:#eef4ff;--mark-line:#2f6bff;--error:#b42318;--error-bg:#fef3f2}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.6 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;overflow-wrap:anywhere}
 main{max-width:36rem;margin:0 auto;padding:1.5rem 1rem 2rem}
-section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:.85rem 1rem;margin:.75rem 0}
+section,fieldset{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:.85rem 1rem;margin:.75rem 0;min-width:0}
 h1{font-size:1.3rem;line-height:1.35;margin:0 0 .35rem}
-h2{font-size:.82rem;font-weight:600;color:var(--muted);margin:0 0 .35rem}
+h2,legend{font-size:.82rem;font-weight:600;color:var(--muted);margin:0 0 .35rem;padding:0}
+legend{float:left;width:100%}
+legend+*{clear:both}
 p{margin:.25rem 0}
-ul{margin:.25rem 0;padding-left:1.2rem}
 code{font-family:ui-monospace,Consolas,monospace;font-size:.9em}
 .muted{color:var(--muted);font-size:.85rem}
 .target{background:var(--mark);border:2px solid var(--mark-line)}
 .host{font-size:1.35rem;font-weight:700;line-height:1.35}
 .row{display:flex;gap:.75rem;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.error{background:var(--error-bg);border-color:var(--error);color:var(--error);font-weight:600}
+.option{display:flex;gap:.6rem;align-items:flex-start;padding:.45rem 0;min-height:2.75rem;cursor:pointer}
+.option+.option{border-top:1px solid var(--line)}
+.option input{width:1.15rem;height:1.15rem;margin:.2rem 0 0;flex:none;accent-color:var(--accent)}
+.option span{min-width:0}
+.choices{display:flex;gap:.5rem;flex-wrap:wrap}
+.choices .option,.choices .option+.option{border:1px solid var(--line);border-radius:10px;padding:.45rem .75rem;align-items:center}
+.choices .option input{margin:0}
+input[type=text]{font:inherit;width:100%;min-height:2.75rem;padding:.45rem .7rem;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text)}
 .actions{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:1rem}
 .actions button{flex:1 1 10rem}
 button,.button{font:inherit;min-height:2.75rem;padding:.5rem 1rem;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text);cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
 button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-text);font-weight:600}
+a{color:inherit}
 `;
 
-function htmlDocument(title: string, body: string): string {
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${escapeHtml(title)}</title><style>${STYLE}</style></head><body><main>${body}</main></body></html>`;
+function htmlDocument(title: string, body: string, sky = false): string {
+  return `<!doctype html><html lang="zh-CN"${sky ? ' class="sky"' : ''}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="${sky ? 'light' : 'light dark'}"><title>${escapeHtml(title)}</title><style>${STYLE}</style></head><body><main>${body}</main></body></html>`;
 }
 
 function hiddenInputs(fields: HiddenFields): string {
@@ -41,68 +72,81 @@ function accountSection(account: { name: string; email: string }): string {
   return `<section><h2>当前账号</h2><div class="row"><div><strong>${escapeHtml(account.name)}</strong><div class="muted">${escapeHtml(account.email)}</div></div><button type="submit" name="decision" value="switch">换账号</button></div></section>`;
 }
 
-function permissionList(grant: Grant): string {
-  const has = (scope: Grant['scopes'][number]) => grant.scopes.includes(scope);
-  const items = ['读取页面、目录和搜索结果'];
-  const writes = has('write') || has('tree') || has('delete');
-  if (grant.writeMode === 'propose') {
-    if (writes) items.push('提交编辑提案（新建、修改页面）');
-  } else {
-    if (has('write')) items.push('新建和修改页面、上传附件');
-    if (has('tree')) items.push('移动页面、调整目录顺序');
-    if (has('delete')) items.push('删除页面');
-    if (has('admin')) items.push('管理级操作（包含以上全部读写能力）');
-  }
-  const mode = !writes
-    ? '只读：不能修改任何内容。'
-    : grant.writeMode === 'propose'
-      ? '<strong>提案：</strong>修改需要审核通过后才生效；移动、删除、恢复版本和上传附件会被拒绝。'
-      : '<strong>直接写入：</strong>修改立即生效，不经人工审核。';
-  return `<section><h2>读写权限</h2><ul>${items.map((item) => `<li>${item}</li>`).join('')}</ul><h2>写入方式</h2><p>${mode}</p></section>`;
+function option(type: 'checkbox' | 'radio', name: string, value: string, checked: boolean, label: string, extra = ''): string {
+  return `<label class="option"><input type="${type}" name="${name}" value="${escapeHtml(value)}"${checked ? ' checked' : ''}${extra}><span>${label}</span></label>`;
 }
 
-function spaceAccess(space: Grant['spaces'][number], grant: Grant): string {
-  const requested = grant.scopes.some((scope) => scope !== 'read');
-  const writable = space.scopes.some((scope) => scope !== 'read');
-  if (writable) return grant.writeMode === 'propose' ? '可提交提案' : '可读写';
-  if (!requested) return '只读';
+function spaceNote(space: Offer['spaces'][number], offer: Offer): string {
+  if (!offer.scopes.some((scope) => scope !== 'read')) return '只读';
+  if (space.writable) return '可按下面的权限写入';
   return space.allowMcpWrite ? '只读（你在该空间没有编辑权限）' : '只读（该空间已关闭 API 和 MCP 写入）';
 }
 
-function pathScope(prefixes: string[] | null): string {
-  if (prefixes === null) return '全部页面';
-  return prefixes.map((prefix) => `<code>${escapeHtml(prefix)}</code>`).join('、') || '无';
-}
+const SCOPE_LABELS: Record<string, string> = {
+  write: '新建和修改页面',
+  tree: '移动页面、调整目录顺序',
+  delete: '删除页面',
+  admin: '管理级操作（包含恢复版本，等同以上全部读写能力）',
+};
 
 export function renderConsentPage(input: {
   clientName: string;
   redirectUri: string;
   account: { name: string; email: string };
-  grant: Grant;
+  offer: Offer;
+  selection: ConsentSelection;
   hidden: HiddenFields;
+  error?: string;
+  sky?: boolean;
 }): string {
+  const { offer, selection } = input;
   const target = new URL(input.redirectUri);
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(target.hostname);
-  const spaces = input.grant.spaces
-    .map((space) => `<li><strong>${escapeHtml(space.name)}</strong> <span class="muted">${escapeHtml(space.slug)}</span> · ${spaceAccess(space, input.grant)}<div class="muted">路径范围：${pathScope(space.pathPrefixes)}</div></li>`)
+  const asksWrite = offer.scopes.some((scope) => scope !== 'read');
+  const spaces = offer.spaces
+    .map((space) => option('checkbox', 'grant_space', space.id, selection.spaceIds.includes(space.id), `<strong>${escapeHtml(space.name)}</strong> <span class="muted">${escapeHtml(space.slug)} · ${spaceNote(space, offer)}</span>`))
     .join('');
-  const body = `<h1>授权“${escapeHtml(input.clientName)}”访问你的 NextStian</h1>
-<p class="muted">应用名称由应用自己填写，请以下面的回调地址判断它是谁。</p>
-<form method="post">${hiddenInputs(input.hidden)}
-<section class="target"><h2>授权结果会发送到</h2><p class="host">${escapeHtml(target.host)}</p><p>${local ? '这台电脑上的本地程序' : '外部网站'}</p><p class="muted">回调地址：<code>${escapeHtml(input.redirectUri)}</code></p></section>
-${accountSection(input.account)}
-${permissionList(input.grant)}
-<section><h2>可访问的空间（${input.grant.spaces.length} 个）</h2><ul>${spaces}</ul><p class="muted">名单按授权时你能读取的空间确定，之后新建的空间不包含在内。页面权限和你的空间角色仍然生效。</p></section>
-<p class="muted">访问令牌 ${OAUTH_ACCESS_TOKEN_TTL_SECONDS / 3600} 小时有效，应用可自动续期（每次续期后 ${OAUTH_REFRESH_TOKEN_TTL_SECONDS / 86400} 天内有效），直到被撤销。站点管理员可以在 API Key 页撤销应用。本页 5 分钟内有效。</p>
-<div class="actions"><button type="submit" name="decision" value="deny">拒绝</button><button class="primary" type="submit" name="decision" value="approve">允许访问</button></div>
-</form>`;
-  return htmlDocument('授权 NextStian', body);
+  const scopes = [
+    option('checkbox', 'grant_scope_read', 'read', true, '读取页面、目录和搜索结果（必选）', ' disabled'),
+    ...offer.scopes
+      .filter((scope) => scope !== 'read')
+      .map((scope) => option('checkbox', 'grant_scope', scope, selection.scopes.includes(scope), SCOPE_LABELS[scope] ?? scope)),
+  ].join('');
+  const proposalsOnly = offer.limits.writeMode === 'propose';
+  const propose = option('radio', 'grant_write_mode', 'propose', proposalsOnly || selection.writeMode === 'propose', '<strong>先提交提案</strong><span class="muted">：新建和修改要审核通过后才生效；移动、删除、恢复版本和上传附件会被拒绝。</span>');
+  const direct = proposalsOnly
+    ? '<p class="muted">应用申请的是提案方式，不能改成直接写入。</p>'
+    : option('radio', 'grant_write_mode', 'direct', selection.writeMode === 'direct', '<strong>直接写入</strong><span class="muted">：修改立即生效，不经人工审核。</span>');
+  const writeMode = asksWrite ? `<fieldset><legend>写入方式</legend>${propose}${direct}</fieldset>` : '';
+  const limitedPaths = offer.limits.pathPrefixes;
+  const pathHint = limitedPaths.length > 0
+    ? `应用申请的页面范围：${limitedPaths.map((prefix) => `<code>${escapeHtml(prefix)}</code>`).join('、')}。留空表示这个范围内的全部页面。`
+    : '留空表示全部页面。多个目录用逗号分隔。';
+  const days = OAUTH_GRANT_DAYS.map((value) => option('radio', 'grant_days', String(value), selection.days === value, `${value} 天`)).join('');
+  const body = [
+    `<h1>授权“${escapeHtml(input.clientName)}”访问你的 NextStian</h1>`,
+    '<p class="muted">应用名称由应用自己填写，请以下面的回调地址判断它是谁。</p>',
+    input.error ? `<section class="error" role="alert">${escapeHtml(input.error)}</section>` : '',
+    `<form method="post">${hiddenInputs(input.hidden)}`,
+    `<section class="target"><h2>授权结果会发送到</h2><p class="host">${escapeHtml(target.host)}</p><p>${local ? '这台电脑上的本地程序' : '外部网站'}</p><p class="muted">回调地址：<code>${escapeHtml(input.redirectUri)}</code></p></section>`,
+    accountSection(input.account),
+    `<fieldset><legend>可访问的空间（至少选一个）</legend>${spaces}<p class="muted">之后新建的空间不包含在内。页面权限和你的空间角色仍然生效。</p></fieldset>`,
+    `<fieldset><legend>权限</legend>${scopes}</fieldset>`,
+    writeMode,
+    `<fieldset><legend>页面范围</legend><label for="grant_path" class="muted">限定到目录（可选）</label><input type="text" id="grant_path" name="grant_path" value="${escapeHtml(selection.path)}" placeholder="例如 guides/api" autocomplete="off"><p class="muted">${pathHint}</p></fieldset>`,
+    `<fieldset><legend>有效期</legend><div class="choices">${days}</div><p class="muted">到期后需要重新授权，期间续期不会延长到期时间。</p></fieldset>`,
+    `<p class="muted">访问令牌 ${OAUTH_ACCESS_TOKEN_TTL_SECONDS / 3600} 小时有效，应用在有效期内自动续期。授权后可以在 <a href="/keys">API Key 页</a>修改或撤销。本页 5 分钟内有效。</p>`,
+    '<div class="actions"><button type="submit" name="decision" value="deny">拒绝</button><button class="primary" type="submit" name="decision" value="approve">允许访问</button></div>',
+    '</form>',
+  ].join('\n');
+  return htmlDocument('授权 NextStian', body, input.sky);
 }
 
-export function renderNoAccessPage(input: { account: { name: string; email: string }; hidden: HiddenFields }): string {
+export function renderNoAccessPage(input: { account: { name: string; email: string }; hidden: HiddenFields; sky?: boolean }): string {
   return htmlDocument(
     '无法授权',
     `<h1>这个账号无法授权</h1><p>当前账号没有任何可读取的空间。请换一个账号，或请管理员把你加入空间。</p><form method="post">${hiddenInputs(input.hidden)}${accountSection(input.account)}<div class="actions"><button type="submit" name="decision" value="deny">取消授权</button></div></form>`,
+    input.sky,
   );
 }
 
@@ -118,11 +162,29 @@ const ERROR_MESSAGES: [pattern: RegExp, message: string][] = [
   [/not allowed|origin/i, '请求来源不受信任，请直接从本站打开授权页。'],
 ];
 
-export function renderErrorPage(input: { code: string; message: string | null; retryHref: string | null }): string {
+/** Chinese text for a rejected choice on the consent form, by the field it concerns. */
+export function choiceErrorMessage(field: string, code: string): string {
+  switch (field) {
+    case 'spaceIds':
+      return code === 'forbidden' ? '选中的空间你现在不能读取，请重新选择。' : '请至少选择一个空间。';
+    case 'scopes':
+      return '选中的权限超出了应用申请的范围或你的角色。';
+    case 'writeMode':
+      return '这个应用申请的是提案方式，不能改成直接写入。';
+    case 'pathPrefixes':
+      return code === 'forbidden' ? '目录超出了应用申请的页面范围。' : '目录格式不对，例如 guides/api。';
+    case 'expiresInDays':
+      return `有效期请选择 ${OAUTH_GRANT_DAYS.join('、')} 天之一。`;
+    default:
+      return '选项无效，请检查后重试。';
+  }
+}
+
+export function renderErrorPage(input: { code: string; message: string | null; retryHref: string | null; sky?: boolean }): string {
   const { message } = input;
   const text = message === null
     ? '服务器处理授权请求时出错，请稍后重试。'
     : (ERROR_MESSAGES.find(([pattern]) => pattern.test(message))?.[1] ?? '授权请求无效，请在应用里重新发起授权。');
   const retry = input.retryHref ? `<div class="actions"><a class="button" href="${escapeHtml(input.retryHref)}">重新打开授权页</a></div>` : '';
-  return htmlDocument('授权失败', `<h1>授权没有完成</h1><p>${text}</p><p class="muted">错误代码：<code>${escapeHtml(input.code)}</code></p>${retry}`);
+  return htmlDocument('授权失败', `<h1>授权没有完成</h1><p>${text}</p><p class="muted">错误代码：<code>${escapeHtml(input.code)}</code></p>${retry}`, input.sky);
 }

@@ -43,9 +43,9 @@ describe('MCP install links and steps', () => {
     expect(prompt).not.toMatch(/sk_doc_|Bearer|NEXTSTIAN_API_KEY/);
   });
 
-  it('has the AI warn before consent, direct writes and user-wide config, and fall back to an API key', () => {
+  it('has the AI warn before consent, the write mode choice and user-wide config, and fall back to an API key', () => {
     const prompt = agentSetupPrompt(ORIGIN);
-    for (const needed of ['核对页面上列出的权限和回调地址', '写入直接生效', '提案模式的 API Key', '所有项目生效', '改用 API Key']) {
+    for (const needed of ['核对页面上列出的权限和回调地址', '先提交提案', '直接写入', '/keys 修改或撤销', '所有项目生效', '改用 API Key']) {
       expect(prompt).toContain(needed);
     }
     expect(prompt).toContain('--scope local');
