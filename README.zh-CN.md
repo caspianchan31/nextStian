@@ -91,6 +91,7 @@ NextStian 是一个可以自己部署的知识库。人用类似 Notion 的块�
 
 - 块编辑，每个空间默认开启。页面仍存成 MDX，编辑器表达不了的内容只读显示，随时能切到源码。
 - 自动保存、在阅读页原地编辑、完整的历史版本和一键回滚。
+- 新建页面时可以选模板：内置会议记录和方案，放进空间 `templates/` 目录的页面也会成为模板。
 - Mermaid 流程图、KaTeX 公式、OpenAPI 接口卡片。
 - 图片和视频存到本地磁盘或兼容 S3 的存储。视频支持 MP4、WebM、MOV，单个默认上限 500 MiB，在页面里直接播放。提案模式的 AI 也能上传。
 - 实时协作（Yjs + Hocuspocus）。用 `NEXTSTIAN_REALTIME=1` 和实时启动入口打开，见 [docs/guides/realtime.md](docs/guides/realtime.md)。

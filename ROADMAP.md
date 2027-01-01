@@ -321,13 +321,15 @@ People change their own password, and visitors who reach a page they cannot see 
 
 v2.8.1 keeps a word being typed with an input method intact while someone else types at the same place. See `docs/releases/2027-01-01-v2.8.1-release.md`.
 
-### v2.9 — Safer API Keys *(Current Release: v2.9.0)*
+### v2.9 — Safer API Keys *(Released: v2.9.0)*
 
 New API keys expire after a year by default (30 days, 90 days, 1 year or never), their owner gets an inbox notice 7 days before, and REST and MCP refuse an expired key with "API key has expired". A rotated key keeps its lifetime, counted from the rotation. New keys send writes as proposals unless direct writing is chosen, matching the OAuth consent page. Existing keys keep no expiry and their write mode. Space roles read 所有者 / 管理员 / 编辑者 / 读者 in the interface; API role values stay `owner` / `admin` / `editor` / `viewer`. See `docs/releases/2027-01-01-v2.9.0-release.md`.
 
-### v2.10 — Team Members Page *(In progress)*
+### v2.10 — Team Members Page and Page Templates *(Current Release: v2.10.0)*
 
 Invitations, members and site roles move from `/keys` to their own page, `/team`. `/keys` keeps API keys, authorized apps and archive migration. The account menu, `⌘K` and the space settings invite hint link to `/team` for owners and admins only, and old `/keys` links to the team block (`#members`, `#invitations`, `?tab=members` and similar) redirect there. Permissions and APIs are unchanged; members and visitors see no team management. See `docs/releases/2027-01-01-v2.10.0-release.md`.
+
+A new page can start from a template. Meeting notes and proposal templates are built into the code and never written to a space. Any page under a space's `templates/` directory, except its home page, is offered as a template to people who can read it. The new page copies only the template body: it takes the title the writer typed and none of the template page's frontmatter or access settings. Attachments are not copied and keep the access of the page they belong to. Every new-page entry point opens the same form, and creation uses the existing page read and create APIs. MCP tool names and parameters are unchanged.
 
 ## Planned Order
 

@@ -93,6 +93,7 @@ All screenshots use made-up demo data. They are taken in CI by [`e2e-screenshots
 
 - Block editor, on by default in every space. Pages are still saved as MDX, content the editor cannot show stays read-only, and you can switch to source at any time.
 - Autosave, edit-in-place from the reading page, and full revision history with one-click rollback.
+- Start a new page from a template: meeting notes and proposal are built in, and any page under a space's `templates/` directory becomes a template.
 - Mermaid diagrams, KaTeX math and OpenAPI endpoint cards.
 - Images and videos stored on local disk or S3-compatible storage. Videos can be MP4, WebM or MOV, up to 500 MiB each by default, and play inside the page. An AI in proposal mode can upload them too.
 - Real-time collaboration with Yjs and Hocuspocus. Turn it on with `NEXTSTIAN_REALTIME=1` and the realtime start entry; see [docs/guides/realtime.md](docs/guides/realtime.md).
