@@ -82,6 +82,8 @@ npm run docs:export -- ./export-docs
 ```
 
 网页端也支持通过管理员接口直接上传或导出 ZIP 归档包（`/api/admin/import` 与 `/api/admin/export`）。
+导出时加 `assets=1` 会带上页面引用的图片：放在 `assets/` 下，链接改成相对路径，解压后直接能看，校验值写在 `manifest.json`（v2.3 备份清单格式）。导入这个 ZIP 会还原图片并改回链接。只导出调用者能读的页面和它们的图片，每次导出的图片最多 100 MiB。
+引用的视频单个不超过 25 MiB、且整个压缩包不超过同样的 100 MiB 和 2000 个文件时一起打包。放不下的视频列在 `manifest.json` 的 `assets.skipped` 里（原因 `too_large` 或 `bundle_limit`），保留绝对链接，并在响应头 `X-Nextstian-Skipped-Assets` 和导入结果的 `skippedAssets` 里报出。备份（`npm run backup`）和 `npm run assets:migrate` 会流式复制并校验全部视频，不限大小。
 
 ### 3. 从 v0.1 升级到 v0.2
 

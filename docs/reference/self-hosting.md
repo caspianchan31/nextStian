@@ -83,6 +83,7 @@ npm run docs:export -- ./export-docs
 
 You can also upload or download ZIP bundles directly from the web UI via the admin import/export endpoints (`/api/admin/import` and `/api/admin/export`).
 Add `assets=1` to the export to include the images the exported pages link to: they go under `assets/` with relative links that work after unzipping, listed with checksums in `manifest.json` (the v2.3 backup manifest format). Importing that ZIP restores the images and rewrites the links. Only pages the caller can read, and their images, are exported; images are capped at 100 MiB per export.
+Linked videos are included while each is at most 25 MiB and the archive stays within the same 100 MiB and 2000 files. Videos that do not fit are listed under `assets.skipped` in `manifest.json` (reason `too_large` or `bundle_limit`), keep their absolute links, and are reported in the `X-Nextstian-Skipped-Assets` response header and in the import result as `skippedAssets`. Backups (`npm run backup`) and `npm run assets:migrate` copy every video, streamed and checksummed, with no size cap.
 
 ### 3. Upgrading from v0.1 to v0.2
 
