@@ -814,6 +814,8 @@ export interface HeldWebhookOptions {
   holdUntil: Date;
   /** Fold into this author's held `doc.updated` for the same page instead of queueing another. */
   merge: boolean;
+  /** With `merge`: fold into the page's held event whoever wrote it, as one realtime room does. */
+  anyActor?: boolean;
 }
 
 const heldDocUpdate = (spaceId: string, path: string, now: Date) =>
@@ -852,15 +854,19 @@ export async function enqueueWebhookEventsTx(
         .update(schema.webhookOutbox)
         .set({
           data: sanitizeWebhookData(payload.data),
+          actorType: payload.actor.type,
+          actorId: payload.actor.id,
           actorName: payload.actor.name,
           nextAttemptAt: held.holdUntil,
           createdAt: occurredAt,
         })
         .where(
-          and(
-            heldDocUpdate(payload.spaceId, payload.data.path, occurredAt),
-            eq(schema.webhookOutbox.actorId, payload.actor.id),
-          ),
+          held.anyActor
+            ? heldDocUpdate(payload.spaceId, payload.data.path, occurredAt)
+            : and(
+                heldDocUpdate(payload.spaceId, payload.data.path, occurredAt),
+                eq(schema.webhookOutbox.actorId, payload.actor.id),
+              ),
         )
         .returning({ id: schema.webhookOutbox.id });
       if (merged.length > 0) continue;

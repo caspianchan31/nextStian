@@ -56,6 +56,7 @@ export const PLATFORM_MIGRATIONS = [
   '0022_document_links',
   '0023_database_views',
   '0024_database_view_positions',
+  '0025_revision_participants',
 ] as const;
 
 export function platformContractPayload(origin: string) {

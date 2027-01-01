@@ -183,6 +183,18 @@ export interface WriteOptions extends SpaceCallbackOptions {
   viaMcp?: boolean;
 }
 
+/** How a realtime room save is attributed. Passed only by lib/realtime/rooms.ts. */
+export interface RoomSaveOptions {
+  /** User IDs who changed the content since the room last saved. */
+  participants: string[];
+  /** The version the room's current generation saved last; its revision is folded into this save. */
+  runVersion?: number;
+}
+
+export interface ReplaceOptions extends WriteOptions {
+  room?: RoomSaveOptions;
+}
+
 /**
  * Fetches the live `space_members.role` for `(spaceId, userId)`, or `null` if not an explicit member.
  */
@@ -1825,7 +1837,7 @@ export async function replaceDoc(
     /** A web editor autosave: folds into the author's open autosave revision when it can. */
     autosave?: boolean;
   },
-  options?: WriteOptions,
+  options?: ReplaceOptions,
 ): Promise<WriteResult>;
 export async function replaceDoc(
   principal: Principal,
@@ -1839,7 +1851,7 @@ export async function replaceDoc(
     editor?: 'blocks';
     autosave?: boolean;
   },
-  options?: WriteOptions,
+  options?: ReplaceOptions,
 ): Promise<DocWriteResult>;
 export async function replaceDoc(
   principal: Principal,
@@ -1853,7 +1865,7 @@ export async function replaceDoc(
     editor?: 'blocks';
     autosave?: boolean;
   },
-  options?: WriteOptions,
+  options?: ReplaceOptions,
 ): Promise<DocWriteResult> {
   if (!Number.isSafeInteger(input.expectedVersion)) {
     throw new DocsError('bad_request', 'replace_doc requires an integer expectedVersion');
@@ -1971,8 +1983,15 @@ export async function replaceDoc(
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
     await assertRowPropertiesTx(tx, space.id, row.parentId, row.frontmatter, fm);
     const now = new Date();
+    const room = options?.room;
     const run = input.autosave
-      ? await findAutosaveRunTx(tx, { row, actor: principal.actor, blockSaved: checkedContent !== undefined, now })
+      ? await findAutosaveRunTx(tx, {
+          row,
+          actor: principal.actor,
+          blockSaved: checkedContent !== undefined,
+          now,
+          roomVersion: room?.runVersion,
+        })
       : undefined;
     if (checkedContent !== undefined) {
       const { recordBlockSaveTx } = await import('../editor/conversion');
@@ -2010,14 +2029,19 @@ export async function replaceDoc(
 
     const saved = updated[0];
     if (run) {
-      await mergeAutosaveRevisionTx(tx, run, {
-        version: nextVersion,
-        title: fm.title,
-        description,
-        content: input.content,
-        frontmatter: fm,
-        contentHash,
-      });
+      await mergeAutosaveRevisionTx(
+        tx,
+        run,
+        {
+          version: nextVersion,
+          title: fm.title,
+          description,
+          content: input.content,
+          frontmatter: fm,
+          contentHash,
+        },
+        room && { actor: principal.actor, participants: room.participants },
+      );
     } else {
       await insertRevisionTx(tx, {
         spaceId: space.id,
@@ -2033,6 +2057,7 @@ export async function replaceDoc(
         summary: input.autosave ? AUTOSAVE_SUMMARY : input.summary?.slice(0, 120) || '整篇替换',
         actor: principal.actor,
         blockSaved: checkedContent !== undefined,
+        participants: room?.participants,
         createdAt: now,
       });
     }
@@ -2049,7 +2074,11 @@ export async function replaceDoc(
         data: { path: saved.path, title: fm.title, version: nextVersion },
       }],
       input.autosave
-        ? { holdUntil: autosaveWebhookDueAt(run?.createdAt ?? now, now), merge: run !== undefined }
+        ? {
+            holdUntil: autosaveWebhookDueAt(run?.createdAt ?? now, now),
+            merge: run !== undefined,
+            anyActor: room !== undefined,
+          }
         : undefined,
     );
 
@@ -3382,6 +3411,7 @@ export async function listRevisions(
       actorId: schema.revisions.actorId,
       actorName: schema.revisions.actorName,
       restoredFrom: schema.revisions.restoredFrom,
+      participants: schema.revisions.participants,
       createdAt: schema.revisions.createdAt,
     })
     .from(schema.revisions)

@@ -74,6 +74,13 @@ interface Base {
   block: BlockDocument;
 }
 
+/** Someone who changed the room's content since it last saved. */
+interface Change {
+  context: Context;
+  /** The room's change counter at this person's latest change. */
+  seq: number;
+}
+
 interface Room {
   pageId: string;
   spaceId: string;
@@ -89,9 +96,16 @@ interface Room {
   hold?: { connection: DirectConnection; timer: NodeJS.Timeout };
   /** The server's own clock after each version it wrote into the room. */
   injections: number[];
-  lastEditor?: Context;
+  /** Who changed the content since the last save, the most recent last. */
+  changes: Map<string, Change>;
+  changeSeq: number;
+  /** The version this generation saved last, so its next save folds into the same revision. */
+  run?: { generation: string; version: number };
   lock: Promise<unknown>;
-  /** Set when nobody with edit rights is left to save the room's changes. */
+  /**
+   * Why the room's changes are not saved: `no-editor` when nobody left may edit, `unsavable`
+   * when the content does not convert back, `stale` when the page moved on without the room.
+   */
   conflict?: string;
 }
 
@@ -223,28 +237,42 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
     return total;
   }
 
-  /** The last person who changed the content, or anyone still in the room who may edit. */
-  async function saver(room: Room): Promise<UserPrincipal | undefined> {
-    const candidates = [room.lastEditor, ...(room.doc?.getConnections() ?? []).map((c) => c.context as Context)];
-    for (const context of candidates) {
-      if (context && (await stillAllowed(context))) return context.principal;
+  /**
+   * Who a save is written as, checked right before it: the last person who changed the content,
+   * then the others who changed it, newest first, then anyone still in the room who may edit.
+   */
+  async function* savers(room: Room): AsyncGenerator<UserPrincipal> {
+    const tried = new Set<Context>();
+    const changed = [...room.changes.values()].reverse().map((change) => change.context);
+    const present = (room.doc?.getConnections() ?? []).map((connection) => connection.context as Context);
+    for (const context of [...changed, ...present]) {
+      if (!context.principal || tried.has(context)) continue;
+      tried.add(context);
+      if (await stillAllowed(context)) yield context.principal;
     }
-    return undefined;
+  }
+
+  function participantsOf(room: Room): string[] {
+    return [...new Set([...room.changes.values()].map((change) => change.context.principal.userId))];
   }
 
   /** Must run under the room lock. */
   async function saveNow(room: Room): Promise<void> {
     const { doc, base } = room;
     if (crashing || !doc || !base) return;
+    const upTo = room.changeSeq;
+    const saved = () => {
+      for (const [userId, change] of room.changes) {
+        if (change.seq <= upTo) room.changes.delete(userId);
+      }
+    };
     const source = roomSource(room);
     if (source === null) {
       room.conflict = 'unsavable';
       return;
     }
-    if (source === base.source) return;
-    const principal = await saver(room);
-    if (!principal) {
-      room.conflict = 'no-editor';
+    if (source === base.source) {
+      saved();
       return;
     }
     const row = await loadRow(room.pageId);
@@ -253,19 +281,38 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
       .select({ slug: schema.spaces.slug })
       .from(schema.spaces)
       .where(eq(schema.spaces.id, row.spaceId));
-    const saved = await replaceDoc(principal, {
-      space: space.slug,
-      path: row.path,
-      content: source,
-      expectedVersion: base.version,
-      editor: 'blocks',
-      autosave: true,
-    });
+    const generation = room.generation;
+    const participants = participantsOf(room);
+    let written: { version: number } | undefined;
+    for await (const principal of savers(room)) {
+      try {
+        written = await replaceDoc(
+          principal,
+          { space: space.slug, path: row.path, content: source, expectedVersion: base.version, editor: 'blocks', autosave: true },
+          { room: { participants, runVersion: room.run?.generation === generation ? room.run.version : undefined } },
+        );
+        break;
+      } catch (error) {
+        /* Lost access between the check and the write: the next person in line may still save. */
+        if (error instanceof DocsError && (error.code === 'forbidden' || error.code === 'not_found')) continue;
+        if (error instanceof DocsError && error.code === 'version_conflict') {
+          room.conflict = 'stale';
+          return;
+        }
+        throw error;
+      }
+    }
+    if (!written) {
+      room.conflict = 'no-editor';
+      return;
+    }
     /* Rebuilt meanwhile: the new room starts from the latest version by itself. */
     if (room.doc !== doc) return;
     const opened = openBlockDocument(source, base.block.format);
     if (!opened.ok) throw new Error(opened.reason);
-    room.base = { source, version: saved.version, block: opened.document };
+    room.base = { source, version: written.version, block: opened.document };
+    room.run = { generation, version: written.version };
+    saved();
     room.conflict = undefined;
   }
 
@@ -338,6 +385,9 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
       room.doc = document;
       room.base = base;
       room.injections = [];
+      room.changes.clear();
+      room.run = undefined;
+      room.conflict = undefined;
       room.bytes = Y.encodeStateAsUpdate(document).byteLength;
       room.overflowing = false;
       return document;
@@ -401,7 +451,16 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
         rebuild(room);
         return;
       }
-      room.lastEditor = context;
+      room.changes.delete(context.principal.userId);
+      room.changes.set(context.principal.userId, { context, seq: ++room.changeSeq });
+    },
+
+    /* Changes nobody could save wait for the next editor who comes in. */
+    async connected({ documentName, context }) {
+      const room = roomOf(documentName);
+      if (room?.conflict === 'no-editor' && (context as Partial<Context> | undefined)?.principal) {
+        void withLock(room, () => saveNow(room)).catch(() => undefined);
+      }
     },
 
     async onStateless({ connection, documentName, payload }) {
@@ -447,6 +506,8 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
     room.touchedAt = Date.now();
     room.doc = undefined;
     room.base = undefined;
+    room.changes.clear();
+    room.run = undefined;
     closeAll(old, CLOSE_REBUILT);
   }
 
@@ -528,6 +589,8 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
           bytes: 0,
           overflowing: false,
           injections: [],
+          changes: new Map(),
+          changeSeq: 0,
           lock: Promise.resolve(),
         };
         rooms.set(pageId, room);

@@ -274,6 +274,11 @@ export const revisions = pgTable(
     restoredFrom: text('restored_from'),
     /** Written by a block editor save, which the rollback command undoes. Audit events expire. */
     blockSaved: boolean('block_saved').notNull().default(false),
+    /**
+     * User IDs who changed the content of a realtime room save; the actor is the one it was saved
+     * as. Empty for every other write, whose only author is the actor.
+     */
+    participants: jsonb('participants').$type<string[]>().notNull().default([]),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
