@@ -588,6 +588,12 @@ export async function refreshOAuthToken(input: { refreshToken: string; clientId:
     if (row.usedAt) {
       return { revokeFamilyId: row.familyId, revokeMessage: 'Refresh token replay detected' } as const;
     }
+    // The grant is locked before its tokens, the same order as revoking or editing it.
+    let grant = await lockGrant(tx, row.familyId);
+    if (!grant) {
+      await ensureLegacyGrant(tx, row);
+      grant = await lockGrant(tx, row.familyId);
+    }
     const [used] = await tx
       .update(schema.oauthRefreshTokens)
       .set({ usedAt: new Date() })
@@ -595,11 +601,6 @@ export async function refreshOAuthToken(input: { refreshToken: string; clientId:
       .returning();
     if (!used) {
       return { revokeFamilyId: row.familyId, revokeMessage: 'Refresh token replay detected' } as const;
-    }
-    let grant = await lockGrant(tx, row.familyId);
-    if (!grant) {
-      await ensureLegacyGrant(tx, row);
-      grant = await lockGrant(tx, row.familyId);
     }
     if (!grant || grant.revokedAt) throw new OAuthError('invalid_grant', 'Refresh token is expired or revoked');
     if (grant.expiresAt && grant.expiresAt.getTime() <= Date.now()) {
