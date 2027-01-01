@@ -33,7 +33,9 @@ for (const width of [1440, 390]) {
 
     await page.goto('/proposals');
     await expectTheme(page, theme);
-    const item = page.getByRole('button', { name: new RegExp(title) }).first();
+    const queue = page.getByRole('complementary', { name: 'Proposal 审批队列' });
+    const item = queue.locator('[data-sky="queue-item"]').filter({ hasText: title });
+    await expect(item).toHaveCount(1);
     await expect(item.locator('[data-proposal-outdated]')).toContainText('路径已被占用');
     await expect(item.getByText('待审核')).toBeVisible();
   });
