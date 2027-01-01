@@ -33,6 +33,30 @@ export interface ProposalSummary {
   mergedVersion: number | null;
   createdAt: string;
   reviewedAt: string | null;
+  /** Only in lists: the page moved on after a pending proposal was submitted. */
+  outdated?: ProposalOutdated | null;
+}
+
+export interface ProposalOutdated {
+  reason: 'page_changed' | 'page_deleted' | 'path_taken';
+  currentVersion: number | null;
+}
+
+/** Short list label and a sentence saying what happened, for a pending proposal that will go stale. */
+export function outdatedProposalText(item: Pick<ProposalSummary, 'baseVersion' | 'outdated'>): { label: string; detail: string } | null {
+  const outdated = item.outdated;
+  if (!outdated) return null;
+  switch (outdated.reason) {
+    case 'page_changed':
+      return {
+        label: `页面已更新 · v${item.baseVersion ?? '?'} → v${outdated.currentVersion ?? '?'}`,
+        detail: `提交时基于 v${item.baseVersion ?? '?'}，页面现在是 v${outdated.currentVersion ?? '?'}。批准会被标记为 Stale，需要重新提交。`,
+      };
+    case 'page_deleted':
+      return { label: '页面已删除', detail: '提交后目标页面被删除了。批准会被标记为 Stale。' };
+    case 'path_taken':
+      return { label: '路径已被占用', detail: '提交后这个路径上已经有页面了。批准会被标记为 Stale。' };
+  }
 }
 
 export interface ProposalDetail extends ProposalSummary {
