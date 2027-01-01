@@ -1,11 +1,12 @@
 'use client';
 
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
+import { createContext, Suspense, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import { RootProvider } from 'fumadocs-ui/provider/next';
 import { useTheme } from 'fumadocs-ui/provider/base';
 import { Toaster } from 'sonner';
 import { SKY_THEME, SKY_THEME_COOKIE, THEMES } from '@/lib/client/theme';
 import { CommandPalette } from './command-palette';
+import { NavigationProgress } from './navigation-progress';
 
 interface ShellContextValue {
   /** Opens ⌘K, optionally searching for `query` right away. */
@@ -36,6 +37,9 @@ function Chrome({ children }: { children: ReactNode }) {
 
   return (
     <ShellContext value={{ openSearch }}>
+      <Suspense fallback={null}>
+        <NavigationProgress />
+      </Suspense>
       {children}
       <CommandPalette open={searching} onOpenChange={setSearching} seed={seed} />
       <Toaster

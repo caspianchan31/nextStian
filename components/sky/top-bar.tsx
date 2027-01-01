@@ -182,8 +182,8 @@ export function SkyTopBar({
         <button
           type="button"
           onClick={onToggleAssets}
-          aria-label="打开空间附件与图片库"
-          title="附件库"
+          aria-label="图片库"
+          title="图片库"
           aria-expanded={assetsOpen}
           className="sky-icon-btn max-md:!hidden"
         >
@@ -225,7 +225,7 @@ export function SkyTopBar({
                 }}
               >
                 <ImageIcon className="h-4 w-4" />
-                附件库
+                图片库
               </button>
               <button
                 type="button"
