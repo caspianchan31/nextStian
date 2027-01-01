@@ -299,13 +299,14 @@ test('README screenshots', async ({ browser, baseURL, playwright }) => {
     const { verification_uri_complete: verify } = (await pairing.json()) as { verification_uri_complete: string };
     await owner.goto(new URL(verify).pathname + new URL(verify).search);
     await expect(owner.getByRole('heading', { level: 1 })).toContainText('Codex');
-    await shoot(owner, 'device-pairing', { fullPage: true });
+    await shoot(owner, 'device-pairing');
 
-    // Sky theme home page.
+    // Sky theme on a demo page. The Sky home page embeds a fixed product image, so it is not used here.
     const sky = await open(OWNER_STATE, 'sky');
-    await sky.goto('/');
+    await sky.goto(`/docs/${SPACE}`);
     await expect(sky.locator('html')).toHaveClass(/(^|\s)sky(\s|$)/);
-    await shoot(sky, 'sky-home');
+    await expect(sky.getByRole('heading', { level: 1, name: '团队手册' })).toBeVisible();
+    await shoot(sky, 'sky-theme');
 
     // Social preview, 1280×640, built from the light reading shot.
     const hero = readFileSync(path.join(OUT, 'docs-light.png')).toString('base64');
