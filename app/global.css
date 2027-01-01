@@ -1499,6 +1499,18 @@ body {
   }
 }
 
+/* The page-loading skeleton waits a moment, so a page that arrives quickly never flashes it. */
+.lg-page-loading {
+  opacity: 0;
+  animation: lg-page-loading-in 180ms ease-out 160ms forwards;
+}
+
+@keyframes lg-page-loading-in {
+  to {
+    opacity: 1;
+  }
+}
+
 /* Touch-first navigation affordances. Hover-only controls must remain reachable on phones. */
 .lg-mobile-drawer {
   width: min(320px, 88vw);

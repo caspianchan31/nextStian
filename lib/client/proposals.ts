@@ -7,10 +7,13 @@ export type ProposalStatusFilter = ProposalStatus | 'all';
 
 export interface ProposalCounts {
   all: number;
+  /** Includes the `outdated` ones. */
   pending: number;
   stale: number;
   approved: number;
   rejected: number;
+  /** Pending proposals whose page moved on. Missing from servers older than this field. */
+  outdated?: number;
 }
 
 export interface ProposalSummary {
@@ -50,12 +53,12 @@ export function outdatedProposalText(item: Pick<ProposalSummary, 'baseVersion' |
     case 'page_changed':
       return {
         label: `页面已更新 · v${item.baseVersion ?? '?'} → v${outdated.currentVersion ?? '?'}`,
-        detail: `提交时基于 v${item.baseVersion ?? '?'}，页面现在是 v${outdated.currentVersion ?? '?'}。批准会被标记为 Stale，需要重新提交。`,
+        detail: `提交时基于 v${item.baseVersion ?? '?'}，页面现在是 v${outdated.currentVersion ?? '?'}。已经不能合并，需要重新提交。`,
       };
     case 'page_deleted':
-      return { label: '页面已删除', detail: '提交后目标页面被删除了。批准会被标记为 Stale。' };
+      return { label: '页面已删除', detail: '提交后目标页面被删除了，已经不能合并。' };
     case 'path_taken':
-      return { label: '路径已被占用', detail: '提交后这个路径上已经有页面了。批准会被标记为 Stale。' };
+      return { label: '路径已被占用', detail: '提交后这个路径上已经有页面了，已经不能合并。' };
   }
 }
 

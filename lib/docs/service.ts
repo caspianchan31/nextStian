@@ -84,6 +84,19 @@ export const NOT_FOUND_MESSAGE = 'Document or space not found';
 
 const formatOf = (docPath: string): 'md' | 'mdx' => (docPath.endsWith('.md') ? 'md' : 'mdx');
 
+/** Version notes are read by people in the history list, so they say what happened in plain words. */
+function sectionSummary(title: string, mode: PatchMode | undefined): string {
+  if (mode === 'append') return `在「${title}」末尾追加内容`;
+  if (mode === 'prepend') return `在「${title}」开头插入内容`;
+  return `改写「${title}」一节`;
+}
+
+const PROPERTY_NAMES: Record<string, string> = { title: '标题', description: '描述', icon: '图标' };
+
+function propertiesSummary(keys: readonly string[]): string {
+  return `修改页面属性：${keys.map((key) => PROPERTY_NAMES[key] ?? key).join('、')}`;
+}
+
 /** A document path without its `.md` / `.mdx` extension. */
 function pageStem(docPath: string): string {
   return docPath.replace(/\.mdx?$/i, '');
@@ -1669,7 +1682,7 @@ export async function patchSection(
       action: 'patch_section',
       baseVersion: row.version,
       proposedContent: next,
-      summary: `章节「${section.title}」· ${input.mode ?? 'replace'}`,
+      summary: sectionSummary(section.title, input.mode),
     });
 
     return asProposedWriteResult({
@@ -1766,7 +1779,7 @@ export async function patchSection(
       contentHash,
       version: nextVersion,
       action: 'patch_section',
-      summary: `章节「${section.title}」· ${input.mode ?? 'replace'}`,
+      summary: sectionSummary(section.title, input.mode),
       actor: principal.actor,
       createdAt: now,
     });
@@ -2128,7 +2141,7 @@ export async function updateFrontmatter(
       action: 'update_frontmatter',
       baseVersion: row.version,
       proposedContent: next,
-      summary: `更新 frontmatter: ${Object.keys(input.set).join(', ')}`,
+      summary: propertiesSummary(Object.keys(input.set)),
     });
 
     return asProposedWriteResult({
@@ -2214,7 +2227,7 @@ export async function updateFrontmatter(
       contentHash,
       version: nextVersion,
       action: 'update_frontmatter',
-      summary: `更新 frontmatter: ${Object.keys(input.set).join(', ')}`,
+      summary: propertiesSummary(Object.keys(input.set)),
       actor: principal.actor,
       createdAt: now,
     });
@@ -2888,7 +2901,7 @@ async function runMove(
         contentHash,
         version: titleVersion,
         action: 'update_frontmatter',
-        summary: `同步重命名标题为 ${fm.title}`,
+        summary: `标题随重命名改为「${fm.title}」`,
         actor: principal.actor,
         createdAt: now,
       });
@@ -3236,7 +3249,7 @@ export async function deleteDoc(
       contentHash: row.contentHash,
       version: nextVersion,
       action: 'delete',
-      summary: '软删除',
+      summary: '删除页面',
       actor: principal.actor,
       createdAt: now,
     });
@@ -4373,7 +4386,7 @@ export async function batchWriteDocs(
               summary:
                 op.summary?.trim().slice(0, 240) ||
                 batchSummary ||
-                `章节「${section.title}」· ${op.mode ?? 'replace'}`,
+                sectionSummary(section.title, op.mode),
             });
           } else if (op.action === 'replace_doc' || op.action === 'replace') {
             const { data: fm } = validateDocument(op.content, formatOf(row.path));
@@ -4405,7 +4418,7 @@ export async function batchWriteDocs(
               summary:
                 op.summary?.trim().slice(0, 240) ||
                 batchSummary ||
-                `更新 frontmatter: ${changedKeys.join(', ')}`,
+                propertiesSummary(changedKeys),
             });
           }
         }
@@ -4692,7 +4705,7 @@ export async function batchWriteDocs(
           revSummary =
             op.summary?.trim().slice(0, 240) ||
             batchSummary ||
-            `章节「${section.title}」· ${op.mode ?? 'replace'}`;
+            sectionSummary(section.title, op.mode);
         } else if (op.action === 'replace_doc' || op.action === 'replace') {
           nextContent = op.content;
           nextFm = validateDocument(nextContent, formatOf(row.path)).data;
@@ -4706,7 +4719,7 @@ export async function batchWriteDocs(
           revSummary =
             op.summary?.trim().slice(0, 240) ||
             batchSummary ||
-            `更新 frontmatter: ${changedKeys.join(', ')}`;
+            propertiesSummary(changedKeys);
         }
 
         const nextVersion = row.version + 1;

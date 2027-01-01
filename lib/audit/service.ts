@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { and, desc, eq, ilike, lt, or } from 'drizzle-orm';
+import { and, desc, eq, ilike, inArray, lt, or, type SQL } from 'drizzle-orm';
 import { ensureDbReady, schema, type AppDbOrTx } from '@/lib/db';
 import {
   canManageSpace,
@@ -10,6 +10,7 @@ import {
   type SpaceRole,
 } from '@/lib/auth/types';
 import { DocsError } from '@/lib/errors';
+import { auditEventTypesMatching } from './labels';
 
 export interface AuditEventInput {
   /** Null records an account or instance level event, visible only in the site owner's export. */
@@ -50,6 +51,80 @@ function decodeAuditCursor(value: string): { date: Date; id: string | null } {
   const date = new Date(rawDate);
   if (Number.isNaN(date.getTime())) throw new DocsError('bad_request', 'Invalid audit cursor');
   return { date, id };
+}
+
+/** IDs an event refers to, so the panel can show names: its target and the people in its metadata. */
+function referencedIds(event: AuditEventItem): { users: string[]; keys: string[]; documents: string[] } {
+  const users: string[] = [];
+  const keys: string[] = [];
+  const documents: string[] = [];
+  if (event.targetId) {
+    if (event.targetType === 'user') users.push(event.targetId);
+    else if (event.targetType === 'api_key') keys.push(event.targetId);
+    else if (event.targetType === 'document') documents.push(event.targetId);
+  }
+  const { metadata } = event;
+  if (event.eventType === 'key.transferred') {
+    for (const value of [metadata.from, metadata.to]) if (typeof value === 'string') users.push(value);
+  }
+  if (event.eventType === 'member.added' && typeof metadata.invitedBy === 'string') users.push(metadata.invitedBy);
+  if (event.eventType === 'page.access_changed') {
+    const grants = [
+      ...(Array.isArray(metadata.added) ? metadata.added : []),
+      ...(Array.isArray(metadata.removed) ? metadata.removed : []),
+      ...(Array.isArray(metadata.changed) ? metadata.changed.map((change: { to?: unknown }) => change?.to) : []),
+    ] as { subjectType?: unknown; subjectId?: unknown }[];
+    for (const grant of grants) {
+      if (!grant || typeof grant.subjectId !== 'string') continue;
+      (grant.subjectType === 'api_key' ? keys : users).push(grant.subjectId);
+    }
+  }
+  return { users, keys, documents };
+}
+
+/**
+ * Names for the users, keys and pages the events mention. Pages come only from this space, and a
+ * page that is gone falls back to the title recorded with the event.
+ */
+async function resolveAuditNames(
+  db: AppDbOrTx,
+  spaceId: string,
+  events: readonly AuditEventItem[],
+): Promise<Record<string, string>> {
+  const users = new Set<string>();
+  const keys = new Set<string>();
+  const documents = new Set<string>();
+  for (const event of events) {
+    const ids = referencedIds(event);
+    ids.users.forEach((id) => users.add(id));
+    ids.keys.forEach((id) => keys.add(id));
+    ids.documents.forEach((id) => documents.add(id));
+  }
+  const [userRows, keyRows, documentRows] = await Promise.all([
+    users.size
+      ? db.select({ id: schema.user.id, name: schema.user.name }).from(schema.user).where(inArray(schema.user.id, [...users]))
+      : [],
+    keys.size
+      ? db.select({ id: schema.apiKeys.id, name: schema.apiKeys.name }).from(schema.apiKeys).where(inArray(schema.apiKeys.id, [...keys]))
+      : [],
+    documents.size
+      ? db
+          .select({ id: schema.documents.id, title: schema.documents.title, path: schema.documents.path })
+          .from(schema.documents)
+          .where(and(eq(schema.documents.spaceId, spaceId), inArray(schema.documents.id, [...documents])))
+      : [],
+  ]);
+  const names: Record<string, string> = {};
+  for (const event of events) {
+    const title = event.metadata.title;
+    if (event.targetType === 'document' && event.targetId && typeof title === 'string' && title) {
+      names[event.targetId] = title;
+    }
+  }
+  for (const row of userRows) names[row.id] = row.name;
+  for (const row of keyRows) names[row.id] = row.name;
+  for (const row of documentRows) names[row.id] = row.title || row.path;
+  return names;
 }
 
 function normalizeText(value: string | null | undefined, max: number): string | undefined {
@@ -116,7 +191,7 @@ export async function listAuditEvents(
   principal: Principal,
   spaceSlug: string,
   options: ListAuditOptions = {},
-): Promise<{ events: AuditEventItem[]; nextBefore: string | null }> {
+): Promise<{ events: AuditEventItem[]; nextBefore: string | null; names: Record<string, string> }> {
   if (principal.kind !== 'user') {
     throw new DocsError('unauthorized', 'Sign in with your account first');
   }
@@ -148,14 +223,26 @@ export async function listAuditEvents(
   if (eventType) predicates.push(eq(schema.auditEvents.eventType, eventType));
   if (q) {
     const pattern = `%${q.replaceAll('%', '\\%').replaceAll('_', '\\_')}%`;
-    predicates.push(
-      or(
-        ilike(schema.auditEvents.eventType, pattern),
-        ilike(schema.auditEvents.actorName, pattern),
-        ilike(schema.auditEvents.targetType, pattern),
-        ilike(schema.auditEvents.targetId, pattern),
-      )!,
-    );
+    const matches: SQL[] = [
+      ilike(schema.auditEvents.eventType, pattern),
+      ilike(schema.auditEvents.actorName, pattern),
+      ilike(schema.auditEvents.targetType, pattern),
+      ilike(schema.auditEvents.targetId, pattern),
+      inArray(
+        schema.auditEvents.targetId,
+        db.select({ id: schema.user.id }).from(schema.user).where(ilike(schema.user.name, pattern)),
+      ),
+      inArray(
+        schema.auditEvents.targetId,
+        db
+          .select({ id: schema.documents.id })
+          .from(schema.documents)
+          .where(and(eq(schema.documents.spaceId, spaceRow.id), ilike(schema.documents.title, pattern))),
+      ),
+    ];
+    const labelled = auditEventTypesMatching(q);
+    if (labelled.length) matches.push(inArray(schema.auditEvents.eventType, labelled));
+    predicates.push(or(...matches)!);
   }
   if (before) {
     const cursor = decodeAuditCursor(before);
@@ -176,13 +263,15 @@ export async function listAuditEvents(
     .limit(limit + 1);
   const hasMore = rows.length > limit;
   const page = rows.slice(0, limit);
+  const events = page.map(serializeAuditEvent);
   return {
-    events: page.map(serializeAuditEvent),
+    events,
     nextBefore: hasMore
       ? page.at(-1)
         ? `${page.at(-1)!.createdAt.toISOString()}|${page.at(-1)!.id}`
         : null
       : null,
+    names: await resolveAuditNames(db, spaceRow.id, events),
   };
 }
 

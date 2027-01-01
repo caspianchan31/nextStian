@@ -260,10 +260,14 @@
           "required": ["all", "pending", "stale", "approved", "rejected"],
           "properties": {
             "all": { "type": "integer" },
-            "pending": { "type": "integer" },
+            "pending": { "type": "integer", "description": "Includes the outdated ones" },
             "stale": { "type": "integer" },
             "approved": { "type": "integer" },
-            "rejected": { "type": "integer" }
+            "rejected": { "type": "integer" },
+            "outdated": {
+              "type": "integer",
+              "description": "Pending proposals that approval would mark stale"
+            }
           }
         }
       }

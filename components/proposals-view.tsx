@@ -53,15 +53,33 @@ const EMPTY_COUNTS: ProposalCounts = {
   stale: 0,
   approved: 0,
   rejected: 0,
+  outdated: 0,
 };
 
 const FILTER_OPTIONS: { id: ProposalStatusFilter; label: string }[] = [
   { id: 'all', label: '全部' },
   { id: 'pending', label: '待审核' },
-  { id: 'stale', label: 'Stale' },
+  { id: 'stale', label: '已过期' },
   { id: 'approved', label: '已合并' },
   { id: 'rejected', label: '已驳回' },
 ];
+
+/** A pending proposal whose page moved on can no longer merge, so the list files it with the stale ones. */
+const isOutdatedPending = (item: ProposalSummary) => item.status === 'pending' && Boolean(item.outdated);
+
+/** Counts as the filters show them: outdated pending proposals move from 待审核 to 已过期. */
+export function visibleProposalCounts(counts: ProposalCounts): Record<ProposalStatusFilter, number> {
+  const outdated = Math.min(counts.outdated ?? 0, counts.pending);
+  return { ...counts, pending: counts.pending - outdated, stale: counts.stale + outdated };
+}
+
+/** The server filters by stored status, which still says pending for outdated proposals. */
+export function matchesProposalFilter(item: ProposalSummary, filter: ProposalStatusFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'pending') return item.status === 'pending' && !item.outdated;
+  if (filter === 'stale') return item.status === 'stale' || isOutdatedPending(item);
+  return item.status === filter;
+}
 
 const STATUS_BADGE_META: Record<
   ProposalStatus,
@@ -73,7 +91,7 @@ const STATUS_BADGE_META: Record<
       'bg-[#FEF9C3]/80 text-[#A16207] border-[#CA8A04]/20 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-400/20',
   },
   stale: {
-    label: 'Stale · 基准已过期',
+    label: '已过期',
     className:
       'bg-[#FFEDD5]/85 text-[#C2410C] border-[#EA580C]/20 dark:bg-orange-500/15 dark:text-orange-300 dark:border-orange-400/20',
   },
@@ -97,8 +115,9 @@ const STATUS_SORT_PRIORITY: Record<ProposalStatus, number> = {
 };
 
 function sortProposalsByPriority(items: ProposalSummary[]): ProposalSummary[] {
+  const priority = (item: ProposalSummary) => (isOutdatedPending(item) ? 0.5 : STATUS_SORT_PRIORITY[item.status]);
   return [...items].sort((a, b) => {
-    const priorityDiff = STATUS_SORT_PRIORITY[a.status] - STATUS_SORT_PRIORITY[b.status];
+    const priorityDiff = priority(a) - priority(b);
     if (priorityDiff !== 0) return priorityDiff;
     const bTime = Date.parse(b.createdAt) || 0;
     const aTime = Date.parse(a.createdAt) || 0;
@@ -241,8 +260,8 @@ export function ProposalsView({
       setListLoading(true);
       setListError(null);
       try {
-        const res = await fetchProposals({ space: spaceSlug, status: statusFilter });
-        const sorted = sortProposalsByPriority(res.proposals);
+        const res = await fetchProposals({ space: spaceSlug, status: statusFilter === 'stale' ? 'all' : statusFilter });
+        const sorted = sortProposalsByPriority(res.proposals.filter((item) => matchesProposalFilter(item, statusFilter)));
         setProposals(sorted);
         setCounts(res.counts);
         setSelectedId((prev) => {
@@ -252,7 +271,7 @@ export function ProposalsView({
           return sorted[0]?.id ?? null;
         });
       } catch (error) {
-        const msg = (error as Error).message || '加载 Proposal 队列失败';
+        const msg = (error as Error).message || '加载提案队列失败';
         setListError(msg);
         setProposals([]);
         setCounts(EMPTY_COUNTS);
@@ -426,12 +445,13 @@ export function ProposalsView({
       ? detail.currentVersion + 1
       : 1
     : 1;
+  const shownCounts = visibleProposalCounts(counts);
 
   return (
     <div data-sky="proposals" className="grid min-h-[600px] min-w-0 flex-1 divide-y divide-[var(--lg-hairline)] lg:h-[calc(100dvh-84px)] lg:max-h-[calc(100dvh-84px)] lg:min-h-0 lg:flex-none lg:grid-cols-[280px_minmax(0,1fr)] lg:divide-x lg:divide-y-0 lg:overflow-hidden">
       {/* Left 280px Queue Column (Screen C) */}
       <aside
-        aria-label="Proposal 审批队列"
+        aria-label="提案审批队列"
         className="flex min-h-0 min-w-0 flex-col bg-[var(--lg-sheet)] lg:overflow-hidden"
       >
         {/* Queue Header */}
@@ -439,7 +459,7 @@ export function ProposalsView({
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <h1 className="truncate text-[14.5px] font-bold tracking-[-0.02em] text-[var(--lg-text)]">
-                Proposal 队列
+                提案队列
               </h1>
               <span className="lg-mono text-[12px] font-semibold text-[var(--lg-text-3)] tabular-nums">
                 · {counts.all}
@@ -448,7 +468,7 @@ export function ProposalsView({
 
             <button
               type="button"
-              aria-label="刷新 Proposal 队列"
+              aria-label="刷新提案队列"
               onClick={() => void loadList(true)}
               className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--lg-text-3)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
             >
@@ -463,7 +483,7 @@ export function ProposalsView({
           <div className="flex items-center gap-2">
             <BulkApprove
               spaceSlug={spaceSlug}
-              pendingCount={canReviewActiveSpace ? counts.pending : 0}
+              pendingCount={canReviewActiveSpace ? shownCounts.pending : 0}
               disabled={listLoading || actionBusy !== null}
               onFinished={() => {
                 setDetailRevision((revision) => revision + 1);
@@ -476,7 +496,7 @@ export function ProposalsView({
           <div className="flex flex-wrap gap-1" role="tablist" aria-label="按提案状态筛选">
             {FILTER_OPTIONS.map((opt) => {
               const active = statusFilter === opt.id;
-              const count = counts[opt.id];
+              const count = shownCounts[opt.id];
               return (
                 <button
                   key={opt.id}
@@ -538,7 +558,7 @@ export function ProposalsView({
             <ul className="divide-y divide-[var(--lg-hairline)]">
               {proposals.map((item) => {
                 const isSelected = selectedId === item.id;
-                const badge = STATUS_BADGE_META[item.status];
+                const badge = STATUS_BADGE_META[isOutdatedPending(item) ? 'stale' : item.status];
                 const outdated = item.status === 'pending' ? outdatedProposalText(item) : null;
                 const isSpark = item.authorName.toLowerCase().includes('claude');
                 return (
@@ -604,7 +624,7 @@ export function ProposalsView({
                         <span className="max-w-[140px] truncate">{item.path}</span>
                         <span>·</span>
                         <span>
-                          {item.baseVersion !== null ? `base v${item.baseVersion}` : 'create'}
+                          {item.baseVersion !== null ? `基于 v${item.baseVersion}` : '新建'}
                         </span>
                         <span>·</span>
                         <span>{formatRelativeTime(item.createdAt)}</span>
@@ -624,7 +644,7 @@ export function ProposalsView({
           <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-10 text-center">
             <FileDiff className="h-7 w-7 text-[var(--lg-text-3)]" strokeWidth={1.6} />
             <div className="text-[14px] font-semibold text-[var(--lg-text)]">
-              选择左侧 Proposal 审阅并排 Diff
+              在左侧选一个提案，查看改动
             </div>
             <p className="max-w-md text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
               审阅 AI Agent 提议的文档变更、校验乐观锁基线版本，并在批准后原子写入最新快照与刷新{' '}
@@ -640,7 +660,7 @@ export function ProposalsView({
         ) : detailLoading || !detail ? (
           <div className="flex flex-1 items-center justify-center gap-2 p-10 text-[13px] text-[var(--lg-text-3)]">
             <RefreshCw className="h-4 w-4 animate-spin" />
-            <span>正在加载提案 Diff 详情…</span>
+            <span>正在加载提案改动…</span>
           </div>
         ) : (
           <>
@@ -708,12 +728,12 @@ export function ProposalsView({
                         {detail.baseVersion !== null && detail.mergedVersion !== null
                           ? `v${detail.baseVersion} → 合并 v${detail.mergedVersion}`
                           : detail.baseVersion !== null
-                            ? `base v${detail.baseVersion}`
+                            ? `基于 v${detail.baseVersion}`
                             : '无基线版本'}
                       </span>
                     ) : detail.status === 'rejected' ? (
                       <span className="lg-chip lg-mono !rounded-full !px-2.5 !py-0.5 !text-[11px]">
-                        {detail.baseVersion !== null ? `base v${detail.baseVersion}` : '无基线版本'}
+                        {detail.baseVersion !== null ? `基于 v${detail.baseVersion}` : '无基线版本'}
                       </span>
                     ) : (
                       <span
@@ -726,14 +746,14 @@ export function ProposalsView({
                       >
                         {staleTargetDeleted
                           ? detail.baseVersion !== null
-                            ? `base v${detail.baseVersion} · 目标文档已删除`
+                            ? `基于 v${detail.baseVersion} · 目标文档已删除`
                             : '目标文档已删除'
                           : detail.baseVersion !== null
                             ? detail.currentVersion !== null
                               ? versionMismatch || detail.status === 'stale'
                                 ? `v${detail.baseVersion} → 当前 v${detail.currentVersion} (已过期)`
                                 : `v${detail.baseVersion} → 当前 v${detail.currentVersion}`
-                              : `base v${detail.baseVersion}`
+                              : `基于 v${detail.baseVersion}`
                             : '无基线版本'}
                       </span>
                     )}
@@ -753,7 +773,7 @@ export function ProposalsView({
                     value={diffMode}
                     onChange={setDiffMode}
                     layoutId="proposal-diff-mode"
-                    ariaLabel="切换 Diff 视图模式"
+                    ariaLabel="切换对比视图"
                     options={[
                       {
                         id: 'split',
@@ -870,11 +890,7 @@ export function ProposalsView({
                     onClick={() => void handleReject()}
                     className="lg-btn !h-9"
                   >
-                    {actionBusy === 'reject'
-                      ? '处理中…'
-                      : detail.status === 'stale'
-                        ? '驳回 / 关闭清理'
-                        : '驳回 / 要求重提'}
+                  {actionBusy === 'reject' ? '处理中…' : '驳回'}
                   </button>
 
                   <PrimaryActionButton
@@ -891,11 +907,11 @@ export function ProposalsView({
               <div data-sky="actions-note" className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--lg-text-3)]">
                 <span>
                   {!canReviewActiveSpace
-                    ? '当前空间角色为只读，需要 Editor / Admin / Owner 权限方可审批。'
+                    ? '你在这个空间只读，编辑者或管理员才能审批。'
                     : detail.status === 'pending' && !versionMismatch && !targetDeleted
                       ? `合并后将自动生成 v${nextVersionPreview} 快照并刷新 /llms.txt`
                       : detail.status === 'stale'
-                        ? '该提案因基准版本已过期归档为 Stale，批准合并已禁用；可点击「驳回 / 关闭清理」将其归档为已驳回。'
+                        ? '这个提案基于的版本已过期，不能合并。可以点“驳回”把它归档。'
                         : staleTargetDeleted
                           ? '目标文档已被删除，批准合并已锁定；可驳回并要求 Agent 重提。'
                           : versionMismatch
