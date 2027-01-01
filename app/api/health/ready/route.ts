@@ -2,6 +2,7 @@ import { sql } from 'drizzle-orm';
 import { checkAssetStorage } from '@/lib/assets/health';
 import { ensureDbReady, getDbDriver } from '@/lib/db';
 import { assertTrustedRequest } from '@/lib/auth/network';
+import { realtimeHealth } from '@/lib/realtime/status';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -14,6 +15,7 @@ const healthHeaders = {
 /**
  * Database readiness probe. Migrations must finish and a trivial query must succeed.
  * Asset storage is reported but does not fail readiness, and its probe is bounded by a short timeout.
+ * Realtime collaboration is reported the same way, and only while its switch is on.
  */
 export async function GET(request: Request) {
   try {
@@ -23,6 +25,7 @@ export async function GET(request: Request) {
     const db = await ensureDbReady();
     await db.execute(sql`SELECT 1`);
     const latencyMs = Date.now() - startedAt;
+    const realtime = realtimeHealth();
     return Response.json(
       {
         status: 'ok',
@@ -31,6 +34,7 @@ export async function GET(request: Request) {
         database: getDbDriver(),
         latencyMs,
         storage: await storage,
+        ...(realtime ? { realtime } : {}),
       },
       { status: 200, headers: healthHeaders },
     );

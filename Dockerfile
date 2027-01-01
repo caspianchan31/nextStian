@@ -32,6 +32,8 @@ RUN addgroup -S nextstian && adduser -S nextstian -G nextstian \
 COPY --from=prod-deps --chown=nextstian:nextstian /app/node_modules ./node_modules
 COPY --from=builder --chown=nextstian:nextstian /app/package.json ./package.json
 COPY --from=builder --chown=nextstian:nextstian /app/next.config.mjs ./next.config.mjs
+# Start entry used instead of `next start` only when NEXTSTIAN_REALTIME=1.
+COPY --from=builder --chown=nextstian:nextstian /app/server.mjs ./server.mjs
 COPY --from=builder --chown=nextstian:nextstian /app/tsconfig.json ./tsconfig.json
 COPY --from=builder --chown=nextstian:nextstian /app/.next ./.next
 # Drizzle SQL migrations and meta/_journal.json are required at runtime by ensureDbReady() and db:migrate.
@@ -49,4 +51,5 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
   CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 # Run idempotent Drizzle SQL migrations before starting Next.js (exec preserves PID 1 signal handling).
-CMD ["sh", "-c", "./node_modules/.bin/tsx scripts/db-migrate.ts && exec ./node_modules/.bin/next start -H 0.0.0.0 -p \"${PORT:-3000}\""]
+# With NEXTSTIAN_REALTIME=1 the realtime start entry serves the same app; otherwise `next start` as before.
+CMD ["sh", "-c", "./node_modules/.bin/tsx scripts/db-migrate.ts && if [ \"${NEXTSTIAN_REALTIME:-}\" = 1 ]; then exec node server.mjs -H 0.0.0.0 -p \"${PORT:-3000}\"; else exec ./node_modules/.bin/next start -H 0.0.0.0 -p \"${PORT:-3000}\"; fi"]
