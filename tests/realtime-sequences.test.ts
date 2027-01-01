@@ -258,6 +258,7 @@ async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200, flush
     if (!opened.ok) throw new Error(opened.reason);
     for (const client of clients) {
       expect(client.state).toBe('synced');
+      expect(client.announcedEarly, 'a client heard of a version before it arrived').toEqual([]);
       const why = `a client differs from the saved page (room conflict: ${server.realtime.conflictOf(pageId) ?? 'none'})`;
       expect(serializeBlockDocument(opened.document, client.doc()), why).toBe(final);
     }
