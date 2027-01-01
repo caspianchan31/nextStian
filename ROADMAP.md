@@ -291,11 +291,13 @@ v2.3.1 adds a space recycle bin with restore preview, marks outdated proposals i
 
 v2.4.0 exports a space with its images, shows which pages link to a page, lists broken links, and adds database pages with a table view (the first part of v2.5). See `docs/releases/2027-01-01-v2.4.0-release.md`.
 
-### v2.5 — Database Views *(Current Release: v2.5.1)*
+### v2.5 — Database Views *(Current Release: v2.5.2)*
 
 v2.5.0 adds board and calendar views to database pages. See `docs/releases/2027-01-01-v2.5.0-release.md`.
 
 v2.5.1 explains how to authorize an agent that runs on another machine. See `docs/releases/2027-01-01-v2.5.1-release.md`.
+
+v2.5.2 fixes custom page order in the sidebar, stops section proposals from expiring each other, and shows parent page titles in breadcrumbs. See `docs/releases/2027-01-01-v2.5.2-release.md`.
 
 ## Planned Order
 
