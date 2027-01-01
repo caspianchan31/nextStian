@@ -55,6 +55,7 @@ import { ModalDialog } from './ui/modal-dialog';
 import { endOfDayIso, todayInputValue } from '@/lib/client/governance';
 import { loadErrorMessage } from '@/lib/client/api';
 import { describeSpaceAccess } from '@/lib/client/invite-access';
+import { TEAM_HREF } from '@/lib/client/team-links';
 import { LoadError } from './load-error';
 import { AccessReviewPanel } from './access-review-panel';
 import { MemberGrantControls } from './member-grant-controls';
@@ -281,8 +282,8 @@ function AddMemberModal({
           {canInvite ? (
             <span>
               邀请新人：到{' '}
-              <Link href="/keys" className="font-medium text-[var(--lg-text)] underline underline-offset-2">
-                API Key 与成员管理
+              <Link href={TEAM_HREF} className="font-medium text-[var(--lg-text)] underline underline-offset-2">
+                团队成员
               </Link>{' '}
               生成邀请链接，对方注册后再回这里添加。
             </span>

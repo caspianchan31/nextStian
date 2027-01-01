@@ -3,7 +3,7 @@ import { expect, test } from '@playwright/test';
 import { EDITOR, EDITOR_STATE } from './fixtures';
 
 test('the owner invites a second editor, who signs up', async ({ page, browser, baseURL }) => {
-  await page.goto('/keys');
+  await page.goto('/team');
   await page.getByLabel('绑定邮箱').fill(EDITOR.email);
   await page.getByRole('group', { name: '选择对方能做什么' }).getByRole('button', { name: '编辑者' }).click();
   await page.getByRole('button', { name: '生成邀请链接' }).click();

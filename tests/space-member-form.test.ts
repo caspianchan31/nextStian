@@ -139,7 +139,7 @@ describe('the add member form', () => {
     await vi.waitFor(() => expect(document.querySelectorAll('[role="dialog"] [cmdk-item]')).toHaveLength(1));
     type('nobody@example.com');
     await vi.waitFor(() => expect(document.querySelectorAll('[role="dialog"] [cmdk-item]')).toHaveLength(0));
-    const invite = document.querySelector('[role="dialog"] a[href="/keys"]');
-    expect(invite?.textContent).toBe('API Key 与成员管理');
+    const invite = document.querySelector('[role="dialog"] a[href="/team"]');
+    expect(invite?.textContent).toBe('团队成员');
   });
 });

@@ -4,8 +4,10 @@ import { MotionGlobalConfig } from 'motion/react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { KeysManager } from '@/components/keys-manager';
+import { TeamManager } from '@/components/team-manager';
 import { INVITE_ACCESS_TEXT } from '@/lib/client/invite-access';
 import { setSessionSnapshot } from '@/lib/client/session';
+import { isLegacyTeamLink } from '@/lib/client/team-links';
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ refresh: vi.fn(), replace: vi.fn(), push: vi.fn() }),
@@ -64,12 +66,39 @@ describe('the invitation form', () => {
     ['viewer', []],
     ['editor', [INVITE_ACCESS_TEXT.editor.label]],
   ] as const)('invites a %s and says what they can do', async (spaceRole, clicks) => {
-    root.render(createElement(KeysManager, {}));
+    root.render(createElement(TeamManager));
     for (const label of clicks) (await button(label)).click();
     await vi.waitFor(() => expect(container.textContent).toContain(INVITE_ACCESS_TEXT[spaceRole].description));
     (await button('生成邀请链接')).click();
 
     await vi.waitFor(() => expect(sent).toHaveLength(1));
     expect(sent[0]).toMatchObject({ role: 'member', spaceRole });
+  });
+});
+
+describe('the team page split', () => {
+  it('leaves invitations off the keys page and points admins to the team page', async () => {
+    root.render(createElement(KeysManager, {}));
+    await vi.waitFor(() => expect(container.querySelector('a[href="/team"]')?.textContent).toBe('团队成员'));
+    expect(container.textContent).not.toContain('生成邀请链接');
+  });
+
+  it('shows nothing to a member', async () => {
+    setSessionSnapshot({ ...signedIn, user: { ...signedIn.user, role: 'member' as const } });
+    root.render(createElement(TeamManager));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(container.textContent).toBe('');
+  });
+
+  it.each([
+    [{ hash: '#members' }, true],
+    [{ hash: '#invitations' }, true],
+    [{ tab: 'team' }, true],
+    [{ section: 'Invite' }, true],
+    [{ hash: '#connect' }, false],
+    [{ tab: 'keys' }, false],
+    [{}, false],
+  ])('treats %o as an old team link: %s', (link, expected) => {
+    expect(isLegacyTeamLink(link)).toBe(expected);
   });
 });

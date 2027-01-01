@@ -5,7 +5,7 @@ test('a read-only invitee signs up and sees no write controls', async ({ page, n
   const readable = `E2E Readable ${tag}`;
   const readableUrl = await seedPage(page, { path: `e2e-${tag}-readable.mdx`, title: readable });
 
-  await page.goto('/keys');
+  await page.goto('/team');
   await page.getByLabel('绑定邮箱').fill(`viewer-${tag}@example.com`);
   await page.getByRole('group', { name: '选择对方能做什么' }).getByRole('button', { name: '读者' }).click();
   await page.getByRole('button', { name: '生成邀请链接' }).click();

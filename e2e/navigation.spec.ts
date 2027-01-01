@@ -30,7 +30,7 @@ test('a visitor sees no management entry', async ({ newGuestPage, theme }) => {
   if (theme === 'light') {
     await expect(guest.getByRole('navigation', { name: '主视图' }).getByRole('link')).toHaveText(['阅读', '演练台']);
   }
-  for (const route of ['/spaces', '/keys', '/account', '/proposals', '/reviews']) {
+  for (const route of ['/spaces', '/keys', '/team', '/account', '/proposals', '/reviews']) {
     await expect(guest.locator(`a[href^="${route}"]`)).toHaveCount(0);
   }
 });

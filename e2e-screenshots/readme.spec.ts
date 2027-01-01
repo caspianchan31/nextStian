@@ -163,6 +163,7 @@ test('README screenshots', async ({ browser, baseURL, playwright }) => {
     await expect(setup).toHaveURL(/\/keys$/);
     await setup.context().storageState({ path: OWNER_STATE });
 
+    await setup.goto('/team');
     await setup.getByLabel('绑定邮箱').fill(EDITOR.email);
     await setup.getByRole('group', { name: '选择对方能做什么' }).getByRole('button', { name: '编辑者' }).click();
     await setup.getByRole('button', { name: '生成邀请链接' }).click();

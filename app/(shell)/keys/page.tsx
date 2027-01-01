@@ -1,9 +1,10 @@
 import type { Metadata } from 'next';
-import { unstable_rethrow } from 'next/navigation';
+import { redirect, unstable_rethrow } from 'next/navigation';
 import { asc, eq } from 'drizzle-orm';
 import { AdminGate } from '@/components/admin-gate';
 import { ImportExportPanel } from '@/components/import-export-panel';
 import { KeysManager } from '@/components/keys-manager';
+import { LegacyTeamRedirect } from '@/components/legacy-team-redirect';
 import { OAuthClientsPanel } from '@/components/oauth-clients-panel';
 import { OAuthGrantsPanel } from '@/components/oauth-grants-panel';
 import { ViewPage } from '@/components/view-page';
@@ -15,9 +16,10 @@ import {
   type SpaceRole,
 } from '@/lib/auth/types';
 import type { SpaceNavItem } from '@/lib/client/spaces';
+import { isLegacyTeamLink, TEAM_HREF } from '@/lib/client/team-links';
 import { DEFAULT_SPACE_SLUG, ensureDbReady, schema } from '@/lib/db';
 
-export const metadata: Metadata = { title: 'API Key 与成员治理' };
+export const metadata: Metadata = { title: 'API Key 与接入' };
 
 async function loadVisibleSpacesForPage(): Promise<SpaceNavItem[]> {
   const principal = await resolvePrincipal();
@@ -80,7 +82,14 @@ async function loadVisibleSpacesForPage(): Promise<SpaceNavItem[]> {
   }
 }
 
-export default async function Page() {
+const firstParam = (value: string | string[] | undefined) => (Array.isArray(value) ? value[0] : value);
+
+export default async function Page(props: {
+  searchParams?: Promise<{ tab?: string | string[]; section?: string | string[] }>;
+}) {
+  const search = (await props.searchParams) ?? {};
+  if (isLegacyTeamLink({ tab: firstParam(search.tab), section: firstParam(search.section) })) redirect(TEAM_HREF);
+
   const spaces = await loadVisibleSpacesForPage();
   const importExportSpaces = spaces
     .filter((space) => space.canManage)
@@ -88,10 +97,11 @@ export default async function Page() {
 
   return (
     <ViewPage
-      eyebrow="API Key 与成员"
-      title="API Key、空间授权与团队成员"
-      description="签发绑定到个人账号与指定知识空间的最小权限 Bearer Token，管理一次性团队邀请与空间归档迁移。"
+      eyebrow="API Key 与接入"
+      title="API Key 与已授权应用"
+      description="签发绑定到个人账号与指定知识空间的最小权限 Bearer Token，查看和撤销已授权的 AI 应用，迁移空间归档。"
     >
+      <LegacyTeamRedirect />
       <AdminGate>
         <KeysManager initialSpaces={spaces} />
         <OAuthGrantsPanel />
