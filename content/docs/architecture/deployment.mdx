@@ -85,10 +85,36 @@ server {
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
   }
+
+  # 附件上传与播放：只有这几条路径放宽请求体，其余仍是 55m。
+  location ~ ^/api/(spaces/[^/]+/assets(/[^/]+)?|assets/upload/[^/]+)/?$ {
+    client_max_body_size 520m;
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_max_temp_file_size 0;
+    client_body_timeout 300s;
+    proxy_send_timeout 600s;
+    proxy_read_timeout 600s;
+
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  }
 }
 ```
 
 `client_max_body_size 55m` 用于兼容最大 `50 MiB` 的知识库 ZIP 导入归档与 `10 MiB` 图片上传。
+
+附件那段 `location` 让视频上传和播放直接流过 Nginx：
+
+- `client_max_body_size` 要比 `NEXTSTIAN_ASSET_MAX_VIDEO_MB`（默认 500）多出约 20 MiB，留给表单边界。改了视频上限就同步改这里。
+- `proxy_request_buffering off` 让上传边收边转给应用，Nginx 不先把整个视频写进临时文件；`proxy_buffering off` 和 `proxy_max_temp_file_size 0` 让下载同样不落盘。
+- 应用把上传边收边写进存储，单个进程只持有几 MiB；S3 存储超过 8 MiB 的文件走分片上传。
+- 超时按最慢的上传来定：500 MiB 在 20 Mbit/s 上行约 3.5 分钟，S3 网关合并分片还要几十秒。
+- 下载支持 `Range`（206、416），播放器拖动进度条和 Safari、iPhone 播放都靠它。Nginx 默认原样转发 `Range` 和 `If-Range`，不要另加规则去掉它们。
 
 打开实时协作（`NEXTSTIAN_REALTIME=1`）时，还要给 `/api/realtime` 加一段放行 WebSocket 升级的 `location`，并把读写超时调到 120 秒，配置见仓库里的 `docs/guides/realtime.md`。Caddy 不用改。
 
@@ -130,6 +156,7 @@ npm run migrate:v01 -- --from /path/to/v01-nextstian --owner-email owner@example
 
 - 数据库：PostgreSQL 是 `database.dump`（`pg_dump --format=custom`），PGlite 是 `database.tar.gz`。
 - `assets/`：全部附件，通过当前配置的存储读取，本机目录和 S3 兼容存储都可以。软删除期间的附件和等待清理的文件也在内。
+  视频同样全部备份，没有大小上限；备份、核对和还原都边读边写、边算 SHA-256，不会把整个视频读进内存，但备份文件夹和 Compose 脚本用的容器 `/tmp` 要留够视频所占的磁盘空间。
 - `manifest.json`：版本号、迁移号、数据库文件和每个附件的大小与 SHA-256，以及清单自身的校验值。
 
 ```bash

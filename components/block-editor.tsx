@@ -496,7 +496,7 @@ function BlockSurface({
     () => [
       ...blockExtensions(format, { shared: !!shared }),
       SlashCommands,
-      ...imageUploadExtensions(() => uploadRef.current, refuseImage, uploadNotices),
+      ...imageUploadExtensions(() => uploadRef.current, (file) => refuseImage(file, format), uploadNotices),
       keepSerializable(
         () => baseRef.current,
         () => toast.error('这一步改动无法写成 Markdown，已取消', { id: 'block-editor-unwritable' }),

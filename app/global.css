@@ -1952,6 +1952,14 @@ body {
     border-radius: 4px;
   }
 
+  .ns-opaque-video video {
+    display: block;
+    width: 100%;
+    max-height: 360px;
+    border-radius: 8px;
+    background: #000;
+  }
+
   .ns-upload-placeholder {
     display: inline-block;
     border: 1px dashed var(--lg-border-strong);

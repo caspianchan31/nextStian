@@ -665,11 +665,15 @@ export function createDocsMcpServer(principal: Principal) {
     'create_asset_upload',
     {
       description:
-        'Issue a short-lived, single-use upload URL for an image asset (PNG, JPEG, WebP, GIF, or AVIF <= 10 MiB) in the target space. Requires write permission and respects allow_mcp_write. Proposal-mode keys can upload too (<= 5 MiB each, at most 20 images / 50 MiB waiting at once): the image is returned with pendingReview: true and only you and the reviewers can see it. Put its markdownRef in the content of your proposal; approving the proposal publishes the image with the page, rejecting it or leaving it unused for 24 hours deletes it.',
+        'Issue a short-lived, single-use upload URL for an image (PNG, JPEG, WebP, GIF, or AVIF <= 10 MiB) or a video (MP4, WebM, or MOV, <= maxVideoBytes, 500 MiB by default) in the target space. The type is read from the file bytes, not the name. Send the file with PUT <uploadUrl> and the raw bytes as the body (set Content-Length), or POST multipart/form-data with a "file" field; the link is checked before any bytes are read, used up when the upload starts, and must be started before expiresAt. Requires write permission and respects allow_mcp_write. The upload response has the final markdownRef: an image gives ![alt](url), a video gives <Video src="url" title="..." />, which plays with controls in .mdx pages (not .md). Proposal-mode keys can upload too: images <= 5 MiB each with at most 20 images / 50 MiB waiting at once, videos <= maxVideoBytes each with at most 3 videos / 1 GiB waiting at once. The file is returned with pendingReview: true and only you and the reviewers can see it. Put its markdownRef in the content of your proposal; approving the proposal publishes the file with the page, rejecting it or leaving it unused for 24 hours deletes it.',
       inputSchema: z.object({
         space: optionalSpace,
-        filename: z.string().min(1).max(200).describe('Image filename, e.g. "architecture.png"'),
-        alt: z.string().max(160).optional().describe('Optional Markdown alt text for the returned markdownRef'),
+        filename: z
+          .string()
+          .min(1)
+          .max(200)
+          .describe('File name with its real extension, e.g. "architecture.png" or "demo.mp4"; the extension picks the markdownRef form returned here'),
+        alt: z.string().max(160).optional().describe('Optional alt text (image) or title (video) for the returned markdownRef'),
         documentId: z.string().max(128).optional().describe('Optional page document ID to bind the asset to'),
         ttlSeconds: z
           .number()
@@ -701,6 +705,8 @@ export function createDocsMcpServer(principal: Principal) {
           space: issued.spaceSlug,
           filename: issued.filename,
           maxBytes: issued.maxBytes,
+          maxImageBytes: issued.maxImageBytes,
+          maxVideoBytes: issued.maxVideoBytes,
           expiresAt: issued.expiresAt,
           markdownRef: issued.markdownRef,
           ...(issued.pendingReview ? { pendingReview: true } : {}),
@@ -710,7 +716,7 @@ export function createDocsMcpServer(principal: Principal) {
   mcp.registerTool(
     'list_assets',
     {
-      description: 'List uploaded image assets in the target space (PNG, JPEG, WebP, GIF, AVIF)',
+      description: 'List uploaded image and video assets in the target space (PNG, JPEG, WebP, GIF, AVIF, MP4, WebM, MOV)',
       inputSchema: z.object({
         space: optionalSpace,
         documentId: z.string().max(128).optional().describe('Optional page document ID filter'),

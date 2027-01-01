@@ -1,63 +1,19 @@
+import { assertContentLengthWithin } from '@/lib/assets/magic';
+import { consumeAssetUploadTokenStream, precheckAssetUploadToken } from '@/lib/assets/service';
 import {
-  assertContentLengthWithin,
-  MAX_ASSET_BYTES,
-  MAX_MULTIPART_OVERHEAD_BYTES,
-  payloadTooLargeError,
-  readBoundedRequestBytes,
-} from '@/lib/assets/magic';
-import { consumeAssetUploadToken, precheckAssetUploadToken } from '@/lib/assets/service';
+  declaredContentLength,
+  multipartBodyLimit,
+  requestBodyStream,
+  streamMultipartFile,
+} from '@/lib/assets/upload-stream';
 import { errorResponse } from '@/lib/auth/guard';
 import { assertTrustedRequest } from '@/lib/auth/network';
-import { DocsError } from '@/lib/errors';
 
 export const dynamic = 'force-dynamic';
 
 type UploadTokenRouteContext = {
   params: Promise<{ token: string }>;
 };
-
-async function extractUploadBytes(
-  request: Request,
-  allowMultipart: boolean,
-  maxBytes: number,
-): Promise<Uint8Array> {
-  const effectiveMaxBytes = Math.min(maxBytes, MAX_ASSET_BYTES);
-  const effectiveMultipartMaxBytes = effectiveMaxBytes + MAX_MULTIPART_OVERHEAD_BYTES;
-  const contentType = request.headers.get('content-type') ?? '';
-  const isMultipart = contentType.toLowerCase().includes('multipart/form-data');
-
-  if (isMultipart && allowMultipart) {
-    assertContentLengthWithin(request.headers, effectiveMultipartMaxBytes, effectiveMaxBytes);
-    const rawBody = await readBoundedRequestBytes(
-      request,
-      effectiveMultipartMaxBytes,
-      effectiveMaxBytes,
-    );
-    const form = await new Response(Buffer.from(rawBody), {
-      headers: { 'content-type': contentType },
-    }).formData();
-
-    const fileEntry = form.get('file');
-    if (!(fileEntry instanceof Blob)) {
-      throw new DocsError('bad_request', 'Form field "file" is required');
-    }
-    if (fileEntry.size === 0) {
-      throw new DocsError('bad_request', 'Uploaded file is empty');
-    }
-    if (fileEntry.size > effectiveMaxBytes) {
-      throw payloadTooLargeError(effectiveMaxBytes);
-    }
-
-    const bytes = new Uint8Array(await fileEntry.arrayBuffer());
-    if (bytes.byteLength > effectiveMaxBytes) {
-      throw payloadTooLargeError(effectiveMaxBytes);
-    }
-    return bytes;
-  }
-
-  assertContentLengthWithin(request.headers, effectiveMaxBytes, effectiveMaxBytes);
-  return readBoundedRequestBytes(request, effectiveMaxBytes, effectiveMaxBytes);
-}
 
 async function handleTokenUpload(
   request: Request,
@@ -67,10 +23,23 @@ async function handleTokenUpload(
   try {
     assertTrustedRequest(request.headers);
     const { token } = await context.params;
-    // Validate token existence/unused/unexpired BEFORE reading or buffering any request body bytes.
+    // Validate token existence/unused/unexpired BEFORE reading any request body bytes.
     const { maxBytes } = await precheckAssetUploadToken(token);
-    const bytes = await extractUploadBytes(request, allowMultipart, maxBytes);
-    const result = await consumeAssetUploadToken(token, bytes);
+    const contentType = request.headers.get('content-type') ?? '';
+    const isMultipart = contentType.toLowerCase().includes('multipart/form-data');
+
+    let result;
+    if (isMultipart && allowMultipart) {
+      assertContentLengthWithin(request.headers, multipartBodyLimit(maxBytes), maxBytes);
+      ({ result } = await streamMultipartFile(request, maxBytes, (file) => consumeAssetUploadTokenStream(token, file)));
+    } else {
+      assertContentLengthWithin(request.headers, maxBytes, maxBytes);
+      result = await consumeAssetUploadTokenStream(token, {
+        filename: 'upload',
+        body: requestBodyStream(request),
+        declaredBytes: declaredContentLength(request.headers),
+      });
+    }
 
     return Response.json(result, {
       status: 201,

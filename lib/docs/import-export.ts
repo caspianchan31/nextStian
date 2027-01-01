@@ -7,10 +7,12 @@ import { inflateSync, strToU8, Zip, ZipDeflate, ZipPassThrough, zipSync, type Zi
 import {
   AssetStatusError,
   isAllowedAssetMimeType,
-  MAX_ASSET_BYTES,
+  isVideoMimeType,
+  MAX_IMAGE_BYTES,
   storageUnavailableError,
 } from '../assets/magic';
-import { getAssetStorageDriver } from '../assets/storage';
+import { getAssetStorageDriver, readAssetStream } from '../assets/storage';
+import { streamChunks } from '../assets/migrate';
 import { sanitizeErrorForLog } from '../auth/guard';
 import {
   canReadSpaceWithRole,
@@ -50,15 +52,18 @@ import {
   MANIFEST_FILE,
   MAX_BUNDLE_ASSET_BYTES,
   MAX_BUNDLE_ASSETS,
+  MAX_BUNDLE_VIDEO_BYTES,
+  maxBundleEntryBytes,
   parseExportManifest,
   planBundleAssets,
   referencedAssetIds,
   rewriteLinksForExport,
+  skippedBundleAssets,
   type BundleAssetPlan,
   type BundleInput,
   type ExportAsset,
+  type SkippedExportAsset,
 } from './bundle-assets';
-import { sha256Hex } from '../backup/bundle';
 
 const NOT_FOUND_MESSAGE = 'Document or space not found';
 
@@ -142,6 +147,11 @@ export interface ImportResult {
    * or `image_without_manifest` (an image outside an export with images).
    */
   skippedFiles: SkippedImportFile[];
+  /**
+   * Videos the export left out (listed in its `manifest.json`). Pages keep their absolute links
+   * to the exported space, which only play where that space and video still exist.
+   */
+  skippedAssets?: SkippedExportAsset[];
   errors: Array<{ path: string; message: string }>;
 }
 
@@ -1122,6 +1132,9 @@ async function applyImportNow(
     importedMeta,
     ...(plan ? { importedAssets: plan.count } : {}),
     skippedFiles,
+    ...(bundle && skippedBundleAssets(bundle.manifest).length > 0
+      ? { skippedAssets: skippedBundleAssets(bundle.manifest) }
+      : {}),
     errors: [],
   };
 }
@@ -1274,7 +1287,8 @@ interface ZipEntryInfo {
 const MAX_CENTRAL_DIRECTORY_BYTES = 16 * 1024 * 1024;
 
 function imagesTooLargeError(name: string): DocsError {
-  const message = `Images in the ZIP exceed the ${MAX_BUNDLE_ASSET_BYTES / (1024 * 1024)} MiB limit (${MAX_ASSET_BYTES / (1024 * 1024)} MiB per image)`;
+  const mib = (bytes: number) => bytes / (1024 * 1024);
+  const message = `Images and videos in the ZIP exceed the ${mib(MAX_BUNDLE_ASSET_BYTES)} MiB limit (${mib(MAX_IMAGE_BYTES)} MiB per image, ${mib(MAX_BUNDLE_VIDEO_BYTES)} MiB per video)`;
   return new DocsError('bad_request', message, { errors: [{ path: name, message }] });
 }
 
@@ -1530,7 +1544,7 @@ function scanZipArchive(source: ZipSource): ZipEntryInfo[] {
     const effectiveSize = Math.max(compressedSize, uncompressedSize);
     if (isBundleAssetEntryName(name)) {
       totalAssetBytes += effectiveSize;
-      if (effectiveSize > MAX_ASSET_BYTES || totalAssetBytes > MAX_BUNDLE_ASSET_BYTES) {
+      if (effectiveSize > maxBundleEntryBytes(name) || totalAssetBytes > MAX_BUNDLE_ASSET_BYTES) {
         throw imagesTooLargeError(name);
       }
     } else if ((totalEffectiveBytes += effectiveSize) > MAX_IMPORT_TOTAL_BYTES) {
@@ -1707,7 +1721,7 @@ async function importFromZipSource(source: ZipSource, options?: ImportOptions): 
     const isAsset = isBundleAssetEntryName(file.name);
     if (isAsset) {
       totalAssetBytes += effectiveSize;
-      if (effectiveSize > MAX_ASSET_BYTES || totalAssetBytes > MAX_BUNDLE_ASSET_BYTES) {
+      if (effectiveSize > maxBundleEntryBytes(file.name) || totalAssetBytes > MAX_BUNDLE_ASSET_BYTES) {
         throw imagesTooLargeError(file.name);
       }
     } else if ((totalFilterBytes += effectiveSize) > MAX_IMPORT_TOTAL_BYTES) {
@@ -2132,6 +2146,23 @@ export async function exportToZipStreamWithAssets(
   principal: Principal,
   spaceSlug?: string,
 ): Promise<ReadableStream<Uint8Array>> {
+  return (await prepareExportWithAssets(principal, spaceSlug)).stream;
+}
+
+export interface ExportWithAssets {
+  stream: ReadableStream<Uint8Array>;
+  /** Linked videos left out of the archive, also listed in its `manifest.json`. */
+  skipped: SkippedExportAsset[];
+}
+
+/**
+ * {@link exportToZipStreamWithAssets} that also says which videos were left out. Every linked image
+ * must fit, else the export fails with 413. Videos are added, smallest ID first, while each is at
+ * most {@link MAX_BUNDLE_VIDEO_BYTES} and the archive stays within {@link MAX_BUNDLE_ASSET_BYTES}
+ * and {@link MAX_BUNDLE_ASSETS}; the rest are listed in `assets.skipped` and keep their absolute links.
+ * Videos are streamed into the archive, never held whole.
+ */
+export async function prepareExportWithAssets(principal: Principal, spaceSlug?: string): Promise<ExportWithAssets> {
   const collected = await collectSpaceExportFiles(principal, spaceSlug);
   const db = await ensureDbReady();
   const pathByDocId = new Map([...collected.docIdByPath].map(([docPath, id]) => [id, docPath]));
@@ -2168,23 +2199,50 @@ export async function exportToZipStreamWithAssets(
   const readable = rows
     .filter((row) => isAllowedAssetMimeType(row.mimeType) && (!row.documentId || pathByDocId.has(row.documentId)))
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  const assetBytes = readable.reduce((sum, row) => sum + row.sizeBytes, 0);
-  if (assetBytes > MAX_BUNDLE_ASSET_BYTES || readable.length > MAX_BUNDLE_ASSETS) {
-    throw exportTooLargeError(assetBytes, readable.length);
+  const images = readable.filter((row) => !isVideoMimeType(row.mimeType));
+  const imageBytes = images.reduce((sum, row) => sum + row.sizeBytes, 0);
+  if (imageBytes > MAX_BUNDLE_ASSET_BYTES || images.length > MAX_BUNDLE_ASSETS) {
+    throw exportTooLargeError(imageBytes, images.length);
   }
+  let bundledBytes = imageBytes;
+  let bundledCount = images.length;
+  const skipped: SkippedExportAsset[] = [];
+  const included = readable.filter((row) => {
+    if (!isVideoMimeType(row.mimeType)) return true;
+    const skip = (reason: SkippedExportAsset['reason']) => {
+      skipped.push({ id: row.id, filename: row.filename, mimeType: row.mimeType as SkippedExportAsset['mimeType'], bytes: row.sizeBytes, reason });
+      return false;
+    };
+    if (row.sizeBytes > MAX_BUNDLE_VIDEO_BYTES) return skip('too_large');
+    if (bundledBytes + row.sizeBytes > MAX_BUNDLE_ASSET_BYTES || bundledCount + 1 > MAX_BUNDLE_ASSETS) {
+      return skip('bundle_limit');
+    }
+    bundledBytes += row.sizeBytes;
+    bundledCount += 1;
+    return true;
+  });
 
   const driver = getAssetStorageDriver();
-  const load = async (storageKey: string): Promise<Uint8Array | null> => {
+  const storageError = (error: unknown): never => {
+    if (error instanceof DocsError) throw error;
+    console.error('[export] storage_get_failed', sanitizeErrorForLog(error));
+    throw storageUnavailableError('read');
+  };
+  /** The chunks of one stored file: images are read whole, videos as a stream. */
+  const open = async (row: (typeof included)[number]): Promise<AsyncIterable<Uint8Array> | null> => {
     try {
-      return await driver.get(storageKey);
+      if (!isVideoMimeType(row.mimeType)) {
+        const bytes = await driver.get(row.storageKey);
+        return bytes ? oneChunk(bytes) : null;
+      }
+      const stream = await readAssetStream(driver, row.storageKey);
+      return stream ? guardStorageErrors(streamChunks(stream.body), storageError) : null;
     } catch (error) {
-      if (error instanceof DocsError) throw error;
-      console.error('[export] storage_get_failed', sanitizeErrorForLog(error));
-      throw storageUnavailableError('read');
+      return storageError(error);
     }
   };
-  // Read the first image before the response starts, so an unreachable store fails with a clear error.
-  const firstBytes = readable.length > 0 ? await load(readable[0].storageKey) : null;
+  // Open the first file before the response starts, so an unreachable store fails with a clear error.
+  const firstChunks = included.length > 0 ? await open(included[0]) : null;
 
   const chunks: Uint8Array[] = [];
   let zipError: Error | null = null;
@@ -2202,22 +2260,34 @@ export async function exportToZipStreamWithAssets(
     const keyById = new Map<string, string>();
     const listed: ExportAsset[] = [];
     const missing: string[] = [];
-    for (const [index, row] of readable.entries()) {
-      const bytes = index === 0 ? firstBytes : await load(row.storageKey);
-      if (!bytes || !isAllowedAssetMimeType(row.mimeType)) {
+    for (const [index, row] of included.entries()) {
+      const source = index === 0 ? firstChunks : await open(row);
+      if (!source || !isAllowedAssetMimeType(row.mimeType)) {
         missing.push(row.id);
         continue;
       }
       const key = assetKeyFor(row.id, row.mimeType);
-      addFile(`${BUNDLE_ASSETS_DIR}/${key}`, bytes, false);
+      const entry = new ZipPassThrough(`${BUNDLE_ASSETS_DIR}/${key}`);
+      zip.add(entry);
+      const hash = createHash('sha256');
+      let bytes = 0;
+      const limit = isVideoMimeType(row.mimeType) ? MAX_BUNDLE_VIDEO_BYTES : MAX_IMAGE_BYTES;
+      for await (const chunk of source) {
+        bytes += chunk.byteLength;
+        if (bytes > limit) throw new Error(`Stored file ${key} is larger than its recorded size`);
+        hash.update(chunk);
+        entry.push(chunk, false);
+        yield;
+      }
+      entry.push(new Uint8Array(0), true);
       keyById.set(row.id, key);
       listed.push({
         key,
         id: row.id,
         filename: row.filename,
         mimeType: row.mimeType,
-        bytes: bytes.byteLength,
-        sha256: sha256Hex(bytes),
+        bytes,
+        sha256: hash.digest('hex'),
         page: row.documentId ? (pathByDocId.get(row.documentId) ?? null) : null,
       });
       yield;
@@ -2235,13 +2305,14 @@ export async function exportToZipStreamWithAssets(
       docs: collected.exportedDocs,
       files: listed,
       missing,
+      skipped,
     });
     addFile(MANIFEST_FILE, strToU8(`${JSON.stringify(manifest, null, 2)}\n`), true);
   }
 
   const steps = produce();
   let finished = false;
-  return new ReadableStream<Uint8Array>({
+  const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         while (chunks.length === 0 && !finished) {
@@ -2263,4 +2334,22 @@ export async function exportToZipStreamWithAssets(
       await steps.return();
     },
   });
+  return { stream, skipped };
 }
+
+async function* oneChunk(bytes: Uint8Array): AsyncGenerator<Uint8Array> {
+  yield bytes;
+}
+
+/** Store errors while a video streams become the same 503 as a failed open. */
+async function* guardStorageErrors(
+  chunks: AsyncIterable<Uint8Array>,
+  onError: (error: unknown) => never,
+): AsyncGenerator<Uint8Array> {
+  try {
+    yield* chunks;
+  } catch (error) {
+    onError(error);
+  }
+}
+

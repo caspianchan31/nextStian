@@ -18,7 +18,7 @@ import { spaceDocUrl } from './paths';
 import { isSafeUrl, parseBody, splitFrontmatter, type MdNode } from './validate';
 
 /** Bump when extraction changes, so existing rows are rebuilt. */
-export const LINK_INDEXER_VERSION = 1;
+export const LINK_INDEXER_VERSION = 2;
 /** Links kept per page. A page with more is marked truncated. */
 export const MAX_LINKS_PER_PAGE = 1000;
 const MAX_HREF_LENGTH = 2048;
@@ -165,6 +165,7 @@ export function extractPageLinks(content: string, path: string, spaceSlug: strin
       case 'mdxJsxFlowElement':
       case 'mdxJsxTextElement':
         if (node.name === 'Card') add(node, attribute(node, 'href'), attribute(node, 'title') ?? '');
+        if (node.name === 'Video') add(node, attribute(node, 'src'), attribute(node, 'title') ?? '');
         break;
     }
     node.children?.forEach(visit);

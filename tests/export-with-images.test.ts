@@ -7,12 +7,17 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import { GET as adminExportGet } from '@/app/api/admin/export/route';
 import { POST as adminImportPost } from '@/app/api/admin/import/route';
 import { deleteAsset, getAssetContent, uploadAsset } from '@/lib/assets/service';
-import { setAssetStorageDriverForTests } from '@/lib/assets/storage';
+import { createLocalAssetStorageDriver, setAssetStorageDriverForTests } from '@/lib/assets/storage';
 import * as principalMod from '@/lib/auth/principal';
 import { createUserPrincipal } from '@/lib/auth/types';
 import { manifestChecksum, setChecksum, sha256Hex } from '@/lib/backup/bundle';
 import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema, type AppDb } from '@/lib/db';
-import { exportToZipStreamWithAssets, importFromZip, importFromZipFile } from '@/lib/docs/import-export';
+import {
+  exportToZipStreamWithAssets,
+  importFromZip,
+  importFromZipFile,
+  prepareExportWithAssets,
+} from '@/lib/docs/import-export';
 import { updatePageAccess } from '@/lib/docs/page-permissions';
 import { createSpace } from '@/lib/spaces/service';
 
@@ -21,6 +26,15 @@ const PNG = new Uint8Array([
   0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
 ]);
 const png = (tag: number) => new Uint8Array([...PNG, tag]);
+
+/** A minimal MP4: an `ftyp` box with the `isom` brand, then filler. */
+const mp4 = (tag: number, filler = 64) =>
+  new Uint8Array([
+    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00,
+    0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x31,
+    ...new Array<number>(filler).fill(tag),
+  ]);
+const MIB = 1024 * 1024;
 
 const owner = createUserPrincipal({ id: 'img-owner', email: 'owner@example.com', name: 'Owner', role: 'owner' });
 const viewer = createUserPrincipal({ id: 'img-viewer', email: 'viewer@example.com', name: 'Viewer', role: 'member' });
@@ -48,6 +62,29 @@ async function docByPath(spaceId: string, docPath: string) {
 async function exportBytes(principal = owner, space = 'main') {
   return new Uint8Array(await new Response(await exportToZipStreamWithAssets(principal, space)).arrayBuffer());
 }
+
+/**
+ * Stores a video in the main space without going through upload. `recordedBytes` lets a test
+ * claim a large size without writing it: export decides what to pack from the recorded size.
+ */
+async function addVideo(id: string, bytes: Uint8Array, recordedBytes = bytes.byteLength, filename = `${id}.mp4`) {
+  const storageKey = `${DEFAULT_SPACE_ID}/${id}.mp4`;
+  await createLocalAssetStorageDriver(assetsDir).put(storageKey, bytes, 'video/mp4');
+  await db.insert(schema.assets).values({
+    id,
+    spaceId: DEFAULT_SPACE_ID,
+    filename,
+    mimeType: 'video/mp4',
+    sizeBytes: recordedBytes,
+    sha256: sha256Hex(bytes),
+    storageKey,
+    uploadedByType: 'user',
+    uploadedById: owner.userId,
+    uploadedByName: 'Owner',
+  });
+}
+
+const video = (space: string, id: string, title = 'clip') => `<Video src="${url(space, id)}" title="${title}" />`;
 
 function readManifest(entries: Record<string, Uint8Array>) {
   return JSON.parse(strFromU8(entries['manifest.json'])) as {
@@ -181,6 +218,99 @@ describe('export with images — round trip', () => {
     });
     expect(await db.select().from(schema.assets)).toHaveLength(0);
   });
+});
+
+describe('export with images — videos', () => {
+  it('packs small videos, lists large ones as skipped, and imports both ways', async () => {
+    const clip = mp4(1, 200_000);
+    await addVideo('ast_clipsmall', clip);
+    await addVideo('ast_cliphuge', mp4(2), 30 * MIB, 'huge.mp4');
+    await seedPages('main', {
+      'index.mdx': page('Home', `${video('main', 'ast_clipsmall')}\n\n${video('main', 'ast_cliphuge', 'huge')}`),
+    });
+
+    const { stream, skipped } = await prepareExportWithAssets(owner, 'main');
+    expect(skipped).toEqual([
+      { id: 'ast_cliphuge', filename: 'huge.mp4', mimeType: 'video/mp4', bytes: 30 * MIB, reason: 'too_large' },
+    ]);
+    const zip = new Uint8Array(await new Response(stream).arrayBuffer());
+    const entries = unzipSync(zip);
+    expect(Object.keys(entries).sort()).toEqual(['assets/ast_clipsmall.mp4', 'index.mdx', 'manifest.json']);
+    expect(entries['assets/ast_clipsmall.mp4']).toEqual(clip);
+    const home = strFromU8(entries['index.mdx']);
+    expect(home).toContain('<Video src="assets/ast_clipsmall.mp4" title="clip" />');
+    expect(home).toContain(video('main', 'ast_cliphuge', 'huge'));
+    const manifest = JSON.parse(strFromU8(entries['manifest.json']));
+    expect(manifest.assets.files).toEqual([
+      expect.objectContaining({ key: 'ast_clipsmall.mp4', mimeType: 'video/mp4', bytes: clip.byteLength, sha256: sha256Hex(clip) }),
+    ]);
+    expect(manifest.assets.skipped).toEqual(skipped);
+    expect(manifest.checksum).toBe(manifestChecksum(manifest));
+
+    const copy = await createSpace(owner, { slug: 'copy', name: 'Copy', visibility: 'private' });
+    const result = await importFromZip(zip, { spaceSlug: 'copy', principal: owner });
+    expect(result).toMatchObject({ importedDocs: 1, importedAssets: 1, skippedAssets: skipped, errors: [] });
+    const [copied] = await db.select().from(schema.assets).where(eq(schema.assets.spaceId, copy.id));
+    expect(copied).toMatchObject({ mimeType: 'video/mp4', sizeBytes: clip.byteLength, sha256: sha256Hex(clip) });
+    expect(await createLocalAssetStorageDriver(assetsDir).get(copied!.storageKey)).toEqual(clip);
+    const copiedHome = (await docByPath(copy.id, 'index.mdx')).content;
+    expect(copiedHome).toContain(video('copy', copied!.id));
+    expect(copiedHome).toContain(video('main', 'ast_cliphuge', 'huge'));
+  }, 60_000);
+
+  it('skips videos that would take the archive over the bundle limit but keeps every image', async () => {
+    const wide = (await uploadAsset(owner, 'main', { filename: 'wide.png', bytes: png(20) })).asset;
+    const ids = ['ast_v1', 'ast_v2', 'ast_v3', 'ast_v4', 'ast_v5'];
+    for (const [index, id] of ids.entries()) await addVideo(id, mp4(index), 24 * MIB);
+    await seedPages('main', { 'index.mdx': page('Home', [`![w](${url('main', wide.id)})`, ...ids.map((id) => video('main', id))].join('\n\n')) });
+
+    const { stream, skipped } = await prepareExportWithAssets(owner, 'main');
+    expect(skipped.map((item) => [item.id, item.reason])).toEqual([['ast_v5', 'bundle_limit']]);
+    const entries = unzipSync(new Uint8Array(await new Response(stream).arrayBuffer()));
+    expect(Object.keys(entries).filter((name) => name.startsWith('assets/')).sort()).toEqual(
+      [`assets/${wide.id}.png`, ...ids.slice(0, 4).map((id) => `assets/${id}.mp4`)].sort(),
+    );
+  });
+
+  it('reports skipped videos from the export route', async () => {
+    vi.spyOn(principalMod, 'requireUser').mockResolvedValue(owner);
+    await addVideo('ast_routehuge', mp4(3), 26 * MIB);
+    await seedPages('main', { 'index.mdx': page('Home', video('main', 'ast_routehuge')) });
+    const res = await adminExportGet(
+      new Request('http://127.0.0.1:3000/api/admin/export?space=main&assets=1', {
+        headers: { host: '127.0.0.1:3000', origin: 'http://127.0.0.1:3000' },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get('x-nextstian-skipped-assets')).toBe('1');
+    await res.arrayBuffer();
+  });
+
+  it('refuses a listed video whose bytes are not a video', async () => {
+    await addVideo('ast_fake', mp4(4));
+    await seedPages('main', { 'index.mdx': page('Home', video('main', 'ast_fake')) });
+    const entries = unzipSync(await exportBytes());
+    const junk = new TextEncoder().encode('<html>not a video</html>'.padEnd(88, ' '));
+    const forged = JSON.parse(strFromU8(entries['manifest.json']));
+    forged.assets.files[0].bytes = junk.byteLength;
+    forged.assets.files[0].sha256 = sha256Hex(junk);
+    forged.assets.sha256 = setChecksum(forged.assets.files);
+    forged.checksum = manifestChecksum(forged);
+    const zip = zipSync({ ...entries, 'assets/ast_fake.mp4': junk, 'manifest.json': strToU8(JSON.stringify(forged)) });
+    const target = await createSpace(owner, { slug: 'target', name: 'Target', visibility: 'private' });
+    await expect(importFromZip(zip, { spaceSlug: 'target', principal: owner })).rejects.toThrow(/not a supported image or video/);
+    expect(await db.select().from(schema.assets).where(eq(schema.assets.spaceId, target.id))).toHaveLength(0);
+  });
+
+  it('refuses a video entry over the per-video import limit before reading it', async () => {
+    const entries = {
+      'index.mdx': strToU8(page('Home', '<Video src="assets/ast_big.mp4" title="big" />')),
+      'assets/ast_big.mp4': new Uint8Array(25 * MIB + 1),
+    };
+    await expect(importFromZip(zipSync(entries, { level: 0 }), { spaceSlug: 'main', principal: owner })).rejects.toThrow(
+      /25 MiB per video/,
+    );
+  }, 60_000);
 });
 
 describe('export with images — permissions and isolation', () => {

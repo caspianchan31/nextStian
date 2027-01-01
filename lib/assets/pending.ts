@@ -4,7 +4,7 @@ import type { ApiKeyPrincipal, Principal, SpaceRole, SpaceVisibility, UserPrinci
 import { schema, type AppDbOrTx } from '../db';
 import { referencedAssetIds } from '../docs/bundle-assets';
 import { canReadPageChain, listPagePermissionsForSpace, type PagePermissionDocument } from '../docs/page-permissions';
-import { AssetStatusError, payloadTooLargeError } from './magic';
+import { AssetStatusError, isVideoMimeType, maxVideoBytes, payloadTooLargeError } from './magic';
 
 /** Largest image a proposal-mode key or OAuth grant may upload before review. */
 export const PENDING_ASSET_MAX_BYTES = 5 * 1024 * 1024;
@@ -12,8 +12,22 @@ export const PENDING_ASSET_MAX_BYTES = 5 * 1024 * 1024;
 export const PENDING_ASSET_MAX_COUNT = 20;
 /** Total size of the unreviewed images one proposal-mode key or OAuth grant may hold. */
 export const PENDING_ASSET_MAX_TOTAL_BYTES = 50 * 1024 * 1024;
+/** Unreviewed videos one proposal-mode key or OAuth grant may hold at a time. Counted apart from images. */
+export const PENDING_VIDEO_MAX_COUNT = 3;
+/** Total size of the unreviewed videos one proposal-mode key or OAuth grant may hold. */
+export const PENDING_VIDEO_MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
 /** Hours an unreviewed image may stay unused by any pending proposal before it is deleted. */
 export const PENDING_ASSET_UNUSED_HOURS = 24;
+
+/** Largest unreviewed file of this type: 5 MiB for images, the normal video limit for videos. */
+export function pendingMaxBytesFor(mimeType: string): number {
+  return isVideoMimeType(mimeType) ? Math.min(maxVideoBytes(), PENDING_VIDEO_MAX_TOTAL_BYTES) : PENDING_ASSET_MAX_BYTES;
+}
+
+/** Largest unreviewed file of any type, the size an upload link for a proposal-mode key allows. */
+export function pendingMaxUploadBytes(): number {
+  return Math.max(PENDING_ASSET_MAX_BYTES, pendingMaxBytesFor('video/mp4'));
+}
 
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -64,12 +78,20 @@ export async function canReviewPendingAsset(
 }
 
 /**
- * Rejects an upload that would take the owner over the unreviewed-image limits. Call inside the
- * transaction that inserts the asset; the lock keeps parallel uploads from passing together.
+ * Rejects an upload that would take the owner over the unreviewed limits for its type (images and
+ * videos are counted apart). Call inside the transaction that inserts the asset; the lock keeps
+ * parallel uploads from passing together.
  */
-export async function assertPendingQuotaTx(tx: AppDbOrTx, owner: string, addBytes: number): Promise<void> {
-  if (addBytes > PENDING_ASSET_MAX_BYTES) {
-    throw payloadTooLargeError(PENDING_ASSET_MAX_BYTES);
+export async function assertPendingQuotaTx(
+  tx: AppDbOrTx,
+  owner: string,
+  addBytes: number,
+  mimeType: string = 'image/png',
+): Promise<void> {
+  const video = isVideoMimeType(mimeType);
+  const maxBytes = pendingMaxBytesFor(mimeType);
+  if (addBytes > maxBytes) {
+    throw payloadTooLargeError(maxBytes);
   }
   await lockPendingOwnerTx(tx, owner);
   const [usage] = await tx
@@ -78,16 +100,25 @@ export async function assertPendingQuotaTx(tx: AppDbOrTx, owner: string, addByte
       bytes: sql<number>`coalesce(sum(${schema.assets.sizeBytes}), 0)::bigint`,
     })
     .from(schema.assets)
-    .where(and(eq(schema.assets.pendingOwner, owner), isNull(schema.assets.deletedAt)));
+    .where(
+      and(
+        eq(schema.assets.pendingOwner, owner),
+        isNull(schema.assets.deletedAt),
+        video ? sql`${schema.assets.mimeType} like 'video/%'` : sql`${schema.assets.mimeType} not like 'video/%'`,
+      ),
+    );
   const count = Number(usage?.count ?? 0);
   const bytes = Number(usage?.bytes ?? 0);
-  if (count + 1 > PENDING_ASSET_MAX_COUNT || bytes + addBytes > PENDING_ASSET_MAX_TOTAL_BYTES) {
+  const maxCount = video ? PENDING_VIDEO_MAX_COUNT : PENDING_ASSET_MAX_COUNT;
+  const maxTotalBytes = video ? PENDING_VIDEO_MAX_TOTAL_BYTES : PENDING_ASSET_MAX_TOTAL_BYTES;
+  const noun = video ? 'videos' : 'images';
+  if (count + 1 > maxCount || bytes + addBytes > maxTotalBytes) {
     throw new AssetStatusError(
       413,
       'pending_quota_exceeded',
       'bad_request',
-      `Too many images are waiting for review (at most ${PENDING_ASSET_MAX_COUNT} images and ${Math.floor(PENDING_ASSET_MAX_TOTAL_BYTES / (1024 * 1024))} MiB). Reuse uploaded images or wait for proposals to be reviewed.`,
-      { pendingCount: count, pendingBytes: bytes, maxCount: PENDING_ASSET_MAX_COUNT, maxTotalBytes: PENDING_ASSET_MAX_TOTAL_BYTES },
+      `Too many ${noun} are waiting for review (at most ${maxCount} ${noun} and ${Math.floor(maxTotalBytes / (1024 * 1024))} MiB). Reuse uploaded ${noun} or wait for proposals to be reviewed.`,
+      { pendingCount: count, pendingBytes: bytes, maxCount, maxTotalBytes },
     );
   }
 }

@@ -3,15 +3,18 @@ import path from 'node:path';
 import { and, eq, inArray, isNull } from 'drizzle-orm';
 import {
   ALLOWED_ASSET_MIME_TYPES,
+  ASSET_EXT_PATTERN,
   buildAssetUrl,
-  detectImageMagic,
-  MAX_ASSET_BYTES,
+  detectAssetMagic,
+  EXT_BY_MIME,
+  isVideoMimeType,
+  MAX_IMAGE_BYTES,
+  maxBytesForMime,
   sanitizeAssetFilename,
   storageUnavailableError,
-  type AllowedAssetExt,
   type AllowedAssetMimeType,
 } from '../assets/magic';
-import { getAssetStorageDriver } from '../assets/storage';
+import { getAssetStorageDriver, writeAssetStream } from '../assets/storage';
 import { sanitizeErrorForLog } from '../auth/guard';
 import type { ActorInfo } from '../auth/types';
 import {
@@ -30,25 +33,24 @@ import { normalizeDocPath } from './paths';
 
 export { BUNDLE_ASSETS_DIR, MANIFEST_FILE };
 
-/** Images one export with images may carry. Import accepts the same, so every export can be imported back. */
+/** Attachments one export with images may carry. Import accepts the same, so every export can be imported back. */
 export const MAX_BUNDLE_ASSET_BYTES = 100 * 1024 * 1024;
 export const MAX_BUNDLE_ASSETS = 2000;
+/**
+ * Largest video an export carries. Import reads one attachment into memory at a time, so larger
+ * videos are listed in `assets.skipped` instead and their pages keep the absolute link.
+ */
+export const MAX_BUNDLE_VIDEO_BYTES = 25 * 1024 * 1024;
 
 const EXPORT_FORMAT = 'nextstian-export';
 const EXPORT_FORMAT_VERSION = 1;
 const SHA256 = /^[0-9a-f]{64}$/;
 const ASSET_ID = /^[A-Za-z0-9_-]{1,128}$/;
-const ASSET_KEY = /^([A-Za-z0-9_-]{1,128})\.(png|jpg|webp|gif|avif)$/;
-const BUNDLE_ASSET_ENTRY = /^(?:[^/]+\/)?assets\/[A-Za-z0-9_-]{1,128}\.(?:png|jpg|webp|gif|avif)$/;
+const ASSET_KEY = new RegExp(`^([A-Za-z0-9_-]{1,128})\\.(${ASSET_EXT_PATTERN})$`);
+const BUNDLE_ASSET_ENTRY = new RegExp(`^(?:[^/]+\\/)?assets\\/[A-Za-z0-9_-]{1,128}\\.(?:${ASSET_EXT_PATTERN})$`);
+const VIDEO_ENTRY = /\.(?:mp4|webm|mov)$/;
 const MANIFEST_ENTRY = /^(?:[^/]+\/)?manifest\.json$/;
-
-const EXT_BY_MIME: Record<AllowedAssetMimeType, AllowedAssetExt> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-  'image/avif': 'avif',
-};
+const SKIP_REASONS = ['too_large', 'bundle_limit'] as const;
 
 export interface ExportAsset extends BundleAsset {
   /** `<id>.<ext>`, the file name under `assets/`. */
@@ -58,6 +60,19 @@ export interface ExportAsset extends BundleAsset {
   mimeType: AllowedAssetMimeType;
   /** The exported page the image belongs to, or `null` for a space-wide image. */
   page: string | null;
+}
+
+/**
+ * A linked video left out of the archive: `too_large` is over {@link MAX_BUNDLE_VIDEO_BYTES},
+ * `bundle_limit` would take the archive over {@link MAX_BUNDLE_ASSET_BYTES} or {@link MAX_BUNDLE_ASSETS}.
+ * Pages keep linking to it at its address in the exported space.
+ */
+export interface SkippedExportAsset {
+  id: string;
+  filename: string;
+  mimeType: AllowedAssetMimeType;
+  bytes: number;
+  reason: (typeof SKIP_REASONS)[number];
 }
 
 export interface ExportManifest {
@@ -75,6 +90,8 @@ export interface ExportManifest {
     files: ExportAsset[];
     /** IDs of referenced images whose stored file was already gone. */
     missing: string[];
+    /** Videos not in the archive. Absent when none were left out. */
+    skipped?: SkippedExportAsset[];
   };
   checksum: string;
 }
@@ -85,6 +102,15 @@ export function isBundleAssetEntryName(name: string): boolean {
 
 export function isManifestEntryName(name: string): boolean {
   return MANIFEST_ENTRY.test(name);
+}
+
+async function* oneChunk(bytes: Uint8Array): AsyncGenerator<Uint8Array> {
+  yield bytes;
+}
+
+/** Largest size one `assets/` entry of an import may have. */
+export function maxBundleEntryBytes(name: string): number {
+  return VIDEO_ENTRY.test(name) ? MAX_BUNDLE_VIDEO_BYTES : MAX_IMAGE_BYTES;
 }
 
 export function assetKeyFor(id: string, mimeType: AllowedAssetMimeType): string {
@@ -102,8 +128,10 @@ function spaceAssetUrlPattern(spaceSlug: string): RegExp {
   );
 }
 
-const RELATIVE_ASSET_LINK =
-  /(?<![\w./-])((?:\.\.\/)*(?:\.\/)?assets\/([A-Za-z0-9_-]{1,128}\.(?:png|jpg|webp|gif|avif)))(?![\w-])/g;
+const RELATIVE_ASSET_LINK = new RegExp(
+  String.raw`(?<![\w./-])((?:\.\.\/)*(?:\.\/)?assets\/([A-Za-z0-9_-]{1,128}\.(?:${ASSET_EXT_PATTERN})))(?![\w-])`,
+  'g',
+);
 
 /** IDs of this space's images that a page's source links to. Links into other spaces are left alone. */
 export function referencedAssetIds(content: string, spaceSlug: string): string[] {
@@ -141,8 +169,10 @@ export function buildExportManifest(fields: {
   docs: number;
   files: ExportAsset[];
   missing: string[];
+  skipped?: SkippedExportAsset[];
 }): ExportManifest {
   const files = [...fields.files].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const skipped = [...(fields.skipped ?? [])].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const body = {
     format: EXPORT_FORMAT,
     formatVersion: EXPORT_FORMAT_VERSION,
@@ -156,6 +186,7 @@ export function buildExportManifest(fields: {
       sha256: setChecksum(files),
       files,
       missing: [...fields.missing].sort(),
+      ...(skipped.length > 0 ? { skipped } : {}),
     },
   } as const;
   return { ...body, checksum: manifestChecksum(body) };
@@ -216,7 +247,8 @@ export function parseExportManifest(text: string): ExportManifest | null {
     ) {
       throw invalidManifest(`image "${key}" has an unsupported type`);
     }
-    if (typeof bytes !== 'number' || !Number.isInteger(bytes) || bytes < 1 || bytes > MAX_ASSET_BYTES) {
+    const maxBytes = isVideoMimeType(mimeType) ? MAX_BUNDLE_VIDEO_BYTES : MAX_IMAGE_BYTES;
+    if (typeof bytes !== 'number' || !Number.isInteger(bytes) || bytes < 1 || bytes > maxBytes) {
       throw invalidManifest(`image "${key}" has an invalid size`);
     }
     if (typeof sha256 !== 'string' || !SHA256.test(sha256)) {
@@ -251,7 +283,35 @@ export function parseExportManifest(text: string): ExportManifest | null {
   if (assets.count !== files.length || assets.sha256 !== setChecksum(files)) {
     throw invalidManifest('the image list does not match its count or checksum');
   }
+  if (assets.skipped !== undefined) parseSkipped(assets.skipped);
   return raw as unknown as ExportManifest;
+}
+
+function parseSkipped(value: unknown): SkippedExportAsset[] {
+  if (!Array.isArray(value) || value.length > MAX_BUNDLE_ASSETS) throw invalidManifest('the skipped video list is invalid');
+  return value.map((item) => {
+    if (
+      !isRecord(item) ||
+      typeof item.id !== 'string' ||
+      !ASSET_ID.test(item.id) ||
+      typeof item.filename !== 'string' ||
+      item.filename.length > 255 ||
+      item.filename.includes('\0') ||
+      !isVideoMimeType(item.mimeType) ||
+      typeof item.bytes !== 'number' ||
+      !Number.isInteger(item.bytes) ||
+      item.bytes < 1 ||
+      !(SKIP_REASONS as readonly unknown[]).includes(item.reason)
+    ) {
+      throw invalidManifest('a skipped video entry is invalid');
+    }
+    return item as unknown as SkippedExportAsset;
+  });
+}
+
+/** Videos the export left out, as listed in its manifest. */
+export function skippedBundleAssets(manifest: ExportManifest): SkippedExportAsset[] {
+  return manifest.assets.skipped ?? [];
 }
 
 /** Reads image files from the uploaded archive, one at a time, by their path under the bundle root. */
@@ -353,9 +413,12 @@ export async function planBundleAssets(db: AppDbOrTx, space: SpaceRow, bundle: B
         }
         let magic;
         try {
-          magic = detectImageMagic(bytes);
+          magic = detectAssetMagic(bytes);
+          if (bytes.byteLength > Math.min(maxBytesForMime(magic.mimeType), maxBundleEntryBytes(entry))) {
+            throw new Error(`File exceeds the size limit for ${magic.mimeType}`);
+          }
         } catch (error) {
-          throw new DocsError('bad_request', `Image "${entry}" is not a supported image`, {
+          throw new DocsError('bad_request', `Image "${entry}" is not a supported image or video`, {
             errors: [{ path: entry, message: (error as Error).message }],
           });
         }
@@ -365,7 +428,11 @@ export async function planBundleAssets(db: AppDbOrTx, space: SpaceRow, bundle: B
           });
         }
         try {
-          await driver.put(item.storageKey, bytes, magic.mimeType);
+          if (isVideoMimeType(magic.mimeType)) {
+            await writeAssetStream(driver, item.storageKey, oneChunk(bytes), magic.mimeType, { sizeHint: bytes.byteLength });
+          } else {
+            await driver.put(item.storageKey, bytes, magic.mimeType);
+          }
         } catch (error) {
           if (error instanceof DocsError) throw error;
           console.error('[import] storage_put_failed', sanitizeErrorForLog(error));

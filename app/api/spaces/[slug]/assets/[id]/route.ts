@@ -1,21 +1,15 @@
 import {
   contentDispositionFilename,
+  EXT_BY_MIME,
   type AllowedAssetMimeType,
 } from '@/lib/assets/magic';
-import { deleteAsset, getAssetContent } from '@/lib/assets/service';
+import { parseRangeHeader } from '@/lib/assets/range';
+import { deleteAsset, openAssetContent } from '@/lib/assets/service';
 import { errorResponse } from '@/lib/auth/guard';
 import { assertTrustedRequest } from '@/lib/auth/network';
 import { resolvePrincipal } from '@/lib/auth/principal';
 
 export const dynamic = 'force-dynamic';
-
-const EXT_BY_MIME: Record<AllowedAssetMimeType, string> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-  'image/avif': 'avif',
-};
 
 /**
  * Forces the Content-Disposition filename extension to match the magic-byte-verified MIME type
@@ -37,12 +31,23 @@ type SingleAssetRouteContext = {
   params: Promise<{ slug: string; id: string }>;
 };
 
+/**
+ * Serves the asset, or one byte range of it (`Range: bytes=...`, answered with 206 or 416) so
+ * video players can seek. Multiple ranges are answered with the whole file.
+ */
 export async function GET(request: Request, context: SingleAssetRouteContext): Promise<Response> {
   try {
     assertTrustedRequest(request.headers);
     const principal = await resolvePrincipal(request);
     const { slug, id } = await context.params;
-    const { asset, visibility, bytes } = await getAssetContent(principal, slug, id);
+    const ifRange = request.headers.get('if-range');
+    const rangeHeader = request.headers.get('range');
+    const { asset, visibility, content } = await openAssetContent(principal, slug, id, (found) => {
+      if (ifRange !== null && ifRange.trim() !== `"${found.sha256}"`) return undefined;
+      const range = parseRangeHeader(rangeHeader, found.sizeBytes);
+      if (range?.kind === 'unsatisfiable') return 'unsatisfiable';
+      return range ? { start: range.start, end: range.end } : undefined;
+    });
 
     const hasAuthHeader = request.headers.get('authorization') !== null;
     const isAnonymousPublic =
@@ -54,7 +59,8 @@ export async function GET(request: Request, context: SingleAssetRouteContext): P
     const safeName = normalizeDispositionFilename(asset.filename, asset.mimeType);
     const headers = new Headers({
       'Content-Type': asset.mimeType,
-      'Content-Length': String(bytes.byteLength),
+      'Accept-Ranges': 'bytes',
+      ETag: `"${asset.sha256}"`,
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'none'; sandbox",
       'Content-Disposition': `inline; filename="${safeName}"`,
@@ -62,10 +68,19 @@ export async function GET(request: Request, context: SingleAssetRouteContext): P
       Vary: 'Authorization, Cookie',
     });
 
-    return new Response(Buffer.from(bytes), {
-      status: 200,
-      headers,
-    });
+    if (!content) {
+      headers.set('Content-Range', `bytes */${asset.sizeBytes}`);
+      headers.delete('Content-Type');
+      headers.delete('Content-Disposition');
+      return new Response(null, { status: 416, headers });
+    }
+    if (content.range) {
+      headers.set('Content-Range', `bytes ${content.range.start}-${content.range.end}/${content.size}`);
+      headers.set('Content-Length', String(content.range.end - content.range.start + 1));
+      return new Response(content.body, { status: 206, headers });
+    }
+    headers.set('Content-Length', String(content.size));
+    return new Response(content.body, { status: 200, headers });
   } catch (error) {
     return errorResponse(error);
   }

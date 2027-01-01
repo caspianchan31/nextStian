@@ -3,7 +3,8 @@ import { asc } from 'drizzle-orm';
 import { sanitizeErrorForLog } from '../auth/guard';
 import type { AppDbOrTx } from '../db';
 import { schema } from '../db';
-import type { AssetStorageDriver } from './storage';
+import { EXT_BY_MIME } from './magic';
+import { readAssetStream, writeAssetStream, type AssetStorageDriver } from './storage';
 
 export type AssetCopyStatus = 'copied' | 'present' | 'would_copy' | 'missing' | 'mismatch' | 'error';
 
@@ -23,15 +24,88 @@ export interface AssetMigrationReport {
   results: AssetCopyResult[];
 }
 
-function sha256Hex(bytes: Uint8Array): string {
-  return createHash('sha256').update(bytes).digest('hex');
-}
-
 export function contentTypeFor(storageKey: string, recorded?: string): string {
   if (recorded) return recorded;
   const ext = storageKey.slice(storageKey.lastIndexOf('.') + 1).toLowerCase();
-  const byExt: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif' };
-  return byExt[ext] ?? 'application/octet-stream';
+  const found = Object.entries(EXT_BY_MIME).find(([, value]) => value === ext);
+  return found?.[0] ?? 'application/octet-stream';
+}
+
+/** The chunks of a web stream. Stopping early cancels the stream. */
+export async function* streamChunks(body: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
+  const reader = body.getReader();
+  let done = false;
+  try {
+    while (true) {
+      const next = await reader.read();
+      if (next.done) {
+        done = true;
+        return;
+      }
+      if (next.value && next.value.byteLength > 0) yield next.value;
+    }
+  } finally {
+    if (!done) await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+export interface StreamDigest {
+  bytes: number;
+  sha256: string;
+}
+
+/** Passes chunks through unchanged while counting and hashing them; `digest()` is final after the last chunk. */
+export function digestingStream(chunks: AsyncIterable<Uint8Array>): {
+  chunks: AsyncGenerator<Uint8Array>;
+  digest: () => StreamDigest;
+} {
+  const hash = createHash('sha256');
+  let bytes = 0;
+  let result: StreamDigest | null = null;
+  async function* pass(): AsyncGenerator<Uint8Array> {
+    for await (const chunk of chunks) {
+      hash.update(chunk);
+      bytes += chunk.byteLength;
+      yield chunk;
+    }
+    result = { bytes, sha256: hash.digest('hex') };
+  }
+  return {
+    chunks: pass(),
+    digest: () => {
+      if (!result) throw new Error('stream was not read to the end');
+      return result;
+    },
+  };
+}
+
+/** Size and SHA-256 of a stored object, read as a stream. `null` when it does not exist. */
+export async function digestStoredObject(driver: AssetStorageDriver, key: string): Promise<StreamDigest | null> {
+  const stream = await readAssetStream(driver, key);
+  if (!stream) return null;
+  const reading = digestingStream(streamChunks(stream.body));
+  for await (const _chunk of reading.chunks) {
+    // Only the digest is needed.
+  }
+  return reading.digest();
+}
+
+/**
+ * Streams one object from `source` to `target` and returns what was read. Never holds the whole
+ * object. `null` when the source object does not exist.
+ */
+export async function copyStoredObject(
+  source: AssetStorageDriver,
+  target: AssetStorageDriver,
+  key: string,
+  mimeType: string,
+): Promise<StreamDigest | null> {
+  const stream = await readAssetStream(source, key);
+  if (!stream) return null;
+  const reading = digestingStream(streamChunks(stream.body));
+  await writeAssetStream(target, key, reading.chunks, mimeType, { sizeHint: stream.size });
+  return reading.digest();
 }
 
 async function copyOne(
@@ -42,21 +116,25 @@ async function copyOne(
 ): Promise<AssetCopyResult> {
   const base = { storageKey: item.storageKey, kind: item.kind };
   try {
-    const bytes = await source.get(item.storageKey);
-    if (!bytes) return { ...base, status: 'missing', detail: 'not found in source' };
-    const expected = item.sha256 ?? sha256Hex(bytes);
-    if (sha256Hex(bytes) !== expected) {
+    const found = await digestStoredObject(source, item.storageKey);
+    if (!found) return { ...base, status: 'missing', detail: 'not found in source' };
+    const expected = item.sha256 ?? found.sha256;
+    if (found.sha256 !== expected) {
       return { ...base, status: 'mismatch', detail: 'source checksum differs from the recorded checksum' };
     }
 
-    const existing = await target.get(item.storageKey);
-    if (existing && sha256Hex(existing) === expected) return { ...base, status: 'present' };
+    const existing = await digestStoredObject(target, item.storageKey);
+    if (existing && existing.sha256 === expected && existing.bytes === found.bytes) return { ...base, status: 'present' };
     if (dryRun) return { ...base, status: 'would_copy' };
 
-    await target.put(item.storageKey, bytes, contentTypeFor(item.storageKey, item.mimeType));
-    const written = await target.get(item.storageKey);
+    const copied = await copyStoredObject(source, target, item.storageKey, contentTypeFor(item.storageKey, item.mimeType));
+    if (!copied) return { ...base, status: 'missing', detail: 'not found in source' };
+    if (copied.sha256 !== expected) {
+      return { ...base, status: 'mismatch', detail: 'source changed while copying' };
+    }
+    const written = await digestStoredObject(target, item.storageKey);
     if (!written) return { ...base, status: 'mismatch', detail: 'not readable from target after copy' };
-    if (sha256Hex(written) !== expected) {
+    if (written.sha256 !== expected || written.bytes !== found.bytes) {
       return { ...base, status: 'mismatch', detail: 'target checksum differs after copy' };
     }
     return { ...base, status: 'copied' };

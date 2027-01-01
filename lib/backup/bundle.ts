@@ -3,7 +3,7 @@ import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { sql } from 'drizzle-orm';
-import { contentTypeFor, migrateAssetObjects } from '../assets/migrate';
+import { contentTypeFor, copyStoredObject, digestStoredObject, migrateAssetObjects } from '../assets/migrate';
 import { LocalAssetStorageDriver, type AssetStorageDriver } from '../assets/storage';
 import type { AppDbOrTx } from '../db';
 
@@ -124,9 +124,9 @@ export async function exportAssets(
   const files: BundleAsset[] = [];
   for (const result of report.results) {
     if (result.status === 'missing') continue;
-    const bytes = await bundle.get(result.storageKey);
-    if (!bytes) throw new Error(`Attachment ${result.storageKey} is not readable in the backup after copying.`);
-    files.push({ key: result.storageKey, bytes: bytes.byteLength, sha256: sha256Hex(bytes) });
+    const copy = await digestStoredObject(bundle, result.storageKey);
+    if (!copy) throw new Error(`Attachment ${result.storageKey} is not readable in the backup after copying.`);
+    files.push({ key: result.storageKey, bytes: copy.bytes, sha256: copy.sha256 });
   }
   files.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   return {
@@ -216,15 +216,15 @@ export async function verifyBundle(dir: string, expected: VerifyExpectations): P
   const absent: string[] = [];
   const differing: string[] = [];
   for (const file of files) {
-    let bytes: Uint8Array | null = null;
+    let copy: { bytes: number; sha256: string } | null = null;
     try {
-      bytes = await bundle.get(file.key);
+      copy = await digestStoredObject(bundle, file.key);
     } catch {
       differing.push(file.key);
       continue;
     }
-    if (!bytes) absent.push(file.key);
-    else if (!SHA256.test(file.sha256) || bytes.byteLength !== file.bytes || sha256Hex(bytes) !== file.sha256) {
+    if (!copy) absent.push(file.key);
+    else if (!SHA256.test(file.sha256) || copy.bytes !== file.bytes || copy.sha256 !== file.sha256) {
       differing.push(file.key);
     }
   }
@@ -235,7 +235,8 @@ export async function verifyBundle(dir: string, expected: VerifyExpectations): P
 
 /**
  * Writes every attachment of a verified bundle through the given storage driver and reads each one
- * back. Objects with the same key are overwritten; nothing else in storage is removed.
+ * back. Files are streamed, never held whole. Objects with the same key are overwritten; nothing
+ * else in storage is removed.
  */
 export async function restoreAssets(
   dir: string,
@@ -247,11 +248,12 @@ export async function restoreAssets(
   let restored = 0;
   for (const file of manifest.assets.files) {
     try {
-      const bytes = await bundle.get(file.key);
-      if (!bytes || sha256Hex(bytes) !== file.sha256) throw new Error('changed in the backup folder');
-      await storage.put(file.key, bytes, contentTypeFor(file.key));
-      const written = await storage.get(file.key);
-      if (!written || sha256Hex(written) !== file.sha256) throw new Error('checksum differs after writing');
+      const before = await digestStoredObject(bundle, file.key);
+      if (!before || before.sha256 !== file.sha256) throw new Error('changed in the backup folder');
+      const copied = await copyStoredObject(bundle, storage, file.key, contentTypeFor(file.key));
+      if (!copied || copied.sha256 !== file.sha256) throw new Error('changed in the backup folder');
+      const written = await digestStoredObject(storage, file.key);
+      if (!written || written.sha256 !== file.sha256) throw new Error('checksum differs after writing');
       restored += 1;
     } catch (error) {
       failed.push(`${file.key} (${error instanceof Error ? error.message : String(error)})`);

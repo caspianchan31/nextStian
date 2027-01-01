@@ -52,6 +52,7 @@ const OPAQUE_BLOCK: Record<string, string> = {
 };
 
 export function opaqueLabel(node: SourceNode): string {
+  if (node.type === 'mdxJsxFlowElement' && node.name === 'Video') return '视频';
   if (node.type === 'mdxJsxFlowElement') return `<${node.name ?? ''}> 组件`;
   return OPAQUE_BLOCK[node.type] ?? '暂不支持的写法';
 }

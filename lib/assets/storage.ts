@@ -1,13 +1,41 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { constants } from 'node:fs';
-import { access, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { constants, createReadStream, createWriteStream } from 'node:fs';
+import { access, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { DocsError } from '../errors';
 import { AssetReadCache, assetCacheMaxBytes, CachingAssetStorageDriver } from './cache';
 
+/** Inclusive byte range, like an HTTP `Range: bytes=start-end` header. */
+export interface AssetByteRange {
+  start: number;
+  end: number;
+}
+
+export interface AssetReadStream {
+  body: ReadableStream<Uint8Array>;
+  /** Size of the whole stored object. */
+  size: number;
+  /** The part `body` holds, when a range was asked for. */
+  range?: AssetByteRange;
+}
+
+export interface AssetPutStreamOptions {
+  /** Expected size when known up front, for choosing single or multipart upload. */
+  sizeHint?: number;
+  signal?: AbortSignal;
+}
+
 export interface AssetStorageDriver {
+  /** Whole object in memory. Use only for images and other small objects. */
   put(key: string, bytes: Uint8Array, mimeType: string): Promise<void>;
+  /** Whole object in memory. Use only for images and other small objects, else {@link getStream}. */
   get(key: string): Promise<Uint8Array | null>;
+  /** Stores an object while it is read, holding at most a few MiB at a time. */
+  putStream?(key: string, body: AsyncIterable<Uint8Array>, mimeType: string, options?: AssetPutStreamOptions): Promise<void>;
+  /** Reads an object, or the inclusive `range` of it, as a stream. `null` when it does not exist. */
+  getStream?(key: string, range?: AssetByteRange): Promise<AssetReadStream | null>;
   delete(key: string): Promise<void>;
   /** Drops any locally cached copy without touching the stored object. */
   evict?(key: string): Promise<void>;
@@ -28,6 +56,14 @@ export interface S3StorageConfig {
 const SAFE_KEY_SEGMENT = /^[a-zA-Z0-9._-]+$/;
 const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 const S3_REQUEST_TIMEOUT_MS = 30_000;
+/** Objects up to this size go up in one PUT, larger ones in parts of this size. */
+export const S3_PART_BYTES = 8 * 1024 * 1024;
+const S3_PART_TIMEOUT_MS = 120_000;
+/** Some gateways copy the whole object to their backend while completing, about 60 ms per MiB. */
+const S3_COMPLETE_MIN_TIMEOUT_MS = 60_000;
+const S3_COMPLETE_MS_PER_MIB = 200;
+/** A download may pause this long between chunks before the store request is dropped. */
+const S3_READ_IDLE_TIMEOUT_MS = 60_000;
 const PROBE_KEY = 'nextstian-health/probe';
 
 /**
@@ -87,10 +123,7 @@ function resolveSafeLocalPath(rootDir: string, key: string): string {
   return fullPath;
 }
 
-async function writeBytesAtomic(filePath: string, bytes: Uint8Array): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${randomBytes(6).toString('hex')}.tmp`;
-  await writeFile(tempPath, bytes);
+async function renameIntoPlace(tempPath: string, filePath: string): Promise<void> {
   for (let attempt = 0; ; attempt += 1) {
     try {
       await rename(tempPath, filePath);
@@ -106,6 +139,29 @@ async function writeBytesAtomic(filePath: string, bytes: Uint8Array): Promise<vo
   }
 }
 
+async function writeBytesAtomic(filePath: string, bytes: Uint8Array): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  const tempPath = `${filePath}.${randomBytes(6).toString('hex')}.tmp`;
+  await writeFile(tempPath, bytes);
+  await renameIntoPlace(tempPath, filePath);
+}
+
+async function writeStreamAtomic(filePath: string, body: AsyncIterable<Uint8Array>, signal?: AbortSignal): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  const tempPath = `${filePath}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await pipeline(Readable.from(body), createWriteStream(tempPath), signal ? { signal } : {});
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  await renameIntoPlace(tempPath, filePath);
+}
+
+function nodeToWebStream(stream: Readable): ReadableStream<Uint8Array> {
+  return Readable.toWeb(stream) as unknown as ReadableStream<Uint8Array>;
+}
+
 export class LocalAssetStorageDriver implements AssetStorageDriver {
   readonly rootDir: string;
 
@@ -116,6 +172,32 @@ export class LocalAssetStorageDriver implements AssetStorageDriver {
   async put(key: string, bytes: Uint8Array, _mimeType: string): Promise<void> {
     const fullPath = resolveSafeLocalPath(this.rootDir, key);
     await writeBytesAtomic(fullPath, bytes);
+  }
+
+  async putStream(
+    key: string,
+    body: AsyncIterable<Uint8Array>,
+    _mimeType: string,
+    options?: AssetPutStreamOptions,
+  ): Promise<void> {
+    const fullPath = resolveSafeLocalPath(this.rootDir, key);
+    await writeStreamAtomic(fullPath, body, options?.signal);
+  }
+
+  async getStream(key: string, range?: AssetByteRange): Promise<AssetReadStream | null> {
+    const fullPath = resolveSafeLocalPath(this.rootDir, key);
+    let size: number;
+    try {
+      size = (await stat(fullPath)).size;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+    if (range && (range.start < 0 || range.end < range.start || range.end >= size)) {
+      throw new Error('Requested range is outside the stored object');
+    }
+    const stream = createReadStream(fullPath, range ? { start: range.start, end: range.end } : {});
+    return { body: nodeToWebStream(stream), size, ...(range ? { range } : {}) };
   }
 
   async get(key: string): Promise<Uint8Array | null> {
@@ -167,6 +249,84 @@ function formatAmzDate(date: Date): { amzDate: string; dateStamp: string } {
   };
 }
 
+function withTimeout(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+function escapeXmlText(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function decodeXmlText(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+/** Regroups a byte stream into pieces of exactly `size` bytes, the last one shorter. */
+export async function* chunkInto(body: AsyncIterable<Uint8Array>, size: number): AsyncGenerator<Uint8Array> {
+  let buffer = new Uint8Array(size);
+  let filled = 0;
+  for await (const chunk of body) {
+    let offset = 0;
+    while (offset < chunk.byteLength) {
+      const take = Math.min(size - filled, chunk.byteLength - offset);
+      buffer.set(chunk.subarray(offset, offset + take), filled);
+      filled += take;
+      offset += take;
+      if (filled === size) {
+        yield buffer;
+        buffer = new Uint8Array(size);
+        filled = 0;
+      }
+    }
+  }
+  if (filled > 0) yield buffer.subarray(0, filled);
+}
+
+/** Passes on only bytes `start` to `end` (inclusive) of a stream. */
+function sliceStream(start: number, end: number): TransformStream<Uint8Array, Uint8Array> {
+  let position = 0;
+  return new TransformStream({
+    transform(chunk, controller) {
+      const chunkStart = position;
+      position += chunk.byteLength;
+      const from = Math.max(start - chunkStart, 0);
+      const to = Math.min(end + 1 - chunkStart, chunk.byteLength);
+      if (to > from) controller.enqueue(chunk.subarray(from, to));
+      if (position > end) controller.terminate();
+    },
+  });
+}
+
+/** Aborts `controller` when no chunk arrives for `idleMs`. */
+function idleTimeoutStream(idleMs: number, controller: AbortController): TransformStream<Uint8Array, Uint8Array> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const arm = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(new Error('S3 GET stalled')), idleMs);
+    timer.unref?.();
+  };
+  return new TransformStream({
+    start: arm,
+    transform(chunk, stream) {
+      arm();
+      stream.enqueue(chunk);
+    },
+    flush() {
+      clearTimeout(timer);
+    },
+    cancel() {
+      clearTimeout(timer);
+      controller.abort();
+    },
+  } as Transformer<Uint8Array, Uint8Array>);
+}
+
 /**
  * Native Node.js S3 / Cloudflare R2 object storage driver using `node:crypto` AWS SigV4 + `fetch`.
  * Zero external AWS SDK dependencies; uses path-style `<endpoint>/<bucket>/<key>` addressing.
@@ -210,14 +370,19 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
   }
 
   private buildSignedRequest(
-    method: 'PUT' | 'GET' | 'DELETE',
+    method: 'PUT' | 'GET' | 'DELETE' | 'POST',
     key: string,
-    options: { payloadHash: string; contentType?: string },
+    options: { payloadHash: string; contentType?: string; query?: Record<string, string>; headers?: Record<string, string> },
   ): { url: string; headers: Record<string, string> } {
     const cleanKey = validateStorageKey(key);
     const encodedKey = cleanKey.split('/').map(encodeRfc3986).join('/');
     const canonicalUri = `${this.basePath}/${encodeRfc3986(this.bucket)}/${encodedKey}`;
-    const url = `${this.endpointUrl.origin}${canonicalUri}`;
+    const canonicalQuery = Object.entries(options.query ?? {})
+      .map(([name, value]) => [encodeRfc3986(name), encodeRfc3986(value)] as const)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([name, value]) => `${name}=${value}`)
+      .join('&');
+    const url = `${this.endpointUrl.origin}${canonicalUri}${canonicalQuery ? `?${canonicalQuery}` : ''}`;
 
     const { amzDate, dateStamp } = formatAmzDate(this.now());
     const host = this.endpointUrl.host.toLowerCase();
@@ -230,6 +395,9 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
     if (options.contentType) {
       headersToSign['content-type'] = options.contentType;
     }
+    for (const [name, value] of Object.entries(options.headers ?? {})) {
+      headersToSign[name.toLowerCase()] = value;
+    }
 
     const sortedNames = Object.keys(headersToSign).sort();
     const canonicalHeaders = sortedNames
@@ -240,7 +408,7 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
     const canonicalRequest = [
       method,
       canonicalUri,
-      '', // canonical query string
+      canonicalQuery,
       canonicalHeaders,
       signedHeaders,
       options.payloadHash,
@@ -272,11 +440,18 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
     if (options.contentType) {
       requestHeaders['Content-Type'] = options.contentType;
     }
+    for (const [name, value] of Object.entries(options.headers ?? {})) {
+      requestHeaders[name] = value;
+    }
 
     return { url, headers: requestHeaders };
   }
 
   async put(key: string, bytes: Uint8Array, mimeType: string): Promise<void> {
+    await this.putWithTimeout(key, bytes, mimeType, S3_REQUEST_TIMEOUT_MS);
+  }
+
+  private async putWithTimeout(key: string, bytes: Uint8Array, mimeType: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
     const payloadHash = sha256Hex(bytes);
     const { url, headers } = this.buildSignedRequest('PUT', key, {
       payloadHash,
@@ -286,11 +461,161 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
       method: 'PUT',
       headers,
       body: Buffer.from(bytes),
-      signal: AbortSignal.timeout(S3_REQUEST_TIMEOUT_MS),
+      signal: withTimeout(timeoutMs, signal),
     });
     if (!res.ok) {
       throw new Error(`S3 PUT failed with HTTP ${res.status}`);
     }
+    await res.body?.cancel().catch(() => undefined);
+  }
+
+  /**
+   * Objects up to {@link S3_PART_BYTES} go up in one PUT; larger ones as a multipart upload, one
+   * part in memory at a time. A failed multipart upload is aborted so no parts are left behind.
+   */
+  async putStream(
+    key: string,
+    body: AsyncIterable<Uint8Array>,
+    mimeType: string,
+    options?: AssetPutStreamOptions,
+  ): Promise<void> {
+    const parts = chunkInto(body, S3_PART_BYTES);
+    const first = await parts.next();
+    if (first.done) {
+      await this.putWithTimeout(key, new Uint8Array(0), mimeType, S3_REQUEST_TIMEOUT_MS, options?.signal);
+      return;
+    }
+    const second = await parts.next();
+    if (second.done) {
+      await this.putWithTimeout(key, first.value, mimeType, S3_PART_TIMEOUT_MS, options?.signal);
+      return;
+    }
+
+    const uploadId = await this.createMultipartUpload(key, mimeType, options?.signal);
+    const etags: string[] = [];
+    let total = 0;
+    try {
+      let pending: IteratorResult<Uint8Array> = first;
+      let next: IteratorResult<Uint8Array> | null = second;
+      while (!pending.done) {
+        total += pending.value.byteLength;
+        etags.push(await this.uploadPart(key, uploadId, etags.length + 1, pending.value, options?.signal));
+        pending = next ?? (await parts.next());
+        next = null;
+      }
+      await this.completeMultipartUpload(key, uploadId, etags, total, options?.signal);
+    } catch (error) {
+      await parts.return?.(undefined).catch(() => undefined);
+      await this.abortMultipartUpload(key, uploadId).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async createMultipartUpload(key: string, mimeType: string, signal?: AbortSignal): Promise<string> {
+    const { url, headers } = this.buildSignedRequest('POST', key, {
+      payloadHash: EMPTY_SHA256,
+      contentType: mimeType,
+      query: { uploads: '' },
+    });
+    const res = await this.fetchImpl(url, { method: 'POST', headers, signal: withTimeout(S3_REQUEST_TIMEOUT_MS, signal) });
+    const text = await res.text().catch(() => '');
+    if (!res.ok) throw new Error(`S3 CreateMultipartUpload failed with HTTP ${res.status}`);
+    const uploadId = /<UploadId>\s*([^<]+?)\s*<\/UploadId>/.exec(text)?.[1];
+    if (!uploadId) throw new Error('S3 CreateMultipartUpload returned no UploadId');
+    return decodeXmlText(uploadId);
+  }
+
+  private async uploadPart(key: string, uploadId: string, partNumber: number, bytes: Uint8Array, signal?: AbortSignal): Promise<string> {
+    const { url, headers } = this.buildSignedRequest('PUT', key, {
+      payloadHash: sha256Hex(bytes),
+      query: { partNumber: String(partNumber), uploadId },
+    });
+    const res = await this.fetchImpl(url, {
+      method: 'PUT',
+      headers,
+      body: Buffer.from(bytes),
+      signal: withTimeout(S3_PART_TIMEOUT_MS, signal),
+    });
+    await res.body?.cancel().catch(() => undefined);
+    if (!res.ok) throw new Error(`S3 UploadPart failed with HTTP ${res.status}`);
+    const etag = res.headers.get('etag');
+    if (!etag) throw new Error('S3 UploadPart returned no ETag');
+    return etag;
+  }
+
+  private async completeMultipartUpload(key: string, uploadId: string, etags: string[], totalBytes: number, signal?: AbortSignal): Promise<void> {
+    const xml = `<CompleteMultipartUpload>${etags
+      .map((etag, index) => `<Part><PartNumber>${index + 1}</PartNumber><ETag>${escapeXmlText(etag)}</ETag></Part>`)
+      .join('')}</CompleteMultipartUpload>`;
+    const payload = Buffer.from(xml, 'utf8');
+    const { url, headers } = this.buildSignedRequest('POST', key, {
+      payloadHash: sha256Hex(payload),
+      contentType: 'application/xml',
+      query: { uploadId },
+    });
+    const timeoutMs = Math.max(S3_COMPLETE_MIN_TIMEOUT_MS, Math.ceil(totalBytes / (1024 * 1024)) * S3_COMPLETE_MS_PER_MIB);
+    const res = await this.fetchImpl(url, { method: 'POST', headers, body: payload, signal: withTimeout(timeoutMs, signal) });
+    const text = await res.text().catch(() => '');
+    // S3 may answer 200 and still report a failure in the body.
+    if (!res.ok || /<Error>/.test(text)) {
+      const code = /<Code>\s*([A-Za-z0-9._-]+)\s*<\/Code>/.exec(text)?.[1];
+      throw new Error(`S3 CompleteMultipartUpload failed with HTTP ${res.status}${code ? ` (${code})` : ''}`);
+    }
+  }
+
+  private async abortMultipartUpload(key: string, uploadId: string): Promise<void> {
+    const { url, headers } = this.buildSignedRequest('DELETE', key, { payloadHash: EMPTY_SHA256, query: { uploadId } });
+    const res = await this.fetchImpl(url, { method: 'DELETE', headers, signal: AbortSignal.timeout(S3_REQUEST_TIMEOUT_MS) });
+    await res.body?.cancel().catch(() => undefined);
+  }
+
+  /**
+   * Streams the object or the inclusive `range` of it. Only waiting for the response headers has a
+   * time limit; the body may take as long as the reader needs, but not pause for more than a minute.
+   */
+  async getStream(key: string, range?: AssetByteRange): Promise<AssetReadStream | null> {
+    const controller = new AbortController();
+    const { url, headers } = this.buildSignedRequest('GET', key, {
+      payloadHash: EMPTY_SHA256,
+      ...(range ? { headers: { Range: `bytes=${range.start}-${range.end}` } } : {}),
+    });
+    const headerTimer = setTimeout(() => controller.abort(new Error('S3 GET timed out')), S3_REQUEST_TIMEOUT_MS);
+    let res: Response;
+    try {
+      res = await this.fetchImpl(url, { method: 'GET', headers, signal: controller.signal });
+    } finally {
+      clearTimeout(headerTimer);
+    }
+    if (res.status === 404 || res.status === 403) {
+      const errorBody = await res.text().catch(() => '');
+      if (res.status === 404 || /\bNoSuchKey\b/.test(errorBody)) return null;
+      const s3Code = /<Code>\s*([A-Za-z0-9._-]+)\s*<\/Code>/i.exec(errorBody)?.[1] ?? 'AccessDenied';
+      throw new Error(`S3 GET forbidden (HTTP 403: ${s3Code})`);
+    }
+    if (!res.body || (res.status !== 200 && res.status !== 206)) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error(`S3 GET failed with HTTP ${res.status}`);
+    }
+
+    let size: number;
+    let body: ReadableStream<Uint8Array> = res.body;
+    if (res.status === 206) {
+      const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get('content-range')?.trim() ?? '');
+      if (!match || !range || Number(match[1]) !== range.start || Number(match[2]) !== range.end) {
+        await res.body.cancel().catch(() => undefined);
+        throw new Error('S3 GET returned an unexpected Content-Range');
+      }
+      size = Number(match[3]);
+    } else {
+      size = Number(res.headers.get('content-length'));
+      if (!Number.isSafeInteger(size) || size < 0) {
+        await res.body.cancel().catch(() => undefined);
+        throw new Error('S3 GET returned no Content-Length');
+      }
+      // The store ignored the range: cut the part out of the whole object.
+      if (range) body = body.pipeThrough(sliceStream(range.start, range.end));
+    }
+    return { body: body.pipeThrough(idleTimeoutStream(S3_READ_IDLE_TIMEOUT_MS, controller)), size, ...(range ? { range } : {}) };
   }
 
   async get(key: string): Promise<Uint8Array | null> {
@@ -352,6 +677,52 @@ export class S3AssetStorageDriver implements AssetStorageDriver {
 
 export function createLocalAssetStorageDriver(rootDir?: string): LocalAssetStorageDriver {
   return new LocalAssetStorageDriver(rootDir);
+}
+
+function bytesToStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (bytes.byteLength > 0) controller.enqueue(bytes);
+      controller.close();
+    },
+  });
+}
+
+/** {@link AssetStorageDriver.getStream}, or a whole read cut to `range` for drivers without it. */
+export async function readAssetStream(
+  driver: AssetStorageDriver,
+  key: string,
+  range?: AssetByteRange,
+): Promise<AssetReadStream | null> {
+  if (driver.getStream) return driver.getStream(key, range);
+  const bytes = await driver.get(key);
+  if (!bytes) return null;
+  if (!range) return { body: bytesToStream(bytes), size: bytes.byteLength };
+  return { body: bytesToStream(bytes.subarray(range.start, range.end + 1)), size: bytes.byteLength, range };
+}
+
+/** {@link AssetStorageDriver.putStream}, or a buffered put for drivers without it. */
+export async function writeAssetStream(
+  driver: AssetStorageDriver,
+  key: string,
+  body: AsyncIterable<Uint8Array>,
+  mimeType: string,
+  options?: AssetPutStreamOptions,
+): Promise<void> {
+  if (driver.putStream) return driver.putStream(key, body, mimeType, options);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of body) {
+    chunks.push(chunk);
+    total += chunk.byteLength;
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  await driver.put(key, bytes, mimeType);
 }
 
 export function createS3AssetStorageDriver(config: S3StorageConfig): S3AssetStorageDriver {

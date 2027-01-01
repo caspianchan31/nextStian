@@ -31,6 +31,7 @@ import {
   contentDispositionFilename,
   detectImageMagic,
   MAX_ASSET_BYTES,
+  maxUploadBytes,
   sanitizeAssetFilename,
   sanitizeMarkdownAlt,
 } from '@/lib/assets/magic';
@@ -759,7 +760,7 @@ describe('HTTP asset routes, strict 404 cross-space isolation, security headers 
       filename: 'huge.png',
       contentType: 'image/png',
       cookie: owner.cookie,
-      headers: { 'content-length': String(MAX_ASSET_BYTES + 1024 * 1024) },
+      headers: { 'content-length': String(maxUploadBytes() + 1024 * 1024) },
     });
     const hugeRes = await uploadAssetRoute(hugeHeaderReq, {
       params: Promise.resolve({ slug: 'main' }),
@@ -1195,7 +1196,7 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
     expect((await proposeHttpUpload.json()).asset.pendingReview).toBe(true);
 
     const proposeToken = await issueAssetUploadToken(proposePrincipal, 'main', { filename: 'p.png' });
-    expect(proposeToken).toMatchObject({ pendingReview: true, maxBytes: 5 * 1024 * 1024 });
+    expect(proposeToken).toMatchObject({ pendingReview: true, maxImageBytes: 5 * 1024 * 1024, maxVideoBytes: 500 * 1024 * 1024 });
 
     await expect(
       deleteAsset(proposePrincipal, 'main', existing.asset.id),

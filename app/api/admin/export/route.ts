@@ -4,7 +4,7 @@ import { assertTrustedRequest } from '@/lib/auth/network';
 import { requireUser } from '@/lib/auth/principal';
 import { canManageSpace, canReadSpaceWithRole } from '@/lib/auth/types';
 import { ensureDbReady, schema } from '@/lib/db';
-import { exportToZip, exportToZipStreamWithAssets } from '@/lib/docs/import-export';
+import { exportToZip, prepareExportWithAssets } from '@/lib/docs/import-export';
 import { DEFAULT_SPACE_SLUG, normalizeSpaceSlug } from '@/lib/docs/paths';
 import { getPrincipalMemberRole, NOT_FOUND_MESSAGE } from '@/lib/docs/service';
 import { DocsError } from '@/lib/errors';
@@ -43,11 +43,16 @@ export async function GET(request: Request): Promise<Response> {
     };
 
     if (url.searchParams.get('assets') === '1') {
-      const stream = await exportToZipStreamWithAssets(user, space.slug);
+      const { stream, skipped } = await prepareExportWithAssets(user, space.slug);
       const filename = `nextstian-${space.slug}-${date}-with-images.zip`;
       return new Response(stream, {
         status: 200,
-        headers: { ...headers, 'Content-Disposition': `attachment; filename="${filename}"` },
+        headers: {
+          ...headers,
+          'Content-Disposition': `attachment; filename="${filename}"`,
+          // Videos left out of the archive; manifest.json lists them under assets.skipped.
+          'X-Nextstian-Skipped-Assets': String(skipped.length),
+        },
       });
     }
 

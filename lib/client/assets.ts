@@ -4,9 +4,16 @@ import { useSyncExternalStore } from 'react';
 import type { ActorType } from '@/lib/auth/types';
 import { ApiError, api } from './api';
 
-export const MAX_ASSET_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const MAX_ASSET_BYTES = 10 * 1024 * 1024; // 10 MiB, images
+/**
+ * The server's default video limit. It can be changed with `NEXTSTIAN_ASSET_MAX_VIDEO_MB`, which the
+ * browser cannot see, so videos are only checked against {@link MAX_VIDEO_CEILING_BYTES} here and
+ * the server answers 413 with its own limit.
+ */
+export const DEFAULT_MAX_VIDEO_BYTES = 500 * 1024 * 1024;
+export const MAX_VIDEO_CEILING_BYTES = 2047 * 1024 * 1024;
 
-export const ALLOWED_ASSET_MIME_TYPES = [
+export const ALLOWED_IMAGE_MIME_TYPES = [
   'image/png',
   'image/jpeg',
   'image/webp',
@@ -14,13 +21,18 @@ export const ALLOWED_ASSET_MIME_TYPES = [
   'image/avif',
 ] as const;
 
+export const ALLOWED_VIDEO_MIME_TYPES = ['video/mp4', 'video/webm', 'video/quicktime'] as const;
+
+export const ALLOWED_ASSET_MIME_TYPES = [...ALLOWED_IMAGE_MIME_TYPES, ...ALLOWED_VIDEO_MIME_TYPES] as const;
+
 export type AllowedAssetMimeType = (typeof ALLOWED_ASSET_MIME_TYPES)[number];
 
 export const ASSET_ACCEPT_ATTR = ALLOWED_ASSET_MIME_TYPES.join(',');
 
-export const ASSET_FORMAT_HINT = 'PNG / JPEG / WebP / GIF / AVIF ≤ 10MB';
+export const ASSET_FORMAT_HINT = '图片 PNG / JPEG / WebP / GIF / AVIF ≤ 10MB；视频 MP4 / WebM / MOV，默认 ≤ 500MB';
 
-const ALLOWED_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif'] as const;
+const IMAGE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif'] as const;
+const VIDEO_EXTENSIONS = ['.mp4', '.m4v', '.webm', '.mov'] as const;
 
 export const MIME_SHORT_LABELS: Record<AllowedAssetMimeType, string> = {
   'image/png': 'PNG',
@@ -28,7 +40,22 @@ export const MIME_SHORT_LABELS: Record<AllowedAssetMimeType, string> = {
   'image/webp': 'WebP',
   'image/gif': 'GIF',
   'image/avif': 'AVIF',
+  'video/mp4': 'MP4',
+  'video/webm': 'WebM',
+  'video/quicktime': 'MOV',
 };
+
+export function isVideoAsset(asset: { mimeType: string }): boolean {
+  return (ALLOWED_VIDEO_MIME_TYPES as readonly string[]).includes(asset.mimeType);
+}
+
+/** Whether a picked file is meant as a video, by its type or, when the browser gives none, its name. */
+export function isVideoFile(file: File): boolean {
+  const type = file.type.toLowerCase();
+  if (type) return type.startsWith('video/');
+  const lowerName = file.name.toLowerCase();
+  return VIDEO_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+}
 
 export interface AssetItem {
   id: string;
@@ -56,31 +83,42 @@ export function formatAssetBytes(bytes: number): string {
 
 export function validateClientAssetFile(file: File): string | null {
   if (file.size <= 0) {
-    return '所选文件为空，请选择有效图片文件';
+    return '所选文件为空，请选择有效的图片或视频文件';
+  }
+  const lowerName = file.name.toLowerCase();
+  const type = file.type.toLowerCase();
+  if (isVideoFile(file)) {
+    const videoAllowed = type === '' || (ALLOWED_VIDEO_MIME_TYPES as readonly string[]).includes(type);
+    if (!videoAllowed) return '视频仅支持 MP4 / WebM / MOV 格式';
+    if (file.size > MAX_VIDEO_CEILING_BYTES) {
+      return `文件大小 ${formatAssetBytes(file.size)} 超过视频大小上限`;
+    }
+    return null;
   }
   if (file.size > MAX_ASSET_BYTES) {
     return `文件大小 ${formatAssetBytes(file.size)} 超过 10MB 限制`;
   }
-  const lowerName = file.name.toLowerCase();
-  const hasAllowedExt = ALLOWED_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
-  const mimeAllowed =
-    file.type !== '' &&
-    (ALLOWED_ASSET_MIME_TYPES as readonly string[]).includes(file.type.toLowerCase());
+  const hasAllowedExt = IMAGE_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+  const mimeAllowed = type !== '' && (ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(type);
 
   if (!mimeAllowed && !hasAllowedExt) {
-    return '仅支持 PNG / JPEG / WebP / GIF / AVIF 格式图片';
+    return '仅支持 PNG / JPEG / WebP / GIF / AVIF 图片和 MP4 / WebM / MOV 视频';
   }
-  if (file.type !== '' && !mimeAllowed) {
-    return '仅支持 PNG / JPEG / WebP / GIF / AVIF 格式图片';
+  if (type !== '' && !mimeAllowed) {
+    return '仅支持 PNG / JPEG / WebP / GIF / AVIF 图片和 MP4 / WebM / MOV 视频';
   }
   return null;
 }
 
 export function buildAssetMarkdownRef(
-  asset: Pick<AssetItem, 'filename' | 'url' | 'markdownRef'>,
+  asset: Pick<AssetItem, 'filename' | 'url' | 'markdownRef'> & { mimeType?: string },
 ): string {
   if (asset.markdownRef && asset.markdownRef.trim()) {
     return asset.markdownRef;
+  }
+  if (asset.mimeType && isVideoAsset({ mimeType: asset.mimeType })) {
+    const title = asset.filename.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/["<>{}\\`]/g, '').trim() || 'video';
+    return `<Video src="${asset.url}" title="${title.slice(0, 160)}" />`;
   }
   const alt = asset.filename
     .replace(/\.[^.]+$/, '')
@@ -88,6 +126,9 @@ export function buildAssetMarkdownRef(
     .trim() || 'image';
   return `![${alt}](${asset.url})`;
 }
+
+/** How far an upload has got, for a progress bar. */
+export type UploadProgress = (loaded: number, total: number) => void;
 
 export function buildAssetCollectionUrl(spaceSlug: string, documentId?: string | null): string {
   const base = `/api/spaces/${encodeURIComponent(spaceSlug)}/assets`;
@@ -110,6 +151,7 @@ export async function uploadAssetFile(
   file: File,
   alt?: string,
   documentId?: string | null,
+  onProgress?: UploadProgress,
 ): Promise<{ asset: AssetItem; markdownRef: string }> {
   const form = new FormData();
   form.append('file', file);
@@ -120,24 +162,54 @@ export async function uploadAssetFile(
     form.append('documentId', documentId.trim());
   }
 
-  const response = await fetch(`/api/spaces/${encodeURIComponent(spaceSlug)}/assets`, {
-    method: 'POST',
-    body: form,
-    cache: 'no-store',
-  });
-  const data = (await response.json().catch(() => ({}))) as {
-    asset?: AssetItem;
-    markdownRef?: string;
-    error?: string;
-    message?: string;
-  };
-  if (!response.ok || !data.asset) {
-    throw new ApiError(response.status, data);
+  const url = `/api/spaces/${encodeURIComponent(spaceSlug)}/assets`;
+  const { status, data } = onProgress
+    ? await postWithProgress(url, form, onProgress)
+    : await fetch(url, { method: 'POST', body: form, cache: 'no-store' }).then(async (response) => ({
+        status: response.status,
+        data: (await response.json().catch(() => ({}))) as UploadResponse,
+      }));
+  if (status < 200 || status >= 300 || !data.asset) {
+    throw new ApiError(status, data);
   }
   return {
     asset: data.asset,
     markdownRef: data.markdownRef ?? buildAssetMarkdownRef(data.asset),
   };
+}
+
+interface UploadResponse {
+  asset?: AssetItem;
+  markdownRef?: string;
+  error?: string;
+  message?: string;
+}
+
+/** `fetch` cannot report how much of a request body is sent, so large uploads go through XHR. */
+function postWithProgress(
+  url: string,
+  form: FormData,
+  onProgress: UploadProgress,
+): Promise<{ status: number; data: UploadResponse }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url);
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress(event.loaded, event.total);
+    };
+    xhr.onload = () => {
+      let data: UploadResponse = {};
+      try {
+        data = JSON.parse(xhr.responseText || '{}') as UploadResponse;
+      } catch {
+        data = {};
+      }
+      resolve({ status: xhr.status, data });
+    };
+    xhr.onerror = () => reject(new TypeError('Failed to fetch'));
+    xhr.onabort = () => reject(new TypeError('Failed to fetch'));
+    xhr.send(form);
+  });
 }
 
 export interface AssetReferences {
