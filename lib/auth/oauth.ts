@@ -667,17 +667,38 @@ export async function revokeUserOAuthGrants(db: AppDbOrTx, userId: string, now =
 
 export async function verifyOAuthAccessToken(token: string): Promise<ApiKeyPrincipal | null> {
   if (!token.startsWith('nt_oat_') || token.length > 200 || token.includes('\0')) return null;
-  const db = await ensureDbReady();
   const hash = digestHex(token);
+  const loaded = await loadOAuthPrincipal(eq(schema.oauthAccessTokens.tokenHash, hash), hash);
+  if (!loaded) return null;
+  const db = await ensureDbReady();
+  const { principal, lastUsedAt } = loaded;
+  if (!lastUsedAt || Date.now() - lastUsedAt.getTime() > 60_000) await db.update(schema.oauthAccessTokens).set({ lastUsedAt: new Date() }).where(eq(schema.oauthAccessTokens.id, principal.keyId)).catch(() => undefined);
+  return principal;
+}
+
+/**
+ * The live principal behind an access token ID, or null when the token, its grant, client or
+ * user no longer allows access. Used to re-check work started with the token, like uploads.
+ */
+export async function loadOAuthPrincipalByTokenId(tokenId: string): Promise<ApiKeyPrincipal | null> {
+  if (!tokenId.startsWith('oauth_access_') || tokenId.length > 200 || tokenId.includes('\0')) return null;
+  return (await loadOAuthPrincipal(eq(schema.oauthAccessTokens.id, tokenId)))?.principal ?? null;
+}
+
+async function loadOAuthPrincipal(
+  where: SQL,
+  hash?: string,
+): Promise<{ principal: ApiKeyPrincipal; lastUsedAt: Date | null } | null> {
+  const db = await ensureDbReady();
   const [row] = await db
     .select({ token: schema.oauthAccessTokens, grant: schema.oauthGrants, userId: schema.user.id, userRole: schema.user.role, disabledAt: schema.user.disabledAt, clientRevokedAt: schema.oauthClients.revokedAt })
     .from(schema.oauthAccessTokens)
     .innerJoin(schema.user, eq(schema.oauthAccessTokens.userId, schema.user.id))
     .innerJoin(schema.oauthClients, eq(schema.oauthAccessTokens.clientId, schema.oauthClients.id))
     .leftJoin(schema.oauthGrants, eq(schema.oauthGrants.id, schema.oauthAccessTokens.familyId))
-    .where(eq(schema.oauthAccessTokens.tokenHash, hash))
+    .where(where)
     .limit(1);
-  if (!row || !constantTimeHexEqual(row.token.tokenHash, hash) || row.token.revokedAt || row.clientRevokedAt !== null || row.disabledAt !== null || row.token.expiresAt.getTime() <= Date.now()) return null;
+  if (!row || (hash !== undefined && !constantTimeHexEqual(row.token.tokenHash, hash)) || row.token.revokedAt || row.clientRevokedAt !== null || row.disabledAt !== null || row.token.expiresAt.getTime() <= Date.now()) return null;
   if (row.grant && (row.grant.revokedAt || (row.grant.expiresAt && row.grant.expiresAt.getTime() <= Date.now()))) return null;
   const [revokedFamily] = await db
     .select({ id: schema.oauthRefreshTokens.id })
@@ -698,10 +719,10 @@ export async function verifyOAuthAccessToken(token: string): Promise<ApiKeyPrinc
     pathPrefixes: scope.pathPrefixes,
     spaceIds: scope.spaceIds,
     writeMode: scope.writeMode ?? 'direct',
+    grantFamilyId: row.token.familyId,
   });
   if (!principal.scopes.length || !principal.spaceIds.length) return null;
-  if (!row.token.lastUsedAt || Date.now() - row.token.lastUsedAt.getTime() > 60_000) await db.update(schema.oauthAccessTokens).set({ lastUsedAt: new Date() }).where(eq(schema.oauthAccessTokens.id, row.token.id)).catch(() => undefined);
-  return principal;
+  return { principal, lastUsedAt: row.token.lastUsedAt };
 }
 
 export interface OAuthGrantSummary {

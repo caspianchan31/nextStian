@@ -15,6 +15,7 @@ import {
   type UserPrincipal,
 } from '../auth/types';
 import { ensureDbReady, schema, type AppDbOrTx } from '../db';
+import { linkProposalAssetsTx, promoteProposalAssetsTx, releaseProposalAssets } from '../assets/pending';
 import { notifyProposalChange } from '../collab/events';
 import type { ProposalRow } from '../db/schema';
 import { normalizeDocPath, normalizeSpaceSlug } from '../docs/paths';
@@ -574,6 +575,14 @@ export async function createProposal(
         })
         .returning();
 
+      await linkProposalAssetsTx(tx, {
+        proposalId: inserted.id,
+        spaceId: lockedSpace.id,
+        spaceSlug: lockedSpace.slug,
+        principal,
+        content: input.proposedContent,
+      });
+
       queued = await enqueueWebhookEventsTx(tx, [{
         spaceId: inserted.spaceId,
         spaceSlug: lockedSpace.slug,
@@ -1032,6 +1041,7 @@ export async function approveProposal(
 
         await ensureListedTx(tx, lockedSpace.id, lockedProposal.path, now);
         await bumpSpaceStatsTx(tx, lockedSpace.id, now);
+        await promoteProposalAssetsTx(tx, lockedProposal.id, docId);
 
         const [approvedRow] = await tx
           .update(schema.proposals)
@@ -1187,6 +1197,7 @@ export async function approveProposal(
       });
 
       await bumpSpaceStatsTx(tx, lockedSpace.id, now);
+      await promoteProposalAssetsTx(tx, lockedProposal.id, liveDoc.id);
 
       const [approvedRow] = await tx
         .update(schema.proposals)
@@ -1256,6 +1267,7 @@ export async function approveProposal(
         .where(and(eq(schema.proposals.id, trimmedId), eq(schema.proposals.status, 'pending')))
         .returning();
       if (staleRow) {
+        await releaseProposalAssets(db, trimmedId, actor.name);
         const proposal = await buildProposalDetail(db, staleRow, initial.space.slug);
         await notifyProposalChange(trimmedId, { id: actor.userId, name: actor.name });
         return { conflict: true, proposal };
@@ -1268,6 +1280,7 @@ export async function approveProposal(
   const proposal = await buildProposalDetail(db, txOutcome.proposalRow, txOutcome.spaceSlug);
   await notifyProposalChange(trimmedId, { id: actor.userId, name: actor.name });
   if (txOutcome.conflict) {
+    await releaseProposalAssets(db, trimmedId, actor.name);
     return { conflict: true, proposal };
   }
 
@@ -1405,6 +1418,7 @@ export async function rejectProposal(
   }
 
   void dispatchQueuedWebhookEvents(queued);
+  await releaseProposalAssets(db, updatedRow.id, actor.name);
   await notifyProposalChange(updatedRow.id, { id: actor.userId, name: actor.name });
 
   return buildProposalDetail(db, updatedRow, spaceSlug);

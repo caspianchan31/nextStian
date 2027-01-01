@@ -92,6 +92,8 @@ export interface ApiKeyPrincipal {
   pathPrefixes: readonly string[];
   spaceIds: readonly string[];
   writeMode: ApiKeyWriteMode;
+  /** OAuth only: the grant family, which stays the same when the access token is refreshed. */
+  grantFamilyId?: string;
 }
 
 export type Principal = AnonymousPrincipal | UserPrincipal | ApiKeyPrincipal;
@@ -230,8 +232,9 @@ export function createApiKeyPrincipal(input: {
   pathPrefixes: readonly string[];
   spaceIds?: readonly string[];
   writeMode?: ApiKeyWriteMode;
+  grantFamilyId?: string;
 }): ApiKeyPrincipal {
-  return {
+  const principal: ApiKeyPrincipal = {
     kind: 'api_key',
     keyId: input.keyId,
     keyName: input.keyName,
@@ -244,6 +247,8 @@ export function createApiKeyPrincipal(input: {
     spaceIds: input.spaceIds !== undefined ? [...input.spaceIds] : ['space_main'],
     writeMode: isValidApiKeyWriteMode(input.writeMode) ? input.writeMode : 'direct',
   };
+  if (input.grantFamilyId) principal.grantFamilyId = input.grantFamilyId;
+  return principal;
 }
 
 /** `admin` implies every other scope. Path prefixes and space visibility still apply. */

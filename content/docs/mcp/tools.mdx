@@ -29,7 +29,7 @@ description: 完整列出 NextStian 开放的 20 个 Streamable HTTP MCP 工具�
 | `replace_doc` | `write` | 生成待审 Proposal | 整篇替换文档（含 Frontmatter），强制校验 `expectedVersion` |
 | `update_frontmatter` | `write` | 生成待审 Proposal | 设置或删除（`null`）YAML Frontmatter 字段，支持可选 `expectedVersion` |
 | `batch_write` | `write` | 整批生成待审 Proposals | 在单次原子事务内批量执行最多 20 项文档变更（v0.5 新增） ; Existing-document `patch_section`, `replace_doc`, `replace`, and `update_frontmatter` operations require `expectedVersion` |
-| `create_asset_upload` | `write` | 返回 `403` | 签发 5 分钟有效、单次防重放的图片短链上传地址 |
+| `create_asset_upload` | `write` | 上传待审图片（单张 ≤ 5 MiB），提案批准后随页面发布 | 签发 5 分钟有效、单次防重放的图片短链上传地址 |
 | `move_doc` | `tree` | 返回 `403` | 同空间内事务移动或重命名文档，完整保留历史修订。可选 `beforeId` / `afterId`（目标位置一个同级页面的 ID）在同一事务里定好顺序；`to` 等于 `from` 时只调整顺序 |
 | `reorder_tree` | `tree` | 返回 `403` | 调整目录 `folder_meta` 导航顺序，支持可选 `expectedVersion` |
 | `delete_doc` | `delete` | 返回 `403` | 软删除文档，历史快照完整保留以便后续恢复 |

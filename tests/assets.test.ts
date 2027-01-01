@@ -1085,7 +1085,7 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
     expect(await listAssets(owner.principal, 'eng')).toHaveLength(0);
   });
 
-  it('blocks path-prefix-restricted and propose-mode API keys across upload, delete, token issuance & token consumption (403)', async () => {
+  it('blocks path-prefix-restricted keys across upload, delete & tokens, and keeps propose-mode uploads pending (403)', async () => {
     const owner = await setupOwner();
 
     // Seed an existing asset via owner so deleteAsset can be tested against restricted keys
@@ -1168,7 +1168,7 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
       id: fullUploaded.asset.id,
     });
 
-    // 3. Propose-mode API key -> 403 on uploadAsset, HTTP POST, issueAssetUploadToken, deleteAsset
+    // 3. Propose-mode API key -> uploads wait for review; deleteAsset stays 403
     const proposeIssued = await issueKey(owner.principal, {
       name: 'Propose Mode Key',
       scopes: ['read', 'write', 'delete'],
@@ -1179,9 +1179,8 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
     const proposePrincipal = (await verifyToken(proposeIssued.token))!;
     expect(proposePrincipal.writeMode).toBe('propose');
 
-    await expect(
-      uploadAsset(proposePrincipal, 'main', { filename: 'p.png', bytes: PNG_BYTES }),
-    ).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+    const proposeUploaded = await uploadAsset(proposePrincipal, 'main', { filename: 'p.png', bytes: PNG_BYTES });
+    expect(proposeUploaded.asset.pendingReview).toBe(true);
 
     const proposeHttpUpload = await uploadAssetRoute(
       makeMultipartUploadRequest('/api/spaces/main/assets', {
@@ -1192,17 +1191,21 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
       }),
       { params: Promise.resolve({ slug: 'main' }) },
     );
-    expect(proposeHttpUpload.status).toBe(403);
+    expect(proposeHttpUpload.status).toBe(201);
+    expect((await proposeHttpUpload.json()).asset.pendingReview).toBe(true);
 
-    await expect(
-      issueAssetUploadToken(proposePrincipal, 'main', { filename: 'p.png' }),
-    ).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+    const proposeToken = await issueAssetUploadToken(proposePrincipal, 'main', { filename: 'p.png' });
+    expect(proposeToken).toMatchObject({ pendingReview: true, maxBytes: 5 * 1024 * 1024 });
 
     await expect(
       deleteAsset(proposePrincipal, 'main', existing.asset.id),
     ).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+    await expect(
+      deleteAsset(proposePrincipal, 'main', proposeUploaded.asset.id),
+    ).rejects.toMatchObject({ code: 'forbidden', status: 403 });
 
-    // 4. Switching key to `propose` OR adding a path prefix AFTER issuing an upload token -> 403 on consumption
+    // 4. Switching key to `propose` after issuing a token -> the upload waits for review;
+    //    adding a path prefix after issuing -> 403 on consumption
     const db = getDb();
     await db
       .update(schema.apiKeys)
@@ -1217,7 +1220,9 @@ describe('MCP single-use upload tokens, 5-way concurrent replay protection & pos
       }),
       { params: Promise.resolve({ token: fullToken.uploadToken }) },
     );
-    expect(switchedToProposeRes.status).toBe(403);
+    expect(switchedToProposeRes.status).toBe(201);
+    const [switchedRow] = await db.select().from(schema.assets).where(eq(schema.assets.id, fullToken.assetId));
+    expect(switchedRow.pendingOwner).toBe(`key:${fullKey.key.id}`);
 
     // Restore direct mode, issue another token, then narrow pathPrefixes to subtree before consumption -> 403
     await db

@@ -2250,7 +2250,7 @@ try {
     );
     assert.equal(prefixDeleteAsset.status, 403, `prefix key DELETE asset expected 403, got ${prefixDeleteAsset.status}`);
 
-    // (c) `propose` key -> 403 on REST POST/PUT /api/admin/doc, POST /api/spaces/main/assets, and MCP create_asset_upload
+    // (c) `propose` key -> 403 on REST POST/PUT /api/admin/doc; image uploads wait for review and stay hidden
     const proposeBoundaryKey = await issueMcpClient(
       ownerCookie,
       'v04-propose-boundary',
@@ -2281,18 +2281,23 @@ try {
     assert.equal(proposeRestPut.status, 403, `propose key REST PUT /api/admin/doc expected 403, got ${proposeRestPut.status}`);
 
     const proposeAssetForm = new FormData();
-    proposeAssetForm.set('file', new Blob([TINY_PNG_BYTES], { type: 'image/png' }), 'propose-blocked.png');
+    proposeAssetForm.set('file', new Blob([TINY_PNG_BYTES], { type: 'image/png' }), 'propose-pending.png');
     const proposePostAsset = await fetch(`${base}/api/spaces/main/assets`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${proposeBoundaryKey.token}` },
       body: proposeAssetForm,
     });
-    assert.equal(proposePostAsset.status, 403, `propose key POST assets expected 403, got ${proposePostAsset.status}`);
-    await proposeBoundaryKey.denied(
-      'create_asset_upload',
-      { space: 'main', filename: 'propose-mcp-blocked.png' },
-      'forbidden',
-    );
+    assert.equal(proposePostAsset.status, 201, `propose key POST assets expected 201, got ${proposePostAsset.status}`);
+    const proposePendingAsset = (await proposePostAsset.json()).asset;
+    assert.equal(proposePendingAsset.pendingReview, true, 'propose key upload should wait for review');
+    const anonPendingAsset = await fetch(`${base}/api/spaces/main/assets/${encodeURIComponent(proposePendingAsset.id)}`);
+    assert.equal(anonPendingAsset.status, 404, `pending asset should be hidden from visitors, got ${anonPendingAsset.status}`);
+    const ownerPendingAsset = await fetch(`${base}/api/spaces/main/assets/${encodeURIComponent(proposePendingAsset.id)}`, {
+      headers: { cookie: ownerCookie },
+    });
+    assert.equal(ownerPendingAsset.status, 200, `reviewer should see the pending asset, got ${ownerPendingAsset.status}`);
+    const proposeTicket = await proposeBoundaryKey.ok('create_asset_upload', { space: 'main', filename: 'propose-mcp.png' });
+    assert.equal(proposeTicket.pendingReview, true, 'propose key upload ticket should wait for review');
 
     // (d) Fake upload token -> 404/401
     const fakeTokenRes = await fetch(`${base}/api/assets/upload/nonexistent-fake-token`, {

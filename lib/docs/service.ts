@@ -30,6 +30,7 @@ import {
 import type { DocumentRow, FolderMetaRow, SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
 import { createProposal } from '../proposals/service';
+import { linkProposalAssetsTx } from '../assets/pending';
 import { notifyProposalChange } from '../collab/events';
 import {
   dispatchQueuedWebhookEvents,
@@ -4476,6 +4477,13 @@ export async function batchWriteDocs(
             authorKeyId: existingKey ? existingKey.id : null,
             authorName: principal.keyName,
             createdAt: now,
+          });
+          await linkProposalAssetsTx(tx, {
+            proposalId,
+            spaceId: item.space.id,
+            spaceSlug: item.space.slug,
+            principal,
+            content: item.proposedContent,
           });
           proposalIds.push(proposalId);
           results.push({

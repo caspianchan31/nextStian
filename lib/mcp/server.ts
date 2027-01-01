@@ -664,7 +664,7 @@ export function createDocsMcpServer(principal: Principal) {
     'create_asset_upload',
     {
       description:
-        'Issue a short-lived, single-use upload URL for an image asset (PNG, JPEG, WebP, GIF, or AVIF <= 10 MiB) in the target space. Requires write permission and respects allow_mcp_write.',
+        'Issue a short-lived, single-use upload URL for an image asset (PNG, JPEG, WebP, GIF, or AVIF <= 10 MiB) in the target space. Requires write permission and respects allow_mcp_write. Proposal-mode keys can upload too (<= 5 MiB each, at most 20 images / 50 MiB waiting at once): the image is returned with pendingReview: true and only you and the reviewers can see it. Put its markdownRef in the content of your proposal; approving the proposal publishes the image with the page, rejecting it or leaving it unused for 24 hours deletes it.',
       inputSchema: z.object({
         space: optionalSpace,
         filename: z.string().min(1).max(200).describe('Image filename, e.g. "architecture.png"'),
@@ -702,6 +702,7 @@ export function createDocsMcpServer(principal: Principal) {
           maxBytes: issued.maxBytes,
           expiresAt: issued.expiresAt,
           markdownRef: issued.markdownRef,
+          ...(issued.pendingReview ? { pendingReview: true } : {}),
         };
       }),
   );

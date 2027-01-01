@@ -74,7 +74,7 @@ NEXTSTIAN_S3_FORCE_PATH_STYLE=true
 <Steps>
   <Step>
 
-Agent 调用 MCP 工具 `create_asset_upload`（需具备目标空间的 `write` 权限，且 Key 的 `write_mode` 必须为 `direct`），声明 `space`、`filename` 与 `contentType`。
+Agent 调用 MCP 工具 `create_asset_upload`（需具备目标空间的 `write` 权限），声明 `space`、`filename` 与 `contentType`。`write_mode = 'propose'` 的 Key 上传的图片会等提案审核，规则见 [AI Proposal 审批流](/docs/main/ai/proposals)。
 
   </Step>
   <Step>

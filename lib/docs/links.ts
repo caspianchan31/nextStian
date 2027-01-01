@@ -291,6 +291,7 @@ export async function listBrokenLinks(principal: Principal, spaceSlug: string): 
               eq(schema.assets.spaceId, getSourceMeta(loader)!.spaceId),
               eq(schema.assets.id, assetId),
               isNull(schema.assets.deletedAt),
+              isNull(schema.assets.pendingOwner),
             ),
           )
           .limit(1);

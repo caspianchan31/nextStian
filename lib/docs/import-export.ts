@@ -2100,6 +2100,7 @@ export async function exportToZipStreamWithAssets(
           and(
             eq(schema.assets.spaceId, collected.spaceId),
             isNull(schema.assets.deletedAt),
+            isNull(schema.assets.pendingOwner),
             inArray(schema.assets.id, ids.slice(index, index + 500)),
           ),
         )),
