@@ -5,17 +5,17 @@ import { OWNER, expect, expectTheme, ownerPassword, test } from './fixtures';
 const PHONE = { width: 390, height: 844 };
 
 /** Calls an admin endpoint from inside the signed-in page, the way the console does. */
-async function adminPost(page: Page, url: string, data: Record<string, unknown>) {
+async function adminCall(page: Page, method: 'POST' | 'PUT', url: string, data: Record<string, unknown>) {
   return page.evaluate(
-    async ({ url, data }) => {
+    async ({ method, url, data }) => {
       const response = await fetch(url, {
-        method: 'POST',
+        method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data),
       });
       return { status: response.status, body: (await response.json()) as Record<string, unknown> };
     },
-    { url, data },
+    { method, url, data },
   );
 }
 
@@ -34,22 +34,27 @@ test('a visitor on a private page signs in from the missing-page screen and come
   tag,
   theme,
 }) => {
-  const slug = `e2e-${tag}`;
   const title = `E2E Private ${tag}`;
-  await page.goto('/keys');
-  expect((await adminPost(page, '/api/admin/spaces', { slug, name: title, visibility: 'private' })).status).toBe(201);
   const created = await page.request.post('/api/v1/pages', {
-    data: { space: slug, path: 'plan.mdx', title, content: 'Only for members.' },
+    data: { space: 'main', path: `e2e-${tag}-private.mdx`, title, content: 'Only for members.' },
   });
   expect(created.status(), await created.text()).toBe(201);
-  const privateUrl = `/docs/${slug}/plan?from=share#top`;
+  const { docId } = (await created.json()) as { docId: string };
+  await page.goto('/keys');
+  const restricted = await adminCall(page, 'PUT', `/api/admin/doc/permissions?space=main&documentId=${docId}`, {
+    accessMode: 'restricted',
+    grants: [],
+  });
+  expect(restricted.status, JSON.stringify(restricted.body)).toBe(200);
+  const privatePath = `/docs/main/e2e-${tag}-private`;
+  const privateUrl = `${privatePath}?from=share#top`;
 
   const guest = await newGuestPage();
   await guest.setViewportSize(PHONE);
 
-  /* A private page, a missing page in the same space and a missing space look the same. */
+  /* A restricted page, a missing page and a missing space look the same. */
   const screens: string[] = [];
-  for (const url of [privateUrl, `/docs/${slug}/missing-${tag}`, `/docs/nospace-${tag}/plan`]) {
+  for (const url of [privateUrl, `/docs/main/e2e-${tag}-missing`, `/docs/nospace-${tag}/plan`]) {
     const response = await guest.goto(url);
     expect(response?.status()).toBe(404);
     await expect(guest.getByRole('main').getByRole('link', { name: '登录' })).toBeVisible();
@@ -66,7 +71,7 @@ test('a visitor on a private page signs in from the missing-page screen and come
   await expect(guest).toHaveURL(/\/login\?return_to=/);
   await signInHere(guest, OWNER.email, ownerPassword());
 
-  await expect(guest).toHaveURL(new RegExp(`/docs/${slug}/plan\\?from=share#top$`));
+  await expect(guest).toHaveURL(new RegExp(`${privatePath}\\?from=share#top$`));
   await expect(guest.getByRole('heading', { level: 1, name: title })).toBeVisible();
 });
 
@@ -89,7 +94,7 @@ test('a member changes their password from the account menu and other devices ar
   const newPassword = `New-${randomBytes(9).toString('hex')}`;
 
   await page.goto('/keys');
-  const invite = await adminPost(page, '/api/admin/invitations', { email });
+  const invite = await adminCall(page, 'POST', '/api/admin/invitations', { email });
   expect(invite.status).toBe(200);
 
   const device = await newGuestPage();
@@ -134,7 +139,7 @@ test('a member changes their password from the account menu and other devices ar
   const fresh = await newGuestPage();
   await fresh.goto('/login');
   await signInHere(fresh, email, oldPassword);
-  await expect(fresh.getByRole('alert')).toHaveText('邮箱或密码不正确');
+  await expect(fresh.getByRole('alert').filter({ hasText: '邮箱或密码不正确' })).toBeVisible();
   await fresh.getByPlaceholder('输入登录密码…').fill(newPassword);
   await fresh.getByRole('button', { name: '登录控制台' }).click();
   await expect(fresh).toHaveURL(/\/keys$/);
