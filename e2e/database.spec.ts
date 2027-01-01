@@ -113,7 +113,14 @@ for (const width of [1440, 390]) {
       return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
     });
     const listed = database.locator('[data-calendar-row]').filter({ hasText: '会议' });
+    const dated = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'PATCH' &&
+        response.url().includes('/properties') &&
+        (response.request().postData() ?? '').includes(today),
+    );
     await listed.getByLabel('截止').fill(today);
+    expect((await dated).ok()).toBe(true);
     const calendar = database.locator('[data-calendar]');
 
     if (width > 1000) {
@@ -127,11 +134,18 @@ for (const width of [1440, 390]) {
       const from = await cell.getByText('会议').boundingBox();
       const to = await page.locator(`.nx-calendar [data-date="${target}"]`).first().boundingBox();
       expect(from && to).toBeTruthy();
+      const saved = page.waitForResponse(
+        (response) =>
+          response.request().method() === 'PATCH' &&
+          response.url().includes('/properties') &&
+          (response.request().postData() ?? '').includes(target),
+      );
       await page.mouse.move(from!.x + from!.width / 2, from!.y + from!.height / 2);
       await page.mouse.down();
       await page.mouse.move(to!.x + to!.width / 2, to!.y + to!.height / 2, { steps: 12 });
       await page.mouse.up();
       await expect(page.locator(`.nx-calendar [data-date="${target}"]`).first().getByText('会议')).toBeVisible();
+      expect((await saved).ok()).toBe(true);
       await page.reload();
       await expect(page.locator(`.nx-calendar [data-date="${target}"]`).first().getByText('会议')).toBeVisible();
     } else {
