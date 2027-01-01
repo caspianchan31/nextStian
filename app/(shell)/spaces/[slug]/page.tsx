@@ -19,7 +19,7 @@ import type {
 import { DEFAULT_SPACE_SLUG, ensureDbReady, schema } from '@/lib/db';
 import { normalizeSpaceSlug } from '@/lib/docs/paths';
 import { renderDraftPreview } from '@/lib/docs/preview-action';
-import { listSpaceMembers } from '@/lib/spaces/service';
+import { countsForReader, listSpaceMembers } from '@/lib/spaces/service';
 
 async function loadSpacePageData(rawSlug: string) {
   let slug: string;
@@ -95,6 +95,7 @@ async function loadSpacePageData(rawSlug: string) {
           and(eq(schema.spaceMembers.spaceId, space.id), isNull(schema.user.disabledAt)),
         ),
     ]);
+    const counts = await countsForReader(db, principal, space, { docCount: docCountRow?.count ?? 0 });
 
     const initialSpace: SpaceSummary = {
       id: space.id,
@@ -105,13 +106,13 @@ async function loadSpacePageData(rawSlug: string) {
       allowMcpWrite: space.allowMcpWrite,
       blockEditor: space.blockEditor,
       createdBy: space.createdBy ?? null,
-      version: space.version,
-      docCount: docCountRow?.count ?? 0,
+      version: counts.version ?? space.version,
+      docCount: counts.docCount,
       memberCount: memberCountRow?.count ?? 0,
       myRole,
       canManage,
       createdAt: space.createdAt.toISOString(),
-      updatedAt: space.updatedAt.toISOString(),
+      updatedAt: counts.updatedAt ?? space.updatedAt.toISOString(),
     };
 
     let initialMembers: SpaceMemberItem[] = [];

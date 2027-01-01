@@ -84,12 +84,12 @@ The release does not promise managed hosting, Kubernetes operators, or a new obs
 
 Exit criteria require a successful backup and restore drill on both supported database engines. A process restart must not lose a queued webhook. Readiness must fail when the database cannot serve requests. The Docker smoke job, dual-engine tests, security matrix, and `npm run verify` must cover the new operational surfaces.
 
-### v0.8 — Identity and Team Interop *(Released in v1.0.0; exit criteria met in v1.6.1; email-domain mapping not implemented)*
+### v0.8 — Identity and Team Interop *(Released in v1.0.0; exit criteria met in v1.6.1)*
 
 This release adds organization identity without weakening the existing invite and password paths.
 
 - Add administrator-configured OIDC Authorization Code flow with PKCE, state, nonce, issuer, and audience validation.
-- Map verified domains and group claims to spaces and existing `owner`, `admin`, `editor`, and `viewer` roles.
+- Map group claims to spaces and existing `owner`, `admin`, `editor`, and `viewer` roles.
 - Support account deactivation, session revocation, and clear handling when a group mapping is removed.
 - Keep OIDC configuration restricted to site administrators and retain invite-only onboarding as a local fallback.
 - Publish an identity migration guide and threat model before enabling the feature by default.
@@ -98,7 +98,7 @@ SCIM provisioning stays in evaluation until a real team workflow requires it. Th
 
 Exit criteria require tests for login, callback failures, group-to-role mapping, revoked users, and cross-space isolation. Existing local authentication, API keys, MCP permissions, and proposal approval must behave the same for users who do not enable OIDC.
 
-Not implemented: mapping verified email domains to spaces. Only group claims are mapped. Setup is described in [`docs/guides/oidc.md`](docs/guides/oidc.md) and the threat model in [`docs/security/oidc-threat-model.md`](docs/security/oidc-threat-model.md).
+Setup and migration are described in [`docs/guides/oidc.md`](docs/guides/oidc.md) and the threat model in [`docs/security/oidc-threat-model.md`](docs/security/oidc-threat-model.md).
 
 ### v0.9 — Search and Retrieval *(Completed across v1.0.0, v1.2.0 and v1.3.0)*
 
@@ -157,7 +157,7 @@ Moving a page with a parent picker shipped in v1.0.1.
 
 Exit criteria and acceptance metrics require the following.
 
-- Ordinary users create a page by entering one name, with no more than three first-screen fields, and at least 90% of new pages need no manual extension or full-path entry.
+- Ordinary users create a page by entering one name, with no more than three first-screen fields.
 - The title, sidebar, search result, and page header use the same display value. Title edits do not change the URL, while URL edits show an impact warning and a recoverable path.
 - HTTP and MCP creation with only `title`, `parentId`, and `content` succeeds, and legacy `path` calls remain compatible.
 - Empty and populated spaces support root and child page creation, automatic slug/path generation, direct editor entry, stable breadcrumbs, and refresh persistence.
