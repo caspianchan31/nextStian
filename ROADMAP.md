@@ -287,17 +287,20 @@ v2.3.0 lets people choose the spaces, permissions, write mode, page scope and li
 
 v2.3.1 adds a space recycle bin with restore preview, marks outdated proposals in the list, and backs up and restores the database and attachments with one command. See `docs/releases/2027-01-01-v2.3.1-release.md`.
 
-### v2.4 — Take Content with You *(Current Release: v2.4.0)*
+### v2.4 — Take Content with You *(Released: v2.4.0)*
 
 v2.4.0 exports a space with its images, shows which pages link to a page, lists broken links, and adds database pages with a table view (the first part of v2.5). See `docs/releases/2027-01-01-v2.4.0-release.md`.
+
+### v2.5 — Database Views *(Current Release: v2.5.0)*
+
+v2.5.0 adds board and calendar views to database pages. See `docs/releases/2027-01-01-v2.5.0-release.md`.
 
 ## Planned Order
 
 Order decided on 2026-12-31 and revised the same day. Dates and detailed scope are set per release.
 
 1. **v2.1.1 — Off-site database backups.** Scheduled off-site database backups with a restore drill. This is a deployment change, not a code release. See `docs/planning/2026-12-31-backup-restore-plan.md`.
-2. **v2.5 — Database views.** Board and calendar views over page properties. The table view shipped in v2.4.0.
-3. **v2.6 — Real-time collaboration.** Simultaneous editing on top of the existing revision history.
+2. **v2.6 — Real-time collaboration.** Simultaneous editing on top of the existing revision history. See `docs/planning/2027-01-01-realtime-collab-plan.md`.
 
 ## Cross-release commitments
 
