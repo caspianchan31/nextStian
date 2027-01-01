@@ -392,7 +392,7 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
         void withLock(room, async () => {
           await saveNow(room).catch(() => undefined);
           if (room.doc === document) rebuild(room);
-        });
+        }).catch(() => undefined);
       }
       if (!connection || transactionOrigin === LOCAL) return;
       const context = connection.context as Context;
@@ -497,7 +497,10 @@ export async function startRealtime(options: RealtimeOptions = {}): Promise<Real
       const connection = hocuspocus.handleConnection(socket as unknown as WebSocketLike, hookRequest, identity as Context);
       sockets.add(socket);
       /* Pings keep proxies from dropping a quiet socket; the pong counts as activity. */
-      const ping = setInterval(() => socket.ping(), Math.max(1_000, Math.floor(limits.idleTimeoutMs / 3)));
+      /* `ping` throws on a socket that is already closing. */
+      const ping = setInterval(() => {
+        if (socket.readyState === socket.OPEN) socket.ping();
+      }, Math.max(1_000, Math.floor(limits.idleTimeoutMs / 3)));
       ping.unref();
       socket.on('message', (data) => connection.handleMessage(bytesOf(data)));
       socket.on('pong', () => connection.touch());

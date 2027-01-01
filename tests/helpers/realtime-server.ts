@@ -81,6 +81,8 @@ export function socketWith(headers: Record<string, string>): new (address: strin
   return class extends WebSocket {
     constructor(address: string | URL, protocols?: string | string[]) {
       super(address, protocols, { headers });
+      /* A browser socket closed while connecting fails quietly; `ws` emits an error instead. */
+      this.on('error', () => undefined);
     }
   };
 }

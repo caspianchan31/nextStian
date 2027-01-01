@@ -200,9 +200,10 @@ async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200) {
           break;
         }
         case 'restore': {
-          const versions = (await listRevisions(owner, PATH, 'main')).revisions.map((revision) => revision.version);
-          const target = versions[Math.min(op.back, versions.length - 1)];
           const restored = await externalWrite(async () => {
+            /* Picked after the room saved: an autosave can fold the newest revision into the next one. */
+            const versions = (await listRevisions(owner, PATH, 'main')).revisions.map((revision) => revision.version);
+            const target = versions[Math.min(op.back, versions.length - 1)];
             const current = await readDoc(owner, PATH, 'main');
             if (current.version === target) return undefined;
             return restoreRevision(owner, { space: 'main', path: PATH, version: target, expectedVersion: current.version });
@@ -257,7 +258,8 @@ async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200) {
     if (!opened.ok) throw new Error(opened.reason);
     for (const client of clients) {
       expect(client.state).toBe('synced');
-      expect(serializeBlockDocument(opened.document, client.doc()), 'a client differs from the saved page').toBe(final);
+      const why = `a client differs from the saved page (room conflict: ${server.realtime.conflictOf(pageId) ?? 'none'})`;
+      expect(serializeBlockDocument(opened.document, client.doc()), why).toBe(final);
     }
     expect(server.realtime.conflictOf(pageId)).toBeUndefined();
     if (stats) {
@@ -309,6 +311,28 @@ describe('realtime room under random sequences', () => {
       { kind: 'settle' },
     ]);
     expect(result.handedBack).toBe(1);
+  });
+
+  it('restores a revision that exists after the room saved', async () => {
+    await runSequence([
+      { kind: 'insert', who: 1, at: 0, wait: true },
+      { kind: 'save' },
+      { kind: 'insert', who: 1, at: 0, wait: true },
+      { kind: 'restore', back: 0 },
+      { kind: 'append', who: 0, at: 0, wait: false },
+      { kind: 'online', who: 0 },
+      { kind: 'mcp' },
+      { kind: 'insert', who: 0, at: 0, wait: false },
+    ]);
+  });
+
+  it('restores an older revision over typing that reached the room unconfirmed', async () => {
+    await runSequence([
+      { kind: 'append', who: 0, at: 0, wait: false },
+      { kind: 'append', who: 0, at: 0, wait: false },
+      { kind: 'insert', who: 0, at: 6, wait: true },
+      { kind: 'restore', back: 1 },
+    ]);
   });
 
   it('keeps every word through random sequences', { timeout: 600_000 }, async () => {
