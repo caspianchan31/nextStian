@@ -55,8 +55,8 @@ describe('space root without a home page', () => {
   it('offers to create the first page only to someone who can write', async () => {
     expect(await open(owner, 'empty')).toContain('href="/edit/empty?new=1"');
     const readOnly = await open(viewer, 'empty');
-    expect(readOnly).toContain('这里还没有文档');
-    expect(readOnly).not.toContain('创建第一篇文档');
+    expect(readOnly).toContain('这里还没有页面');
+    expect(readOnly).not.toContain('创建第一个页面');
   });
 
   it('stays a 404 for anyone who cannot read the space', async () => {

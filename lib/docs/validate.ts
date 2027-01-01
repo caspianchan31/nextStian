@@ -19,6 +19,7 @@ import {
 } from './openapi';
 import { WRITE_PARSE_BUDGET_MS, withParseBudget } from './parse-budget';
 import { isValidPageIcon, PAGE_ICON_MAX_LENGTH } from './page-icon';
+import { checkPropertiesShape, parseDatabaseDefinition } from './database-schema';
 
 export { MAX_MATH_EXPRESSIONS };
 
@@ -145,6 +146,17 @@ export function checkFrontmatter(data: Record<string, unknown>): Frontmatter {
   }
   if (data.full !== undefined && typeof data.full !== 'boolean') {
     throw new DocsError('invalid_content', 'Frontmatter "full" must be true or false');
+  }
+  if (data.database !== undefined) {
+    try {
+      parseDatabaseDefinition(data.database);
+    } catch (error) {
+      throw new DocsError('invalid_content', `Frontmatter ${(error as Error).message}`);
+    }
+  }
+  if (data.properties !== undefined) {
+    const problem = checkPropertiesShape(data.properties);
+    if (problem) throw new DocsError('invalid_content', problem);
   }
   return data as Frontmatter;
 }

@@ -8,6 +8,7 @@ import { Check, Copy, Eye, EyeOff, Play } from 'lucide-react';
 import { toast } from 'sonner';
 import { copyText } from '@/lib/client/api';
 import { getPlaygroundKey, setPlaygroundKey } from '@/lib/client/key-store';
+import { useModifierLabel } from '@/lib/client/platform';
 import {
   DEFAULT_SPACE_SLUG,
   fetchSpaces,
@@ -17,7 +18,8 @@ import {
 } from '@/lib/client/spaces';
 import { refreshStats, useStats } from '@/lib/client/stats';
 import { TOOL_CATALOG } from '@/lib/mcp/tool-names';
-import { GlassTooltip, PrimaryActionButton, SegmentedControl } from './ui/liquid-primitives';
+import { ConnectPanel } from './connect-panel';
+import { GlassTooltip, PrimaryActionButton } from './ui/liquid-primitives';
 import { ModalDialog } from './ui/modal-dialog';
 
 type ToolName = (typeof TOOL_CATALOG)[number]['name'];
@@ -236,9 +238,6 @@ export function buildPlaygroundTemplate(
   return templates[name];
 }
 
-/** Enough of a key to tell which one it is, safe to show on a shared screen. */
-const maskKey = (value: string) => (value.length > 11 ? `${value.slice(0, 11)}••••` : '••••');
-
 /** A Streamable HTTP response is either JSON or a short SSE stream. */
 async function readRpc(response: Response): Promise<unknown> {
   const text = await response.text();
@@ -293,14 +292,11 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
   const [latencyMs, setLatencyMs] = useState<number>(0);
   const [copiedResult, setCopiedResult] = useState(false);
   const [showEnvelope, setShowEnvelope] = useState(false);
-  const [connectTab, setConnectTab] = useState<'claude' | 'cursor'>('claude');
-  const [copiedConnect, setCopiedConnect] = useState(false);
-  const [origin, setOrigin] = useState('http://127.0.0.1:3000');
   const [busy, setBusy] = useState(false);
+  const modifier = useModifierLabel();
 
   useEffect(() => {
     setKey(getPlaygroundKey());
-    setOrigin(window.location.origin);
     const paramSpace = new URLSearchParams(window.location.search).get('space')?.trim().toLowerCase();
     if (paramSpace) {
       setSpaceSlug(paramSpace);
@@ -439,23 +435,6 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
 
   const argLines = useMemo(() => Math.max(1, args.split(/\r?\n/).length), [args]);
   const request = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool, arguments: parsed } };
-
-  const mcpUrl = `${origin}/api/mcp`;
-  const connectSnippet = (token: string) =>
-    connectTab === 'claude'
-      ? `claude mcp add --transport http nextstian ${mcpUrl} --header "Authorization: Bearer ${token || '$NEXTSTIAN_API_KEY'}"`
-      : JSON.stringify(
-          {
-            mcpServers: {
-              nextstian: {
-                url: mcpUrl,
-                headers: { Authorization: `Bearer ${token || '${env:NEXTSTIAN_API_KEY}'}` },
-              },
-            },
-          },
-          null,
-          2,
-        );
 
   async function send(body: unknown, label: string) {
     setBusy(true);
@@ -752,49 +731,16 @@ export function Playground({ initialSpaces = [] }: { initialSpaces?: SpaceNavIte
             </div>
 
             <pre className="lg-code max-h-[360px] min-h-[190px]" aria-live="polite">
-              {result || '// 输入 Bearer API Key 后点击「执行调用」（或 ⌘↵）查看实时 JSON 响应…'}
+              {result || `// 输入 Bearer API Key 后点击「执行调用」（或 ${modifier}Enter）查看实时 JSON 响应…`}
             </pre>
           </div>
 
-          {/* Subtle Client Quick-Connect Footer */}
-          <div className="mt-auto rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] p-4">
-            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[12.5px] font-semibold text-[var(--lg-text)]">客户端一键接入</span>
-              <div className="flex items-center gap-2">
-                <SegmentedControl
-                  value={connectTab}
-                  onChange={setConnectTab}
-                  layoutId="pg-connect-pill"
-                  ariaLabel="选择接入客户端"
-                  options={[
-                    { id: 'claude', label: 'Claude Code' },
-                    { id: 'cursor', label: 'Cursor' },
-                  ]}
-                />
-                <button
-                  type="button"
-                  className="lg-btn lg-btn-sm"
-                  onClick={() =>
-                    copyText(connectSnippet(key.trim())).then(
-                      () => {
-                        setCopiedConnect(true);
-                        setTimeout(() => setCopiedConnect(false), 1600);
-                        toast.success('已复制接入命令');
-                      },
-                      () => toast.error('复制失败'),
-                    )
-                  }
-                >
-                  {copiedConnect ? (
-                    <Check className="h-3.5 w-3.5 text-[var(--lg-green-dot)]" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5 text-[var(--lg-text-2)]" />
-                  )}
-                  {copiedConnect ? '已复制' : '复制'}
-                </button>
-              </div>
-            </div>
-            <pre className="lg-code !bg-[var(--lg-sheet)]">{connectSnippet(key.trim() && maskKey(key.trim()))}</pre>
+          <div className="mt-auto">
+            <ConnectPanel
+              keyName={key.trim() ? '演练台里的 Key' : undefined}
+              token={key.trim() || undefined}
+              scrollOnSelect={false}
+            />
           </div>
         </div>
       </div>

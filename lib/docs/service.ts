@@ -79,6 +79,7 @@ import {
   findAutosaveRunTx,
   mergeAutosaveRevisionTx,
 } from './autosave';
+import { assertRowPropertiesTx } from './database-rows';
 
 export const NOT_FOUND_MESSAGE = 'Document or space not found';
 
@@ -1495,6 +1496,7 @@ export async function createDoc(
     await assertStemFreeTx(tx, space.id, docPath);
     const storedParentId =
       parentId ?? (generatedPath ? null : await findDirectoryPageId(tx, principal, space, docPath));
+    await assertRowPropertiesTx(tx, space.id, storedParentId, null, fm);
 
     const stem = docPath.replace(/\.mdx?$/i, '').toLowerCase();
     const mdPath = `${stem}.md`;
@@ -1892,6 +1894,7 @@ export async function replaceDoc(
     assertWithinSpacePrefixes(space, row.path, principal);
     await assertPageAccess(db, principal, space, pageMemberRole, row, 'edit', row.path);
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
+    await assertRowPropertiesTx(db, space.id, row.parentId, row.frontmatter, fm);
 
     const proposal = await createProposal(principal, {
       spaceSlug: space.slug,
@@ -1965,6 +1968,7 @@ export async function replaceDoc(
     assertWithinSpacePrefixes(space, row.path, principal);
     await assertPageAccess(tx, principal, space, pageMemberRole, row, 'edit', row.path);
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
+    await assertRowPropertiesTx(tx, space.id, row.parentId, row.frontmatter, fm);
     const now = new Date();
     const run = input.autosave
       ? await findAutosaveRunTx(tx, { row, actor: principal.actor, blockSaved: checkedContent !== undefined, now })
@@ -2061,41 +2065,40 @@ export async function replaceDoc(
   return replaced;
 }
 
+export interface UpdateFrontmatterInput {
+  path: string;
+  space?: string;
+  set: Record<string, unknown>;
+  expectedVersion?: number;
+  viaMcp?: boolean;
+  /** Revision summary. Defaults to the list of changed keys. */
+  summary?: string;
+  /**
+   * Folds this edit into the page's latest revision when it is a property edit by the same
+   * signed-in user within the autosave window. Used by the database table.
+   */
+  coalesce?: boolean;
+}
+
 export async function updateFrontmatter(
   principal: UserPrincipal,
-  input: {
-    path: string;
-    space?: string;
-    set: Record<string, unknown>;
-    expectedVersion?: number;
-    viaMcp?: boolean;
-  },
+  input: UpdateFrontmatterInput,
   options?: WriteOptions,
 ): Promise<WriteResult>;
 export async function updateFrontmatter(
   principal: Principal,
-  input: {
-    path: string;
-    space?: string;
-    set: Record<string, unknown>;
-    expectedVersion?: number;
-    viaMcp?: boolean;
-  },
+  input: UpdateFrontmatterInput,
   options?: WriteOptions,
 ): Promise<DocWriteResult>;
 export async function updateFrontmatter(
   principal: Principal,
-  input: {
-    path: string;
-    space?: string;
-    set: Record<string, unknown>;
-    expectedVersion?: number;
-    viaMcp?: boolean;
-  },
+  input: UpdateFrontmatterInput,
   options?: WriteOptions,
 ): Promise<DocWriteResult> {
   assertNoNul(input.space, 'Space');
   assertNoNul(input.set, 'Frontmatter');
+  assertNoNul(input.summary, 'Summary');
+  const summary = input.summary?.trim().slice(0, 120) || propertiesSummary(Object.keys(input.set));
   const db = await ensureDbReady();
   const { space, docPath } = await authorizeDoc(db, principal, 'write', input.path, {
     spaceSlug: input.space,
@@ -2132,6 +2135,7 @@ export async function updateFrontmatter(
     }
     const next = `---\n${document.toString()}---\n${body.startsWith('\n') ? '' : '\n'}${body}`;
     const { data: fm } = validateDocument(next, formatOf(row.path));
+    await assertRowPropertiesTx(db, space.id, row.parentId, row.frontmatter, fm);
 
     const proposal = await createProposal(principal, {
       spaceSlug: space.slug,
@@ -2141,7 +2145,7 @@ export async function updateFrontmatter(
       action: 'update_frontmatter',
       baseVersion: row.version,
       proposedContent: next,
-      summary: propertiesSummary(Object.keys(input.set)),
+      summary,
     });
 
     return asProposedWriteResult({
@@ -2184,10 +2188,20 @@ export async function updateFrontmatter(
     }
     const next = `---\n${document.toString()}---\n${body.startsWith('\n') ? '' : '\n'}${body}`;
     const { data: fm } = validateDocument(next, formatOf(row.path));
+    await assertRowPropertiesTx(tx, space.id, row.parentId, row.frontmatter, fm);
     const description = typeof fm.description === 'string' ? fm.description : '';
     const contentHash = hashContent(next);
     const now = new Date();
     const nextVersion = row.version + 1;
+    const run = input.coalesce
+      ? await findAutosaveRunTx(tx, {
+          row,
+          actor: principal.actor,
+          blockSaved: false,
+          now,
+          run: { action: 'update_frontmatter', summary },
+        })
+      : undefined;
 
     const updated = await tx
       .update(schema.documents)
@@ -2216,31 +2230,48 @@ export async function updateFrontmatter(
       checkVersion(principal, input.expectedVersion ?? row.version, row.version + 1, row.path, row.content);
     }
 
-    await insertRevisionTx(tx, {
-      spaceId: space.id,
-      documentId: row.id,
-      path: row.path,
-      title: fm.title,
-      description,
-      content: next,
-      frontmatter: fm,
-      contentHash,
-      version: nextVersion,
-      action: 'update_frontmatter',
-      summary: propertiesSummary(Object.keys(input.set)),
-      actor: principal.actor,
-      createdAt: now,
-    });
+    if (run) {
+      await mergeAutosaveRevisionTx(tx, run, {
+        version: nextVersion,
+        title: fm.title,
+        description,
+        content: next,
+        frontmatter: fm,
+        contentHash,
+      });
+    } else {
+      await insertRevisionTx(tx, {
+        spaceId: space.id,
+        documentId: row.id,
+        path: row.path,
+        title: fm.title,
+        description,
+        content: next,
+        frontmatter: fm,
+        contentHash,
+        version: nextVersion,
+        action: 'update_frontmatter',
+        summary,
+        actor: principal.actor,
+        createdAt: now,
+      });
+    }
 
     await bumpSpaceStatsTx(tx, space.id, now);
 
-    queued = await enqueueWebhookEventsTx(tx, [{
-      spaceId: space.id,
-      spaceSlug: space.slug,
-      event: 'doc.updated',
-      actor: principal.actor,
-      data: { path: row.path, title: fm.title, version: nextVersion },
-    }]);
+    queued = await enqueueWebhookEventsTx(
+      tx,
+      [{
+        spaceId: space.id,
+        spaceSlug: space.slug,
+        event: 'doc.updated',
+        actor: principal.actor,
+        data: { path: row.path, title: fm.title, version: nextVersion },
+      }],
+      input.coalesce
+        ? { holdUntil: autosaveWebhookDueAt(run?.createdAt ?? now, now), merge: run !== undefined }
+        : undefined,
+    );
 
     return {
       result: {
@@ -4390,6 +4421,7 @@ export async function batchWriteDocs(
             });
           } else if (op.action === 'replace_doc' || op.action === 'replace') {
             const { data: fm } = validateDocument(op.content, formatOf(row.path));
+            await assertRowPropertiesTx(tx, space.id, row.parentId, row.frontmatter, fm);
             prepared.push({
               index: item.index,
               action: 'replace',
@@ -4405,6 +4437,7 @@ export async function batchWriteDocs(
           } else {
             const { next, changedKeys } = applyFrontmatterChanges(row.content, op.set, op.unset);
             const { data: fm } = validateDocument(next, formatOf(row.path));
+            await assertRowPropertiesTx(tx, space.id, row.parentId, row.frontmatter, fm);
             prepared.push({
               index: item.index,
               action: 'update_frontmatter',
@@ -4721,6 +4754,7 @@ export async function batchWriteDocs(
             batchSummary ||
             propertiesSummary(changedKeys);
         }
+        await assertRowPropertiesTx(tx, space.id, row.parentId, row.frontmatter, nextFm);
 
         const nextVersion = row.version + 1;
         const description = typeof nextFm.description === 'string' ? nextFm.description : '';

@@ -1,11 +1,30 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useSyncExternalStore, type ReactNode } from 'react';
 import Link from 'next/link';
 import { Check, Copy, FileCode2, FilePenLine } from 'lucide-react';
 import { toast } from 'sonner';
+import { formatTime } from '@/lib/client/api';
+import { formatRelativeTime } from '@/lib/client/proposals';
 import { DEFAULT_SPACE_SLUG } from '@/lib/client/spaces';
 import { useStartEditing } from './reading-editor';
+
+const noSubscription = () => () => {};
+
+/** When a page was last changed, in the reader's own time zone once the page has loaded. */
+export function EditedAt({ iso }: { iso: string }) {
+  const hydrated = useSyncExternalStore(noSubscription, () => true, () => false);
+  return (
+    <time
+      key={hydrated ? 'local' : 'server'}
+      dateTime={iso}
+      title={hydrated ? formatTime(iso) : undefined}
+      suppressHydrationWarning
+    >
+      {formatRelativeTime(iso)}
+    </time>
+  );
+}
 
 function inferSpaceFromMarkdownUrl(markdownUrl: string): string {
   const clean = markdownUrl.replace(/\.md$/i, '');
@@ -35,11 +54,14 @@ export function DocActions({
   markdownUrl,
   editUrl,
   spaceSlug,
+  extra,
 }: {
   markdownUrl: string;
   /** `null` for a signed-in reader who may not edit this page. */
   editUrl: string | null;
   spaceSlug?: string;
+  /** More page actions, shown after the edit button. */
+  extra?: ReactNode;
 }) {
   const [copied, setCopied] = useState(false);
   const startEditing = useStartEditing();
@@ -63,12 +85,12 @@ export function DocActions({
         ) : (
           <Copy className="h-3.5 w-3.5 text-[var(--lg-text-2)]" strokeWidth={1.8} />
         )}
-        <span>{copied ? '已复制' : 'Copy Markdown'}</span>
+        <span>{copied ? '已复制' : '复制 Markdown'}</span>
       </button>
 
-      <a className="lg-btn" href={llmsHref} target="_blank" rel="noreferrer">
+      <a className="lg-btn" href={llmsHref} target="_blank" rel="noreferrer" title={llmsHref}>
         <FileCode2 className="h-3.5 w-3.5 text-[var(--lg-text-2)]" strokeWidth={1.8} />
-        <span className="lg-mono !text-[12px]">{llmsHref}</span>
+        <span>AI 索引</span>
       </a>
 
       {editUrl === null ? (
@@ -84,6 +106,7 @@ export function DocActions({
           <span>编辑本页</span>
         </Link>
       )}
+      {extra}
     </div>
   );
 }

@@ -84,7 +84,7 @@ test('a page icon set from the title shows in the tree, breadcrumbs and search, 
   await expect(page.getByRole('button', { name: '更换页面图标' })).toContainText('🚀');
 
   await page.goto(childPage.url);
-  const crumbs = theme === 'sky' ? page.getByRole('navigation', { name: '页面位置' }) : page.locator('[data-sky="article-crumbs"]');
+  const crumbs = page.getByRole('navigation', { name: '页面位置' });
   await expect(crumbs.locator('[data-page-icon="emoji"]')).toHaveText('🚀');
   await expect(crumbs).toContainText(parent);
 

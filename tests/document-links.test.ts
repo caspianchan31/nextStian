@@ -286,7 +286,9 @@ describe('broken links', () => {
 
 describe('link index migration', () => {
   it('is additive and listed in the platform contract', async () => {
-    expect(PLATFORM_MIGRATIONS.at(-1)).toBe('0022_document_links');
+    const at = PLATFORM_MIGRATIONS.indexOf('0022_document_links');
+    expect(at).toBeGreaterThan(-1);
+    expect(PLATFORM_MIGRATIONS[at - 1]).toBe('0021_oauth_grants');
     const { readFileSync } = await import('node:fs');
     const migration = readFileSync(path.join(process.cwd(), 'drizzle', '0022_document_links.sql'), 'utf8');
     expect(migration).not.toMatch(/\bDROP\b|\bALTER\b|\bTRUNCATE\b|DELETE FROM|^\s*UPDATE\b/im);

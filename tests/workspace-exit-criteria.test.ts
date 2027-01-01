@@ -208,10 +208,10 @@ describe('three-level page breadcrumbs', () => {
     expect(html).not.toContain('aria-label="面包屑"');
     expect(html).toMatch(/data-page-drop-root[^>]*>.*?title="Main"[^>]*>页面</);
 
-    const header = /data-sky="article-crumbs"[^>]*>(.*?)<\/div>/.exec(
+    const header = /data-sky="article-crumbs"[^>]*>(.*?)<\/nav>/.exec(
       await readingPage(owner, 'main', 'handbook', 'release', 'rollback'),
     )![1];
-    expect(header.replace(/<[^>]+>/g, '|').split('|').filter(Boolean)).toEqual(['Main', ...titles, 'v1']);
+    expect(header.replace(/<[^>]+>/g, '|').split('|').filter(Boolean)).toEqual(['Main', ...titles]);
     expect(header).toContain('href="/docs/main/handbook"');
     expect(header).toContain('href="/docs/main/handbook/release"');
     expect(header).not.toContain('href="/docs/main/handbook/release/rollback"');
@@ -250,7 +250,7 @@ describe('page icons', () => {
     expect(html).toMatch(/data-folder-home[^>]*>.*?data-page-icon="emoji"[^>]*>🚀</);
     expect(html).toMatch(/data-page-icon="line"/);
 
-    const header = /data-sky="article-crumbs"[^>]*>(.*?)<\/div>/.exec(await readingPage(owner, 'main', 'iconed', 'plain'))![1];
+    const header = /data-sky="article-crumbs"[^>]*>(.*?)<\/nav>/.exec(await readingPage(owner, 'main', 'iconed', 'plain'))![1];
     expect(header).toMatch(/data-page-icon="emoji"[^>]*>🚀<.*Iconed home.*Iconed plain/);
   });
 

@@ -5,8 +5,9 @@ import { ChevronRight, FilePlus2 } from 'lucide-react';
 import { flattenTree } from 'fumadocs-core/page-tree';
 import { Backlinks } from '@/components/backlinks';
 import { PageCollaboration } from '@/components/collab/page-collaboration';
-import { DocActions } from '@/components/doc-actions';
-import { EmbeddedToc } from '@/components/embedded-toc';
+import { CreateDatabaseButton, DatabaseView } from '@/components/database/database-view';
+import { DocActions, EditedAt } from '@/components/doc-actions';
+import { EmbeddedToc, TocPopover } from '@/components/embedded-toc';
 import { FolderOverview } from '@/components/folder-overview';
 import { HighlightTerms } from '@/components/highlight-terms';
 import { PageIcon } from '@/components/page-icon';
@@ -25,17 +26,6 @@ import { listVisibleSpaceSlugs, resolveAuthorizedSpaceWithRole, resolvePageRedir
 import { getSource, getSourceMeta, type Loader } from '@/lib/docs/source';
 import { DocsError } from '@/lib/errors';
 import { timeRender } from '@/lib/metrics/registry';
-
-const actionLabels: Record<string, string> = {
-  baseline: '纳入版本管理',
-  import: '导入文档',
-  create: 'create_doc',
-  patch_section: 'patch_section',
-  replace: '整篇保存',
-  update_frontmatter: 'update_frontmatter',
-  move: 'move_doc',
-  restore: '版本回滚',
-};
 
 async function loadPageForRoute(slug: readonly string[] | undefined) {
   const principal = await resolvePrincipal();
@@ -112,13 +102,13 @@ async function EmptySpace({ principal, spaceSlug }: { principal: Principal; spac
       <span className="grid h-11 w-11 place-items-center rounded-2xl border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] text-[var(--lg-text-2)]">
         <FilePlus2 className="h-5 w-5" strokeWidth={1.8} />
       </span>
-      <h1 className="text-[18px] font-bold tracking-[-0.025em] text-[var(--lg-text)]">这里还没有文档</h1>
+      <h1 className="text-[18px] font-bold tracking-[-0.025em] text-[var(--lg-text)]">这里还没有页面</h1>
       <p className="max-w-md break-words text-[13px] leading-relaxed text-[var(--lg-text-2)]">
         空间「{space.name}」里目前没有你可以查看的页面。
       </p>
       {canCreate && (
         <Link className="lg-btn lg-btn-primary mt-1" href={`/edit/${encodeURIComponent(space.slug)}?new=1`}>
-          创建第一篇文档
+          创建第一个页面
         </Link>
       )}
     </div>
@@ -182,19 +172,13 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
     body: (
       <div className="rounded-xl border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-4 py-3 text-[13px] text-[var(--lg-text-2)]">
         <span>
-          这篇文档无法解析，请在编辑页修复：<code>{error.message}</code>
+          这个页面无法解析，请在编辑页修复：<code>{error.message}</code>
         </span>
       </div>
     ),
     toc: [],
   }));
   const backlinks = await backlinksPending;
-
-  const meta = [
-    { label: '文档路径', value: `${parsed.spaceSlug}/${summary.path}` },
-    { label: '当前版本', value: `v${summary.version}` },
-    { label: '协议', value: 'HTTP / MCP' },
-  ];
 
   const actorDisplayName =
     principal.kind === 'anonymous'
@@ -208,8 +192,11 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
     <div data-sky="reading" className="mx-auto flex w-full max-w-[1080px] flex-1 gap-10 break-words px-5 py-7 sm:px-10 sm:py-9">
       {/* Main editorial reading column */}
       <article className="min-w-0 flex-1">
-        {/* Breadcrumb + inline subtle version pill (Masters 01 & 02) */}
-        <div data-sky="article-crumbs" className="mb-2 flex flex-wrap items-center gap-1.5 text-[12px] text-[var(--lg-text-3)]">
+        <nav
+          data-sky="article-crumbs"
+          aria-label="页面位置"
+          className="mb-2 flex flex-wrap items-center gap-1.5 text-[12px] text-[var(--lg-text-3)]"
+        >
           <span title={parsed.spaceSlug}>{getSourceMeta(source)?.spaceName || parsed.spaceSlug}</span>
           {crumbs.map((crumb, index) => (
             <span key={`${crumb.name}-${index}`} className="inline-flex min-w-0 items-center gap-1">
@@ -224,10 +211,7 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
               )}
             </span>
           ))}
-          <span className="lg-chip lg-mono ms-1 !rounded-full !px-2 !py-0 !text-[10.5px]">
-            v{summary.version}
-          </span>
-        </div>
+        </nav>
 
         <ReadingEditor
           editable={principal.kind === 'user' && summary.canEdit === true}
@@ -255,31 +239,30 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
           <DocActions
             markdownUrl={`${page.url}.md`}
             editUrl={principal.kind === 'user' && !summary.canEdit ? null : `/edit${slugPath}`}
+            extra={
+              principal.kind === 'user' && summary.canEdit && !page.data.isDatabase ? (
+                <CreateDatabaseButton space={parsed.spaceSlug} documentId={summary.docId} version={summary.version} />
+              ) : undefined
+            }
           />
 
-          {/* Single-line crisp hairline live-sync bar (Masters 01 & 02) */}
-          <div
-            key={summary.version}
-            data-sky="byline"
-            className="mt-4 mb-6 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-[10px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3.5 py-2 text-[12px] text-[var(--lg-text-2)]"
-          >
-            <span className="lg-status-dot !h-1.5 !w-1.5" />
-            <span className="font-medium text-[var(--lg-text)]">v{summary.version} 实时同步</span>
-            <span className="opacity-35">·</span>
-            <span>
-              最近由 <strong className="font-medium text-[var(--lg-text)]">{actorDisplayName}</strong>
-              {showAgentSuffix ? '（Agent）' : ''} ·{' '}
-              {actionLabels[summary.lastAction] ?? summary.lastAction}
-            </span>
-            <span className="opacity-35 max-sm:hidden">·</span>
-            <span className="text-[var(--lg-text-3)] max-sm:hidden">与 /llms.txt 同源</span>
-          </div>
+          <p key={summary.version} data-sky="byline" className="mt-4 mb-6 text-[12.5px] text-[var(--lg-text-3)]">
+            <span className="text-[var(--lg-text-2)]">
+              {actorDisplayName}
+              {showAgentSuffix ? '（Agent）' : ''}
+            </span>{' '}
+            修改于 <EditedAt iso={summary.updatedAt} /> · v{summary.version}
+          </p>
+
+          <TocPopover toc={toc} />
 
           {/* Keyed so that marks are redone when the text changes. */}
           <HighlightTerms key={`${page.url}@${summary.version}`} className="lg-prose prose">
             {content}
           </HighlightTerms>
         </ReadingEditor>
+
+        {page.data.isDatabase && <DatabaseView key={summary.docId} space={parsed.spaceSlug} documentId={summary.docId} />}
 
         {backlinks && <Backlinks listing={backlinks} spaceSlug={parsed.spaceSlug} />}
 
@@ -295,8 +278,7 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
         )}
       </article>
 
-      {/* Embedded right TOC & file metadata inside the same workspace sheet */}
-      <EmbeddedToc toc={toc} meta={meta} />
+      <EmbeddedToc toc={toc} />
     </div>
   );
 }
