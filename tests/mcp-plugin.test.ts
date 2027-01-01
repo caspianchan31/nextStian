@@ -51,6 +51,23 @@ describe('MCP install links and steps', () => {
     expect(prompt).toContain('--scope local');
     expect(prompt).toContain('.codex/config.toml');
   });
+
+  it('has a remote AI log in without a browser and take the callback URL back from the user', () => {
+    const prompt = agentSetupPrompt(ORIGIN);
+    for (const needed of [
+      'codex mcp login nextstian --no-browser',
+      'claude mcp login nextstian --no-browser',
+      '命令保持运行',
+      '地址栏里的整条网址复制给我',
+      '只有一次性授权码',
+      '密钥和密码仍然不要发',
+      '5 分钟内完成',
+    ]) {
+      expect(prompt).toContain(needed);
+    }
+    expect(prompt.indexOf('--no-browser，把它打印的授权链接')).toBeLessThan(prompt.indexOf('告诉我改用 API Key'));
+    expect(installSteps('codex', 'oauth', ORIGIN).map((step) => step.code)).toContain('codex mcp login nextstian --no-browser');
+  });
 });
 
 describe('MCP plugin packages', () => {

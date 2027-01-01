@@ -93,7 +93,7 @@ const SCOPE_LABELS: Record<string, string> = {
 const CONNECT_HREF = '/keys#connect';
 
 function remoteHint(hostname: string): string {
-  return `<p class="remote">应用如果运行在云端或别的电脑上，点允许后会打不开 <code>${escapeHtml(hostname)}</code>，一直是未登录。这种情况请改用 API Key，见<a href="${escapeHtml(CONNECT_HREF)}">接入页</a>。</p>`;
+  return `<p class="remote">点允许后如果打不开 <code>${escapeHtml(hostname)}</code>，把地址栏整条网址复制给应用。应用运行在云端或别的电脑上时会这样，这串网址只含一次性授权码，5 分钟内有效。仍然登录不上时改用 API Key，见<a href="${escapeHtml(CONNECT_HREF)}">接入页</a>。</p>`;
 }
 
 export function renderConsentPage(input: {
@@ -135,7 +135,7 @@ export function renderConsentPage(input: {
     '<p class="muted">应用名称由应用自己填写，请以下面的回调地址判断它是谁。</p>',
     input.error ? `<section class="error" role="alert">${escapeHtml(input.error)}</section>` : '',
     `<form method="post">${hiddenInputs(input.hidden)}`,
-    `<section class="target"><h2>授权结果会发送到</h2><p class="host">${escapeHtml(target.host)}</p><p>${local ? '这台电脑上的本地程序' : '外部网站'}</p><p class="muted">回调地址：<code>${escapeHtml(input.redirectUri)}</code></p>${local ? remoteHint(target.hostname) : ''}</section>`,
+    `<section class="target"><h2>授权结果会发送到</h2><p class="host">${escapeHtml(target.host)}</p><p>${local ? '运行这个应用的那台电脑' : '外部网站'}</p><p class="muted">回调地址：<code>${escapeHtml(input.redirectUri)}</code></p>${local ? remoteHint(target.hostname) : ''}</section>`,
     accountSection(input.account),
     `<fieldset><legend>可访问的空间（至少选一个）</legend>${spaces}<p class="muted">之后新建的空间不包含在内。页面权限和你的空间角色仍然生效。</p></fieldset>`,
     `<fieldset><legend>权限</legend>${scopes}</fieldset>`,

@@ -228,15 +228,16 @@ describe('OAuth consent page', () => {
     expect(html).toContain('.remote{');
   });
 
-  it('warns before approval that a loopback callback fails when the app runs elsewhere', async () => {
+  it('tells the user before approval to paste a dead loopback callback back to the app', async () => {
     const { url } = await authorizeUrl();
     const { html } = await openConsent(url);
-    expect(html).toContain('这台电脑上的本地程序');
+    expect(html).toContain('运行这个应用的那台电脑');
+    expect(html).not.toContain('这台电脑上的本地程序');
     const hint = html.indexOf('<p class="remote">');
     expect(hint).toBeGreaterThan(-1);
     expect(hint).toBeLessThan(html.indexOf('value="approve"'));
-    expect(html).toContain('应用如果运行在云端或别的电脑上，点允许后会打不开 <code>127.0.0.1</code>');
-    expect(html).toContain('请改用 API Key，见<a href="/keys#connect">接入页</a>');
+    expect(html).toContain('点允许后如果打不开 <code>127.0.0.1</code>，把地址栏整条网址复制给应用');
+    expect(html).toContain('改用 API Key，见<a href="/keys#connect">接入页</a>');
   });
 
   it('shows no loopback hint for a hosted callback', async () => {
@@ -258,7 +259,8 @@ describe('OAuth consent page', () => {
       expect(html).toContain('<p class="host">agent.example.com</p>');
       expect(html).toContain('外部网站');
       expect(html).not.toContain('<p class="remote">');
-      expect(html).not.toContain('请改用 API Key');
+      expect(html).not.toContain('地址栏整条网址');
+      expect(html).not.toContain('运行这个应用的那台电脑');
     } finally {
       vi.unstubAllEnvs();
     }

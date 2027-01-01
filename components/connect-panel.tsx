@@ -118,7 +118,7 @@ export function ConnectPanel({
       )}
       {auth === 'oauth' && client === 'codex' && (
         <p className="rounded-[10px] border border-[var(--lg-border-strong)] bg-[var(--lg-sheet)] px-3 py-2 text-[12px] text-[var(--lg-text)]">
-          Codex 运行在云端、沙箱或别的电脑上时，浏览器点「允许访问」后会打不开 127.0.0.1，一直是未登录。这种环境请切到「API Key」方式接入。
+          Codex 运行在云端、SSH、容器或沙箱里时，登录命令加 --no-browser。点「允许访问」后页面打不开 127.0.0.1 没关系，把地址栏整条网址粘回命令，5 分钟内完成。还不行再切到「API Key」方式接入。
         </p>
       )}
 
