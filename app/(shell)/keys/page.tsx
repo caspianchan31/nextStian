@@ -88,7 +88,7 @@ export default async function Page() {
 
   return (
     <ViewPage
-      eyebrow="鉴权治理 · Scoped API Keys & Team Invitations"
+      eyebrow="API Key 与成员"
       title="API Key、空间授权与团队成员"
       description="签发绑定到个人账号与指定知识空间的最小权限 Bearer Token，管理一次性团队邀请与空间归档迁移。"
     >

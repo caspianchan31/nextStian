@@ -137,6 +137,105 @@ const showPrefix = (prefix: string) => (prefix ? `${prefix}/*` : '*');
 
 const canWrite = (scopes: string[]) => scopes.some((scope) => scope !== 'read');
 
+/** Why a key's write scopes would be refused in a space, before anyone calls it. */
+export function spaceWriteBlock(
+  space: Pick<SpaceNavItem, 'allowMcpWrite' | 'myRole'>,
+  checkOwnRole: boolean,
+): { label: string; reason: string } | null {
+  if (!space.allowMcpWrite) return { label: 'MCP 只读', reason: '这个空间关闭了 MCP 写入，Key 只能读取' };
+  if (checkOwnRole && (space.myRole === null || space.myRole === 'viewer')) {
+    return { label: '你只读', reason: '你在这个空间只有阅读权限，Key 的写入会被拒绝' };
+  }
+  return null;
+}
+
+const ROLE_LABELS: Record<UserRole, string> = { owner: '站点所有者', admin: '管理员', member: '成员' };
+
+interface RowMenuItem {
+  label: string;
+  icon: React.ReactNode;
+  onSelect: () => void;
+  title?: string;
+}
+
+/** Keeps the key actions on screen while a narrow window scrolls the table sideways. */
+const STICKY_ACTIONS =
+  'sm:sticky sm:right-0 sm:z-[1] sm:w-px sm:bg-[var(--lg-sheet)] sm:shadow-[-12px_0_12px_-12px_rgba(0,0,0,0.28)]';
+/* The subtle tint is translucent, so it goes over the opaque sheet instead of replacing it. */
+const STICKY_ACTIONS_HEAD = `${STICKY_ACTIONS} sm:[background-image:linear-gradient(var(--lg-surface-subtle),var(--lg-surface-subtle))]`;
+const STICKY_ACTIONS_CELL = `${STICKY_ACTIONS} sm:group-hover:[background-image:linear-gradient(var(--lg-surface-subtle),var(--lg-surface-subtle))]`;
+
+function RowActionsMenu({ label, disabled, items }: { label: string; disabled?: boolean; items: RowMenuItem[] }) {
+  const prefersReducedMotion = useReducedMotion();
+  const [open, setOpen] = useState(false);
+
+  const { refs, floatingStyles, context } = useFloating({
+    open,
+    onOpenChange: setOpen,
+    placement: 'bottom-end',
+    whileElementsMounted: autoUpdate,
+    middleware: [offset(6), flip({ padding: 8 }), shift({ padding: 8 })],
+  });
+
+  const click = useClick(context);
+  const dismiss = useDismiss(context);
+  const role = useRole(context, { role: 'menu' });
+  const { getReferenceProps, getFloatingProps } = useInteractions([click, dismiss, role]);
+
+  const transition = prefersReducedMotion ? { duration: 0.01 } : APPLE_SPRING;
+
+  return (
+    <>
+      <button
+        ref={refs.setReference}
+        type="button"
+        disabled={disabled}
+        aria-label={label}
+        aria-expanded={open}
+        aria-haspopup="menu"
+        className="lg-btn lg-btn-icon !h-7 !w-7 shrink-0 text-[var(--lg-text-2)] hover:text-[var(--lg-text)]"
+        {...getReferenceProps()}
+      >
+        <MoreHorizontal className="h-4 w-4" strokeWidth={1.9} />
+      </button>
+
+      <FloatingPortal>
+        <AnimatePresence>
+          {open && (
+            <div ref={refs.setFloating} style={floatingStyles} className="z-[65]" {...getFloatingProps()}>
+              <motion.div
+                initial={{ opacity: 0, y: -4, scale: 0.97 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: -3, scale: 0.98 }}
+                transition={transition}
+                className="lg-float w-[164px] !rounded-[14px] p-1.5"
+              >
+                {items.map((item) => (
+                  <button
+                    key={item.label}
+                    type="button"
+                    role="menuitem"
+                    disabled={disabled}
+                    title={item.title}
+                    onClick={() => {
+                      setOpen(false);
+                      item.onSelect();
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-[9px] px-2.5 py-2 text-start text-[12.5px] font-medium text-[var(--lg-text-2)] transition-colors hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)] disabled:opacity-45"
+                  >
+                    {item.icon}
+                    <span className="whitespace-nowrap">{item.label}</span>
+                  </button>
+                ))}
+              </motion.div>
+            </div>
+          )}
+        </AnimatePresence>
+      </FloatingPortal>
+    </>
+  );
+}
+
 const INVITE_STATUS_META: Record<
   Invitation['status'],
   { label: string; tone?: 'green' | 'amber' | 'red' }
@@ -309,6 +408,8 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
   const [resetPassword, setResetPassword] = useState('');
   const [resetBusy, setResetBusy] = useState(false);
   const [copiedResetPwd, setCopiedResetPwd] = useState(false);
+  /** The password the server accepted. Only that one can be copied, so nobody sends one that never took effect. */
+  const [appliedPassword, setAppliedPassword] = useState<string | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<TeamUser | null>(null);
   const [busy, setBusy] = useState(false);
   const [memberBusyId, setMemberBusyId] = useState<string | null>(null);
@@ -358,8 +459,8 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
       await loadTeam();
       toast.success(
         nextRole === 'member'
-          ? `已将 ${target.name} 降为 MEMBER，并自动撤销其未用邀请`
-          : `已将 ${target.name} 设为 ADMIN`,
+          ? `已将 ${target.name} 降为成员，并自动撤销其未用邀请`
+          : `已将 ${target.name} 设为管理员`,
       );
     } catch (error) {
       toast.error((error as Error).message);
@@ -414,7 +515,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
 
   async function handleResetPasswordSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (!resetTarget || resetPassword.length < 8) return;
+    if (!resetTarget || resetPassword.length < 8 || appliedPassword !== null) return;
     setResetBusy(true);
     try {
       await api('/api/admin/users', 'PATCH', {
@@ -423,6 +524,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
         password: resetPassword,
       });
       await loadTeam();
+      setAppliedPassword(resetPassword);
       toast.success(`已重置 ${resetTarget.name} 的密码，并吊销其旧会话、API Key 与未用邀请`);
     } catch (error) {
       toast.error((error as Error).message);
@@ -631,8 +733,8 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
             </div>
           ) : (
             <div className="overflow-x-auto rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-sheet)]">
-              <table className="w-full min-w-[420px] border-separate border-spacing-0">
-                <thead>
+              <table className="w-full min-w-[420px] border-separate border-spacing-0 max-sm:block max-sm:min-w-0">
+                <thead className="max-sm:hidden">
                   <tr className="bg-[var(--lg-surface-subtle)]">
                     <th className="whitespace-nowrap border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
                       受邀邮箱 / 角色
@@ -645,13 +747,13 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                     </th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody className="max-sm:block">
                   {invitations.map((inv, idx) => {
                     const meta = INVITE_STATUS_META[inv.status];
                     const isLast = idx === invitations.length - 1;
                     return (
-                      <tr key={inv.id} className={inv.status !== 'pending' ? 'opacity-65' : ''}>
-                        <td className={`px-3.5 py-3 text-[12.5px] ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
+                      <tr key={inv.id} className={`max-sm:block max-sm:border-b max-sm:border-[var(--lg-hairline)] max-sm:py-1.5 ${inv.status !== 'pending' ? 'opacity-65' : ''}`}>
+                        <td className={`break-all px-3.5 py-3 text-[12.5px] max-sm:block max-sm:!border-b-0 max-sm:!py-1 ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
                           <div className="flex items-center gap-2">
                             <span className="font-medium text-[var(--lg-text)]">
                               {inv.email ?? '任意受邀邮箱'}
@@ -662,12 +764,12 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                             有效期至 {formatTime(inv.expiresAt)}
                           </div>
                         </td>
-                        <td className={`px-3.5 py-3 ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
+                        <td className={`px-3.5 py-3 max-sm:block max-sm:!border-b-0 max-sm:!py-1 ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
                           <span className="lg-chip" data-tone={meta.tone}>
                             {meta.label}
                           </span>
                         </td>
-                        <td className={`whitespace-nowrap px-3.5 py-3 text-end ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
+                        <td className={`whitespace-nowrap px-3.5 py-3 text-end max-sm:block max-sm:!border-b-0 max-sm:!py-1 max-sm:text-start ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}>
                           {inv.status === 'pending' ? (
                             <button
                               type="button"
@@ -697,7 +799,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
             团队成员 · {users.length}
           </div>
           <div className="overflow-x-auto rounded-[14px] border border-[var(--lg-border)] bg-[var(--lg-sheet)]">
-            <table className="w-full min-w-[460px] border-separate border-spacing-0 max-sm:block max-sm:min-w-0">
+            <table className="w-full min-w-[420px] border-separate border-spacing-0 max-sm:block max-sm:min-w-0">
               <thead className="max-sm:hidden">
                 <tr className="bg-[var(--lg-surface-subtle)]">
                   <th className="whitespace-nowrap border-b border-[var(--lg-border)] px-3.5 py-2.5 text-start text-[11.5px] font-semibold text-[var(--lg-text-3)]">
@@ -739,13 +841,13 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                             {isDisabled ? '已停用' : '活跃'}
                           </span>
                           <span
-                            className="lg-chip !text-[10.5px] uppercase"
+                            className="lg-chip !text-[10.5px]"
                             data-tone={member.role === 'owner' ? 'green' : member.role === 'admin' ? 'amber' : undefined}
                           >
-                            {member.role}
+                            {ROLE_LABELS[member.role]}
                           </span>
-                          <span className="lg-mono text-[11.5px] text-[var(--lg-text-3)]">
-                            {member.activeKeyCount} keys
+                          <span className="text-[11.5px] text-[var(--lg-text-3)]">
+                            {member.activeKeyCount} 把 Key
                           </span>
                         </div>
                       </td>
@@ -759,7 +861,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                                 disabled={isBusy}
                                 onClick={() => void handleToggleUserRole(member)}
                               >
-                                {member.role === 'admin' ? '降为 Member' : '设为 Admin'}
+                                {member.role === 'admin' ? '降为成员' : '设为管理员'}
                               </button>
                             )}
                             <MemberActionsMenu
@@ -769,6 +871,7 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                                 setResetTarget(member);
                                 setResetPassword(generateTemporaryPassword(16));
                                 setCopiedResetPwd(false);
+                                setAppliedPassword(null);
                               }}
                               onRevokeAccess={() => setRevokeTarget(member)}
                               onToggleStatus={() => void handleToggleUserStatus(member)}
@@ -888,14 +991,15 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                   onClick={() => {
                     setResetTarget(null);
                     setResetPassword('');
+                    setAppliedPassword(null);
                   }}
                 >
-                  取消
+                  {appliedPassword ? '完成' : '取消'}
                 </button>
               </div>
 
               <p className="text-[12px] text-[var(--lg-text-2)]">
-                提交后将立即更新该成员密码，并吊销其全部历史登录会话、API Key 与未用邀请。请通过安全渠道将临时密码发给成员。
+                提交后将立即更新该成员密码，并吊销其全部历史登录会话、API Key 与未用邀请。重置成功后才能复制临时密码，请通过安全渠道发给成员。
               </p>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -905,27 +1009,32 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                   minLength={8}
                   maxLength={128}
                   value={resetPassword}
+                  readOnly={appliedPassword !== null}
                   onChange={(event) => setResetPassword(event.target.value)}
                   placeholder="输入至少 8 位新密码…"
                   className="lg-input lg-mono min-w-[200px] flex-1"
                 />
+                {appliedPassword === null && (
+                  <button
+                    type="button"
+                    className="lg-btn lg-btn-sm"
+                    onClick={() => {
+                      setResetPassword(generateTemporaryPassword(16));
+                      setCopiedResetPwd(false);
+                    }}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>随机生成</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="lg-btn lg-btn-sm"
-                  onClick={() => {
-                    setResetPassword(generateTemporaryPassword(16));
-                    setCopiedResetPwd(false);
-                  }}
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  <span>随机生成</span>
-                </button>
-                <button
-                  type="button"
-                  className="lg-btn lg-btn-sm"
-                  disabled={!resetPassword}
+                  disabled={appliedPassword === null}
+                  title={appliedPassword === null ? '先点“确认重置”，成功后才能复制' : undefined}
                   onClick={() =>
-                    copyText(resetPassword).then(
+                    appliedPassword !== null &&
+                    copyText(appliedPassword).then(
                       () => {
                         setCopiedResetPwd(true);
                         setTimeout(() => setCopiedResetPwd(false), 1800);
@@ -938,14 +1047,21 @@ function TeamInvitationsSection({ currentUserRole, currentUserId }: { currentUse
                   {copiedResetPwd ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                   <span>{copiedResetPwd ? '已复制' : '复制密码'}</span>
                 </button>
-                <PrimaryActionButton
-                  type="submit"
-                  loading={resetBusy}
-                  disabled={resetPassword.length < 8}
-                >
-                  <span>确认重置</span>
-                </PrimaryActionButton>
+                {appliedPassword === null && (
+                  <PrimaryActionButton
+                    type="submit"
+                    loading={resetBusy}
+                    disabled={resetPassword.length < 8}
+                  >
+                    <span>确认重置</span>
+                  </PrimaryActionButton>
+                )}
               </div>
+              {appliedPassword !== null && (
+                <p role="status" className="text-[12px] text-[var(--lg-text-2)]">
+                  密码已重置。复制后发给 {resetTarget.name}，发完点“完成”。
+                </p>
+              )}
             </motion.form>
           )}
         </div>
@@ -1127,6 +1243,12 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
     selectedSpaceIds.flatMap((id) => spaceSlugById.get(id) ?? []),
   );
 
+  /* An admin editing someone else's key cannot tell that person's space roles from here. */
+  const checkOwnRole = !editingKey || editingKey.userId === currentUser?.id;
+  const writeBlockedSpaces = canWrite(scopes)
+    ? spaces.filter((space) => selectedSpaceIds.includes(space.id) && spaceWriteBlock(space, checkOwnRole))
+    : [];
+
   const revokeKey = useCallback(
     async (key: Key) => {
       if (confirming !== key.id) return setConfirming(key.id);
@@ -1280,7 +1402,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                   className="lg-chip !px-2 !py-0.5 !text-[10.5px]"
                   data-tone={mode === 'propose' ? 'amber' : undefined}
                 >
-                  {mode === 'propose' ? 'Proposal' : '直写'}
+                  {mode === 'propose' ? '先提案' : '直写'}
                 </span>
               )}
               {info.getValue().map((scope) => (
@@ -1339,7 +1461,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               >
                 接入
               </button>
-              {key.userId === currentUser?.id && (key.recoverable || localTokens[key.id]) && (
+              {key.userId === currentUser?.id && !key.pendingRotation && (key.recoverable || localTokens[key.id]) && (
                 <button
                   type="button"
                   className="lg-btn lg-btn-sm shrink-0 whitespace-nowrap"
@@ -1349,33 +1471,35 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                   {copiedKeyId === key.id ? '已复制' : '复制 Key'}
                 </button>
               )}
-              <button
-                type="button"
-                className="lg-btn lg-btn-sm shrink-0 whitespace-nowrap"
-                onClick={() => beginEditKey(key)}
-                title="二次编辑这把 Key 的权限、路径和授权空间"
-              >
-                <Pencil className="h-3.5 w-3.5" />
-                编辑权限
-              </button>
-              {key.userId === currentUser?.id && (
-                <button
-                  type="button"
-                  className="lg-btn lg-btn-sm shrink-0 whitespace-nowrap"
-                  onClick={() => setGoverning({ action: 'rotate', key })}
-                >
-                  轮换
-                </button>
-              )}
-              {isAdmin && (
-                <button
-                  type="button"
-                  className="lg-btn lg-btn-sm shrink-0 whitespace-nowrap"
-                  onClick={() => setGoverning({ action: 'transfer', key })}
-                >
-                  变更负责人
-                </button>
-              )}
+              <RowActionsMenu
+                label={`更多 Key 操作：${key.name}`}
+                items={[
+                  {
+                    label: '编辑权限',
+                    icon: <Pencil className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />,
+                    title: '修改这把 Key 的权限、路径和授权空间',
+                    onSelect: () => beginEditKey(key),
+                  },
+                  ...(key.userId === currentUser?.id
+                    ? [
+                        {
+                          label: '轮换',
+                          icon: <RefreshCw className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />,
+                          onSelect: () => setGoverning({ action: 'rotate', key }),
+                        },
+                      ]
+                    : []),
+                  ...(isAdmin
+                    ? [
+                        {
+                          label: '变更负责人',
+                          icon: <Users className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />,
+                          onSelect: () => setGoverning({ action: 'transfer', key }),
+                        },
+                      ]
+                    : []),
+                ]}
+              />
               <button
                 type="button"
                 className="lg-btn-destructive shrink-0 whitespace-nowrap"
@@ -1484,7 +1608,6 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
           </label>
         </div>
 
-        {/* Authorized Spaces multi-select pills (v0.3) */}
         <div className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[12px] font-medium text-[var(--lg-text)]">
@@ -1497,11 +1620,13 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
           <div className="flex flex-wrap gap-2" role="group" aria-label="授权空间">
             {spaces.map((space) => {
               const checked = selectedSpaceIds.includes(space.id);
+              const block = spaceWriteBlock(space, checkOwnRole);
               return (
                 <button
                   key={space.id}
                   type="button"
                   aria-pressed={checked}
+                  title={block?.reason}
                   onClick={() => toggleSpace(space.id)}
                   className={`inline-flex cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-[12px] transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--lg-focus-ring)] ${
                     checked
@@ -1514,6 +1639,11 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                     className="h-3.5 w-3.5 shrink-0 text-[var(--lg-text-3)]"
                   />
                   <span className="lg-mono !text-[12px]">{space.slug}</span>
+                  {block && (
+                    <span className="rounded-full bg-[var(--lg-surface-subtle)] px-1.5 py-px text-[10.5px] font-medium text-[var(--lg-text-3)]">
+                      {block.label}
+                    </span>
+                  )}
                   {checked && (
                     <Check className="h-3.5 w-3.5 shrink-0 text-[var(--lg-text)]" strokeWidth={2.3} />
                   )}
@@ -1526,16 +1656,23 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
               路径前缀没有覆盖 {uncoveredSlugs.join('、')}，这把 Key 读不到其中任何页面，签发或改动空间、路径前缀时保存会被拒绝。填 * 放行所选空间的全部路径，或追加 {uncoveredSlugs.map((slug) => `${slug}/*`).join(', ')}。
             </p>
           )}
+          {writeBlockedSpaces.length > 0 && (
+            <p role="status" className="text-[11.5px] text-amber-700 dark:text-amber-400">
+              {writeBlockedSpaces
+                .map((space) => `${space.slug}：${spaceWriteBlock(space, checkOwnRole)!.reason}`)
+                .join('；')}
+              。可以照常签发，在这些空间里只有读取生效。
+            </p>
+          )}
         </div>
 
-        {/* Write Mode Segmented Control (v0.4 Direct vs Propose) */}
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-[11px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] px-3.5 py-2.5 shadow-[var(--lg-shadow-xs)]">
           <div className="min-w-0">
-            <div className="text-[12px] font-semibold text-[var(--lg-text)]">Agent 写入策略</div>
+            <div className="text-[12px] font-semibold text-[var(--lg-text)]">写入方式</div>
             <p className="mt-0.5 text-[11.5px] text-[var(--lg-text-3)]">
               {writeMode === 'propose'
-                ? '仅提议草稿：Agent 写入自动进入 Proposal 审批队列，经人工 Diff 确认后方可合入线上文档。'
-                : '直写落盘：Agent 携带 write 权限时可直接写入新版本快照并刷新 /llms.txt。'}
+                ? '先提交提案：Agent 的改动进入提案队列，有人审核通过后才写入页面。'
+                : '直接写入：Agent 有写入权限时直接生成新版本，并刷新 /llms.txt。'}
             </p>
           </div>
           <SegmentedControl
@@ -1544,13 +1681,12 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
             layoutId="key-write-mode-pill"
             ariaLabel="切换 API Key 写入策略"
             options={[
-              { id: 'direct', label: '直写落盘 direct' },
-              { id: 'propose', label: '仅提议草稿 propose' },
+              { id: 'direct', label: '直接写入' },
+              { id: 'propose', label: '先提交提案' },
             ]}
           />
         </div>
 
-        {/* 5 crisp bordered switch cards with Apple green IOSSwitch */}
         <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
           {scopeHelp.map((scope) => {
             const disabled = scope.id === 'admin' && !isAdmin;
@@ -1558,6 +1694,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
             return (
               <div
                 key={scope.id}
+                title={disabled ? '只有站点管理员能签发 ADMIN 权限' : undefined}
                 className={`flex items-center justify-between gap-2 rounded-[11px] border border-[var(--lg-border)] bg-[var(--lg-sheet)] px-3 py-2.5 shadow-[var(--lg-shadow-xs)] ${
                   disabled ? 'opacity-55' : ''
                 }`}
@@ -1565,7 +1702,9 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                 <div className="min-w-0 text-[12px]">
                   <span className="lg-mono font-semibold text-[var(--lg-text)]">{scope.title}</span>
                   <span className="mx-1 text-[var(--lg-text-3)]">·</span>
-                  <span className="text-[11.5px] text-[var(--lg-text-2)]">{scope.desc}</span>
+                  <span className="text-[11.5px] text-[var(--lg-text-2)]">
+                    {disabled ? '仅站点管理员可签发' : scope.desc}
+                  </span>
                 </div>
                 <IOSSwitch
                   checked={active}
@@ -1611,7 +1750,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                   className="lg-chip !text-[10.5px]"
                   data-tone={issued.key.writeMode === 'propose' ? 'amber' : undefined}
                 >
-                  {issued.key.writeMode === 'propose' ? 'Proposal 仅提议' : '直写落盘'}
+                  {issued.key.writeMode === 'propose' ? '先提交提案' : '直接写入'}
                 </span>
               )}
             </div>
@@ -1664,9 +1803,15 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
       <div className="flex flex-col gap-2.5">
         <div className="flex items-center justify-between">
           <span className="text-[13.5px] font-semibold tracking-tight text-[var(--lg-text)]">
-            {isAdmin ? '全部已签发密钥' : '我的 API 密钥'} · 共 {keys.length} 条记录
+            {isOwnerRole(currentUser?.role ?? 'member') ? '全部 API Key' : isAdmin ? '你能管理的 API Key' : '我的 API Key'} · 共{' '}
+            {keys.length} 把
           </span>
         </div>
+        {isAdmin && !isOwnerRole(currentUser?.role ?? 'member') && (
+          <p className="text-[11.5px] text-[var(--lg-text-3)]">
+            管理员只看得到自己的 Key，以及授权空间都由你管理的成员 Key。站点所有者能看到全部。
+          </p>
+        )}
         <p className="text-[11.5px] text-[var(--lg-text-3)]">
           自己创建的 Key 可以在任何浏览器登录后复制：服务端加密保存一份副本，只有创建者能取回，每次取回记入审计。旧版本签发的 Key，如果某个浏览器里还留着明文，用它打开本页会自动补传；哪里都没有的无法找回，请重新签发。
         </p>
@@ -1692,7 +1837,9 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                           key={header.id}
                           className={`whitespace-nowrap border-b border-[var(--lg-border)] px-4 py-3 text-[12px] font-semibold ${
                             isRight ? 'text-end' : 'text-start'
-                          } ${sorted ? 'text-[var(--lg-text)]' : 'text-[var(--lg-text-3)]'}`}
+                          } ${sorted ? 'text-[var(--lg-text)]' : 'text-[var(--lg-text-3)]'} ${
+                            header.id === 'actions' ? STICKY_ACTIONS_HEAD : ''
+                          }`}
                         >
                           {header.isPlaceholder ? null : canSort ? (
                             <button
@@ -1721,7 +1868,7 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                   return (
                     <tr
                       key={row.id}
-                      className={`transition-colors hover:bg-[var(--lg-surface-subtle)] max-sm:block max-sm:border-b max-sm:border-[var(--lg-hairline)] max-sm:py-2 ${
+                      className={`group transition-colors hover:bg-[var(--lg-surface-subtle)] max-sm:block max-sm:border-b max-sm:border-[var(--lg-hairline)] max-sm:py-2 ${
                         row.original.revokedAt ? 'opacity-50' : ''
                       }`}
                     >
@@ -1735,7 +1882,9 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                             key={cell.id}
                             className={`px-4 py-3.5 align-middle text-[13px] max-sm:block max-sm:!border-b-0 max-sm:!py-1.5 ${
                               nowrapCell ? 'whitespace-nowrap' : ''
-                            } ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'}`}
+                            } ${isLast ? '' : 'border-b border-[var(--lg-hairline)]'} ${
+                              cell.column.id === 'actions' ? STICKY_ACTIONS_CELL : ''
+                            }`}
                           >
                             {flexRender(cell.column.columnDef.cell, cell.getContext())}
                           </td>

@@ -23,15 +23,24 @@ const CLIENTS: { id: McpClient; label: string }[] = [
   { id: 'generic', label: '通用' },
 ];
 
-/** OAuth needs no key, so the panel is always shown; picking a key switches it to that key. */
+/** Enough of a key to tell which one it is, safe to show on a shared screen. */
+export const maskKey = (value: string) => (value.length > 11 ? `${value.slice(0, 11)}••••` : '••••');
+
+/**
+ * OAuth needs no key, so the panel is always shown; picking a key switches it to that key.
+ * A key shows masked on screen, and the copy buttons copy it in full.
+ */
 export function ConnectPanel({
   keyName,
   token,
   missingTokenNote,
+  scrollOnSelect = true,
 }: {
   keyName?: string;
   token?: string;
   missingTokenNote?: string;
+  /** Off where the panel follows a field being typed in, which must keep the page still. */
+  scrollOnSelect?: boolean;
 }) {
   const [origin, setOrigin] = useState('http://127.0.0.1:3000');
   const [client, setClient] = useState<McpClient>('claude');
@@ -42,12 +51,13 @@ export function ConnectPanel({
   useEffect(() => setOrigin(window.location.origin), []);
   useEffect(() => {
     setAuth(keyName ? 'key' : 'oauth');
-    if (keyName && !token) panel.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  }, [keyName, token]);
+    if (scrollOnSelect && keyName && !token) panel.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [keyName, token, scrollOnSelect]);
 
   const url = `${origin}/api/mcp`;
   const prompt = agentSetupPrompt(origin);
   const steps = installSteps(client, auth, origin, token);
+  const shownSteps = token ? installSteps(client, auth, origin, maskKey(token)) : steps;
 
   const copy = (code: string, done = '已复制接入配置') =>
     copyText(code).then(
@@ -98,7 +108,7 @@ export function ConnectPanel({
         {auth === 'oauth'
           ? '不需要签发 Key。首次连接在浏览器登录本站账号，在授权页上核对回调地址，选好空间、权限、写入方式（默认先提交提案）、页面范围和有效期后再点「允许访问」。授权后可在下方「我授权的应用」里修改或撤销。'
           : token
-            ? '下面的部分配置含这把 Key 的明文，不要提交到仓库。'
+            ? '屏幕上的 Key 已打码，复制按钮会复制完整配置。配置里含 Key 明文，不要提交到仓库。'
             : (missingTokenNote ?? '权限以所选 Key 为准。在密钥列表点「接入」选一把 Key，下面的占位符换成它的明文。')}
       </p>
       {auth === 'oauth' && (
@@ -168,7 +178,7 @@ export function ConnectPanel({
                 </button>
               )}
             </div>
-            {step.code && <pre className="lg-code !bg-[var(--lg-sheet)]">{step.code}</pre>}
+            {step.code && <pre className="lg-code !bg-[var(--lg-sheet)]">{shownSteps[index]?.code ?? step.code}</pre>}
           </li>
         ))}
       </ol>
