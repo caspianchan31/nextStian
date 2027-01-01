@@ -304,15 +304,13 @@ describe('pairing-code authorization (RFC 8628)', () => {
     try {
       const started = (await start(undefined, { 'x-forwarded-for': '203.0.113.7' })).body;
       expect((await openPage(alice, started.user_code)).html).toContain('203.0.113.7');
-      const fromProxy = () => tokenPOST(form('/api/oauth/token', [
-        ['grant_type', DEVICE_GRANT_TYPE], ['device_code', started.device_code], ['client_id', started.client_id],
+      const fromProxy = (deviceCode: string) => tokenPOST(form('/api/oauth/token', [
+        ['grant_type', DEVICE_GRANT_TYPE], ['device_code', deviceCode], ['client_id', started.client_id],
       ], { 'x-forwarded-for': '203.0.113.7' })).then((response) => response.json());
-      for (let attempt = 0; attempt < 60; attempt += 1) await fromProxy();
+      for (let attempt = 0; attempt < 60; attempt += 1) expect((await fromProxy('nt_odc_bogus')).error).toBe('invalid_grant');
+      expect((await fromProxy('nt_odc_bogus')).error).toBe('slow_down');
       await waitInterval();
-      expect((await fromProxy()).error).toBe('slow_down');
-      resetRateLimitsForTests();
-      await waitInterval();
-      expect((await fromProxy()).error).toBe('authorization_pending');
+      expect((await fromProxy(started.device_code)).error).toBe('authorization_pending');
     } finally {
       vi.unstubAllEnvs();
     }
@@ -346,20 +344,69 @@ describe('pairing-code authorization (RFC 8628)', () => {
     expect((await poll(started)).body.error).toBe('access_denied');
   });
 
-  it('reuses a pairing client but not a browser client', async () => {
-    const first = (await start()).body;
-    const again = await start([['client_id', first.client_id]]);
-    expect(again.status).toBe(200);
-    expect(again.body.client_id).toBe(first.client_id);
+  it('makes a new client for every pairing and ignores client_id', async () => {
+    const mine = await pair(alice, [['grant_space', 'space_a']]);
+    const other = await start([['client_id', mine.started.client_id], ['client_name', 'Someone else']]);
+    expect(other.status).toBe(200);
+    expect(other.body.client_id).not.toBe(mine.started.client_id);
+    const page = await openPage(alice, other.body.user_code);
+    expect(page.html).toContain('Someone else');
+    expect(page.html).not.toContain('Codex (cloud)');
+    const nameless = await start([['client_id', mine.started.client_id]]);
+    expect(nameless.status).toBe(400);
+    expect(nameless.body.error).toBe('invalid_request');
+    const [client] = await db.select().from(schema.oauthClients).where(eq(schema.oauthClients.id, mine.started.client_id));
+    expect(client.name).toBe('Codex (cloud)');
     const browser = await registerOAuthClient({ name: 'Desktop', redirectUris: ['http://127.0.0.1:8770/callback'] });
-    const refused = await start([['client_id', browser.clientId]]);
-    expect(refused.status).toBe(401);
-    expect(refused.body.error).toBe('invalid_client');
-    expect((await start([['scope', 'read']])).body.error).toBe('invalid_request');
-    const stolen = await poll({ device_code: first.device_code, client_id: browser.clientId });
+    const stolen = await poll({ device_code: other.body.device_code, client_id: browser.clientId });
     expect(stolen.body.error).toBe('invalid_grant');
   });
 
+  it('keeps answering real codes while unknown codes flood the shared poll limit', async () => {
+    const legit = (await start()).body;
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      await tokenPOST(form('/api/oauth/token', [['grant_type', DEVICE_GRANT_TYPE], ['device_code', 'nt_odc_bogus'], ['client_id', 'x']]));
+    }
+    const flooded = await tokenPOST(form('/api/oauth/token', [['grant_type', DEVICE_GRANT_TYPE], ['device_code', 'nt_odc_bogus'], ['client_id', 'x']]));
+    expect((await flooded.json()).error).toBe('slow_down');
+    await waitInterval();
+    expect((await poll(legit)).body.error).toBe('authorization_pending');
+    await decide(alice, legit.user_code, 'approve', [['grant_space', 'space_a']]);
+    await waitInterval();
+    expect((await poll(legit)).status).toBe(200);
+  });
+
+  it('redeems once under concurrent polls and decides once under concurrent approvals', async () => {
+    const started = (await start()).body;
+    const alicePage = await openPage(alice, started.user_code);
+    const ownerPage = await openPage(owner, started.user_code);
+    const decisions = await Promise.all([
+      decide(alice, started.user_code, 'approve', [['grant_space', 'space_a']], alicePage.token),
+      decide(owner, started.user_code, 'approve', [['grant_space', 'space_b']], ownerPage.token),
+    ]);
+    expect(decisions.filter((result) => result.html.includes('已允许访问'))).toHaveLength(1);
+    await waitInterval();
+    const polls = await Promise.all(Array.from({ length: 6 }, () => poll(started)));
+    expect(polls.filter((result) => result.status === 200)).toHaveLength(1);
+    expect(await db.select().from(schema.oauthAccessTokens)).toHaveLength(1);
+    expect(await db.select().from(schema.oauthGrants)).toHaveLength(1);
+  });
+
+  it('keeps codes and tokens out of logs', async () => {
+    const lines: string[] = [];
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(' ')); }));
+    try {
+      const { started, token } = await pair(alice, [['grant_space', 'space_a']]);
+      await waitInterval();
+      await poll(started);
+      await tokenPOST(form('/api/oauth/token', [['grant_type', DEVICE_GRANT_TYPE], ['device_code', `${started.device_code}x`], ['client_id', 'nope']]));
+      const all = lines.join('\n');
+      for (const secret of [started.device_code, token, started.user_code, started.user_code.replace('-', '')]) expect(all).not.toContain(secret);
+    } finally {
+      spies.forEach((spy) => spy.mockRestore());
+    }
+  });
   it('normalizes typed codes', () => {
     expect(normalizeUserCode(' bcdf-ghjk ')).toBe('BCDFGHJK');
     expect(normalizeUserCode('BCDFGHJ')).toBeNull();

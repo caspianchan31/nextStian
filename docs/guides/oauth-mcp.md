@@ -121,7 +121,7 @@ owner 和 admin 可以在 `/keys` 页面查看已注册的客户端、授权账�
      -d client_name="Codex（远端）" -d scope="read write tree delete"
    ```
 
-   表单参数：`client_name`（显示在授权页）、`scope`（必须含 `read`）；可选 `client_id`（复用上次配对的客户端）、多个 `path_prefix`、`write_mode=propose`。这些和浏览器授权一样只是上限。响应：
+   表单参数：`client_name`（显示在授权页）、`scope`（必须含 `read`）；可选多个 `path_prefix`、`write_mode=propose`。这些和浏览器授权一样只是上限。每次配对都会新建一个客户端，响应里的 `client_id` 只用于这次轮询。响应：
 
    ```json
    {

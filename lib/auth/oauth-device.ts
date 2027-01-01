@@ -9,7 +9,6 @@ import {
   describeAuthorization,
   digestHex,
   grantLimits,
-  isPairingClient,
   issuePairingAccessToken,
   OAuthError,
   parseOAuthScopes,
@@ -31,8 +30,6 @@ const POLL_TOLERANCE_MS = 1000;
 const USER_CODE_ALPHABET = 'BCDFGHJKLMNPQRSTVWXZ';
 const USER_CODE_LENGTH = 8;
 const DEFAULT_SCOPE = 'read write tree delete';
-/** Scopes a pairing client may ask for later; `admin` only once someone asked for it. */
-const PAIRING_CLIENT_SCOPES = ['read', 'write', 'tree', 'delete'];
 
 function generateUserCode(): string {
   let code = '';
@@ -53,7 +50,6 @@ export function normalizeUserCode(raw: unknown): string | null {
 }
 
 export interface DeviceAuthorizationInput {
-  clientId?: string;
   clientName?: string;
   scope?: string;
   pathPrefixes?: string[];
@@ -62,32 +58,22 @@ export interface DeviceAuthorizationInput {
   requestIp: string | null;
 }
 
-async function pairingClientFor(input: DeviceAuthorizationInput, scopes: string[]): Promise<string> {
-  const db = await ensureDbReady();
-  if (input.clientId) {
-    const [client] = await db.select().from(schema.oauthClients).where(eq(schema.oauthClients.id, input.clientId)).limit(1);
-    if (!client || client.revokedAt || !isPairingClient(client)) throw new OAuthError('invalid_client', 'Unknown or revoked pairing client');
-    if (scopes.some((scope) => !client.allowedScopes.includes(scope))) {
-      await db
-        .update(schema.oauthClients)
-        .set({ allowedScopes: [...new Set([...client.allowedScopes, ...scopes])] })
-        .where(eq(schema.oauthClients.id, client.id));
-    }
-    return client.id;
-  }
+/** Every pairing gets a client of its own, so a request can only ever show the name it was sent with. */
+async function createPairingClient(clientName: unknown, scopes: string[]): Promise<string> {
   let name: string;
   try {
-    name = validateClientName(input.clientName);
+    name = validateClientName(clientName);
   } catch (error) {
     if (error instanceof DocsError) throw new OAuthError('invalid_request', error.message);
     throw error;
   }
+  const db = await ensureDbReady();
   const id = `client_${randomUUID().replaceAll('-', '').slice(0, 24)}`;
   await db.insert(schema.oauthClients).values({
     id,
     name,
     redirectUris: [],
-    allowedScopes: [...new Set([...PAIRING_CLIENT_SCOPES, ...scopes])],
+    allowedScopes: scopes,
     clientSecretHash: null,
     createdBy: null,
   });
@@ -106,7 +92,7 @@ export async function createDeviceAuthorization(input: DeviceAuthorizationInput)
     if (error instanceof DocsError) throw new OAuthError('invalid_request', error.message);
     throw error;
   }
-  const clientId = await pairingClientFor(input, scopes);
+  const clientId = await createPairingClient(input.clientName, scopes);
   const db = await ensureDbReady();
   const now = new Date();
   await db.delete(schema.oauthDeviceCodes).where(lt(schema.oauthDeviceCodes.expiresAt, new Date(now.getTime() - 86_400_000)));
@@ -235,6 +221,25 @@ type RedeemOutcome =
   | { tokens: Awaited<ReturnType<typeof issuePairingAccessToken>> }
   | { error: OAuthError };
 
+/** A poll with a device code that does not exist, or that belongs to another client. */
+export class UnknownDeviceCodeError extends OAuthError {
+  constructor() {
+    super('invalid_grant', 'Invalid device code');
+  }
+}
+
+/** Whether `deviceCode` was issued to `clientId`. One indexed lookup, no locks. */
+export async function isKnownDeviceCode(input: { deviceCode: string; clientId: string }): Promise<boolean> {
+  const db = await ensureDbReady();
+  const hash = digestHex(input.deviceCode);
+  const [row] = await db
+    .select({ hash: schema.oauthDeviceCodes.deviceCodeHash, clientId: schema.oauthDeviceCodes.clientId })
+    .from(schema.oauthDeviceCodes)
+    .where(eq(schema.oauthDeviceCodes.deviceCodeHash, hash))
+    .limit(1);
+  return Boolean(row && constantTimeHexEqual(row.hash, hash) && row.clientId === input.clientId);
+}
+
 /**
  * RFC 8628 §3.4–3.5. Each poll is recorded, so errors are returned from the transaction and
  * thrown after it commits. An approved code is redeemed once into a grant and one access token.
@@ -246,7 +251,7 @@ export async function redeemDeviceCode(input: { deviceCode: string; clientId: st
     const hash = digestHex(input.deviceCode);
     const [row] = await tx.select().from(codes).where(eq(codes.deviceCodeHash, hash)).for('update');
     if (!row || !constantTimeHexEqual(row.deviceCodeHash, hash) || row.clientId !== input.clientId) {
-      return { error: new OAuthError('invalid_grant', 'Invalid device code') };
+      return { error: new UnknownDeviceCodeError() };
     }
     const [client] = await tx.select({ revokedAt: schema.oauthClients.revokedAt }).from(schema.oauthClients).where(eq(schema.oauthClients.id, row.clientId)).limit(1);
     if (!client || client.revokedAt) return { error: new OAuthError('invalid_client', 'Invalid OAuth client') };

@@ -81,7 +81,7 @@ const DEFAULT_RULES: Record<RateLimitScope, RateLimitRule> = {
     pairMax: 30,
     pairWindowSec: 600,
   },
-  // Agents poll every 5 seconds; without a trusted proxy every poller shares one bucket.
+  // Counts polls with unknown device codes only; real codes are paced one by one with slow_down.
   device_poll: {
     ipMax: 60,
     ipWindowSec: 60,

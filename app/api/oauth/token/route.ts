@@ -1,12 +1,29 @@
 import { OAuthError, redeemAuthorizationCode, refreshOAuthToken } from '@/lib/auth/oauth';
-import { DEVICE_GRANT_TYPE, redeemDeviceCode } from '@/lib/auth/oauth-device';
+import { DEVICE_GRANT_TYPE, isKnownDeviceCode, redeemDeviceCode, UnknownDeviceCodeError } from '@/lib/auth/oauth-device';
 import { sanitizeErrorForLog } from '@/lib/auth/guard';
-import { reserveRateLimit } from '@/lib/auth/rate-limit';
+import { checkRateLimit, recordRateLimitFailure } from '@/lib/auth/rate-limit';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const SECRET_FIELDS = ['code', 'code_verifier', 'client_secret', 'refresh_token', 'device_code'];
+
+/**
+ * Only polls with unknown device codes count toward the limit, so a flood of them cannot slow down
+ * agents waiting on real codes. Those are paced per code by `slow_down` instead.
+ */
+async function redeemDevicePoll(request: Request, input: { deviceCode: string; clientId: string }) {
+  const limit = { scope: 'device_poll' as const, headers: request.headers };
+  if (!checkRateLimit(limit).allowed && !(await isKnownDeviceCode(input))) {
+    throw new OAuthError('slow_down', 'Too many polls, wait longer between them');
+  }
+  try {
+    return await redeemDeviceCode(input);
+  } catch (error) {
+    if (error instanceof UnknownDeviceCodeError) recordRateLimitFailure(limit);
+    throw error;
+  }
+}
 
 function errorResponse(error: unknown, secrets: string[]): Response {
   const headers = { 'Cache-Control': 'no-store' };
@@ -44,10 +61,7 @@ export async function POST(request: Request) {
     if (grantType === DEVICE_GRANT_TYPE) {
       const deviceCode = String(form.get('device_code') ?? '');
       if (!deviceCode) throw new OAuthError('invalid_request', 'device_code is required');
-      if (!reserveRateLimit({ scope: 'device_poll', headers: request.headers }).allowed) {
-        throw new OAuthError('slow_down', 'Too many polls, wait longer between them');
-      }
-      return Response.json(await redeemDeviceCode({ deviceCode, clientId }), { headers: { 'Cache-Control': 'no-store' } });
+      return Response.json(await redeemDevicePoll(request, { deviceCode, clientId }), { headers: { 'Cache-Control': 'no-store' } });
     }
     throw new OAuthError('invalid_request', 'Unsupported grant_type');
   } catch (error) {
