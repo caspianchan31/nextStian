@@ -158,21 +158,43 @@ export async function readablePages(
   return readable;
 }
 
-/** Folder and separator names above each page, matching what the in-memory search returns. */
-export function pageBreadcrumbs(tree: Root): Map<string, string[]> {
-  const out = new Map<string, string[]>();
+/**
+ * Folder, separator and parent page names above each page, the trail the sidebar shows. A page
+ * whose parent page is in `tree` sits under that page's title instead of its folder, as in
+ * `nestPageChildren`; `parentUrls` maps a page URL to its parent page's URL. Only titles of pages
+ * in `tree` are used, so callers must build it from readable pages only.
+ */
+export function pageBreadcrumbs(tree: Root, parentUrls: ReadonlyMap<string, string> = new Map()): Map<string, string[]> {
+  const trails = new Map<string, string[]>();
+  const titles = new Map<string, string>();
   const named = (name: unknown): name is string => typeof name === 'string' && name.length > 0;
   const walk = (folder: Root | Folder, parents: string[]) => {
     const trail = named(folder.name) ? [...parents, folder.name] : parents;
-    if ('index' in folder && folder.index && !out.has(folder.index.url)) out.set(folder.index.url, trail);
+    if ('index' in folder && folder.index && !trails.has(folder.index.url)) trails.set(folder.index.url, trail);
     let current = trail;
     for (const node of folder.children) {
       if (node.type === 'separator') current = named(node.name) ? [...trail, node.name] : trail;
       else if (node.type === 'folder') walk(node, current);
-      else if (!out.has(node.url)) out.set(node.url, current);
+      else if (!trails.has(node.url)) {
+        trails.set(node.url, current);
+        if (named(node.name)) titles.set(node.url, node.name);
+      }
     }
   };
   walk(tree, []);
+
+  const out = new Map<string, string[]>();
+  const resolve = (url: string, seen: ReadonlySet<string>): string[] => {
+    const done = out.get(url);
+    if (done) return done;
+    const parent = parentUrls.get(url);
+    const title = parent ? titles.get(parent) : undefined;
+    const trail =
+      parent && title && !seen.has(parent) ? [...resolve(parent, new Set([...seen, url])), title] : trails.get(url)!;
+    out.set(url, trail);
+    return trail;
+  };
+  for (const url of trails.keys()) resolve(url, new Set([url]));
   return out;
 }
 
@@ -182,8 +204,9 @@ export interface PageLink {
 }
 
 /**
- * The reader's URL and breadcrumbs for some readable pages of one space. Only those pages, the
- * index and sibling pages that influence their names, and their folders' metadata are loaded.
+ * The reader's URL and breadcrumbs for some readable pages of one space. Only those pages, their
+ * parent pages, the index and sibling pages that influence their names, and their folders'
+ * metadata are loaded.
  */
 export async function describePages(
   db: AppDb,
@@ -191,10 +214,15 @@ export async function describePages(
   scope: SearchScope,
   pages: readonly ReadablePage[],
 ): Promise<Map<string, PageLink>> {
+  const unscoped = { ...scope, folder: undefined };
+  const parents = await readablePages(db, principal, [unscoped], [
+    ...new Set(pages.flatMap((page) => page.ancestors.map((ancestor) => ancestor.id))),
+  ]);
+  const placed = [...pages, ...parents.values()];
   const folders = new Set<string>(['']);
   const companions = new Set<string>();
   const withExtensions = (stem: string) => [`${stem}.md`, `${stem}.mdx`];
-  for (const page of pages) {
+  for (const page of placed) {
     const parts = page.path.split('/');
     for (let length = 1; length < parts.length; length += 1) folders.add(parts.slice(0, length).join('/'));
     if (parts.length > 1 && /^index\.mdx?$/.test(parts[parts.length - 1])) {
@@ -214,13 +242,13 @@ export async function describePages(
         isNull(documents.deletedAt),
       ),
     );
-  const extra = await readablePages(db, principal, [{ ...scope, folder: undefined }], companionRows.map((row) => row.id));
+  const extra = await readablePages(db, principal, [unscoped], companionRows.map((row) => row.id));
   const metaRows = await db
     .select({ folder: schema.folderMeta.folder, meta: schema.folderMeta.meta })
     .from(schema.folderMeta)
     .where(and(eq(schema.folderMeta.spaceId, scope.space.id), sql`${schema.folderMeta.folder} IN ${idList([...folders])}`));
 
-  const all = new Map([...extra, ...pages.map((page) => [page.id, page] as const)]);
+  const all = new Map([...extra, ...placed.map((page) => [page.id, page] as const)]);
   const files: StaticSource<{ pageData: PageData & { id: string }; metaData: MetaData }>['files'] = [
     ...metaRows.map((row) => ({
       type: 'meta' as const,
@@ -229,9 +257,29 @@ export async function describePages(
     })),
     ...[...all.values()]
       .sort((a, b) => a.path.localeCompare(b.path))
-      .map((page) => ({ type: 'page' as const, path: page.path, data: { id: page.id, title: page.title } })),
+      .map((page) => ({
+        type: 'page' as const,
+        path: page.path,
+        data: { id: page.id, parentId: page.parentId, title: page.title },
+      })),
   ];
   const source = loader({ files }, { baseUrl: `/docs/${scope.space.slug}` });
-  const breadcrumbs = pageBreadcrumbs(source.getPageTree());
+  const breadcrumbs = pageBreadcrumbs(
+    source.getPageTree(),
+    parentUrlsOf(source.getPages().map((page) => ({ url: page.url, ...page.data }))),
+  );
   return new Map(source.getPages().map((page) => [page.data.id, { url: page.url, breadcrumbs: breadcrumbs.get(page.url) }]));
+}
+
+/** Each page's URL mapped to its parent page's URL, for pages whose parent is among `pages`. */
+export function parentUrlsOf(
+  pages: ReadonlyArray<{ url: string; id?: string | null; parentId?: string | null }>,
+): Map<string, string> {
+  const urlById = new Map(pages.flatMap((page) => (page.id ? [[page.id, page.url] as const] : [])));
+  const out = new Map<string, string>();
+  for (const page of pages) {
+    const parent = urlById.get(page.parentId ?? '');
+    if (parent) out.set(page.url, parent);
+  }
+  return out;
 }

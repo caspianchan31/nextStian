@@ -23,7 +23,7 @@ import {
 } from '../search/facets';
 import { highlightRanges } from '../search/highlight';
 import { ensureSearchIndex, resetSearchFreshness } from '../search/indexer';
-import { describePages, pageBreadcrumbs, type PageLink, type SearchScope } from '../search/pages';
+import { describePages, pageBreadcrumbs, parentUrlsOf, type PageLink, type SearchScope } from '../search/pages';
 import {
   citationUrl,
   FACET_WINDOW,
@@ -415,6 +415,14 @@ export type SearchResultItem = Awaited<ReturnType<SearchApi['search']>>[number];
 const globalSearch = globalThis as typeof globalThis & { __nextstianSearch?: Map<string, SearchApi> };
 const searchCache = (globalSearch.__nextstianSearch ??= new Map<string, SearchApi>());
 
+/** Breadcrumbs of a source's pages, with child pages under their parent page's title as in the sidebar. */
+function sourceBreadcrumbs(source: Loader): Map<string, string[]> {
+  const parents = parentUrlsOf(
+    source.getPages().map((page) => ({ url: page.url, id: page.data.summary.docId, parentId: page.data.summary.parentId })),
+  );
+  return pageBreadcrumbs(source.getPageTree(), parents);
+}
+
 export function clearSearchCacheForTests() {
   searchCache.clear();
   resetSearchFreshness();
@@ -428,7 +436,12 @@ export function searchServer(source: Loader): SearchApi {
   const meta = sourceMetaMap.get(source);
   const visiblePages = () =>
     createHash('sha256')
-      .update(source.getPages().map((page) => `${page.data.summary.docId}@${page.data.summary.version}`).join('|'))
+      .update(
+        source
+          .getPages()
+          .map((page) => `${page.data.summary.docId}@${page.data.summary.version}^${page.data.summary.parentId ?? ''}`)
+          .join('|'),
+      )
       .digest('base64url');
   const cacheKey = meta
     ? `${meta.spaceId}@v${meta.spaceVersion}|${meta.principalScopeKey}|${visiblePages()}`
@@ -440,12 +453,14 @@ export function searchServer(source: Loader): SearchApi {
 
   let server = searchCache.get(cacheKey);
   if (!server) {
+    const breadcrumbs = sourceBreadcrumbs(source);
     server = createFromSource(source, {
       buildIndex: (page) => ({
         id: page.url,
         url: page.url,
         title: page.data.title,
         description: page.data.description,
+        breadcrumbs: breadcrumbs.get(page.url),
         structuredData: searchStructure(page.data.body),
       }),
     });
@@ -530,7 +545,7 @@ async function searchWithProvider(
       withContent: Boolean(facets || filters.contentType),
     });
     spaceIds.push(getSourceMeta(source)!.spaceId);
-    const breadcrumbs = pageBreadcrumbs(source.getPageTree());
+    const breadcrumbs = sourceBreadcrumbs(source);
     const facetPages = sourceFacetPages(source);
     for (const page of source.getPages()) {
       const { summary, title } = page.data;
