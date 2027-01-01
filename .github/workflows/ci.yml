@@ -253,3 +253,93 @@ jobs:
           wait_for 'test "$(status "$base/api/health/ready")" = 503'
           test "$(status "$base/api/health/live")" = 200
           echo "Docker container boot, migration, and HTTP smoke check passed!"
+
+  backup-restore-postgres19:
+    name: Backup & Restore Drill (Compose / PG 19)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      COMPOSE_PROJECT_NAME: nsdrill
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          # The name Compose gives the nextstian service image, so `up --no-build` uses this build.
+          tags: nsdrill-nextstian:latest
+          cache-from: type=gha
+
+      - name: Back up, wipe, restore and compare
+        run: |
+          set -euo pipefail
+          cat > .env <<'EOF'
+          POSTGRES_PASSWORD=ci_backup_drill_password
+          BETTER_AUTH_SECRET=ci-backup-drill-secret-0123456789abcdef0123456789
+          NEXTSTIAN_SETUP_TOKEN=ci-backup-setup-token-0123456789abcdef
+          EOF
+          trap 'docker compose logs --tail 100 nextstian || true; docker compose down -v || true' EXIT
+          base=http://127.0.0.1:3000
+          cookies="$RUNNER_TEMP/cookies"
+          bundle="$RUNNER_TEMP/bundle"
+          count_sql="select schemaname||'.'||tablename||' '||(xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', schemaname, tablename), false, true, '')))[1]::text from pg_tables where schemaname not in ('pg_catalog','information_schema') order by 1"
+          counts() { docker compose exec -T postgres psql -U nextstian -d nextstian -X -At -v ON_ERROR_STOP=1 -c "$count_sql" </dev/null; }
+          files() { docker compose exec -T nextstian sh -c 'cd /app/.nextstian/assets 2>/dev/null && find . -type f | LC_ALL=C sort | xargs -r sha256sum' </dev/null; }
+
+          docker compose up -d --no-build --wait
+          curl -fsS -c "$cookies" -H 'Content-Type: application/json' "$base/api/auth/setup" -o /dev/null \
+            -d '{"setupToken":"ci-backup-setup-token-0123456789abcdef","email":"owner@example.com","name":"Owner","password":"ci-drill-owner-password"}'
+          curl -fsS -b "$cookies" -H 'Content-Type: application/json' "$base/api/v1/pages" -o /dev/null \
+            -d '{"space":"main","path":"backup-drill.mdx","title":"Backup drill","content":"Kept across restore."}'
+          echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==' | base64 -d > "$RUNNER_TEMP/a.png"
+          echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=' | base64 -d > "$RUNNER_TEMP/b.png"
+          for image in a b; do
+            curl -fsS -b "$cookies" -F "file=@$RUNNER_TEMP/$image.png;type=image/png" "$base/api/spaces/main/assets" -o /dev/null
+          done
+
+          before_counts="$(counts)"
+          before_files="$(files)"
+          test "$(grep -c . <<<"$before_files")" = 2
+          ./scripts/backup.sh "$bundle"
+          grep -q '"engine": "postgres"' "$bundle/manifest.json"
+          grep -q '"count": 2' "$bundle/manifest.json"
+
+          docker compose down -v
+          docker compose up -d --no-build --wait
+          empty_counts="$(counts)"
+          test -z "$(files)"
+
+          cp -R "$bundle" "$RUNNER_TEMP/edited"
+          sed -i 's/"count": 2/"count": 1/' "$RUNNER_TEMP/edited/manifest.json"
+          if ./scripts/restore.sh "$RUNNER_TEMP/edited" --confirm >"$RUNNER_TEMP/edited.log" 2>&1; then exit 1; fi
+          grep -q 'was changed after the backup was made' "$RUNNER_TEMP/edited.log"
+          cp -R "$bundle" "$RUNNER_TEMP/incomplete"
+          find "$RUNNER_TEMP/incomplete/assets" -type f | head -n 1 | xargs rm
+          if ./scripts/restore.sh "$RUNNER_TEMP/incomplete" --confirm >"$RUNNER_TEMP/incomplete.log" 2>&1; then exit 1; fi
+          grep -q 'missing from the backup' "$RUNNER_TEMP/incomplete.log"
+          if ./scripts/restore.sh "$bundle" >/dev/null 2>&1; then exit 1; fi
+          test "$(counts)" = "$empty_counts"
+          test -z "$(files)"
+
+          ./scripts/restore.sh "$bundle" --confirm
+          diff <(echo "$before_counts") <(counts)
+          diff <(echo "$before_files") <(files)
+
+          docker compose restart nextstian
+          docker compose up -d --no-build --wait
+          # The session from before the backup was restored with the database, so the same cookie still works.
+          served=0
+          while read -r id sha; do
+            test "$(curl -fsS -b "$cookies" "$base/api/spaces/main/assets/$id" | sha256sum | cut -d ' ' -f 1)" = "$sha"
+            served=$((served + 1))
+          done < <(docker compose exec -T postgres psql -U nextstian -d nextstian -X -At -F ' ' -c 'select id, sha256 from assets' </dev/null)
+          test "$served" = 2
+          echo "PostgreSQL backup and restore drill passed."

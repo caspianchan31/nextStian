@@ -44,6 +44,8 @@
     "admin:recover": "tsx scripts/admin-recover.ts",
     "pglite:backup": "tsx scripts/pglite-backup.ts backup",
     "pglite:restore": "tsx scripts/pglite-backup.ts restore",
+    "backup": "tsx scripts/backup.ts backup",
+    "restore": "tsx scripts/backup.ts restore",
     "search:reindex": "tsx scripts/search-reindex.ts",
     "assets:migrate": "tsx scripts/assets-migrate.ts",
     "editor:rollback": "tsx scripts/block-editor-rollback.ts",
