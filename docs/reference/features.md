@@ -48,7 +48,7 @@ NextStian treats **AI agents as first-class co-authors** backed by real relation
         ▼                                          ▼
   ┌────────────────────────────────────────────────────────────────────────────┐
   │  NextStian (Next.js 16 App Router + Fumadocs 17 · Mandatory Principal)     │
-  │  ├── /docs/main/..., /edit, /keys, /proposals, /spaces (Liquid Glass UI)   │
+  │  ├── /docs, /edit, /keys, /team, /proposals, /spaces (Liquid Glass UI)   │
   │  ├── /api/auth/*, /setup, /login, /invite/*     (Better Auth + Invites)    │
   │  ├── /api/mcp                                   (20 Tools · Res · Prompts) │
   │  ├── /api/admin/spaces/*/webhooks               (HMAC-SHA256 + SSRF Guard) │
