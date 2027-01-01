@@ -2,14 +2,16 @@
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import Link from 'next/link';
+import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import { flexRender, getCoreRowModel, useReactTable, type ColumnDef } from '@tanstack/react-table';
-import { ArrowDownUp, Columns3, ExternalLink, Filter, Kanban, Plus, Settings2, Table, Trash2, X } from 'lucide-react';
+import { ArrowDownUp, CalendarDays, Columns3, ExternalLink, Filter, Kanban, Plus, Settings2, Table, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { ModalDialog } from '@/components/ui/modal-dialog';
 import type { DatabaseResult, DatabaseRowInfo, DatabaseViewInfo } from '@/lib/docs/database';
 import {
   boardGroupProperty,
+  calendarDateProperty,
   DATABASE_PROPERTY_TYPES,
   FILTER_OPERATORS,
   MAX_DATABASE_PROPERTIES,
@@ -25,6 +27,12 @@ import {
 } from '@/lib/docs/database-schema';
 import { boardGroupOf, BoardView, type BoardGroup } from './board-view';
 import { valueText } from './format';
+
+/** FullCalendar is only downloaded when a calendar view is opened. */
+const CalendarView = dynamic(() => import('./calendar-view').then((module) => module.CalendarView), {
+  ssr: false,
+  loading: () => <div className="h-64 animate-pulse rounded-xl bg-[var(--lg-surface-subtle)]" aria-label="正在加载日历" />,
+});
 
 const TYPE_LABELS: Record<DatabasePropertyType, string> = {
   text: '文本',
@@ -47,8 +55,8 @@ const OPERATOR_LABELS: Record<FilterOperator, string> = {
   lt: '小于',
 };
 
-const VIEW_LABELS: Record<ViewType, string> = { table: '表格', board: '看板' };
-const VIEW_ICONS: Record<ViewType, typeof Table> = { table: Table, board: Kanban };
+const VIEW_LABELS: Record<ViewType, string> = { table: '表格', board: '看板', calendar: '日历' };
+const VIEW_ICONS: Record<ViewType, typeof Table> = { table: Table, board: Kanban, calendar: CalendarDays };
 
 /** Default property of a page that becomes a database. */
 export const STARTER_PROPERTIES: DatabaseProperty[] = [
@@ -85,17 +93,22 @@ function formatUpdated(value: string): string {
     : date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 }
 
-/** Moves a row next to its new neighbors in `order` and applies `set` locally. `null` clears a value. */
-function placeRow(rows: DatabaseRowInfo[], id: string, order: string[], set: Record<string, unknown>): DatabaseRowInfo[] {
-  const moving = rows.find((row) => row.docId === id);
-  if (!moving) return rows;
-  const properties = { ...moving.properties };
-  const invalid = { ...moving.invalid };
+/** A row with `set` applied locally. `null` clears a value. */
+function withValues(row: DatabaseRowInfo, set: Record<string, unknown>): DatabaseRowInfo {
+  const properties = { ...row.properties };
+  const invalid = { ...row.invalid };
   for (const [key, value] of Object.entries(set)) {
     delete invalid[key];
     if (value === null) delete properties[key];
     else properties[key] = value;
   }
+  return { ...row, properties, invalid };
+}
+
+/** Moves a row next to its new neighbors in `order` and applies `set` locally. */
+function placeRow(rows: DatabaseRowInfo[], id: string, order: string[], set: Record<string, unknown>): DatabaseRowInfo[] {
+  const moving = rows.find((row) => row.docId === id);
+  if (!moving) return rows;
   const rest = rows.filter((row) => row.docId !== id);
   const at = order.indexOf(id);
   const next = order[at + 1];
@@ -103,7 +116,7 @@ function placeRow(rows: DatabaseRowInfo[], id: string, order: string[], set: Rec
   let index = rest.length;
   if (next !== undefined) index = rest.findIndex((row) => row.docId === next);
   else if (previous !== undefined) index = rest.findIndex((row) => row.docId === previous) + 1;
-  rest.splice(index < 0 ? rest.length : index, 0, { ...moving, properties, invalid });
+  rest.splice(index < 0 ? rest.length : index, 0, withValues(moving, set));
   return rest;
 }
 
@@ -763,6 +776,8 @@ export function DatabaseView({ space, documentId }: { space: string; documentId:
   const currentView: DatabaseViewInfo | undefined = data.views.find((view) => view.id === viewId);
   const selectProperties = properties.filter((property) => property.type === 'select');
   const groupProperty = viewType === 'board' ? boardGroupProperty(data.database, config) : null;
+  const dateProperty = viewType === 'calendar' ? calendarDateProperty(data.database, config) : null;
+  const dateProperties = properties.filter((property) => property.type === 'date');
   const manualOrder = canEdit && currentView?.type === 'board' && !config.sort?.length;
 
   async function changeConfig(next: ViewConfig) {
@@ -792,10 +807,11 @@ export function DatabaseView({ space, documentId }: { space: string; documentId:
     setBusy(true);
     try {
       const groupBy = type === 'board' ? boardGroupProperty(data!.database, {})?.key : undefined;
+      const byDate = type === 'calendar' ? calendarDateProperty(data!.database, {})?.key : undefined;
       const created = await send<DatabaseViewInfo>(`${base}/views`, 'POST', {
         name: `${VIEW_LABELS[type]} ${data!.views.filter((view) => view.type === type).length + 1}`,
         type,
-        config: groupBy ? { groupBy } : {},
+        config: { ...(groupBy ? { groupBy } : {}), ...(byDate ? { dateProperty: byDate } : {}) },
       });
       await load(created.id, null);
     } catch (cause) {
@@ -823,6 +839,16 @@ export function DatabaseView({ space, documentId }: { space: string; documentId:
       toast.error('排序保存失败', { description: (cause as Error).message });
       await load(viewId, null);
     }
+  }
+
+  /** Shows a calendar date change at once, then saves it. Resolves to whether it was saved. */
+  async function changeDate(row: DatabaseRowInfo, date: string | null): Promise<boolean> {
+    if (!dateProperty) return false;
+    const set = { [dateProperty.key]: date };
+    setData((current) => current && { ...current, rows: current.rows.map((item) => (item.docId === row.docId ? withValues(item, set) : item)) });
+    const outcome = await saveValue(row, { set });
+    if (outcome === 'proposed') await load(viewId, localConfig);
+    return outcome === 'saved';
   }
 
   async function renameView(view: DatabaseViewInfo, name: string) {
@@ -963,69 +989,94 @@ export function DatabaseView({ space, documentId }: { space: string; documentId:
             )}
           </Popover>
         )}
-        <Popover
-          label={viewType === 'board' ? '卡片' : '列'}
-          icon={<Columns3 className="h-3.5 w-3.5" />}
-          active={config.columns !== undefined}
-        >
-          <div className="flex flex-col gap-1.5">
-            {columnChoices.map((column) => (
-              <label key={column} className="flex cursor-pointer items-center gap-2">
-                <input
-                  type="checkbox"
-                  disabled={busy}
-                  checked={visibleColumns.includes(column)}
-                  onChange={(event) => {
-                    const current = visibleColumns.filter((item) => item !== TITLE_COLUMN);
-                    const chosen = event.target.checked
-                      ? columnChoices.filter((item) => item === column || current.includes(item))
-                      : current.filter((item) => item !== column);
-                    void changeConfig({ ...config, columns: [TITLE_COLUMN, ...chosen] });
-                  }}
-                />
-                <span>{columnName(properties, column)}</span>
-              </label>
-            ))}
-            {properties.length === 0 && <span className="text-[var(--lg-text-3)]">还没有属性</span>}
-          </div>
-        </Popover>
-        <Popover label={sort ? `按${columnName(properties, sort.property)}` : '排序'} icon={<ArrowDownUp className="h-3.5 w-3.5" />} active={Boolean(sort)}>
-          <div className="flex flex-wrap gap-1.5">
-            <select
-              className="lg-input !h-8 !w-auto !px-2 !text-[12px]"
-              aria-label="排序的列"
-              disabled={busy}
-              value={sort?.property ?? ''}
-              onChange={(event) =>
-                void changeConfig({
-                  ...config,
-                  sort: event.target.value ? [{ property: event.target.value, direction: sort?.direction ?? 'asc' }] : [],
-                })
-              }
-            >
-              <option value="">不排序</option>
-              {[TITLE_COLUMN, ...allColumns].map((column) => (
-                <option key={column} value={column}>
-                  {columnName(properties, column)}
-                </option>
-              ))}
-            </select>
-            {sort && (
+        {viewType === 'calendar' && (
+          <Popover label={dateProperty ? `按${dateProperty.name}排期` : '排期'} icon={<CalendarDays className="h-3.5 w-3.5" />}>
+            {dateProperties.length ? (
               <select
-                className="lg-input !h-8 !w-auto !px-2 !text-[12px]"
-                aria-label="排序方向"
+                className="lg-input !h-8 !w-full !px-2 !text-[12px]"
+                aria-label="排期的属性"
                 disabled={busy}
-                value={sort.direction}
-                onChange={(event) =>
-                  void changeConfig({ ...config, sort: [{ property: sort.property, direction: event.target.value as 'asc' | 'desc' }] })
-                }
+                value={dateProperty?.key ?? ''}
+                onChange={(event) => void changeConfig({ ...config, dateProperty: event.target.value })}
               >
-                <option value="asc">升序</option>
-                <option value="desc">降序</option>
+                {dateProperties.map((property) => (
+                  <option key={property.key} value={property.key}>
+                    {property.name}
+                  </option>
+                ))}
               </select>
+            ) : (
+              <span className="text-[var(--lg-text-3)]">还没有日期属性</span>
             )}
-          </div>
-        </Popover>
+          </Popover>
+        )}
+        {viewType !== 'calendar' && (
+          <>
+            <Popover
+              label={viewType === 'board' ? '卡片' : '列'}
+              icon={<Columns3 className="h-3.5 w-3.5" />}
+              active={config.columns !== undefined}
+            >
+              <div className="flex flex-col gap-1.5">
+                {columnChoices.map((column) => (
+                  <label key={column} className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="checkbox"
+                      disabled={busy}
+                      checked={visibleColumns.includes(column)}
+                      onChange={(event) => {
+                        const current = visibleColumns.filter((item) => item !== TITLE_COLUMN);
+                        const chosen = event.target.checked
+                          ? columnChoices.filter((item) => item === column || current.includes(item))
+                          : current.filter((item) => item !== column);
+                        void changeConfig({ ...config, columns: [TITLE_COLUMN, ...chosen] });
+                      }}
+                    />
+                    <span>{columnName(properties, column)}</span>
+                  </label>
+                ))}
+                {properties.length === 0 && <span className="text-[var(--lg-text-3)]">还没有属性</span>}
+              </div>
+            </Popover>
+            <Popover label={sort ? `按${columnName(properties, sort.property)}` : '排序'} icon={<ArrowDownUp className="h-3.5 w-3.5" />} active={Boolean(sort)}>
+              <div className="flex flex-wrap gap-1.5">
+                <select
+                  className="lg-input !h-8 !w-auto !px-2 !text-[12px]"
+                  aria-label="排序的列"
+                  disabled={busy}
+                  value={sort?.property ?? ''}
+                  onChange={(event) =>
+                    void changeConfig({
+                      ...config,
+                      sort: event.target.value ? [{ property: event.target.value, direction: sort?.direction ?? 'asc' }] : [],
+                    })
+                  }
+                >
+                  <option value="">不排序</option>
+                  {[TITLE_COLUMN, ...allColumns].map((column) => (
+                    <option key={column} value={column}>
+                      {columnName(properties, column)}
+                    </option>
+                  ))}
+                </select>
+                {sort && (
+                  <select
+                    className="lg-input !h-8 !w-auto !px-2 !text-[12px]"
+                    aria-label="排序方向"
+                    disabled={busy}
+                    value={sort.direction}
+                    onChange={(event) =>
+                      void changeConfig({ ...config, sort: [{ property: sort.property, direction: event.target.value as 'asc' | 'desc' }] })
+                    }
+                  >
+                    <option value="asc">升序</option>
+                    <option value="desc">降序</option>
+                  </select>
+                )}
+              </div>
+            </Popover>
+          </>
+        )}
         <Popover
           label={config.filters?.length ? `筛选 ${config.filters.length}` : '筛选'}
           icon={<Filter className="h-3.5 w-3.5" />}
@@ -1079,7 +1130,21 @@ export function DatabaseView({ space, documentId }: { space: string; documentId:
         )}
       </div>
 
-      {viewType === 'board' ? (
+      {viewType === 'calendar' ? (
+        dateProperty ? (
+          <CalendarView rows={data.rows} property={dateProperty} onChangeDate={changeDate} />
+        ) : (
+          <div className="rounded-xl border border-dashed border-[var(--lg-border)] px-4 py-6 text-center text-[13px] text-[var(--lg-text-3)]">
+            <p>日历按日期属性排，这个数据库还没有日期属性。</p>
+            {canEdit && (
+              <button type="button" className="lg-btn lg-btn-sm mt-3" onClick={() => setEditingProperties(true)}>
+                <Settings2 className="h-3.5 w-3.5" />
+                <span>添加属性</span>
+              </button>
+            )}
+          </div>
+        )
+      ) : viewType === 'board' ? (
         groupProperty ? (
           <BoardView
             rows={data.rows}
