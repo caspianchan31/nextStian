@@ -59,16 +59,18 @@ for (const width of [1440, 390]) {
     await expect(doing.getByRole('link', { name: '卡片一' })).toBeVisible();
 
     if (width > 1000) {
-      // The board scrolls sideways in narrow content columns, so pick the card up near its visible corner.
-      await card('卡片二').dragTo(doing, { sourcePosition: { x: 6, y: 6 } });
-      await expect(database.getByRole('region', { name: '进行中（2）' })).toBeVisible();
+      // Drag between the first two columns, which fit without scrolling the board sideways.
+      await database.locator('[data-board]').evaluate((element) => element.scrollTo({ left: 0 }));
+      await card('卡片一').dragTo(database.getByRole('region', { name: '未开始（0）' }));
+      await expect(database.getByRole('region', { name: '未开始（1）' }).getByRole('link', { name: '卡片一' })).toBeVisible();
     } else {
-      await card('卡片二').getByRole('combobox', { name: '状态' }).selectOption('进行中');
+      await card('卡片一').getByRole('combobox', { name: '状态' }).selectOption('未开始');
     }
 
     await page.reload();
     const reloaded = page.getByRole('region', { name: `${title} 数据库` });
-    await expect(reloaded.getByRole('region', { name: '进行中（2）' })).toBeVisible();
+    await expect(reloaded.getByRole('region', { name: '未开始（1）' }).getByRole('link', { name: '卡片一' })).toBeVisible();
+    await expect(reloaded.getByRole('region', { name: '未设置（1）' })).toBeVisible();
     const box = await reloaded.boundingBox();
     expect(box && box.x >= 0 && box.x + box.width <= width).toBe(true);
   });
