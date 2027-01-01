@@ -315,13 +315,13 @@ Attachments accept video, uploaded as a stream and played in the page. See `docs
 
 v2.7.1 keeps a permanently deleted page's attachments visible to space owners and admins only. See `docs/releases/2027-01-01-v2.7.1-release.md`.
 
-### v2.8 — Accounts and Sign-in *(Current Release: v2.8.1)*
+### v2.8 — Accounts and Sign-in *(Released: v2.8.1)*
 
 People change their own password, and visitors who reach a page they cannot see can sign in and return to it. See `docs/releases/2027-01-01-v2.8.0-release.md`.
 
 v2.8.1 keeps a word being typed with an input method intact while someone else types at the same place. See `docs/releases/2027-01-01-v2.8.1-release.md`.
 
-### v2.9 — Safer API Keys *(In progress)*
+### v2.9 — Safer API Keys *(Current Release: v2.9.0)*
 
 New API keys expire after a year by default (30 days, 90 days, 1 year or never), their owner gets an inbox notice 7 days before, and REST and MCP refuse an expired key with "API key has expired". A rotated key keeps its lifetime, counted from the rotation. New keys send writes as proposals unless direct writing is chosen, matching the OAuth consent page. Existing keys keep no expiry and their write mode. Space roles read 所有者 / 管理员 / 编辑者 / 读者 in the interface; API role values stay `owner` / `admin` / `editor` / `viewer`. See `docs/releases/2027-01-01-v2.9.0-release.md`.
 
