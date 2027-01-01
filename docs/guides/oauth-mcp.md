@@ -151,6 +151,6 @@ API Key 的有效权限在每个请求边界重新计算，结果同时受以下
 | `editor` | `read`、`write`、`tree`、`delete` |
 | `admin`、`owner` | `read`、`write`、`tree`、`delete`、`admin` |
 
-`writeMode` 默认为 `direct`。`propose` 下，MCP 的 `create_doc`、`patch_section`、`replace_doc`、`update_frontmatter`、`batch_write` 和 REST 的 `POST`、`PUT /api/v1/pages` 会改为提交提案（REST 新建返回 `201` 和一条提案），由人审核后生效；`move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`、REST 删除页面、恢复版本和附件上传不会进入审批队列，直接返回 `403`。OAuth 授权选择“先提交提案”时规则相同。空间关闭 `allow_mcp_write` 后，API Key 在该空间只保留 `read`。
+`writeMode` 默认为 `direct`。`propose` 下，MCP 的 `create_doc`、`patch_section`、`replace_doc`、`update_frontmatter`、`batch_write` 和 REST 的 `POST`、`PUT /api/v1/pages` 会改为提交提案（REST 新建返回 `201` 和一条提案），由人审核后生效；`move_doc`、`reorder_tree`、`delete_doc`、`restore_revision`、REST 删除页面、恢复版本、删除和恢复附件不会进入审批队列，直接返回 `403`。图片可以上传，批准提案前不公开。OAuth 授权选择“先提交提案”时规则相同。空间关闭 `allow_mcp_write` 后，API Key 在该空间只保留 `read`。
 
 权限变更、Key 吊销、成员移除、角色降级和 `allow_mcp_write` 变更会影响下一次请求。成员关系变化会按当前空间可见性和角色重新收窄权限，令牌本身不会因为每一次成员变化而重签发。已建立的 Streamable HTTP 连接不会缓存旧的授权结果。
