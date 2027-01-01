@@ -52,6 +52,7 @@ export const PLATFORM_MIGRATIONS = [
   '0019_asset_safety',
   '0020_block_editor_default',
   '0021_oauth_grants',
+  '0022_document_links',
 ] as const;
 
 export function platformContractPayload(origin: string) {

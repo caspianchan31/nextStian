@@ -3,6 +3,7 @@ import Link from 'next/link';
 import { notFound, redirect, unstable_rethrow } from 'next/navigation';
 import { ChevronRight, FilePlus2 } from 'lucide-react';
 import { flattenTree } from 'fumadocs-core/page-tree';
+import { Backlinks } from '@/components/backlinks';
 import { PageCollaboration } from '@/components/collab/page-collaboration';
 import { DocActions } from '@/components/doc-actions';
 import { EmbeddedToc } from '@/components/embedded-toc';
@@ -14,8 +15,9 @@ import { ReadingEditor } from '@/components/reading-editor';
 import { resolvePrincipal } from '@/lib/auth/principal';
 import { canWriteSpaceWithRole, type Principal } from '@/lib/auth/types';
 import { findFolderNode, findPageCrumbs } from '@/lib/client/page-tree';
-import { ensureDbReady } from '@/lib/db';
+import { ensureDbReady, sanitizeDbErrorMessage } from '@/lib/db';
 import { buildNavTree } from '@/lib/docs/nav-tree';
+import { listBacklinks } from '@/lib/docs/links';
 import { parseDocsRouteSlug } from '@/lib/docs/paths';
 import { renderDraftPreview } from '@/lib/docs/preview-action';
 import { renderMarkdown } from '@/lib/docs/render';
@@ -170,6 +172,12 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   // A page that `meta.json` leaves out of the tree still names itself.
   const crumbs = found.length > 0 ? found : [{ name: page.data.title, kind: 'page' as const, icon: pageIcon }];
 
+  /* Backlinks are extra: a failure there must not take the page down. */
+  const backlinksPending = listBacklinks(principal, source, summary.docId).catch((error: unknown) => {
+    unstable_rethrow(error);
+    console.error(`[links] backlinks unavailable: ${sanitizeDbErrorMessage(error).slice(0, 300)}`);
+    return null;
+  });
   const { body: content, toc } = await timeRender(format, () => renderMarkdown(body, format)).catch((error: Error) => ({
     body: (
       <div className="rounded-xl border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-4 py-3 text-[13px] text-[var(--lg-text-2)]">
@@ -180,6 +188,7 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
     ),
     toc: [],
   }));
+  const backlinks = await backlinksPending;
 
   const meta = [
     { label: '文档路径', value: `${parsed.spaceSlug}/${summary.path}` },
@@ -271,6 +280,8 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
             {content}
           </HighlightTerms>
         </ReadingEditor>
+
+        {backlinks && <Backlinks listing={backlinks} spaceSlug={parsed.spaceSlug} />}
 
         {principal.kind === 'user' && (
           <PageCollaboration
