@@ -21,7 +21,7 @@ import { NotificationBell } from '@/components/collab/notification-bell';
 import { copyPageMarkdown } from '@/components/doc-actions';
 import { PageIcon } from '@/components/page-icon';
 import type { PageCrumb } from '@/lib/client/page-tree';
-import { DEFAULT_SPACE_SLUG, extractDocSubpath } from '@/lib/client/spaces';
+import { DEFAULT_SPACE_SLUG, docReadingHref, extractDocSubpath } from '@/lib/client/spaces';
 import { useStats } from '@/lib/client/stats';
 
 const SECTION_TITLES: Record<string, string> = {
@@ -104,7 +104,7 @@ export function SkyTopBar({
   const space = encodeURIComponent(activeSpace);
   const llmsHref = activeSpace === DEFAULT_SPACE_SLUG ? '/llms.txt' : `/llms.txt?space=${space}`;
   const title = isPage ? (breadcrumbs.at(-1)?.name ?? (isEdit ? '编辑' : '文档')) : (SECTION_TITLES[section] ?? '');
-  const readHref = `/docs/${space}${subpath}`;
+  const readHref = docReadingHref(pathname, activeSpace, knownSpaces);
 
   async function copy() {
     if (!(await copyPageMarkdown(`/docs/${space}${subpath}.md`))) return;

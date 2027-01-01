@@ -1,15 +1,16 @@
 'use client';
 
 import { useCallback, useEffect, useId, useMemo, useState, type FormEvent } from 'react';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { FloatingPortal } from '@floating-ui/react';
+import { Command } from 'cmdk';
 import {
   createColumnHelper,
   flexRender,
   getCoreRowModel,
   useReactTable,
 } from '@tanstack/react-table';
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
   Check,
@@ -26,6 +27,7 @@ import {
 import { toast } from 'sonner';
 import {
   canAssignSpaceRole,
+  isAdminRole,
   SPACE_ROLES,
   SPACE_VISIBILITIES,
   type SpaceRole,
@@ -49,6 +51,7 @@ import {
   type SpaceSummary,
 } from '@/lib/client/spaces';
 import { IOSSwitch, PrimaryActionButton } from './ui/liquid-primitives';
+import { ModalDialog } from './ui/modal-dialog';
 import { endOfDayIso, todayInputValue } from '@/lib/client/governance';
 import { loadErrorMessage } from '@/lib/client/api';
 import { describeSpaceAccess, INVITE_ACCESS_TEXT } from '@/lib/client/invite-access';
@@ -64,15 +67,13 @@ import { DeletedPagesPanel } from './deleted-pages-panel';
 import { BrokenLinksPanel } from './broken-links-panel';
 import type { RenderPreview } from './editor-preview';
 
-const MODAL_SPRING = { type: 'spring' as const, stiffness: 420, damping: 32 };
-
 const memberColumnHelper = createColumnHelper<SpaceMemberItem>();
 
 function roleCanEdit(role: SpaceRole): boolean {
   return role === 'owner' || role === 'admin' || role === 'editor';
 }
 
-function roleCanManageSpaceAndKeys(role: SpaceRole): boolean {
+function roleCanManageSpace(role: SpaceRole): boolean {
   return role === 'owner' || role === 'admin';
 }
 
@@ -115,6 +116,7 @@ interface AddMemberModalProps {
   spaceSlug: string;
   availableUsers: AvailableUserItem[];
   assignableRoles: SpaceRole[];
+  canInvite: boolean;
   onClose: () => void;
   onAdded: () => Promise<void>;
 }
@@ -124,69 +126,53 @@ function AddMemberModal({
   spaceSlug,
   availableUsers,
   assignableRoles,
+  canInvite,
   onClose,
   onAdded,
 }: AddMemberModalProps) {
-  const prefersReducedMotion = useReducedMotion();
   const titleId = useId();
   const defaultRole: SpaceRole = assignableRoles.includes('viewer')
     ? 'viewer'
     : (assignableRoles[0] ?? 'viewer');
 
-  const [mode, setMode] = useState<'pick' | 'email'>('pick');
+  const [query, setQuery] = useState('');
   const [selectedUserId, setSelectedUserId] = useState('');
-  const [email, setEmail] = useState('');
   const [role, setRole] = useState<SpaceRole>(defaultRole);
   const [expiresOn, setExpiresOn] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const transition = prefersReducedMotion ? { duration: 0.01 } : MODAL_SPRING;
-
   useEffect(() => {
     if (!open) return;
-    setMode(availableUsers.length > 0 ? 'pick' : 'email');
-    setSelectedUserId(availableUsers[0]?.id ?? '');
-    setEmail('');
+    setQuery('');
+    setSelectedUserId('');
     setRole(defaultRole);
     setExpiresOn('');
     setError(null);
     setBusy(false);
-  }, [availableUsers, defaultRole, open]);
+  }, [defaultRole, open]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [busy, onClose, open]);
+  const selectedUser = availableUsers.find((u) => u.id === selectedUserId) ?? null;
 
-  async function handleSubmit(event: FormEvent) {
-    event.preventDefault();
+  async function handleSubmit() {
     setError(null);
 
+    if (!selectedUser) {
+      setError('请先在列表里选一位成员');
+      return;
+    }
     if (role !== 'owner' && expiresOn && expiresOn < todayInputValue()) {
       setError('到期日期不能早于今天');
       return;
     }
 
-    const payload = {
-      ...(mode === 'pick' && selectedUserId
-        ? { userId: selectedUserId, role }
-        : { email: email.trim(), role }),
-      ...(role !== 'owner' && expiresOn ? { expiresAt: endOfDayIso(expiresOn) } : {}),
-    };
-
-    if (!('userId' in payload && payload.userId) && !('email' in payload && payload.email)) {
-      setError('请选择一位成员或输入邮箱地址');
-      return;
-    }
-
     setBusy(true);
     try {
-      const added = await addSpaceMember(spaceSlug, payload);
+      const added = await addSpaceMember(spaceSlug, {
+        userId: selectedUser.id,
+        role,
+        ...(role !== 'owner' && expiresOn ? { expiresAt: endOfDayIso(expiresOn) } : {}),
+      });
       await onAdded();
       toast.success('已添加空间成员', {
         description: `${added.name} · ${SPACE_ROLE_LABELS[added.role]}`,
@@ -201,194 +187,173 @@ function AddMemberModal({
     }
   }
 
+  if (!open) return null;
+
   return (
-    <FloatingPortal>
-      <AnimatePresence>
-        {open && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={prefersReducedMotion ? { duration: 0.01 } : { duration: 0.16 }}
-            onClick={() => {
-              if (!busy) onClose();
-            }}
-            className="fixed inset-0 z-[80] flex items-center justify-center bg-black/28 p-4 backdrop-blur-[8px] dark:bg-black/60"
+    <ModalDialog
+      labelledBy={titleId}
+      className="max-w-[440px]"
+      busy={busy}
+      onClose={onClose}
+      onSubmit={() => void handleSubmit()}
+    >
+      <div className="mb-4 flex items-start justify-between gap-3">
+        <div>
+          <div className="lg-mono text-[11px] font-medium text-[var(--lg-text-3)]">{spaceSlug}</div>
+          <h2
+            id={titleId}
+            className="mt-1 text-[16.5px] font-bold tracking-[-0.025em] text-[var(--lg-text)]"
           >
-            <motion.div
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby={titleId}
-              initial={{ opacity: 0, scale: 0.96, y: 8 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.97, y: 6 }}
-              transition={transition}
-              onClick={(event) => event.stopPropagation()}
-              className="lg-float w-full max-w-[440px] p-6"
-            >
-              <div className="mb-4 flex items-start justify-between gap-3">
-                <div>
-                  <div className="lg-mono text-[11px] font-medium text-[var(--lg-text-3)]">
-                    space · {spaceSlug}
-                  </div>
-                  <h2
-                    id={titleId}
-                    className="mt-1 text-[16.5px] font-bold tracking-[-0.025em] text-[var(--lg-text)]"
-                  >
-                    添加空间成员
-                  </h2>
-                </div>
-                <button
-                  type="button"
-                  aria-label="关闭弹窗"
-                  disabled={busy}
-                  onClick={onClose}
-                  className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--lg-text-3)] hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
-                >
-                  <X className="h-4 w-4" strokeWidth={1.9} />
-                </button>
-              </div>
+            添加空间成员
+          </h2>
+        </div>
+        <button
+          type="button"
+          aria-label="关闭弹窗"
+          disabled={busy}
+          onClick={onClose}
+          className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--lg-text-3)] hover:bg-[var(--lg-accent-soft)] hover:text-[var(--lg-text)]"
+        >
+          <X className="h-4 w-4" strokeWidth={1.9} />
+        </button>
+      </div>
 
-              <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-                {availableUsers.length > 0 && (
-                  <div className="flex gap-1.5 rounded-[10px] border border-[var(--lg-hairline)] bg-[var(--lg-track)] p-1">
-                    <button
-                      type="button"
-                      onClick={() => setMode('pick')}
-                      className={`flex-1 cursor-pointer rounded-[7px] px-3 py-1.5 text-[12px] font-medium transition-colors ${
-                        mode === 'pick'
-                          ? 'bg-[var(--lg-sheet)] text-[var(--lg-text)] shadow-[var(--lg-shadow-xs)]'
-                          : 'text-[var(--lg-text-2)] hover:text-[var(--lg-text)]'
-                      }`}
-                    >
-                      选择团队成员 ({availableUsers.length})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setMode('email')}
-                      className={`flex-1 cursor-pointer rounded-[7px] px-3 py-1.5 text-[12px] font-medium transition-colors ${
-                        mode === 'email'
-                          ? 'bg-[var(--lg-sheet)] text-[var(--lg-text)] shadow-[var(--lg-shadow-xs)]'
-                          : 'text-[var(--lg-text-2)] hover:text-[var(--lg-text)]'
-                      }`}
-                    >
-                      按邮箱添加
-                    </button>
-                  </div>
-                )}
-
-                {mode === 'pick' && availableUsers.length > 0 ? (
-                  <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
-                    <span>已有成员</span>
-                    <select
-                      value={selectedUserId}
-                      onChange={(event) => setSelectedUserId(event.target.value)}
-                      className="lg-input"
-                    >
-                      {availableUsers.map((u) => (
-                        <option key={u.id} value={u.id}>
-                          {u.name} · {u.email}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                ) : (
-                  <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
-                    <span>成员邮箱</span>
-                    <input
-                      type="email"
-                      required
-                      autoFocus
-                      value={email}
-                      onChange={(event) => {
-                        setEmail(event.target.value);
+      <div className="flex flex-col gap-4">
+        <div className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
+          <span>成员</span>
+          {availableUsers.length > 0 ? (
+            <Command label="搜索站点成员" className="flex flex-col gap-1.5">
+              <Command.Input
+                data-autofocus
+                value={query}
+                onValueChange={setQuery}
+                placeholder="输入名字或邮箱搜索"
+                className="lg-input !rounded-[10px] !border !border-[var(--lg-border-strong)] !px-3 !py-2 !text-[13px] focus:!border-[var(--lg-ink)]"
+              />
+              <Command.List className="!max-h-[188px] rounded-[10px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] !p-1">
+                <Command.Empty className="!py-4 !text-[12px] font-normal">
+                  没有叫「{query.trim()}」的账号。新人需要先注册，见下方说明。
+                </Command.Empty>
+                {availableUsers.map((u) => {
+                  const picked = u.id === selectedUserId;
+                  return (
+                    <Command.Item
+                      key={u.id}
+                      value={u.id}
+                      keywords={[u.name, u.email]}
+                      onSelect={() => {
+                        setSelectedUserId(u.id);
                         if (error) setError(null);
                       }}
-                      placeholder="member@nextstian.dev"
-                      className="lg-input lg-mono"
-                    />
-                    <span className="text-[11.5px] font-normal text-[var(--lg-text-3)]">
-                      需为已在当前站点注册且处于活跃状态的账号邮箱。
-                    </span>
-                  </label>
-                )}
-
-                <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
-                  <span>空间角色</span>
-                  <div className="relative">
-                    <select
-                      value={role}
-                      onChange={(event) => setRole(event.target.value as SpaceRole)}
-                      className="lg-input appearance-none pe-9"
+                      aria-checked={picked}
+                      className="!px-2.5 !py-2 !text-[12.5px] !font-normal"
                     >
-                      {assignableRoles.map((r) => (
-                        <option key={r} value={r}>
-                          {r === 'viewer' || r === 'editor'
-                            ? `${INVITE_ACCESS_TEXT[r].label}（${SPACE_ROLE_LABELS[r]}）`
-                            : SPACE_ROLE_LABELS[r]}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown
-                      className="pointer-events-none absolute right-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--lg-text-3)]"
-                      strokeWidth={1.9}
-                    />
-                  </div>
-                  <span className="text-[11.5px] font-normal text-[var(--lg-text-3)]">
-                    {role === 'owner'
-                      ? '拥有该空间全部治理权，可增删空间与任意角色成员。'
-                      : role === 'admin'
-                        ? '可管理可见性、MCP 策略、Key 与 Editor/Viewer 成员。'
-                        : `对方${describeSpaceAccess(role, spaceSlug)}`}
-                  </span>
-                </label>
+                      <span className="min-w-0">
+                        <span className="block truncate font-medium text-[var(--lg-text)]">{u.name}</span>
+                        <span className="lg-mono block truncate !text-[11px] text-[var(--lg-text-3)]">
+                          {u.email}
+                        </span>
+                      </span>
+                      {picked && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--lg-text)]" strokeWidth={2.2} />}
+                    </Command.Item>
+                  );
+                })}
+              </Command.List>
+            </Command>
+          ) : (
+            <p className="rounded-[10px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3 py-2.5 text-[12px] font-normal text-[var(--lg-text-2)]">
+              站点里的账号都已经在这个空间里了。
+            </p>
+          )}
+          <span className="text-[11.5px] font-normal leading-relaxed text-[var(--lg-text-3)]">
+            {selectedUser ? (
+              <>
+                已选：<span className="text-[var(--lg-text)]">{selectedUser.name}</span> · {selectedUser.email}
+              </>
+            ) : (
+              '只能添加已注册的账号。'
+            )}
+          </span>
+        </div>
 
-                {role !== 'owner' && (
-                  <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
-                    <span>到期日期（可选）</span>
-                    <input
-                      type="date"
-                      min={todayInputValue()}
-                      value={expiresOn}
-                      onChange={(event) => setExpiresOn(event.target.value)}
-                      className="lg-input"
-                    />
-                    <span className="text-[11.5px] font-normal text-[var(--lg-text-3)]">
-                      留空表示长期有效。
-                    </span>
-                  </label>
-                )}
+        <div className="flex items-start gap-2 rounded-[10px] border border-dashed border-[var(--lg-border-strong)] px-3 py-2.5 text-[12px] leading-relaxed text-[var(--lg-text-2)]">
+          <UserPlus className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--lg-text-3)]" strokeWidth={1.9} />
+          {canInvite ? (
+            <span>
+              邀请新人：到{' '}
+              <Link href="/keys" className="font-medium text-[var(--lg-text)] underline underline-offset-2">
+                API Key 与成员管理
+              </Link>{' '}
+              生成邀请链接，对方注册后再回这里添加。
+            </span>
+          ) : (
+            <span>邀请新人：请站点管理员发邀请链接，对方注册后再回这里添加。</span>
+          )}
+        </div>
 
-                {error && (
-                  <p className="text-[12px] font-medium text-[var(--lg-red)]" role="alert">
-                    {error}
-                  </p>
-                )}
+        <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
+          <span>空间角色</span>
+          <div className="relative">
+            <select
+              value={role}
+              onChange={(event) => setRole(event.target.value as SpaceRole)}
+              className="lg-input appearance-none pe-9"
+            >
+              {assignableRoles.map((r) => (
+                <option key={r} value={r}>
+                  {r === 'viewer' || r === 'editor'
+                    ? `${INVITE_ACCESS_TEXT[r].label}（${SPACE_ROLE_LABELS[r]}）`
+                    : SPACE_ROLE_LABELS[r]}
+                </option>
+              ))}
+            </select>
+            <ChevronDown
+              className="pointer-events-none absolute right-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--lg-text-3)]"
+              strokeWidth={1.9}
+            />
+          </div>
+          <span className="text-[11.5px] font-normal text-[var(--lg-text-3)]">
+            {role === 'owner'
+              ? '拥有该空间全部治理权，可增删空间与任意角色成员。'
+              : role === 'admin'
+                ? '可管理可见性、MCP 策略与 Editor/Viewer 成员。管理别人的 Key 需要站点管理员。'
+                : `对方${describeSpaceAccess(role, spaceSlug)}`}
+          </span>
+        </label>
 
-                <div className="mt-1 flex items-center justify-end gap-2 border-t border-[var(--lg-hairline)] pt-4">
-                  <button type="button" disabled={busy} onClick={onClose} className="lg-btn">
-                    取消
-                  </button>
-                  <PrimaryActionButton
-                    type="submit"
-                    loading={busy}
-                    disabled={
-                      busy ||
-                      (mode === 'pick' && availableUsers.length > 0
-                        ? !selectedUserId
-                        : !email.trim())
-                    }
-                  >
-                    <UserPlus className="h-3.5 w-3.5" strokeWidth={2} />
-                    <span>添加成员</span>
-                  </PrimaryActionButton>
-                </div>
-              </form>
-            </motion.div>
-          </motion.div>
+        {role !== 'owner' && (
+          <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
+            <span>到期日期（可选）</span>
+            <input
+              type="date"
+              min={todayInputValue()}
+              value={expiresOn}
+              onChange={(event) => setExpiresOn(event.target.value)}
+              className="lg-input"
+            />
+            <span className="text-[11.5px] font-normal text-[var(--lg-text-3)]">
+              留空表示长期有效。
+            </span>
+          </label>
         )}
-      </AnimatePresence>
-    </FloatingPortal>
+
+        {error && (
+          <p className="text-[12px] font-medium text-[var(--lg-red)]" role="alert">
+            {error}
+          </p>
+        )}
+
+        <div className="mt-1 flex items-center justify-end gap-2 border-t border-[var(--lg-hairline)] pt-4">
+          <button type="button" disabled={busy} onClick={onClose} className="lg-btn">
+            取消
+          </button>
+          <PrimaryActionButton type="submit" loading={busy} disabled={busy || !selectedUser}>
+            <UserPlus className="h-3.5 w-3.5" strokeWidth={2} />
+            <span>添加成员</span>
+          </PrimaryActionButton>
+        </div>
+      </div>
+    </ModalDialog>
   );
 }
 
@@ -407,76 +372,48 @@ function ConfirmRemoveModal({
   onClose,
   onConfirm,
 }: ConfirmRemoveModalProps) {
-  const prefersReducedMotion = useReducedMotion();
   const titleId = useId();
-  const transition = prefersReducedMotion ? { duration: 0.01 } : MODAL_SPRING;
+  const bodyId = useId();
 
-  useEffect(() => {
-    if (!member) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [busy, member, onClose]);
+  if (!member) return null;
 
   return (
-    <FloatingPortal>
-      <AnimatePresence>
-        {member && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={prefersReducedMotion ? { duration: 0.01 } : { duration: 0.16 }}
-            onClick={() => {
-              if (!busy) onClose();
-            }}
-            className="fixed inset-0 z-[80] flex items-center justify-center bg-black/28 p-4 backdrop-blur-[8px] dark:bg-black/60"
-          >
-            <motion.div
-              role="alertdialog"
-              aria-modal="true"
-              aria-labelledby={titleId}
-              initial={{ opacity: 0, scale: 0.96, y: 8 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.97, y: 6 }}
-              transition={transition}
-              onClick={(event) => event.stopPropagation()}
-              className="lg-float w-full max-w-[400px] p-6"
-            >
-              <h3
-                id={titleId}
-                className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--lg-text)]"
-              >
-                移出空间？账号会保留
-              </h3>
-              <p className="mt-2 text-[13px] leading-relaxed text-[var(--lg-text-2)]">
-                将把 <strong className="font-semibold text-[var(--lg-text)]">{member.name}</strong>（
-                <span className="lg-mono text-[12px]">{member.email}</span>）从空间{' '}
-                <code className="lg-mono text-[var(--lg-text)]">{spaceSlug}</code> 移除。若本空间为私有，移除后对方将立即失去访问权。
-                {member.source === 'oidc' && '该成员由组同步管理，下次登录时若仍在组内会重新添加。'}
-              </p>
+    <ModalDialog
+      role="alertdialog"
+      labelledBy={titleId}
+      describedBy={bodyId}
+      className="max-w-[400px]"
+      busy={busy}
+      onClose={onClose}
+      onSubmit={() => onConfirm(member)}
+    >
+      <h3
+        id={titleId}
+        className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--lg-text)]"
+      >
+        移出空间？账号会保留
+      </h3>
+      <p id={bodyId} className="mt-2 text-[13px] leading-relaxed text-[var(--lg-text-2)]">
+        将把 <strong className="font-semibold text-[var(--lg-text)]">{member.name}</strong>（
+        <span className="lg-mono text-[12px]">{member.email}</span>）从空间{' '}
+        <code className="lg-mono text-[var(--lg-text)]">{spaceSlug}</code> 移除。若本空间为私有，移除后对方将立即失去访问权。
+        {member.source === 'oidc' && '该成员由组同步管理，下次登录时若仍在组内会重新添加。'}
+      </p>
 
-              <div className="mt-5 flex items-center justify-end gap-2">
-                <button type="button" disabled={busy} onClick={onClose} className="lg-btn">
-                  取消
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  data-confirming="true"
-                  onClick={() => onConfirm(member)}
-                  className="lg-btn-destructive !h-[34px] !px-3.5"
-                >
-                  {busy ? '移出中…' : '确认移出'}
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </FloatingPortal>
+      <div className="mt-5 flex items-center justify-end gap-2">
+        <button type="button" disabled={busy} onClick={onClose} className="lg-btn" data-autofocus>
+          取消
+        </button>
+        <button
+          type="submit"
+          disabled={busy}
+          data-confirming="true"
+          className="lg-btn-destructive !h-[34px] !px-3.5"
+        >
+          {busy ? '移出中…' : '确认移出'}
+        </button>
+      </div>
+    </ModalDialog>
   );
 }
 
@@ -488,13 +425,11 @@ interface DeleteSpaceModalProps {
 }
 
 function DeleteSpaceModal({ open, space, onClose, onDeleted }: DeleteSpaceModalProps) {
-  const prefersReducedMotion = useReducedMotion();
   const titleId = useId();
+  const bodyId = useId();
   const [confirmSlug, setConfirmSlug] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const transition = prefersReducedMotion ? { duration: 0.01 } : MODAL_SPRING;
 
   useEffect(() => {
     if (!open) return;
@@ -503,19 +438,9 @@ function DeleteSpaceModal({ open, space, onClose, onDeleted }: DeleteSpaceModalP
     setError(null);
   }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [busy, onClose, open]);
-
   const matches = confirmSlug.trim() === space.slug;
 
-  async function handleConfirmDelete(event: FormEvent) {
-    event.preventDefault();
+  async function handleConfirmDelete() {
     if (!matches || busy) return;
     setBusy(true);
     setError(null);
@@ -533,96 +458,79 @@ function DeleteSpaceModal({ open, space, onClose, onDeleted }: DeleteSpaceModalP
     }
   }
 
+  if (!open) return null;
+
   return (
-    <FloatingPortal>
-      <AnimatePresence>
-        {open && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={prefersReducedMotion ? { duration: 0.01 } : { duration: 0.16 }}
-            onClick={() => {
-              if (!busy) onClose();
-            }}
-            className="fixed inset-0 z-[80] flex items-center justify-center bg-black/28 p-4 backdrop-blur-[8px] dark:bg-black/60"
+    <ModalDialog
+      role="alertdialog"
+      labelledBy={titleId}
+      describedBy={bodyId}
+      className="max-w-[440px]"
+      busy={busy}
+      onClose={onClose}
+      onSubmit={() => void handleConfirmDelete()}
+    >
+      <div className="flex items-start gap-3">
+        <span
+          className="grid h-9 w-9 shrink-0 place-items-center rounded-[11px] border"
+          style={{
+            borderColor: 'rgba(255, 59, 48, 0.24)',
+            background: 'var(--lg-red-soft)',
+            color: 'var(--lg-red)',
+          }}
+        >
+          <AlertTriangle className="h-4.5 w-4.5" strokeWidth={2} />
+        </span>
+        <div>
+          <h3
+            id={titleId}
+            className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--lg-text)]"
           >
-            <motion.div
-              role="alertdialog"
-              aria-modal="true"
-              aria-labelledby={titleId}
-              initial={{ opacity: 0, scale: 0.96, y: 8 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.97, y: 6 }}
-              transition={transition}
-              onClick={(event) => event.stopPropagation()}
-              className="lg-float w-full max-w-[440px] p-6"
-            >
-              <div className="flex items-start gap-3">
-                <span
-                  className="grid h-9 w-9 shrink-0 place-items-center rounded-[11px] border"
-                  style={{
-                    borderColor: 'rgba(255, 59, 48, 0.24)',
-                    background: 'var(--lg-red-soft)',
-                    color: 'var(--lg-red)',
-                  }}
-                >
-                  <AlertTriangle className="h-4.5 w-4.5" strokeWidth={2} />
-                </span>
-                <div>
-                  <h3
-                    id={titleId}
-                    className="text-[15.5px] font-bold tracking-[-0.02em] text-[var(--lg-text)]"
-                  >
-                    永久删除知识空间
-                  </h3>
-                  <p className="mt-1 text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
-                    此操作将永久删除空间 <code className="lg-mono text-[var(--lg-text)]">{space.slug}</code> 及其下的文档、修订快照与成员配置，且不可恢复。
-                  </p>
-                </div>
-              </div>
+            永久删除知识空间
+          </h3>
+          <p id={bodyId} className="mt-1 text-[12.5px] leading-relaxed text-[var(--lg-text-2)]">
+            此操作将永久删除空间 <code className="lg-mono text-[var(--lg-text)]">{space.slug}</code> 及其下的文档、修订快照与成员配置，且不可恢复。
+          </p>
+        </div>
+      </div>
 
-              <form onSubmit={handleConfirmDelete} className="mt-4 flex flex-col gap-3.5">
-                <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
-                  <span>
-                    请输入空间标识 <code className="lg-mono text-[var(--lg-red)]">{space.slug}</code> 以确认删除
-                  </span>
-                  <input
-                    type="text"
-                    autoFocus
-                    value={confirmSlug}
-                    onChange={(event) => setConfirmSlug(event.target.value)}
-                    placeholder={space.slug}
-                    className="lg-input lg-mono"
-                  />
-                </label>
+      <div className="mt-4 flex flex-col gap-3.5">
+        <label className="flex flex-col gap-1.5 text-[12px] font-medium text-[var(--lg-text)]">
+          <span>
+            请输入空间标识 <code className="lg-mono text-[var(--lg-red)]">{space.slug}</code> 以确认删除
+          </span>
+          <input
+            type="text"
+            data-autofocus
+            value={confirmSlug}
+            onChange={(event) => setConfirmSlug(event.target.value)}
+            placeholder={space.slug}
+            className="lg-input lg-mono"
+          />
+        </label>
 
-                {error && (
-                  <p className="text-[12px] font-medium text-[var(--lg-red)]" role="alert">
-                    {error}
-                  </p>
-                )}
-
-                <div className="mt-1 flex items-center justify-end gap-2 border-t border-[var(--lg-hairline)] pt-4">
-                  <button type="button" disabled={busy} onClick={onClose} className="lg-btn">
-                    取消
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={!matches || busy}
-                    data-confirming={matches ? 'true' : 'false'}
-                    className="lg-btn-destructive !h-[34px] !px-3.5 disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" strokeWidth={1.9} />
-                    <span>{busy ? '删除中…' : '确认删除空间'}</span>
-                  </button>
-                </div>
-              </form>
-            </motion.div>
-          </motion.div>
+        {error && (
+          <p className="text-[12px] font-medium text-[var(--lg-red)]" role="alert">
+            {error}
+          </p>
         )}
-      </AnimatePresence>
-    </FloatingPortal>
+
+        <div className="mt-1 flex items-center justify-end gap-2 border-t border-[var(--lg-hairline)] pt-4">
+          <button type="button" disabled={busy} onClick={onClose} className="lg-btn">
+            取消
+          </button>
+          <button
+            type="submit"
+            disabled={!matches || busy}
+            data-confirming={matches ? 'true' : 'false'}
+            className="lg-btn-destructive !h-[34px] !px-3.5 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.9} />
+            <span>{busy ? '删除中…' : '确认删除空间'}</span>
+          </button>
+        </div>
+      </div>
+    </ModalDialog>
   );
 }
 
@@ -641,99 +549,71 @@ function ConfirmPublicVisibilityModal({
   onClose,
   onConfirm,
 }: ConfirmPublicVisibilityModalProps) {
-  const prefersReducedMotion = useReducedMotion();
   const titleId = useId();
-  const transition = prefersReducedMotion ? { duration: 0.01 } : MODAL_SPRING;
+  const bodyId = useId();
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [busy, onClose, open]);
+  if (!open) return null;
 
   return (
-    <FloatingPortal>
-      <AnimatePresence>
-        {open && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={prefersReducedMotion ? { duration: 0.01 } : { duration: 0.16 }}
-            onClick={() => {
-              if (!busy) onClose();
-            }}
-            className="fixed inset-0 z-[80] flex items-center justify-center bg-black/28 p-4 backdrop-blur-[8px] dark:bg-black/60"
+    <ModalDialog
+      role="alertdialog"
+      labelledBy={titleId}
+      describedBy={bodyId}
+      className="max-w-[440px]"
+      busy={busy}
+      onClose={onClose}
+      onSubmit={onConfirm}
+    >
+      <div className="flex items-start gap-3">
+        <span className="grid h-9 w-9 shrink-0 place-items-center rounded-[11px] border border-[var(--lg-border-strong)] bg-[var(--lg-surface-subtle)] text-[var(--lg-text)]">
+          <Globe className="h-4.5 w-4.5" strokeWidth={1.9} />
+        </span>
+        <div className="min-w-0">
+          <div className="lg-mono text-[11px] font-medium text-[var(--lg-text-3)]">{space.slug}</div>
+          <h3
+            id={titleId}
+            className="mt-0.5 text-[15.5px] font-bold tracking-[-0.02em] text-[var(--lg-text)]"
           >
-            <motion.div
-              role="alertdialog"
-              aria-modal="true"
-              aria-labelledby={titleId}
-              initial={{ opacity: 0, scale: 0.96, y: 8 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.97, y: 6 }}
-              transition={transition}
-              onClick={(event) => event.stopPropagation()}
-              className="lg-float w-full max-w-[440px] p-6"
-            >
-              <div className="flex items-start gap-3">
-                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-[11px] border border-[var(--lg-border-strong)] bg-[var(--lg-surface-subtle)] text-[var(--lg-text)]">
-                  <Globe className="h-4.5 w-4.5" strokeWidth={1.9} />
-                </span>
-                <div className="min-w-0">
-                  <div className="lg-mono text-[11px] font-medium text-[var(--lg-text-3)]">
-                    space · {space.slug}
-                  </div>
-                  <h3
-                    id={titleId}
-                    className="mt-0.5 text-[15.5px] font-bold tracking-[-0.02em] text-[var(--lg-text)]"
-                  >
-                    确认切换为 Public · 公开？
-                  </h3>
-                </div>
-              </div>
+            确认切换为 Public · 公开？
+          </h3>
+        </div>
+      </div>
 
-              <p className="mt-3 text-[13px] leading-relaxed text-[var(--lg-text-2)]">
-                将空间 <strong className="font-semibold text-[var(--lg-text)]">{space.name}</strong>
-                （<code className="lg-mono text-[12px] text-[var(--lg-text)]">{space.slug}</code>）切换为{' '}
-                <strong className="font-semibold text-[var(--lg-text)]">Public · 公开</strong> 后，该空间内所有文档将对互联网匿名访客可读，并出现在匿名{' '}
-                <code className="lg-mono text-[12px] text-[var(--lg-text)]">
-                  /llms.txt?space={space.slug}
-                </code>{' '}
-                与搜索结果中。
-              </p>
+      <p id={bodyId} className="mt-3 text-[13px] leading-relaxed text-[var(--lg-text-2)]">
+        将空间 <strong className="font-semibold text-[var(--lg-text)]">{space.name}</strong>
+        （<code className="lg-mono text-[12px] text-[var(--lg-text)]">{space.slug}</code>）切换为{' '}
+        <strong className="font-semibold text-[var(--lg-text)]">Public · 公开</strong> 后，该空间内所有文档将对互联网匿名访客可读，并出现在匿名{' '}
+        <code className="lg-mono text-[12px] text-[var(--lg-text)]">
+          /llms.txt?space={space.slug}
+        </code>{' '}
+        与搜索结果中。
+      </p>
 
-              <div className="mt-3.5 rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--lg-text-2)]">
-                请确认该空间不包含内部机密、凭据或仅限团队查阅的文档；如仅需团队成员可读，建议保持{' '}
-                <strong className="font-medium text-[var(--lg-text)]">Internal · 团队内</strong>。
-              </div>
+      <div className="mt-3.5 rounded-[12px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] px-3.5 py-2.5 text-[12px] leading-relaxed text-[var(--lg-text-2)]">
+        请确认该空间不包含内部机密、凭据或仅限团队查阅的文档；如仅需团队成员可读，建议保持{' '}
+        <strong className="font-medium text-[var(--lg-text)]">Internal · 团队内</strong>。
+      </div>
 
-              <div className="mt-5 flex items-center justify-end gap-2.5 border-t border-[var(--lg-hairline)] pt-4">
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={onClose}
-                  className="lg-btn lg-btn-pill !px-4"
-                >
-                  取消
-                </button>
-                <PrimaryActionButton
-                  loading={busy}
-                  disabled={busy}
-                  onClick={onConfirm}
-                  className="lg-btn-pill !border-[#18181B] !bg-[#18181B] !px-4 !text-white hover:!bg-[#27272A] dark:!border-[#F4F4F5] dark:!bg-[#F4F4F5] dark:!text-[#090A0D] dark:hover:!bg-white"
-                >
-                  <span>确认设为公开</span>
-                </PrimaryActionButton>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </FloatingPortal>
+      <div className="mt-5 flex items-center justify-end gap-2.5 border-t border-[var(--lg-hairline)] pt-4">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onClose}
+          className="lg-btn lg-btn-pill !px-4"
+          data-autofocus
+        >
+          取消
+        </button>
+        <PrimaryActionButton
+          type="submit"
+          loading={busy}
+          disabled={busy}
+          className="lg-btn-pill !border-[#18181B] !bg-[#18181B] !px-4 !text-white hover:!bg-[#27272A] dark:!border-[#F4F4F5] dark:!bg-[#F4F4F5] dark:!text-[#090A0D] dark:hover:!bg-white"
+        >
+          <span>确认设为公开</span>
+        </PrimaryActionButton>
+      </div>
+    </ModalDialog>
   );
 }
 
@@ -1087,9 +967,9 @@ export function SpaceSettingsView({
       }),
       memberColumnHelper.display({
         id: 'admin',
-        header: '空间与 Key 管理',
+        header: '空间管理',
         cell: (info) => {
-          const allowed = roleCanManageSpaceAndKeys(info.row.original.role);
+          const allowed = roleCanManageSpace(info.row.original.role);
           return (
             <div className="flex justify-center">
               {allowed ? (
@@ -1181,10 +1061,10 @@ export function SpaceSettingsView({
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
           <div className="lg-mono text-[12px] font-medium text-[var(--lg-text-3)]">
-            多空间治理 · {space.slug}
+            {space.slug}
           </div>
           <h1 className="mt-1.5 text-[1.6rem] font-bold leading-[1.2] tracking-[-0.03em] text-[var(--lg-text)] sm:text-[1.75rem]">
-            空间可见性与成员权限矩阵
+            {space.name || space.slug} · 空间设置
           </h1>
           <p className="mt-1.5 text-[13.5px] leading-relaxed text-[var(--lg-text-2)]">
             为每个知识空间独立配置公开范围、成员角色、/llms.txt 暴露策略与 Outbound Webhooks 推送。
@@ -1468,6 +1348,9 @@ export function SpaceSettingsView({
               </table>
             </div>
           )}
+          <p className="border-t border-[var(--lg-hairline)] px-5 py-2.5 text-[11.5px] leading-relaxed text-[var(--lg-text-3)]">
+            空间管理指修改可见性、MCP 写入和成员。管理别人的 API Key 需要站点管理员。
+          </p>
           </section>
 
           {/* Section 3: Outbound Webhooks Panel (v0.5) */}
@@ -1518,6 +1401,7 @@ export function SpaceSettingsView({
         spaceSlug={space.slug}
         availableUsers={availableUsers}
         assignableRoles={assignableRoles}
+        canInvite={isAdminRole(actorSiteRole)}
         onClose={() => setAddModalOpen(false)}
         onAdded={reloadMembers}
       />
