@@ -63,6 +63,7 @@ export interface Revision {
   timestamp: string;
   summary: string;
   restoredFrom?: number;
+  participants?: string[];
 }
 export interface Proposal {
   id: string;

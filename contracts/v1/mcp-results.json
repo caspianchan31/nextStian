@@ -84,7 +84,8 @@
         "actor": { "$ref": "rest.json#/components/schemas/ActorInfo" },
         "timestamp": { "type": "string", "format": "date-time" },
         "summary": { "type": "string" },
-        "restoredFrom": { "type": "integer" }
+        "restoredFrom": { "type": "integer" },
+        "participants": { "type": "array", "items": { "type": "string" } }
       }
     },
     "Proposal": {
