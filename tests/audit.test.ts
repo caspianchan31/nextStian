@@ -142,8 +142,15 @@ describe('v0.7 structured audit events', () => {
     const principal = createUserPrincipal({ ...user.user, role: 'owner' });
     await updateSpace(principal, 'main', { allowMcpWrite: false });
     const { events, names } = await listAuditEvents(principal, 'main', { eventType: 'space.updated' });
-    expect(events[0]?.metadata).toMatchObject({ allowMcpWrite: { from: true, to: false }, name: null });
+    expect(events[0]?.metadata).toMatchObject({
+      allowMcpWrite: false,
+      name: false,
+      changes: { allowMcpWrite: { from: true, to: false }, name: null },
+    });
     expect(describeAuditChanges('space.updated', events[0]!.metadata, (id) => names[id] ?? id)).toEqual(['MCP 写入：允许 → 禁止']);
+    expect(
+      describeAuditChanges('space.updated', { name: true, description: false, allowMcpWrite: false, blockEditor: null }, (id) => id),
+    ).toEqual(['修改了名称', 'MCP 写入：禁止']);
   });
 });
 

@@ -742,11 +742,19 @@ export async function updateSpace(
       targetType: 'space',
       targetId: updated.id,
       metadata: {
-        name: change(nextName, previous.name),
-        description: change(nextDescription, previous.description),
-        visibility: change(nextVisibility, previous.visibility),
-        allowMcpWrite: change(nextAllowMcpWrite, previous.allowMcpWrite),
-        blockEditor: change(nextBlockEditor, previous.blockEditor),
+        name: nextName !== undefined,
+        description: nextDescription !== undefined,
+        visibility: nextVisibility ?? null,
+        allowMcpWrite: nextAllowMcpWrite ?? null,
+        blockEditor: nextBlockEditor ?? null,
+        /* Kept apart from the flat fields above, which older readers and migration 0020 rely on. */
+        changes: {
+          name: change(nextName, previous.name),
+          description: change(nextDescription, previous.description),
+          visibility: change(nextVisibility, previous.visibility),
+          allowMcpWrite: change(nextAllowMcpWrite, previous.allowMcpWrite),
+          blockEditor: change(nextBlockEditor, previous.blockEditor),
+        },
       },
     });
     return buildSpaceSummary(updated, liveActor, memberRole, counts);

@@ -133,6 +133,7 @@ export function describeAuditChanges(
       break;
     }
     case 'space.updated': {
+      const changes = (data.changes && typeof data.changes === 'object' ? data.changes : {}) as Record<string, unknown>;
       const fields: [string, string, (value: unknown) => string][] = [
         ['name', '名称', (value) => String(value ?? '')],
         ['description', '简介', (value) => String(value ?? '') || '空'],
@@ -141,12 +142,12 @@ export function describeAuditChanges(
         ['blockEditor', '块编辑器', (value) => (value ? '开启' : '关闭')],
       ];
       for (const [key, label, show] of fields) {
-        const value = data[key];
+        const value = changes[key] ?? data[key];
         if (isFromTo(value)) {
           if (!sameJson(value.from, value.to)) lines.push(`${label}：${arrow(show(value.from), show(value.to))}`);
         } else if (value === true && (key === 'name' || key === 'description')) {
           lines.push(`修改了${label}`);
-        } else if (value !== null && value !== undefined && value !== false) {
+        } else if (value !== null && value !== undefined && !(value === false && (key === 'name' || key === 'description'))) {
           lines.push(`${label}：${show(value)}`);
         }
       }
