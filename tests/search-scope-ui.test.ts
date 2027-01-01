@@ -6,11 +6,13 @@ import GlobalError from '@/app/global-error';
 import {
   ALL_SPACES,
   buildAskPrompt,
+  groupResultsByPage,
   hitTrail,
   llmsIndexPath,
   pageHitsById,
   promptPassages,
   resolveCurrentSpace,
+  searchShortcutLabel,
   searchSpaceFilter,
   spaceSlugOfUrl,
   type TrailHit,
@@ -50,6 +52,27 @@ describe('search result trail', () => {
   it('decodes the path when the page result is not in the list', () => {
     expect(hitTrail(sectionHit, undefined, '产品团队')).toBe('产品团队 / 发布/回滚');
     expect(hitTrail({ ...sectionHit, url: '/docs/team/100%' }, undefined, '产品团队')).toBe('产品团队 / 100%');
+  });
+
+  it('lists each page once, with its matching sections under it', () => {
+    const otherSection: TrailHit = { type: 'heading', url: '/docs/team/faq#a', content: 'FAQ 回滚', pageId: 'p2' };
+    const titleMatch = { url: '/docs/team/发布/回滚', title: '回滚预案' };
+    const groups = groupResultsByPage([titleMatch], [pageHit, sectionHit, otherSection]);
+
+    expect(groups.map((group) => [group.url, group.title, group.page?.pageId, group.sections.length])).toEqual([
+      ['/docs/team/发布/回滚', '回滚预案', 'p1', 1],
+      ['/docs/team/faq', '', undefined, 1],
+    ]);
+  });
+});
+
+describe('search shortcut', () => {
+  it('is written for the device', () => {
+    expect(searchShortcutLabel('macOS')).toBe('⌘K');
+    expect(searchShortcutLabel('MacIntel')).toBe('⌘K');
+    expect(searchShortcutLabel('iPhone')).toBe('⌘K');
+    expect(searchShortcutLabel('Windows')).toBe('Ctrl K');
+    expect(searchShortcutLabel('Linux x86_64')).toBe('Ctrl K');
   });
 });
 

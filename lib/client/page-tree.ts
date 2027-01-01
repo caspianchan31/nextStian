@@ -166,16 +166,26 @@ export function pathAfterLinkChange(
   return null;
 }
 
-/** Recent entries of `space` that are still in its visible tree, with their current name and link. */
-export function visibleRecentPages<T extends { space: string; path: string; name: string; url: string }>(
+/**
+ * Recent entries of `space` that are still in its visible tree, with their current name and link.
+ * Entries with a page ID follow the page when it moves. `exclude` leaves out pages shown elsewhere, such as the open one.
+ */
+export function visibleRecentPages<
+  T extends { space: string; path: string; name: string; url: string; id?: string },
+  P extends { path: string; name: string; url: string; id?: string },
+>(
   recent: readonly T[],
   space: string,
-  pages: ReadonlyArray<{ path: string; name: string; url: string }>,
+  pages: readonly P[],
+  exclude: (page: P) => boolean = () => false,
 ): T[] {
   const byPath = new Map(pages.map((page) => [page.path, page]));
+  const byId = new Map(pages.filter((page) => page.id).map((page) => [page.id!, page]));
   return recent.flatMap((item) => {
-    const page = item.space === space ? byPath.get(item.path) : undefined;
-    return page ? [{ ...item, name: page.name, url: page.url }] : [];
+    if (item.space !== space) return [];
+    const atPath = byPath.get(item.path);
+    const page = (item.id && byId.get(item.id)) || (atPath && !(item.id && atPath.id) ? atPath : undefined);
+    return page && !exclude(page) ? [{ ...item, path: page.path, name: page.name, url: page.url }] : [];
   });
 }
 

@@ -216,6 +216,22 @@ describe('recent pages', () => {
       { space: 'main', path: 'guide.mdx', name: 'Guide', url: '/docs/main/guide' },
     ]);
   });
+
+  it('follows a moved page by ID and leaves out pages shown elsewhere', () => {
+    const recent = [
+      { space: 'main', id: 'p1', path: 'plan.mdx', name: 'Plan', url: '/docs/main/plan' },
+      { space: 'main', id: 'p2', path: 'open.mdx', name: 'Open', url: '/docs/main/open' },
+      { space: 'main', id: 'gone', path: 'reused.mdx', name: 'Gone', url: '/docs/main/reused' },
+    ];
+    const pages = [
+      { id: 'p1', path: 'archive/plan.mdx', name: 'Plan', url: '/docs/main/archive/plan' },
+      { id: 'p2', path: 'open.mdx', name: 'Open', url: '/docs/main/open' },
+      { id: 'new', path: 'reused.mdx', name: 'New page', url: '/docs/main/reused' },
+    ];
+    expect(visibleRecentPages(recent, 'main', pages, (page) => page.id === 'p2')).toEqual([
+      { space: 'main', id: 'p1', path: 'archive/plan.mdx', name: 'Plan', url: '/docs/main/archive/plan' },
+    ]);
+  });
 });
 
 describe('sign out', () => {
