@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { api, formatTime } from '@/lib/client/api';
+import { clearEditorDrafts } from '@/lib/client/editor-drafts';
 import { useSessionState } from '@/lib/client/session';
 
 interface SessionDevice {
@@ -14,13 +15,33 @@ interface SessionDevice {
   current: boolean;
 }
 
-function deviceLabel(userAgent: string | null): string {
+/** Order matters: Edge and Opera also say Chrome, and Chrome also says Safari. */
+function browserName(userAgent: string): string | null {
+  if (/edg(e|a|ios)?\//i.test(userAgent)) return 'Edge';
+  if (/opr\/|opera/i.test(userAgent)) return 'Opera';
+  if (/firefox|fxios/i.test(userAgent)) return 'Firefox';
+  if (/chrome|crios|chromium/i.test(userAgent)) return 'Chrome';
+  if (/safari/i.test(userAgent)) return 'Safari';
+  return null;
+}
+
+function systemName(userAgent: string): string | null {
+  if (/iphone/i.test(userAgent)) return 'iPhone';
+  if (/ipad/i.test(userAgent)) return 'iPad';
+  if (/android/i.test(userAgent)) return 'Android';
+  if (/macintosh|mac os/i.test(userAgent)) return 'Mac';
+  if (/windows/i.test(userAgent)) return 'Windows';
+  if (/linux/i.test(userAgent)) return 'Linux';
+  return null;
+}
+
+export function deviceLabel(userAgent: string | null): string {
   if (!userAgent) return '未知设备';
-  if (/mobile|android|iphone|ipad/i.test(userAgent)) return '移动设备';
-  if (/macintosh|mac os/i.test(userAgent)) return 'Mac 浏览器';
-  if (/windows/i.test(userAgent)) return 'Windows 浏览器';
-  if (/linux/i.test(userAgent)) return 'Linux 浏览器';
-  return '浏览器会话';
+  const browser = browserName(userAgent);
+  const system = systemName(userAgent);
+  if (browser && system) return `${system} 上的 ${browser}`;
+  if (system) return `${system} 浏览器`;
+  return browser ?? '浏览器会话';
 }
 
 export function SessionManager() {
@@ -52,8 +73,10 @@ export function SessionManager() {
     setError(null);
     try {
       const result = await api<{ current: boolean }>('/api/admin/sessions', 'DELETE', { sessionId });
-      if (result.current) window.location.assign('/login');
-      else setSessions((items) => items.filter((item) => item.id !== sessionId));
+      if (result.current) {
+        clearEditorDrafts();
+        window.location.assign('/login');
+      } else setSessions((items) => items.filter((item) => item.id !== sessionId));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '撤销会话失败');
     } finally {
