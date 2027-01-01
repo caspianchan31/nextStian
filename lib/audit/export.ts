@@ -15,6 +15,7 @@ import { loadMemberRole } from '../governance/managed-space';
 import { redactText, redactValue } from './redact';
 import { auditRetentionDays } from './retention';
 import { principalAuditActor, recordAuditEventSafe, serializeAuditEvent, type AuditEventItem } from './service';
+import { SESSION_AUDIT_EVENT_TYPES } from './session-events';
 
 export const AUDIT_EXPORT_LIMIT = 10_000;
 
@@ -67,6 +68,14 @@ function redactEvent(event: AuditEventItem): AuditEventItem {
     actorName: redactText(event.actorName),
     metadata: redactValue(event.metadata) as Record<string, unknown>,
   };
+}
+
+/** The site owner's export keeps the client IP of sign-ins and sign-outs, which is why they are recorded. */
+function redactSiteEvent(event: AuditEventItem): AuditEventItem {
+  const redacted = redactEvent(event);
+  const ip = event.metadata.ip;
+  if (!SESSION_AUDIT_EVENT_TYPES.has(event.eventType) || (typeof ip !== 'string' && ip !== null)) return redacted;
+  return { ...redacted, metadata: { ...redacted.metadata, ip } };
 }
 
 const pageIdOf = (event: AuditEventItem): string | null =>
@@ -142,6 +151,7 @@ export async function exportSpaceAudit(principal: Principal, slug: string, optio
   const wholeSpace = isPathAllowedInSpace(opened.principal, space.id, '');
   const events = loaded.events
     .filter((event) => {
+      if (SESSION_AUDIT_EVENT_TYPES.has(event.eventType)) return false;
       const documentId = pageIdOf(event);
       if (options.pageId && !(documentId && pages.isUnder(documentId, options.pageId))) return false;
       return documentId ? pages.readable(documentId) : wholeSpace;
@@ -163,7 +173,7 @@ export async function exportSiteAudit(principal: Principal, options: AuditExport
   if (principal.kind !== 'user') throw new DocsError('unauthorized', 'Sign in with your account first');
   if (!isOwnerRole(principal.role)) throw new DocsError('forbidden', 'Only the site owner can export the site audit log');
   const loaded = await loadEvents(isNull(schema.auditEvents.spaceId), options);
-  const events = loaded.events.map(redactEvent);
+  const events = loaded.events.map(redactSiteEvent);
   await recordAuditEventSafe(await ensureDbReady(), {
     spaceId: null,
     ...principalAuditActor(principal),
