@@ -192,6 +192,36 @@ describe('backlinks', () => {
     });
     expect(await backlinkTitles(key, 'main', 'target.mdx')).toEqual(['Inside']);
   });
+
+  it('names a child page by its parent page title, never one the reader cannot open', async () => {
+    await page('target.mdx', 'Target', 'body');
+    const parent = await page('airport.mdx', 'AI 机场', 'parent body');
+    await page('airport/game.mdx', 'Game', '[x](/docs/main/target)', 'main', parent.docId);
+    const trails = async (principal: Principal) => {
+      const source = await buildSource(principal, 'main');
+      const target = source.getPages().find((item) => item.data.summary.path === 'target.mdx')!;
+      const listing = await listBacklinks(principal, source, target.data.summary.docId);
+      return listing.pages.map((item) => ({ title: item.title, breadcrumbs: item.breadcrumbs }));
+    };
+
+    expect(await trails(viewer)).toEqual([{ title: 'Game', breadcrumbs: [expect.any(String), 'AI 机场'] }]);
+
+    const key = createApiKeyPrincipal({
+      keyId: 'links-child-key',
+      keyName: 'links-child-key',
+      userId: owner.userId,
+      userRole: 'owner',
+      scopes: ['read'],
+      pathPrefixes: [`space:${DEFAULT_SPACE_ID}:airport/game`, `space:${DEFAULT_SPACE_ID}:target`],
+      spaceIds: [DEFAULT_SPACE_ID],
+      writeMode: 'direct',
+    });
+    expect(JSON.stringify(await trails(key))).not.toContain('AI 机场');
+
+    await restrict(parent.docId);
+    expect(JSON.stringify(await trails(viewer))).not.toContain('AI 机场');
+    expect(JSON.stringify(await trails(ANONYMOUS_PRINCIPAL))).not.toContain('AI 机场');
+  });
 });
 
 describe('broken links', () => {

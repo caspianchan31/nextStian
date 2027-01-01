@@ -58,6 +58,10 @@ describe('MCP install links and steps', () => {
       'codex mcp login nextstian --no-browser',
       'claude mcp login nextstian --no-browser',
       '命令保持运行',
+      '交互终端（TTY）',
+      'tty=true',
+      'No OAuth callback URL received before input closed',
+      '用回车符 \\r 结束',
       '地址栏里的整条网址复制给我',
       '只有一次性授权码',
       '密钥和密码仍然不要发',
@@ -65,7 +69,8 @@ describe('MCP install links and steps', () => {
     ]) {
       expect(prompt).toContain(needed);
     }
-    expect(prompt.indexOf('--no-browser，把它打印的授权链接')).toBeLessThan(prompt.indexOf('告诉我改用 API Key'));
+    expect(prompt).not.toContain('\r');
+    expect(prompt.indexOf('--no-browser，必须在交互终端')).toBeLessThan(prompt.indexOf('告诉我改用 API Key'));
     expect(installSteps('codex', 'oauth', ORIGIN).map((step) => step.code)).toContain('codex mcp login nextstian --no-browser');
   });
 });

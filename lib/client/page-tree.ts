@@ -379,8 +379,15 @@ function isInside(row: TreeRow, ancestor: TreeRow): boolean {
   return false;
 }
 
+const isSpaceHome = (page: PageLeaf) => /^index\.(?:md|mdx)$/i.test(page.path);
+
+/** The page other pages are placed next to. The space home page always stays first, so it is none. */
+function positionAnchor(row: TreeRow): PageLeaf | undefined {
+  return row.anchor && !isSpaceHome(row.anchor) ? row.anchor : undefined;
+}
+
 function lastAnchor(rows: readonly TreeRow[], skip: TreeRow): PageLeaf | undefined {
-  return rows.filter((row) => row !== skip && row.anchor).at(-1)?.anchor;
+  return rows.filter((row) => row !== skip && positionAnchor(row)).at(-1)?.anchor;
 }
 
 function placementNextTo(
@@ -396,13 +403,16 @@ function placementNextTo(
     const targetAt = container.rows.indexOf(target);
     if (side === 'before' ? sourceAt === targetAt - 1 : sourceAt === targetAt + 1) return null;
   }
-  if (target.anchor) return side === 'before' ? { beforeId: target.anchor.id! } : { afterId: target.anchor.id! };
+  if (side === 'before' && target.anchor && isSpaceHome(target.anchor)) return null;
+  const anchor = positionAnchor(target);
+  if (anchor) return side === 'before' ? { beforeId: anchor.id! } : { afterId: anchor.id! };
   const neighbour =
     side === 'before'
-      ? rows.slice(0, at).reverse().find((row) => row.anchor)
-      : rows.slice(at + 1).find((row) => row.anchor);
-  if (!neighbour?.anchor) return null;
-  return side === 'before' ? { afterId: neighbour.anchor.id! } : { beforeId: neighbour.anchor.id! };
+      ? rows.slice(0, at).reverse().find(positionAnchor)
+      : rows.slice(at + 1).find(positionAnchor);
+  const neighbourAnchor = neighbour && positionAnchor(neighbour);
+  if (!neighbourAnchor) return null;
+  return side === 'before' ? { afterId: neighbourAnchor.id! } : { beforeId: neighbourAnchor.id! };
 }
 
 function canMoveFrom(source: TreeRow | undefined): source is TreeRow & { anchor: PageLeaf } {
@@ -411,7 +421,7 @@ function canMoveFrom(source: TreeRow | undefined): source is TreeRow & { anchor:
 
 /** Pages the reader may pick up in the sidebar. The space home page stays where it is. */
 export function canDragTreePage(page: PageLeaf): boolean {
-  return Boolean(page.id) && page.canManage !== false && !/^index\.(?:md|mdx)$/i.test(page.path);
+  return Boolean(page.id) && page.canManage !== false && !isSpaceHome(page);
 }
 
 /** Pages only move into a directory that has a page to hang them under; reordering in place is always possible. */

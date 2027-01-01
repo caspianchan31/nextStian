@@ -32,6 +32,8 @@ export interface RevisionMeta {
   timestamp: string;
   summary: string;
   restoredFrom?: number;
+  /** User IDs who changed the content in a realtime room; absent when the actor wrote it alone. */
+  participants?: string[];
 }
 
 export interface Revision extends RevisionMeta {
@@ -53,6 +55,7 @@ export type RevisionMetaRow = Pick<
   | 'actorId'
   | 'actorName'
   | 'restoredFrom'
+  | 'participants'
   | 'createdAt'
 >;
 
@@ -92,6 +95,7 @@ export function rowToRevisionMeta(row: RevisionMetaRow): RevisionMeta {
     timestamp: row.createdAt.toISOString(),
     summary: row.summary,
     ...(restoredFrom === undefined ? {} : { restoredFrom }),
+    ...(row.participants.length > 0 ? { participants: [...row.participants] } : {}),
   };
 }
 
@@ -119,6 +123,7 @@ export async function insertRevisionTx(
     actor: ActorInfo;
     restoredFrom?: number;
     blockSaved?: boolean;
+    participants?: string[];
     createdAt: Date;
   },
 ): Promise<RevisionRow> {
@@ -142,6 +147,7 @@ export async function insertRevisionTx(
       actorName: input.actor.name,
       restoredFrom: input.restoredFrom === undefined ? null : String(input.restoredFrom),
       blockSaved: input.blockSaved ?? false,
+      participants: input.participants ?? [],
       createdAt: input.createdAt,
     })
     .returning();

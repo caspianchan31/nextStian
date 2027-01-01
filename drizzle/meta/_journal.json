@@ -180,8 +180,15 @@
     {
       "idx": 25,
       "version": "7",
-      "when": 1799160000000,
-      "tag": "0025_proposal_assets",
+      "when": 1799220000000,
+      "tag": "0025_revision_participants",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1799280000000,
+      "tag": "0026_proposal_assets",
       "breakpoints": true
     }
   ]

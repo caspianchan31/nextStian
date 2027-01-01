@@ -124,6 +124,34 @@ describe('indexed CJK search', () => {
     expect(shape(indexed)).toEqual(shape(memory));
   });
 
+  it('puts child pages under their parent page title in both searches, only when it is readable', async () => {
+    await insertDoc('airport', 'AI 机场', '父页面正文');
+    await insertDoc('game', '机场小游戏', '跑道调度玩法', { path: 'airport/game.mdx', parentId: 'airport' });
+    await insertDoc('free', '独立页面', '跑道调度说明');
+    const trails = async () =>
+      Object.fromEntries(
+        (await searchReadableSpaces(member, '跑道调度'))
+          .filter((hit) => hit.type === 'page')
+          .map((hit) => [hit.url, hit.breadcrumbs]),
+      );
+    const expected = { '/docs/main/airport/game': [expect.any(String), 'AI 机场'], '/docs/main/free': [expect.any(String)] };
+    expect(await trails()).toEqual(expected);
+
+    vi.stubEnv('NEXTSTIAN_SEARCH_ENGINE', 'memory');
+    expect(await trails()).toEqual(expected);
+    vi.unstubAllEnvs();
+
+    const [space] = await db.select().from(schema.spaces).where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+    const [row] = await db.select().from(schema.documents).where(eq(schema.documents.id, 'airport'));
+    await updatePageAccess(db, owner, space, 'owner', row, { accessMode: 'restricted', grants: [] });
+    for (const engine of ['index', 'memory']) {
+      if (engine === 'memory') vi.stubEnv('NEXTSTIAN_SEARCH_ENGINE', 'memory');
+      const hits = await searchReadableSpaces(member, '跑道调度');
+      expect(pagesOf(hits)).toEqual(['/docs/main/free']);
+      expect(JSON.stringify(hits)).not.toContain('AI 机场');
+    }
+  });
+
   it('respects the limit and pages the results in rank order', async () => {
     for (let index = 0; index < 5; index += 1) await insertDoc(`page${index}`, `分页 ${index}`, '分页内容');
     expect(await searchReadableSpaces(ANONYMOUS_PRINCIPAL, '分页', undefined, { limit: 3 })).toHaveLength(3);
