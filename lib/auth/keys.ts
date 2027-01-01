@@ -11,13 +11,16 @@ import {
   canReadSpaceWithRole,
   createApiKeyPrincipal,
   createUserPrincipal,
+  DEFAULT_API_KEY_LIFETIME_DAYS,
   hasScope,
   isAdminRole,
   isOwnerRole,
+  isValidApiKeyLifetime,
   isValidApiKeyWriteMode,
   isValidScope,
   isValidUserRole,
   SCOPES,
+  type ApiKeyLifetimeDays,
   type ApiKeyPrincipal,
   type ApiKeyWriteMode,
   type Scope,
@@ -29,6 +32,8 @@ import { verifyOAuthAccessToken } from './oauth';
 
 const NOT_FOUND_MESSAGE = 'Document or space not found';
 const MAX_SPACES_PER_KEY = 50;
+const DAY_MS = 86_400_000;
+export const API_KEY_EXPIRED_MESSAGE = 'API key has expired';
 
 export interface PublicKey {
   id: string;
@@ -46,6 +51,9 @@ export interface PublicKey {
   lastUsedAt?: string;
   revokedAt?: string;
   rotatedAt?: string;
+  /** Absent when the key never expires. */
+  expiresAt?: string;
+  expired: boolean;
   /** Ownership changed and the new owner has not generated a secret yet. */
   pendingRotation: boolean;
 }
@@ -93,6 +101,21 @@ export interface IssueInput {
 
 export interface UpdateKeyInput extends IssueInput {
   id: string;
+}
+
+export interface NewKeyInput extends IssueInput {
+  /** 30, 90 or 365 days, or `null` for a key that never expires. Left out, a key lasts a year. */
+  expiresInDays?: ApiKeyLifetimeDays | null;
+}
+
+const isExpired = (row: ApiKeyRow, now = Date.now()) => row.expiresAt !== null && row.expiresAt.getTime() <= now;
+
+/** A rotated secret keeps the lifetime the key was issued with, counted from the rotation. */
+function rotatedExpiry(row: ApiKeyRow, now: Date): Date | null {
+  if (!row.expiresAt) return null;
+  const issuedAt = (row.rotatedAt ?? row.createdAt).getTime();
+  const days = Math.max(1, Math.round((row.expiresAt.getTime() - issuedAt) / DAY_MS));
+  return new Date(now.getTime() + days * DAY_MS);
 }
 
 const digestHex = (token: string) => createHash('sha256').update(token, 'utf8').digest('hex');
@@ -340,6 +363,8 @@ function toPublicKey(
     lastUsedAt: row.lastUsedAt ? row.lastUsedAt.toISOString() : undefined,
     revokedAt: row.revokedAt ? row.revokedAt.toISOString() : undefined,
     rotatedAt: row.rotatedAt ? row.rotatedAt.toISOString() : undefined,
+    expiresAt: row.expiresAt ? row.expiresAt.toISOString() : undefined,
+    expired: isExpired(row),
     pendingRotation: row.keyHash.startsWith(PENDING_HASH_PREFIX),
   };
 }
@@ -392,7 +417,8 @@ async function prepareKeyGrant(
   if (scopes.length === 0 || input.scopes.some((scope) => !isValidScope(scope))) {
     throw new DocsError('bad_request', `Pick scopes from: ${SCOPES.join(', ')}`);
   }
-  const writeMode: ApiKeyWriteMode = input.writeMode === undefined ? 'direct' : input.writeMode;
+  // New keys queue their writes as proposals; an edit that leaves the mode out keeps the current one.
+  const writeMode: ApiKeyWriteMode = input.writeMode ?? options.current?.writeMode ?? 'propose';
   if (!isValidApiKeyWriteMode(writeMode)) {
     throw new DocsError('bad_request', 'Invalid "writeMode": expected "direct" or "propose"');
   }
@@ -514,8 +540,12 @@ export async function listKeys(user?: UserPrincipal): Promise<PublicKey[]> {
 
 export async function issueKey(
   creator: UserPrincipal,
-  input: IssueInput,
+  input: NewKeyInput,
 ): Promise<{ token: string; key: PublicKey }> {
+  const lifetime = input.expiresInDays === undefined ? DEFAULT_API_KEY_LIFETIME_DAYS : input.expiresInDays;
+  if (!isValidApiKeyLifetime(lifetime)) {
+    throw new DocsError('bad_request', 'Invalid "expiresInDays": expected 30, 90, 365 or null for no expiry');
+  }
   const grant = await prepareKeyGrant(creator, input);
   const db = await ensureDbReady();
   const { token, keyPrefix, keyHash } = newSecret();
@@ -535,9 +565,14 @@ export async function issueKey(
       spaceIds: grant.spaceIds,
       writeMode: grant.writeMode,
       createdAt: now,
+      expiresAt: lifetime === null ? null : new Date(now.getTime() + lifetime * DAY_MS),
     })
     .returning();
-  await recordKeyEvent(creator, id, grant.spaceIds, 'key.issued', { scopes: grant.scopes, writeMode: grant.writeMode });
+  await recordKeyEvent(creator, id, grant.spaceIds, 'key.issued', {
+    scopes: grant.scopes,
+    writeMode: grant.writeMode,
+    expiresAt: inserted.expiresAt?.toISOString() ?? null,
+  });
   return { token, key: toPublicKey(inserted, creator.name, grant.spaceSlugById) };
 }
 
@@ -682,13 +717,23 @@ export async function rotateKey(actor: UserPrincipal, id: string): Promise<{ tok
     throw new DocsError('forbidden', 'Only the key owner can rotate it. Revoke it instead in an emergency');
   }
   const { token, keyPrefix, keyHash } = newSecret();
+  const now = new Date();
   const [updated] = await db
     .update(schema.apiKeys)
-    .set({ keyPrefix, keyHash, secretCiphertext: sealKeySecret(id, token), rotatedAt: new Date(), lastUsedAt: null })
+    .set({
+      keyPrefix,
+      keyHash,
+      secretCiphertext: sealKeySecret(id, token),
+      rotatedAt: now,
+      expiresAt: rotatedExpiry(key, now),
+      lastUsedAt: null,
+    })
     .where(and(eq(schema.apiKeys.id, id), eq(schema.apiKeys.userId, actor.userId), isNull(schema.apiKeys.revokedAt)))
     .returning();
   if (!updated) throw new DocsError('not_found', 'Unknown key');
-  await recordKeyEvent(actor, id, extractSpaceIds(key), 'key.rotated');
+  await recordKeyEvent(actor, id, extractSpaceIds(key), 'key.rotated', {
+    expiresAt: updated.expiresAt?.toISOString() ?? null,
+  });
   return { token, key: toPublicKey(updated, userName, spaceSlugById) };
 }
 
@@ -812,6 +857,7 @@ export async function storeKeySecret(actor: UserPrincipal, id: string, token: st
 /**
  * Verifies a Bearer `sk_doc_...` token against DB `api_keys` joined with its owning `user`.
  * Returns `null` immediately if the key is missing, revoked, or its owner no longer exists.
+ * Throws `unauthorized` for a matching key past its expiry, so callers can say why.
  * Effective scopes are always `Key grants ∩ Creator's current role permissions`.
  */
 export async function verifyToken(token: string): Promise<ApiKeyPrincipal | null> {
@@ -843,6 +889,7 @@ export async function verifyToken(token: string): Promise<ApiKeyPrincipal | null
   }
 
   if (found.key.revokedAt || found.ownerDisabledAt !== null) return null;
+  if (isExpired(found.key)) throw new DocsError('unauthorized', API_KEY_EXPIRED_MESSAGE);
 
   const ownerRole = isValidUserRole(found.ownerRole) ? found.ownerRole : 'member';
   const spaceIds = Array.isArray(found.key.spaceIds)

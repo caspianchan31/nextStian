@@ -6,11 +6,11 @@ export function describeSpaceAccess(access: 'viewer' | 'editor', space: string):
 
 export const INVITE_ACCESS_TEXT = {
   viewer: {
-    label: '只读',
+    label: '读者',
     description: describeSpaceAccess('viewer', 'main'),
   },
   editor: {
-    label: '可编辑',
+    label: '编辑者',
     description: describeSpaceAccess('editor', 'main'),
   },
   admin: {

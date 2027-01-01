@@ -248,10 +248,10 @@ describe('asset soft delete and restore', () => {
     ))!;
     await expect(restoreAsset(propose, 'main', mainAsset.id)).rejects.toMatchObject({ code: 'forbidden' });
     const scoped = (await verifyToken(
-      (await issueKey(owner.principal, { name: 'Scoped', scopes: ['read', 'write', 'delete'], pathPrefixes: ['main/sub/*'], spaceSlugs: ['main'] })).token,
+      (await issueKey(owner.principal, { name: 'Scoped', scopes: ['read', 'write', 'delete'], pathPrefixes: ['main/sub/*'], writeMode: 'direct', spaceSlugs: ['main'] })).token,
     ))!;
     await expect(listDeletedAssets(scoped, 'main')).rejects.toMatchObject({ code: 'forbidden' });
-    const full = await issueKey(owner.principal, { name: 'Full', scopes: ['read', 'write', 'delete'], pathPrefixes: ['*'], spaceSlugs: ['main'] });
+    const full = await issueKey(owner.principal, { name: 'Full', scopes: ['read', 'write', 'delete'], pathPrefixes: ['*'], writeMode: 'direct', spaceSlugs: ['main'] });
     const keyRestore = await restoreAssetRoute(
       jsonRequest(`/api/spaces/main/assets/${mainAsset.id}/restore`, { method: 'POST', bearer: full.token }),
       params({ slug: 'main', id: mainAsset.id }),

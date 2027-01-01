@@ -157,11 +157,11 @@ export async function runContractScenario({ sdk, fetch, baseUrl, setupToken, con
   assert.equal(setup.status, 201, `setup failed: ${await setup.clone().text()}`);
   const cookie = setup.headers.getSetCookie().map((value) => value.split(';')[0]).join('; ');
 
-  async function issueKey(name, scopes, writeMode) {
+  async function issueKey(name, scopes, writeMode = 'direct') {
     const response = await fetch(`${baseUrl}/api/admin/keys`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: cookie },
-      body: JSON.stringify({ name, scopes, pathPrefixes: ['*'], ...(writeMode ? { writeMode } : {}) }),
+      body: JSON.stringify({ name, scopes, pathPrefixes: ['*'], writeMode }),
     });
     assert.equal(response.status, 200, `issuing ${name} failed: ${await response.clone().text()}`);
     return (await response.json()).token;

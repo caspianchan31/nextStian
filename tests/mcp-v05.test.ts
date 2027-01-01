@@ -1068,6 +1068,7 @@ describe('v0.5 20th MCP Tool: atomic batch_write (direct rollback, direct commit
       name: 'Secret Full MCP Key',
       scopes: ['read', 'write'],
       pathPrefixes: ['*'],
+      writeMode: 'direct',
       spaceIds: [SPACE_SECRET_ID],
     });
 
@@ -1185,6 +1186,7 @@ describe('v0.5 F1B hardening: write-only key least privilege, version_conflict o
       name: 'HTTP Write Only Key',
       scopes: ['write'],
       pathPrefixes: ['*'],
+      writeMode: 'direct',
       spaceIds: [SPACE_ENG_ID],
     });
 

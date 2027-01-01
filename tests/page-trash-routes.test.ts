@@ -83,7 +83,7 @@ describe('recycle bin routes', () => {
 
     const readKey = await issueKey(owner.principal, { name: 'Reader', scopes: ['read'], pathPrefixes: ['*'], spaceSlugs: ['main'] });
     expect((await trashRoute(request('/api/spaces/main/trash', { bearer: readKey.token }), params({ slug: 'main' }))).status).toBe(403);
-    const adminKey = await issueKey(owner.principal, { name: 'Admin', scopes: ['read', 'write', 'delete', 'admin'], pathPrefixes: ['*'], spaceSlugs: ['main'] });
+    const adminKey = await issueKey(owner.principal, { name: 'Admin', scopes: ['read', 'write', 'delete', 'admin'], pathPrefixes: ['*'], writeMode: 'direct', spaceSlugs: ['main'] });
     const purgeByKey = await purgeRoute(
       request(`/api/spaces/main/trash/${id}`, { method: 'DELETE', bearer: adminKey.token, body: { confirmPath: 'gone.mdx' } }),
       params({ slug: 'main', id }),

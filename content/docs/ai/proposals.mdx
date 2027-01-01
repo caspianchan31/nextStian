@@ -5,7 +5,7 @@ description: 通过 API Key write_mode 控制直写或提案草稿模式，利�
 
 ## `direct` 与 `propose` 分级写入模型
 
-在 `/keys` 签发 Scoped API Key 时，你可以为每枚密钥独立指定写入模式（`write_mode`）：
+在 `/keys` 签发 Scoped API Key 时，你可以为每枚密钥独立指定写入模式（`write_mode`）。新签发的 Key 默认 `propose`，需要直写时在表单里选「直接写入」，或在 `POST /api/admin/keys` 里传 `"writeMode": "direct"`。v2.9 之前签发的 Key 保持原来的模式：
 
 | 模式 | 适用场景 | 允许的写操作 | 线上影响 |
 | --- | --- | --- | --- |

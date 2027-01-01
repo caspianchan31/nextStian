@@ -22,7 +22,8 @@ flowchart LR
 
 - **哈希校验，创建者可取回**：鉴权只比对 SHA-256 哈希；服务端另存一份加密副本（AES-256-GCM），创建者本人登录后可在任何浏览器的 `/keys` 页面复制自己的 Key。吊销立即生效。取回与旧版 Key 的规则见下文。
 - **实时权限交集**：有效能力按 `Key 授权 ∩ 创建人空间角色` 实时计算；创建人降权或被移除空间后，其签发的 Key 自动降权或失效。
-- **细粒度五维控制**：可同时限制能力域（`read` / `write` / `tree` / `delete` / `admin`）、授权空间（`spaceIds`）、空间绑定路径前缀（`space:<spaceId>:<relPrefix>`）、单空间 `allow_mcp_write` 熔断开关，以及写入模式（`direct` vs `propose`）。
+- **细粒度五维控制**：可同时限制能力域（`read` / `write` / `tree` / `delete` / `admin`）、授权空间（`spaceIds`）、空间绑定路径前缀（`space:<spaceId>:<relPrefix>`）、单空间 `allow_mcp_write` 熔断开关，以及写入模式（`direct` vs `propose`，新 Key 默认 `propose`）。
+- **有效期**：新 Key 默认 1 年后到期，签发时可选 30 天、90 天、1 年或永不过期；到期前 7 天站内通知提醒负责人，过期后 REST 和 MCP 都返回 `401`（`API key has expired`）。
 
 ### 取回 Key 明文
 

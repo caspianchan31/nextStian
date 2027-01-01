@@ -340,6 +340,7 @@ describe('block save', () => {
       name: 'blocks',
       scopes: ['read', 'write'],
       pathPrefixes: ['*'],
+      writeMode: 'direct',
       spaceIds: [DEFAULT_SPACE_ID],
     });
     const put = async (marker: unknown) => {

@@ -953,6 +953,7 @@ describe('v0.3 Wave 2A: delete space protection & API key space scoping / cleanu
           name: 'Default Key',
           scopes: ['read', 'write'],
           pathPrefixes: ['content/docs/*'],
+          writeMode: 'direct',
         },
       }),
     );
@@ -1051,6 +1052,7 @@ describe('v0.3 Wave 2A: delete space protection & API key space scoping / cleanu
           name: 'Member Design Bot',
           scopes: ['read', 'write'],
           pathPrefixes: ['content/docs/*'],
+          writeMode: 'direct',
           spaceSlugs: ['design'],
         },
       }),
@@ -1131,6 +1133,7 @@ describe('v0.3 Wave 2A: delete space protection & API key space scoping / cleanu
             name: 'Main + Design Key',
             scopes: ['read', 'write'],
             pathPrefixes: ['content/docs/*'],
+            writeMode: 'direct',
             spaceIds: [DEFAULT_SPACE_ID, designSpace.id],
           },
         }),
@@ -2403,7 +2406,7 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
     expect(betaRes.status).toBe(201);
     const beta = (await betaRes.json()).space;
 
-    // Issue a key bound strictly to [alpha, beta] and verify default writeMode === 'direct'
+    // Issue a key bound strictly to [alpha, beta] and verify default writeMode === 'propose'
     const sharedKeyRes = await issueKeyRoute(
       makeRequest('/api/admin/keys', {
         cookie: owner.cookie,
@@ -2420,15 +2423,15 @@ describe('v0.3 Wave R1A: role sync, concurrency locks, main slug conflicts, key 
 
     const verifiedBefore = await verifyToken(sharedKey.token);
     expect(verifiedBefore).not.toBeNull();
-    expect(verifiedBefore?.writeMode).toBe('direct');
+    expect(verifiedBefore?.writeMode).toBe('propose');
 
-    // Update writeMode directly in DB to verify verifyToken passes through 'propose'
+    // Update writeMode directly in DB to verify verifyToken passes through 'direct'
     const db = getDb();
     await db
       .update(schema.apiKeys)
-      .set({ writeMode: 'propose' })
+      .set({ writeMode: 'direct' })
       .where(eq(schema.apiKeys.id, sharedKey.key.id));
-    expect((await verifyToken(sharedKey.token))?.writeMode).toBe('propose');
+    expect((await verifyToken(sharedKey.token))?.writeMode).toBe('direct');
 
     // Concurrently delete both spaces
     const [delAlphaRes, delBetaRes] = await Promise.all([

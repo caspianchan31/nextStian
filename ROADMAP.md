@@ -321,6 +321,10 @@ People change their own password, and visitors who reach a page they cannot see 
 
 v2.8.1 keeps a word being typed with an input method intact while someone else types at the same place. See `docs/releases/2027-01-01-v2.8.1-release.md`.
 
+### v2.9 — Safer API Keys *(In progress)*
+
+New API keys expire after a year by default (30 days, 90 days, 1 year or never), their owner gets an inbox notice 7 days before, and REST and MCP refuse an expired key with "API key has expired". A rotated key keeps its lifetime, counted from the rotation. New keys send writes as proposals unless direct writing is chosen, matching the OAuth consent page. Existing keys keep no expiry and their write mode. Space roles read 所有者 / 管理员 / 编辑者 / 读者 in the interface; API role values stay `owner` / `admin` / `editor` / `viewer`. See `docs/releases/2027-01-01-v2.9.0-release.md`.
+
 ## Planned Order
 
 Every item in the order decided on 2026-12-31 has shipped: v2.1.1 off-site database backups (a deployment change, see `docs/planning/2026-12-31-backup-restore-plan.md`) and v2.6 real-time collaboration (see `docs/planning/2027-01-01-realtime-collab-plan.md`). The next releases are not planned yet.

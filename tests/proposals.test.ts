@@ -13,7 +13,7 @@ import { GET as adminProposalDetailGet } from '@/app/api/admin/proposals/[id]/ro
 import { POST as adminProposalApprovePost } from '@/app/api/admin/proposals/[id]/approve/route';
 import { POST as adminProposalRejectPost } from '@/app/api/admin/proposals/[id]/reject/route';
 import { GET as statsGet } from '@/app/api/stats/route';
-import { issueKey, listKeys, revokeKey, verifyToken } from '@/lib/auth/keys';
+import { issueKey, listKeys, revokeKey, updateKey, verifyToken } from '@/lib/auth/keys';
 import * as principalMod from '@/lib/auth/principal';
 import {
   ANONYMOUS_PRINCIPAL,
@@ -208,13 +208,30 @@ beforeEach(async () => {
 });
 
 describe('API Key writeMode persistence and HTTP validation', () => {
-  it('defaults writeMode to direct, persists propose mode, exposes in listKeys/verifyToken, and rejects invalid values with 400', async () => {
+  it('defaults writeMode to propose, persists direct mode, exposes in listKeys/verifyToken, and rejects invalid values with 400', async () => {
+    const defaultIssued = await issueKey(ownerUser, {
+      name: 'Default Bot',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['*'],
+    });
+    expect(defaultIssued.key.writeMode).toBe('propose');
+
     const directIssued = await issueKey(ownerUser, {
       name: 'Direct Bot',
       scopes: ['read', 'write'],
       pathPrefixes: ['*'],
+      writeMode: 'direct',
     });
     expect(directIssued.key.writeMode).toBe('direct');
+
+    // Editing a key without writeMode keeps the mode it already has
+    const kept = await updateKey(ownerUser, {
+      id: directIssued.key.id,
+      name: 'Direct Bot',
+      scopes: ['read', 'write'],
+      pathPrefixes: ['*'],
+    });
+    expect(kept.writeMode).toBe('direct');
 
     const proposeIssued = await issueKey(ownerUser, {
       name: 'Propose Bot',
@@ -263,6 +280,15 @@ describe('API Key writeMode persistence and HTTP validation', () => {
       expect(okRes.status).toBe(200);
       const okBody = (await okRes.json()) as { key: { id: string; writeMode: string } };
       expect(okBody.key.writeMode).toBe('propose');
+
+      const defaultRes = await adminKeysPost(
+        makeTrustedRequest('http://127.0.0.1:3000/api/admin/keys', {
+          method: 'POST',
+          body: { name: 'HTTP Default Key', scopes: ['read', 'write'], pathPrefixes: ['*'] },
+        }),
+      );
+      expect(defaultRes.status).toBe(200);
+      expect(((await defaultRes.json()) as { key: { writeMode: string } }).key.writeMode).toBe('propose');
 
       const badRes = await adminKeysPost(
         makeTrustedRequest('http://127.0.0.1:3000/api/admin/keys', {
@@ -397,11 +423,13 @@ describe('v0.6 page action HTTP contract', () => {
       name: 'Page action owner key',
       scopes: ['read', 'write', 'tree', 'delete'],
       pathPrefixes: ['*'],
+      writeMode: 'direct',
     });
     const viewerKey = await issueKey(viewerUser, {
       name: 'Page action viewer key',
       scopes: ['read', 'write', 'tree', 'delete'],
       pathPrefixes: ['*'],
+      writeMode: 'direct',
     });
 
     const renamed = await adminDocPatch(
