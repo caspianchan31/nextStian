@@ -103,7 +103,7 @@ export function SkyTopBar({
   const subpath = extractDocSubpath(pathname, knownSpaces);
   const space = encodeURIComponent(activeSpace);
   const llmsHref = activeSpace === DEFAULT_SPACE_SLUG ? '/llms.txt' : `/llms.txt?space=${space}`;
-  const title = isPage ? (breadcrumbs.at(-1)?.name ?? (isEdit ? '编辑' : '文档')) : (SECTION_TITLES[section] ?? '');
+  const title = isPage ? (breadcrumbs.at(-1)?.name ?? (isEdit ? '编辑' : '页面')) : (SECTION_TITLES[section] ?? '');
   const readHref = `/docs/${space}${subpath}`;
 
   async function copy() {
@@ -133,7 +133,8 @@ export function SkyTopBar({
             <Search className="h-4 w-4" />
           </button>
         )}
-        {isPage ? (
+        {/* The reading page shows its location above the title, so the bar does not repeat it. */}
+        {isDocs ? null : isEdit ? (
           <nav aria-label="页面位置" className="flex min-w-0 items-center gap-1.5 text-[13px] text-[var(--lg-text-3)] max-md:hidden">
             {breadcrumbs.map((crumb, index) => (
               <span key={`${crumb.name}-${index}`} className="flex min-w-0 items-center gap-1.5">
@@ -213,7 +214,7 @@ export function SkyTopBar({
               )}
               <a className="sky-nav" href={llmsHref} target="_blank" rel="noreferrer">
                 <FileCode2 className="h-4 w-4" />
-                llms.txt
+                AI 索引
               </a>
               <button
                 type="button"
