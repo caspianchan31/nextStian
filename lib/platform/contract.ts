@@ -51,6 +51,7 @@ export const PLATFORM_MIGRATIONS = [
   '0018_invitation_space_role',
   '0019_asset_safety',
   '0020_block_editor_default',
+  '0021_oauth_grants',
 ] as const;
 
 export function platformContractPayload(origin: string) {
