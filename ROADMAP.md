@@ -309,11 +309,15 @@ Several people can edit a page at the same time in the block editor. Off unless 
 
 v2.6.1 records sign-in and sign-out in the site audit log, exportable by the site owner. See `docs/releases/2027-01-01-v2.6.1-release.md`.
 
-### v2.7 — Video Attachments *(Current Release: v2.7.1)*
+### v2.7 — Video Attachments *(Released: v2.7.1)*
 
 Attachments accept video, uploaded as a stream and played in the page. See `docs/releases/2027-01-01-v2.7.0-release.md`.
 
 v2.7.1 keeps a permanently deleted page's attachments visible to space owners and admins only. See `docs/releases/2027-01-01-v2.7.1-release.md`.
+
+### v2.8 — Accounts and Sign-in *(Current Release: v2.8.0)*
+
+People change their own password, and visitors who reach a page they cannot see can sign in and return to it. See `docs/releases/2027-01-01-v2.8.0-release.md`.
 
 ## Planned Order
 
