@@ -80,6 +80,7 @@ import {
   mergeAutosaveRevisionTx,
 } from './autosave';
 import { assertRowPropertiesTx } from './database-rows';
+import { attachToDirectoryPagesTx } from './directory-pages';
 
 export const NOT_FOUND_MESSAGE = 'Document or space not found';
 
@@ -4822,6 +4823,13 @@ export async function batchWriteDocs(
       }
 
       for (const spaceId of sortedSpaceIds) {
+        const createdIds = results
+          .filter((entry) => entry.action === 'create' && entry.spaceId === spaceId)
+          .map((entry) => entry.docId);
+        await attachToDirectoryPagesTx(tx, lockedSpaces.get(spaceId)!, createdIds, {
+          principal,
+          memberRole: await getPrincipalMemberRole(tx, principal, spaceId),
+        });
         await bumpSpaceStatsTx(tx, spaceId, now);
       }
 

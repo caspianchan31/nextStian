@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, sql } from 'drizzle-orm';
 import {
   canWriteSpaceWithRole,
   effectiveSpaceRole,
@@ -24,6 +24,7 @@ import {
   type PagePermissionDocument,
 } from '../docs/page-permissions';
 import { hashContent, insertRevisionTx, newDocId } from '../docs/revisions';
+import { attachToDirectoryPagesTx } from '../docs/directory-pages';
 import {
   bumpSpaceStatsTx,
   ensureListedTx,
@@ -55,6 +56,41 @@ const PROPOSAL_STATUS_PRIORITY = sql<number>`CASE ${schema.proposals.status}
 END`;
 
 const formatOf = (docPath: string): 'md' | 'mdx' => (docPath.endsWith('.md') ? 'md' : 'mdx');
+
+/**
+ * Pages approved from other create proposals while this one was pending, sitting directly under
+ * the page it creates. They could not find their parent when they were approved, so approving
+ * the parent links them up and the approval order does not matter.
+ */
+async function findChildrenApprovedWhilePendingTx(
+  tx: AppDbOrTx,
+  proposal: ProposalRow,
+): Promise<string[]> {
+  const prefix = `${proposal.path.replace(/\.mdx?$/i, '').toLowerCase()}/`;
+  const rows = await tx
+    .select({ id: schema.documents.id, path: schema.documents.path })
+    .from(schema.proposals)
+    .innerJoin(schema.documents, eq(schema.proposals.documentId, schema.documents.id))
+    .where(
+      and(
+        eq(schema.proposals.spaceId, proposal.spaceId),
+        eq(schema.proposals.action, 'create'),
+        eq(schema.proposals.status, 'approved'),
+        gte(schema.proposals.reviewedAt, proposal.createdAt),
+        eq(schema.documents.spaceId, proposal.spaceId),
+        isNull(schema.documents.parentId),
+        isNull(schema.documents.deletedAt),
+      ),
+    );
+  return rows
+    .filter((row) => {
+      const lower = row.path.toLowerCase();
+      if (!lower.startsWith(prefix)) return false;
+      const name = lower.slice(prefix.length);
+      return !name.includes('/') && name.replace(/\.mdx?$/, '') !== 'index';
+    })
+    .map((row) => row.id);
+}
 
 function getPgErrorCode(error: unknown): string | undefined {
   let current: unknown = error;
@@ -978,6 +1014,16 @@ export async function approveProposal(
           actor: { type: 'user', id: actor.userId, name: dualActorName },
           createdAt: now,
         });
+
+        const access = { principal: actor, memberRole: liveMemberRole };
+        await attachToDirectoryPagesTx(tx, lockedSpace, [docId], access);
+        for (const childId of await findChildrenApprovedWhilePendingTx(tx, lockedProposal)) {
+          try {
+            await attachToDirectoryPagesTx(tx, lockedSpace, [childId], access);
+          } catch (error) {
+            if (!(error instanceof DocsError && error.code === 'invalid_content')) throw error;
+          }
+        }
 
         await ensureListedTx(tx, lockedSpace.id, lockedProposal.path, now);
         await bumpSpaceStatsTx(tx, lockedSpace.id, now);

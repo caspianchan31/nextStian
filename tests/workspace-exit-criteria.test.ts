@@ -133,6 +133,7 @@ describe('three-level page breadcrumbs', () => {
 
     const writer = await sidebar(member, '/docs/team/loose');
     expect(writer).toMatch(/<a[^>]*data-folder-title[^>]*href="\/docs\/team\/loose"/);
+    expect(writer.match(/<a[^>]*data-folder-title[^>]*>/)?.[0]).toContain('draggable="false"');
     expect(writer).toMatch(/aria-label="目录操作：[^"]+"/);
     const overview = await readingPage(member, 'team', 'loose');
     expect(overview).toContain('data-folder-overview');
