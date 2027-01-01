@@ -58,13 +58,19 @@ for (const width of [1440, 390]) {
     const doing = database.getByRole('region', { name: '进行中（1）' });
     await expect(doing.getByRole('link', { name: '卡片一' })).toBeVisible();
 
+    const savedMove = () =>
+      page.waitForResponse((response) => response.request().method() === 'PUT' && response.url().includes('/order'));
     if (width > 1000) {
       // Drag between the first two columns, which fit without scrolling the board sideways.
       await database.locator('[data-board]').evaluate((element) => element.scrollTo({ left: 0 }));
+      const moved = savedMove();
       await card('卡片一').dragTo(database.getByRole('region', { name: '未开始（0）' }));
       await expect(database.getByRole('region', { name: '未开始（1）' }).getByRole('link', { name: '卡片一' })).toBeVisible();
+      expect((await moved).ok()).toBe(true);
     } else {
+      const moved = savedMove();
       await card('卡片一').getByRole('combobox', { name: '状态' }).selectOption('未开始');
+      expect((await moved).ok()).toBe(true);
     }
 
     await page.reload();
