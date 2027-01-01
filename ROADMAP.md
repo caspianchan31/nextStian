@@ -303,11 +303,15 @@ v2.5.3 lets proposal-mode keys upload images that are published when the proposa
 
 v2.5.4 adds pairing-code authorization for agents that run on another machine. See `docs/releases/2027-01-01-v2.5.4-release.md`.
 
-### v2.6 — Real-time Collaboration *(Current Release: v2.6.1)*
+### v2.6 — Real-time Collaboration *(Released: v2.6.1)*
 
 Several people can edit a page at the same time in the block editor. Off unless `NEXTSTIAN_REALTIME=1`. See `docs/releases/2027-01-01-v2.6.0-release.md`.
 
 v2.6.1 records sign-in and sign-out in the site audit log, exportable by the site owner. See `docs/releases/2027-01-01-v2.6.1-release.md`.
+
+### v2.7 — Video Attachments *(Current Release: v2.7.0)*
+
+Attachments accept video, uploaded as a stream and played in the page. See `docs/releases/2027-01-01-v2.7.0-release.md`.
 
 ## Planned Order
 
