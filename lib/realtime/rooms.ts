@@ -1,15 +1,22 @@
 /**
- * Prototype of the realtime room for PR 1 of docs/planning/2027-01-01-realtime-collab-plan.md.
- * It lives with the tests and is not imported by the app. PR 2 moves it into `lib/` behind the
- * global switch. The room never owns content: it starts from the latest saved version and every
- * save goes through `replaceDoc` with the room's base version.
+ * Realtime rooms, moved here from the PR 1 prototype. The room never owns content: it starts from
+ * the latest saved version and every save goes through `replaceDoc` with the room's base version.
+ * Sockets come in through `accept`, which only lib/realtime/entry.ts calls after its checks.
  */
 import { randomUUID } from 'node:crypto';
-import type { Duplex } from 'node:stream';
-import { Server, type Connection, type Document } from '@hocuspocus/server';
+import type { IncomingMessage } from 'node:http';
+import {
+  Hocuspocus,
+  type Connection,
+  type DirectConnection,
+  type Document,
+  type WebSocketLike,
+} from '@hocuspocus/server';
 import { prosemirrorToYXmlFragment, updateYFragment, yXmlFragmentToProseMirrorRootNode } from '@tiptap/y-tiptap';
 import { and, eq, isNull } from 'drizzle-orm';
+import type { RawData, WebSocket } from 'ws';
 import * as Y from 'yjs';
+import { resolvePrincipal } from '@/lib/auth/principal';
 import type { UserPrincipal } from '@/lib/auth/types';
 import { ensureDbReady, schema } from '@/lib/db';
 import type { DocumentRow } from '@/lib/db/schema';
@@ -17,19 +24,22 @@ import { assertPageAccess } from '@/lib/docs/page-permissions';
 import { getPrincipalMemberRole, replaceDoc } from '@/lib/docs/service';
 import { openBlockDocument, verifyBlockDocument, type BlockDocument } from '@/lib/editor/document';
 import { DocsError } from '@/lib/errors';
-
-export const FIELD = 'default';
-export const CLOSE_REVOKED = 'permission-revoked';
-export const CLOSE_REBUILT = 'room-rebuilt';
-export const DENY_STALE = 'stale-generation';
-/** Sent after the server writes a new version into a room; the client echoes it once applied. */
-export const INJECTED = 'injected';
-export const INJECTED_ACK = 'injected-ack';
+import { DEFAULT_REALTIME_LIMITS, type RealtimeLimits } from './config';
+import {
+  CLOSE_REBUILT,
+  CLOSE_REVOKED,
+  DENY_FORBIDDEN,
+  DENY_FULL,
+  DENY_SOURCE_ONLY,
+  DENY_STALE,
+  DENY_UNAUTHENTICATED,
+  FIELD,
+  INJECTED,
+  INJECTED_ACK,
+  REALTIME_PATH,
+} from './protocol';
 
 export interface RealtimeOptions {
-  /** Session lookup; stands in for the signed-in cookie in PR 2. */
-  resolveSession: (token: string) => UserPrincipal | null;
-  port?: number;
   /** Full recheck of every connection. */
   sweepMs?: number;
   /** How long one connection's permission check is trusted for incoming messages. */
@@ -38,11 +48,17 @@ export interface RealtimeOptions {
   saveMaxDebounceMs?: number;
   /** How long an external write waits for the room to save first. */
   flushTimeoutMs?: number;
+  limits?: Partial<RealtimeLimits>;
 }
 
-interface Context {
+/** Who opened a socket, as the entry found it from the sign-in cookie. */
+export interface Identity {
   principal: UserPrincipal;
-  token: string;
+  /** Cookie and host headers, kept to look the session up again. */
+  session: Headers;
+}
+
+interface Context extends Identity {
   pageId: string;
   checkedAt: number;
   revoked: boolean;
@@ -62,14 +78,26 @@ interface Room {
   pageId: string;
   spaceId: string;
   generation: string;
+  /** Last time a page load or a connection asked for this room. */
+  touchedAt: number;
   doc?: Document;
   base?: Base;
+  /** Bytes of updates the current document has taken in, counted against `maxRoomBytes`. */
+  bytes: number;
+  overflowing: boolean;
+  /** Keeps an empty room in memory for `roomIdleMs`. */
+  hold?: { connection: DirectConnection; timer: NodeJS.Timeout };
   /** The server's own clock after each version it wrote into the room. */
   injections: number[];
   lastEditor?: Context;
   lock: Promise<unknown>;
   /** Set when nobody with edit rights is left to save the room's changes. */
   conflict?: string;
+}
+
+export interface RealtimeStatus {
+  rooms: number;
+  connections: number;
 }
 
 const LOCAL = { source: 'local', skipStoreHooks: true } as const;
@@ -82,6 +110,12 @@ async function loadRow(pageId: string): Promise<DocumentRow | undefined> {
     .where(and(eq(schema.documents.id, pageId), isNull(schema.documents.deletedAt)))
     .limit(1);
   return row;
+}
+
+/** The signed-in user behind a cookie; API keys and anonymous requests never count. */
+export async function sessionUser(headers: Headers): Promise<UserPrincipal | null> {
+  const principal = await resolvePrincipal(headers);
+  return principal.kind === 'user' ? principal : null;
 }
 
 /** The same rule as a block editor save: edit access to the page and every ancestor readable. */
@@ -112,13 +146,23 @@ function roomSource(room: Room): string | null {
   return checked.ok ? checked.source : null;
 }
 
-const rejection = (code: number, reason: string) => Object.assign(new Error(reason), { code, reason });
+/* Clients read `reason`; an empty message keeps Hocuspocus from logging every expected refusal. */
+const rejection = (code: number, reason: string) => Object.assign(new Error(), { code, reason });
+
+function bytesOf(data: RawData): Uint8Array {
+  const buffer = Array.isArray(data) ? Buffer.concat(data) : Buffer.isBuffer(data) ? data : Buffer.from(data);
+  return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+}
 
 export interface Realtime {
-  url: string;
-  port: number;
-  /** The room name a page load hands to the browser. */
-  join(pageId: string): Promise<string>;
+  readonly limits: RealtimeLimits;
+  /** Takes over a socket the entry has authenticated. */
+  accept(socket: WebSocket, request: IncomingMessage, identity: Identity): void;
+  /**
+   * The room name a page load hands to the browser, or null when this user may not edit the
+   * page live or no room is free; the editor then stays in single-user mode.
+   */
+  join(principal: UserPrincipal, pageId: string): Promise<string | null>;
   /** Called after a permission, membership or session change in a space commits. */
   accessChanged(spaceId?: string): Promise<void>;
   /** Saves the room now, under the room lock. */
@@ -130,16 +174,23 @@ export interface Realtime {
   roomName(pageId: string): string | undefined;
   /** How many versions the server has written into the page's current room. */
   injectionsOf(pageId: string): number;
+  /** Whether the page's document is in memory. */
+  isLoaded(pageId: string): boolean;
+  status(): RealtimeStatus;
+  /** Saves and closes every room; `crash` drops unsaved changes the way a killed process does. */
   stop(options?: { crash?: boolean }): Promise<void>;
 }
 
-export async function startRealtime(options: RealtimeOptions): Promise<Realtime> {
+export async function startRealtime(options: RealtimeOptions = {}): Promise<Realtime> {
+  const limits: RealtimeLimits = { ...DEFAULT_REALTIME_LIMITS, ...options.limits };
   const boot = randomUUID().slice(0, 8);
   let counter = 0;
   const nextGeneration = () => `${boot}.${++counter}`;
   const rooms = new Map<string, Room>();
+  const sockets = new Set<WebSocket>();
   const authTtlMs = options.authTtlMs ?? 5_000;
   let crashing = false;
+  let stopping = false;
 
   const roomOf = (documentName: string) => {
     const [pageId, generation] = documentName.split(':');
@@ -153,8 +204,24 @@ export async function startRealtime(options: RealtimeOptions): Promise<Realtime>
     return run;
   }
 
-  const stillAllowed = async (context: Context) =>
-    !context.revoked && !!options.resolveSession(context.token) && (await canEditPage(context.principal, context.pageId));
+  /** The session must still be live and belong to the same user, who must still be able to edit. */
+  async function stillAllowed(context: Context): Promise<boolean> {
+    if (context.revoked) return false;
+    const user = await sessionUser(context.session);
+    if (!user || user.userId !== context.principal.userId) return false;
+    context.principal = user;
+    return canEditPage(user, context.pageId);
+  }
+
+  function connectionsOf(userId: string): number {
+    let total = 0;
+    for (const room of rooms.values()) {
+      for (const connection of room.doc?.getConnections() ?? []) {
+        if ((connection.context as Context).principal.userId === userId) total += 1;
+      }
+    }
+    return total;
+  }
 
   /** The last person who changed the content, or anyone still in the room who may edit. */
   async function saver(room: Room): Promise<UserPrincipal | undefined> {
@@ -202,23 +269,62 @@ export async function startRealtime(options: RealtimeOptions): Promise<Realtime>
     room.conflict = undefined;
   }
 
-  const server = new Server<Context>({
-    port: options.port ?? 0,
-    address: '127.0.0.1',
+  async function release(room: Room): Promise<void> {
+    const hold = room.hold;
+    if (!hold) return;
+    room.hold = undefined;
+    clearTimeout(hold.timer);
+    await hold.connection.disconnect();
+  }
+
+  /* Holding a server-side connection keeps Hocuspocus from unloading the document. */
+  async function holdEmpty(room: Room, document: Document): Promise<void> {
+    if (stopping || limits.roomIdleMs <= 0 || room.doc !== document) return;
+    if (room.hold) {
+      room.hold.timer.refresh();
+      return;
+    }
+    const connection = await hocuspocus.openDirectConnection(document.name, {} as Context);
+    if (room.hold || room.doc !== document || stopping) {
+      await connection.disconnect();
+      return;
+    }
+    const timer = setTimeout(() => void release(room).catch(() => undefined), limits.roomIdleMs);
+    timer.unref();
+    room.hold = { connection, timer };
+  }
+
+  const hocuspocus = new Hocuspocus<Context>({
     quiet: true,
-    stopOnSignals: false,
     debounce: options.saveDebounceMs ?? 2_000,
     maxDebounce: options.saveMaxDebounceMs ?? 10_000,
     unloadImmediately: true,
+    timeout: limits.idleTimeoutMs,
+    authenticationTimeout: limits.authenticationTimeoutMs,
+    maxUnauthenticatedQueueSize: limits.maxMessageBytes,
+    maxPendingDocuments: limits.maxConnectionsPerUser,
 
-    async onAuthenticate({ token, documentName }) {
+    async onAuthenticate({ documentName, context }) {
+      const identity = context as Partial<Identity> | undefined;
       const [pageId, generation] = documentName.split(':');
       const room = rooms.get(pageId);
       if (!room || room.generation !== generation) throw rejection(4409, DENY_STALE);
-      const principal = options.resolveSession(token);
-      if (!principal) throw rejection(4401, 'unauthenticated');
-      if (!(await canEditPage(principal, pageId))) throw rejection(4403, 'forbidden');
-      return { principal, token, pageId, checkedAt: Date.now(), revoked: false, acked: 0, syncing: false } satisfies Context;
+      if (!identity?.principal || !identity.session) throw rejection(4401, DENY_UNAUTHENTICATED);
+      if (!(await canEditPage(identity.principal, pageId))) throw rejection(4403, DENY_FORBIDDEN);
+      const inRoom = room.doc?.getConnections().length ?? 0;
+      if (inRoom >= limits.maxConnectionsPerPage || connectionsOf(identity.principal.userId) >= limits.maxConnectionsPerUser) {
+        throw rejection(4429, DENY_FULL);
+      }
+      room.touchedAt = Date.now();
+      return {
+        principal: identity.principal,
+        session: identity.session,
+        pageId,
+        checkedAt: Date.now(),
+        revoked: false,
+        acked: 0,
+        syncing: false,
+      } satisfies Context;
     },
 
     /* The server builds the room from the latest saved version, once; clients never seed it. */
@@ -227,11 +333,13 @@ export async function startRealtime(options: RealtimeOptions): Promise<Realtime>
       if (!room) throw rejection(4409, DENY_STALE);
       const row = await loadRow(room.pageId);
       const base = row && openBase(row);
-      if (!base) throw rejection(4422, 'source-mode-only');
+      if (!base) throw rejection(4422, DENY_SOURCE_ONLY);
       prosemirrorToYXmlFragment(base.block.schema.nodeFromJSON(base.block.content), document.getXmlFragment(FIELD));
       room.doc = document;
       room.base = base;
       room.injections = [];
+      room.bytes = Y.encodeStateAsUpdate(document).byteLength;
+      room.overflowing = false;
       return document;
     },
 
@@ -274,9 +382,19 @@ export async function startRealtime(options: RealtimeOptions): Promise<Realtime>
       }
     },
 
-    async onChange({ documentName, connection, transactionOrigin }) {
+    async onChange({ documentName, document, connection, transactionOrigin, update }) {
       const room = roomOf(documentName);
-      if (!room || !connection || transactionOrigin === LOCAL) return;
+      if (!room || room.doc !== document) return;
+      room.bytes += update.byteLength;
+      /* Save what fits, then start over from the saved version; anything unsaved is handed back. */
+      if (room.bytes > limits.maxRoomBytes && !room.overflowing) {
+        room.overflowing = true;
+        void withLock(room, async () => {
+          await saveNow(room).catch(() => undefined);
+          if (room.doc === document) rebuild(room);
+        }).catch(() => undefined);
+      }
+      if (!connection || transactionOrigin === LOCAL) return;
       const context = connection.context as Context;
       /* Typed before this client saw the new version, so the merge may drop it: hand it back. */
       if (context.acked < room.injections.length) {
@@ -299,23 +417,18 @@ export async function startRealtime(options: RealtimeOptions): Promise<Realtime>
       if (room) await withLock(room, () => saveNow(room));
     },
 
+    async onDisconnect({ documentName, document, context }) {
+      /* Releasing the hold itself disconnects too; only the last browser leaving starts one. */
+      if (!(context as Partial<Context> | undefined)?.principal) return;
+      const room = roomOf(documentName);
+      if (room && document.getConnections().length === 0) await holdEmpty(room, document);
+    },
+
     async afterUnloadDocument({ documentName }) {
       const room = roomOf(documentName);
-      if (!room) return;
       /* A new Yjs document is built next time, so old client state must never merge into it. */
-      room.doc = undefined;
-      room.base = undefined;
-      room.generation = nextGeneration();
+      if (room) rooms.delete(room.pageId);
     },
-  });
-
-  await server.listen();
-  const port = server.address.port;
-  /* A stopped process takes its sockets with it; an in-process stop has to drop them itself. */
-  const sockets = new Set<Duplex>();
-  server.httpServer.on('upgrade', (_request, socket: Duplex) => {
-    sockets.add(socket);
-    socket.once('close', () => sockets.delete(socket));
   });
 
   function closeAll(document: Document | undefined, reason: string, filter: (context: Context) => boolean = () => true) {
@@ -329,7 +442,9 @@ export async function startRealtime(options: RealtimeOptions): Promise<Realtime>
 
   function rebuild(room: Room) {
     const old = room.doc;
+    void release(room).catch(() => undefined);
     room.generation = nextGeneration();
+    room.touchedAt = Date.now();
     room.doc = undefined;
     room.base = undefined;
     closeAll(old, CLOSE_REBUILT);
@@ -350,27 +465,74 @@ export async function startRealtime(options: RealtimeOptions): Promise<Realtime>
     await Promise.all([...rooms.values()].filter((room) => !spaceId || room.spaceId === spaceId).map(recheck));
   }
 
-  const sweep = setInterval(() => void accessChanged().catch(() => undefined), options.sweepMs ?? 30_000);
+  /* A room handed to a page load that nobody opened is forgotten again. */
+  function pruneUnopened() {
+    const cutoff = Date.now() - limits.joinTtlMs;
+    for (const [pageId, room] of rooms) {
+      if (!room.doc && room.touchedAt < cutoff) rooms.delete(pageId);
+    }
+  }
+
+  const sweep = setInterval(() => {
+    pruneUnopened();
+    void accessChanged().catch(() => undefined);
+  }, options.sweepMs ?? 30_000);
   sweep.unref();
 
   return {
-    url: `ws://127.0.0.1:${port}`,
-    port,
+    limits,
 
-    async join(pageId) {
+    accept(socket, request, identity) {
+      if (stopping) {
+        socket.close(1001, 'shutting-down');
+        return;
+      }
+      /* Hooks see the request without its credentials; the context carries the identity. */
+      const headers = new Headers();
+      for (const name of ['host', 'origin', 'user-agent']) {
+        const value = request.headers[name];
+        if (typeof value === 'string') headers.set(name, value);
+      }
+      const hookRequest = new Request(`http://realtime.invalid${request.url ?? REALTIME_PATH}`, { headers });
+      const connection = hocuspocus.handleConnection(socket as unknown as WebSocketLike, hookRequest, identity as Context);
+      sockets.add(socket);
+      /* Pings keep proxies from dropping a quiet socket; the pong counts as activity. */
+      /* `ping` throws on a socket that is already closing. */
+      const ping = setInterval(() => {
+        if (socket.readyState === socket.OPEN) socket.ping();
+      }, Math.max(1_000, Math.floor(limits.idleTimeoutMs / 3)));
+      ping.unref();
+      socket.on('message', (data) => connection.handleMessage(bytesOf(data)));
+      socket.on('pong', () => connection.touch());
+      socket.on('error', () => socket.terminate());
+      socket.once('close', (code, reason) => {
+        clearInterval(ping);
+        sockets.delete(socket);
+        connection.handleClose({ code, reason: reason.toString() } as CloseEvent);
+      });
+    },
+
+    async join(principal, pageId) {
+      if (stopping || !(await canEditPage(principal, pageId))) return null;
+      const row = await loadRow(pageId);
+      if (!row) return null;
       let room = rooms.get(pageId);
       if (!room) {
-        const row = await loadRow(pageId);
-        if (!row) throw new DocsError('not_found', 'Document or space not found');
+        if (rooms.size >= limits.maxRooms) pruneUnopened();
+        if (rooms.size >= limits.maxRooms) return null;
         room = {
           pageId,
           spaceId: row.spaceId,
           generation: nextGeneration(),
+          touchedAt: Date.now(),
+          bytes: 0,
+          overflowing: false,
           injections: [],
           lock: Promise.resolve(),
         };
         rooms.set(pageId, room);
       }
+      room.touchedAt = Date.now();
       return `${pageId}:${room.generation}`;
     },
 
@@ -441,12 +603,20 @@ export async function startRealtime(options: RealtimeOptions): Promise<Realtime>
       return room && `${pageId}:${room.generation}`;
     },
     injectionsOf: (pageId) => rooms.get(pageId)?.injections.length ?? 0,
+    isLoaded: (pageId) => !!rooms.get(pageId)?.doc,
+
+    status: () => ({
+      rooms: [...rooms.values()].filter((room) => room.doc).length,
+      connections: sockets.size,
+    }),
 
     async stop(stopOptions) {
+      stopping = true;
       clearInterval(sweep);
       crashing = stopOptions?.crash === true;
-      await server.destroy();
-      for (const socket of sockets) socket.destroy();
+      await Promise.all([...rooms.values()].map((room) => release(room).catch(() => undefined)));
+      await hocuspocus.destroy();
+      for (const socket of sockets) socket.terminate();
     },
   };
 }

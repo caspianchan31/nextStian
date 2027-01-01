@@ -4,7 +4,8 @@ const config = {
   poweredByHeader: false,
   agentRules: false,
   devIndicators: false,
-  serverExternalPackages: ['@electric-sql/pglite', 'pg', 'pg-native'],
+  // Realtime packages load once from node_modules, so Yjs is never bundled twice.
+  serverExternalPackages: ['@electric-sql/pglite', 'pg', 'pg-native', '@hocuspocus/server', 'ws', 'yjs', 'y-protocols'],
   experimental: {
     agentUpgrade: false,
   },

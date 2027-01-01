@@ -53,7 +53,7 @@ export function outdatedProposalText(item: Pick<ProposalSummary, 'baseVersion' |
     case 'page_changed':
       return {
         label: `页面已更新 · v${item.baseVersion ?? '?'} → v${outdated.currentVersion ?? '?'}`,
-        detail: `提交时基于 v${item.baseVersion ?? '?'}，页面现在是 v${outdated.currentVersion ?? '?'}。已经不能合并，需要重新提交。`,
+        detail: `提交时基于 v${item.baseVersion ?? '?'}，页面现在是 v${outdated.currentVersion ?? '?'}，要改的内容也变了。已经不能合并，需要重新提交。`,
       };
     case 'page_deleted':
       return { label: '页面已删除', detail: '提交后目标页面被删除了，已经不能合并。' };
@@ -67,6 +67,8 @@ export interface ProposalDetail extends ProposalSummary {
   currentContent: string | null;
   currentVersion: number | null;
   baseContent: string | null;
+  /** Pending section edits whose page moved on elsewhere: the content approval will write. */
+  rebasedContent?: string | null;
 }
 
 export type ApproveProposalResult =

@@ -121,7 +121,7 @@ export function BulkApprove({
               <>
                 <p>
                   {items.length > 0
-                    ? `将逐条批准 ${items[0].spaceSlug} 空间的以下 ${items.length} 条待审提案，内容直接写入线上页面。基准版本已过期的提案会变为已过期，不覆盖现有内容。打开此窗口后新提交的提案不在其中。`
+                    ? `将逐条批准 ${items[0].spaceSlug} 空间的以下 ${items.length} 条待审提案，内容直接写入线上页面。页面在提交后被改过的提案会变为已过期，不覆盖现有内容；只改某一节的提案，如果那一节没被改过，会套到当前版本上合并。打开此窗口后新提交的提案不在其中。`
                     : `${spaceSlug} 空间现在没有待审提案了，请刷新队列。`}
                 </p>
                 {items.length > 0 && (
@@ -142,7 +142,7 @@ export function BulkApprove({
                         <div className="text-[12px]">{item.summary || '（无摘要）'}</div>
                         {superseded.has(item.id) && (
                           <div className="text-[12px] text-[var(--lg-amber)]">
-                            同一页面有更新的提案，这条预计变为已过期
+                            同一页面有更新的提案改了同一处，这条预计变为已过期
                           </div>
                         )}
                       </li>

@@ -25,7 +25,7 @@ description: 完整列出 NextStian 开放的 20 个 Streamable HTTP MCP 工具�
 | 工具名 | 权限 | `propose` 模式行为 | 用途说明 |
 | --- | --- | --- | --- |
 | `create_doc` | `write` | 生成待审 Proposal | 创建新 `.mdx` / `.md` 文档并写入初始版本快照 |
-| `patch_section` | `write` | 生成待审 Proposal | 替换、追加或前置插入指定章节，强制校验 `expectedVersion` |
+| `patch_section` | `write` | 生成待审 Proposal；同一页面可以对不同章节各提一条，互不过期 | 替换、追加或前置插入指定章节，强制校验 `expectedVersion` |
 | `replace_doc` | `write` | 生成待审 Proposal | 整篇替换文档（含 Frontmatter），强制校验 `expectedVersion` |
 | `update_frontmatter` | `write` | 生成待审 Proposal | 设置或删除（`null`）YAML Frontmatter 字段，支持可选 `expectedVersion` |
 | `batch_write` | `write` | 整批生成待审 Proposals | 在单次原子事务内批量执行最多 20 项文档变更（v0.5 新增） ; Existing-document `patch_section`, `replace_doc`, `replace`, and `update_frontmatter` operations require `expectedVersion` |
@@ -49,7 +49,7 @@ description: 完整列出 NextStian 开放的 20 个 Streamable HTTP MCP 工具�
 - **体积上限**：整批合并载荷不超过 `2 MiB`。
 - **全前置校验**：提交前对每一条操作预检 NUL 字节、Path Guard、空间写权限、`allow_mcp_write`、`pathPrefixes` 与 MDX 白名单校验。
 - **原子回滚（`atomic: true`，默认开启）**：任一条操作触发 `400`、`403`、`404` 或 `409 version_conflict`，整个数据库事务完整回滚——**零部分写入、零半成品提案**。
-- **分级写入兼容**：当调用 Key 处于 `write_mode = 'propose'` 时，`batch_write` 同样遵循原子校验并批量创建待审 Proposals，不改动线上正文。
+- **分级写入兼容**：当调用 Key 处于 `write_mode = 'propose'` 时，`batch_write` 同样遵循原子校验并批量创建待审 Proposals，不改动线上正文。同一批里每个文档只能出现一次；要改同一页面的多个章节，分别调用 `patch_section`。
 
 ### 调用示例
 

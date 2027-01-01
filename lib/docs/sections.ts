@@ -1,5 +1,5 @@
 import GithubSlugger from 'github-slugger';
-import { parseBody, type MdNode } from './validate';
+import { parseBody, splitFrontmatter, validateDocument, type MdNode } from './validate';
 import { DocsError } from '../errors';
 import { READ_PARSE_BUDGET_MS, withParseBudget } from './parse-budget';
 
@@ -101,4 +101,65 @@ export function patchSectionBody(body: string, section: Section, content: string
   const text = Array.isArray(merged) ? merged.filter(Boolean).join('\n\n') : merged;
   const tail = body.slice(section.end);
   return `${head}\n\n${text}${text ? '\n' : ''}${tail ? `\n${tail}` : ''}`;
+}
+
+interface LocatedSection {
+  source: string;
+  /** offsets into `source`, frontmatter included */
+  start: number;
+  end: number;
+  sections: Section[];
+  section: Section;
+}
+
+function locateSection(source: string, heading: string, format: 'md' | 'mdx'): LocatedSection {
+  const { body } = splitFrontmatter(source);
+  const offset = source.length - body.length;
+  const sections = listSections(body, format);
+  const section = findSection(sections, heading);
+  return { source, start: offset + section.start, end: offset + section.end, sections, section };
+}
+
+/**
+ * Carries a one-section edit made against `base` over to `live`, a newer version of the same
+ * page. Returns null unless the heading is found exactly once in all three documents, the edit
+ * changed nothing outside that section, and the section in `live` still reads as in `base`.
+ */
+export function rebaseSectionEdit(input: {
+  base: string;
+  proposed: string;
+  live: string;
+  heading: string;
+  format: 'md' | 'mdx';
+}): string | null {
+  try {
+    const base = locateSection(input.base, input.heading, input.format);
+    const proposed = locateSection(input.proposed, input.heading, input.format);
+    const live = locateSection(input.live, input.heading, input.format);
+    if (proposed.source.slice(0, proposed.start) !== base.source.slice(0, base.start)) return null;
+    if (proposed.source.slice(proposed.end) !== base.source.slice(base.end)) return null;
+
+    const liveSection = live.source.slice(live.start, live.end);
+    const liveText = liveSection.trimEnd();
+    if (base.source.slice(base.start, base.end).trimEnd() !== liveText) return null;
+
+    const proposedText = proposed.source.slice(proposed.start, proposed.end).trimEnd();
+    const gap = liveSection.slice(liveText.length);
+    const next = live.source.slice(0, live.start) + proposedText + gap + live.source.slice(live.end);
+
+    const titles = (list: Section[]) => list.map((section) => section.title);
+    const expected = [
+      ...titles(live.sections.filter((section) => section.start < live.section.start)),
+      ...titles(proposed.sections.filter((section) => section.start >= proposed.section.start && section.start < proposed.section.end)),
+      ...titles(live.sections.filter((section) => section.start >= live.section.end)),
+    ];
+    const nextBody = splitFrontmatter(next).body;
+    const actual = titles(listSections(nextBody, input.format));
+    if (actual.length !== expected.length || actual.some((title, index) => title !== expected[index])) return null;
+    validateDocument(next, input.format);
+    return next;
+  } catch (error) {
+    if (error instanceof DocsError) return null;
+    throw error;
+  }
 }

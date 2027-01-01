@@ -12,5 +12,9 @@ export async function register() {
     startAssetPurgeSweeper();
     const { startWebhookOutboxWorker } = await import('./lib/webhooks/dispatcher');
     startWebhookOutboxWorker();
+    if (process.env.NEXTSTIAN_REALTIME?.trim() === '1') {
+      const { startRealtimeRuntime } = await import('./lib/realtime/runtime');
+      await startRealtimeRuntime();
+    }
   }
 }

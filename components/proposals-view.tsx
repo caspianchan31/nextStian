@@ -148,10 +148,20 @@ export function isProposalVersionMismatch(detail: ProposalDetail): boolean {
   if (detail.currentVersion === null) {
     return true;
   }
+  if (typeof detail.rebasedContent === 'string') {
+    return false;
+  }
   return (
     detail.baseVersion !== null &&
     detail.baseVersion !== detail.currentVersion
   );
+}
+
+/** What approving writes: the proposed section put into the live page when only other parts moved on. */
+export function getProposalDiffProposed(detail: ProposalDetail): string {
+  return detail.status === 'pending' && typeof detail.rebasedContent === 'string'
+    ? detail.rebasedContent
+    : detail.proposedContent;
 }
 
 export function getProposalDiffOriginal(detail: ProposalDetail): string {
@@ -437,7 +447,9 @@ export function ProposalsView({
             : '基线版本（目标文档已删除）'
     : '当前线上版本';
   const diffProposedLabel = detail
-    ? `Agent 提议改稿 · #${shortProposalId(detail.id)}`
+    ? `Agent 提议改稿 · #${shortProposalId(detail.id)}${
+        detail.status === 'pending' && typeof detail.rebasedContent === 'string' ? ' · 已套用到当前版本' : ''
+      }`
     : 'Agent 提议改稿';
 
   const nextVersionPreview = detail
@@ -851,7 +863,7 @@ export function ProposalsView({
             <div data-sky="diff" className="flex min-h-[280px] min-w-0 flex-1 flex-col lg:min-h-0 lg:overflow-hidden">
               <DiffViewer
                 original={diffOriginal}
-                proposed={detail.proposedContent}
+                proposed={getProposalDiffProposed(detail)}
                 originalLabel={diffOriginalLabel}
                 proposedLabel={diffProposedLabel}
                 mode={diffMode}
@@ -909,7 +921,9 @@ export function ProposalsView({
                   {!canReviewActiveSpace
                     ? '你在这个空间只读，编辑者或管理员才能审批。'
                     : detail.status === 'pending' && !versionMismatch && !targetDeleted
-                      ? `合并后将自动生成 v${nextVersionPreview} 快照并刷新 /llms.txt`
+                      ? typeof detail.rebasedContent === 'string'
+                        ? `页面在提交后有了新版本，但这一节没变；合并时只把这一节套到当前版本，生成 v${nextVersionPreview} 快照并刷新 /llms.txt`
+                        : `合并后将自动生成 v${nextVersionPreview} 快照并刷新 /llms.txt`
                       : detail.status === 'stale'
                         ? '这个提案基于的版本已过期，不能合并。可以点“驳回”把它归档。'
                         : staleTargetDeleted

@@ -1,14 +1,14 @@
 import { eq } from 'drizzle-orm';
 import * as fc from 'fast-check';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createApiKeyPrincipal, createUserPrincipal, type UserPrincipal } from '@/lib/auth/types';
+import { createApiKeyPrincipal, createUserPrincipal } from '@/lib/auth/types';
 import { closeDb, DEFAULT_SPACE_ID, resetDbForTests, schema } from '@/lib/db';
 import { createDoc, listRevisions, readDoc, replaceDoc, restoreRevision } from '@/lib/docs/service';
 import { openBlockDocument, serializeBlockDocument } from '@/lib/editor/document';
 import { blockSchema } from '@/lib/editor/schema';
 import { DocsError } from '@/lib/errors';
 import { TestClient, until } from './helpers/realtime-client';
-import { startRealtime, type Realtime } from './helpers/realtime-prototype';
+import { serveRealtime, signIn } from './helpers/realtime-server';
 
 /*
  * Gate 2 of the realtime plan. Random sequences of typing, saves, MCP writes, restores, restarts
@@ -95,11 +95,10 @@ async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200) {
   );
   await db.insert(schema.spaceMembers).values(editors.map((user) => ({ spaceId: DEFAULT_SPACE_ID, userId: user.userId, role: 'editor' as const })));
   const pageId = (await createDoc(owner, { space: 'main', path: PATH, title: 'Seq', content: BODY })).docId;
-  const sessions = new Map<string, UserPrincipal>(editors.map((user) => [`token-${user.name}`, user]));
-  const resolveSession = (token: string) => sessions.get(token) ?? null;
+  const cookies = await Promise.all(editors.map((user) => signIn(user)));
 
-  let realtime: Realtime = await startRealtime({ resolveSession, saveDebounceMs, saveMaxDebounceMs: 5 * saveDebounceMs });
-  const port = realtime.port;
+  /* An empty room unloads at once here, so going offline together rebuilds it, as in PR 1. */
+  const server = await serveRealtime({ saveDebounceMs, saveMaxDebounceMs: 5 * saveDebounceMs, limits: { roomIdleMs: 0 } });
   const clients: TestClient[] = [];
   const online = [true, true];
   const markers = new Map<string, { author: string; op: number }>();
@@ -108,8 +107,11 @@ async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200) {
   let next = 0;
 
   const saved = async () => (await readDoc(owner, PATH, 'main')).content;
-  const open = async (index: number) =>
-    TestClient.open(realtime.url, await realtime.join(pageId), `token-${editors[index].name}`, schemaOf);
+  const open = async (index: number) => {
+    const name = await server.realtime.join(editors[index], pageId);
+    if (!name) throw new Error(`${editors[index].name} got no room`);
+    return TestClient.open({ url: server.url, origin: server.origin, cookie: cookies[index] }, name, schemaOf);
+  };
 
   /* What the stale editor sees as a diff against the saved page; here it is only counted. */
   async function handBack(index: number) {
@@ -132,6 +134,7 @@ async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200) {
 
   async function settle() {
     await refresh();
+    const realtime = server.realtime;
     const injections = () => realtime.injectionsOf(pageId);
     /* A client that has not heard yet that its room was rebuilt is not settled either. */
     const done = (client: TestClient, index: number) =>
@@ -150,7 +153,7 @@ async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200) {
   async function externalWrite(write: () => Promise<unknown>): Promise<boolean> {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        await realtime.externalWrite(pageId, write);
+        await server.realtime.externalWrite(pageId, write);
         return true;
       } catch (error) {
         if (!(error instanceof DocsError) || error.code !== 'version_conflict') throw error;
@@ -176,7 +179,7 @@ async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200) {
           break;
         }
         case 'save':
-          await realtime.flush(pageId);
+          await server.realtime.flush(pageId);
           break;
         case 'mcp': {
           const marker = `K${next++}Q`;
@@ -197,9 +200,10 @@ async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200) {
           break;
         }
         case 'restore': {
-          const versions = (await listRevisions(owner, PATH, 'main')).revisions.map((revision) => revision.version);
-          const target = versions[Math.min(op.back, versions.length - 1)];
           const restored = await externalWrite(async () => {
+            /* Picked after the room saved: an autosave can fold the newest revision into the next one. */
+            const versions = (await listRevisions(owner, PATH, 'main')).revisions.map((revision) => revision.version);
+            const target = versions[Math.min(op.back, versions.length - 1)];
             const current = await readDoc(owner, PATH, 'main');
             if (current.version === target) return undefined;
             return restoreRevision(owner, { space: 'main', path: PATH, version: target, expectedVersion: current.version });
@@ -209,8 +213,7 @@ async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200) {
           break;
         }
         case 'restart':
-          await realtime.stop({ crash: op.crash });
-          realtime = await startRealtime({ resolveSession, port, saveDebounceMs, saveMaxDebounceMs: 5 * saveDebounceMs });
+          await server.restart({ crash: op.crash });
           break;
         case 'offline':
           if (online[op.who]) clients[op.who].offline();
@@ -232,7 +235,7 @@ async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200) {
     }
     await until(() => clients.every((client) => client.state !== 'connecting'), 10_000, 'clients to reconnect');
     await settle();
-    await realtime.flush(pageId);
+    await server.realtime.flush(pageId);
 
     const final = await saved();
     const revisions = (await db.select({ content: schema.revisions.content }).from(schema.revisions).where(eq(schema.revisions.documentId, pageId))).map(
@@ -255,9 +258,10 @@ async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200) {
     if (!opened.ok) throw new Error(opened.reason);
     for (const client of clients) {
       expect(client.state).toBe('synced');
-      expect(serializeBlockDocument(opened.document, client.doc()), 'a client differs from the saved page').toBe(final);
+      const why = `a client differs from the saved page (room conflict: ${server.realtime.conflictOf(pageId) ?? 'none'})`;
+      expect(serializeBlockDocument(opened.document, client.doc()), why).toBe(final);
     }
-    expect(realtime.conflictOf(pageId)).toBeUndefined();
+    expect(server.realtime.conflictOf(pageId)).toBeUndefined();
     if (stats) {
       stats.runs += 1;
       stats.markers += markers.size;
@@ -266,7 +270,7 @@ async function runSequence(ops: Op[], stats?: Stats, saveDebounceMs = 200) {
     return { markers: markers.size, handedBack: handedBack.size, final };
   } finally {
     clients.forEach((client) => client.destroy());
-    await realtime.stop();
+    await server.stop();
   }
 }
 
@@ -307,6 +311,28 @@ describe('realtime room under random sequences', () => {
       { kind: 'settle' },
     ]);
     expect(result.handedBack).toBe(1);
+  });
+
+  it('restores a revision that exists after the room saved', async () => {
+    await runSequence([
+      { kind: 'insert', who: 1, at: 0, wait: true },
+      { kind: 'save' },
+      { kind: 'insert', who: 1, at: 0, wait: true },
+      { kind: 'restore', back: 0 },
+      { kind: 'append', who: 0, at: 0, wait: false },
+      { kind: 'online', who: 0 },
+      { kind: 'mcp' },
+      { kind: 'insert', who: 0, at: 0, wait: false },
+    ]);
+  });
+
+  it('restores an older revision over typing that reached the room unconfirmed', async () => {
+    await runSequence([
+      { kind: 'append', who: 0, at: 0, wait: false },
+      { kind: 'append', who: 0, at: 0, wait: false },
+      { kind: 'insert', who: 0, at: 6, wait: true },
+      { kind: 'restore', back: 1 },
+    ]);
   });
 
   it('keeps every word through random sequences', { timeout: 600_000 }, async () => {

@@ -430,7 +430,8 @@ export function createDocsMcpServer(principal: Principal) {
   mcp.registerTool(
     'patch_section',
     {
-      description: 'Change the text under one heading. The heading line is kept; subsections are part of the section.',
+      description:
+        'Change the text under one heading. The heading line is kept; subsections are part of the section. With a propose-mode key each call files one proposal; you may file several for different sections of the same page, even while earlier ones are pending, and each still merges after another is approved as long as its own section is unchanged.',
       inputSchema: z.object({
         path,
         space: optionalSpace,
@@ -500,7 +501,7 @@ export function createDocsMcpServer(principal: Principal) {
     'batch_write',
     {
       description:
-        'Atomically apply 1 to 20 document content writes (create_doc/create, patch_section, replace_doc/replace, update_frontmatter) in a single database transaction. Any validation, permission, prefix, or expectedVersion failure rolls back the entire batch.',
+        'Atomically apply 1 to 20 document content writes (create_doc/create, patch_section, replace_doc/replace, update_frontmatter) in a single database transaction. Any validation, permission, prefix, or expectedVersion failure rolls back the entire batch. With a propose-mode key a batch may target each document once; edit more sections of the same page with separate patch_section calls.',
       inputSchema: z.object({
         space: optionalSpace,
         atomic: z.literal(true).optional(),
