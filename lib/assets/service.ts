@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { and, desc, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 import { sanitizeErrorForLog } from '@/lib/auth/guard';
 import {
+  canManageSpace,
   canReadSpaceWithRole,
   canWriteSpaceWithRole,
   createApiKeyPrincipal,
@@ -17,7 +18,12 @@ import {
 import { ensureDbReady, schema, type AppDbOrTx } from '@/lib/db';
 import type { AssetRow, AssetUploadTokenRow, SpaceRow } from '@/lib/db/schema';
 import { SPACE_SLUG_REGEX } from '@/lib/docs/paths';
-import { assertPageAccess, type PagePermissionDocument } from '@/lib/docs/page-permissions';
+import {
+  assertPageAccess,
+  canReadPageChain,
+  listPagePermissionsForSpace,
+  type PagePermissionDocument,
+} from '@/lib/docs/page-permissions';
 import { DocsError } from '@/lib/errors';
 import {
   ALLOWED_ASSET_MIME_TYPES,
@@ -221,6 +227,10 @@ function guessRefMimeType(filename: string): AllowedAssetMimeType | undefined {
   return undefined;
 }
 
+/**
+ * Checks the page an asset belongs to. Reading needs a live page. Managing also works while the
+ * page is in the recycle bin, for whoever could restore that page.
+ */
 async function assertAssetPageAccess(
   db: AppDbOrTx,
   principal: Principal,
@@ -238,11 +248,30 @@ async function assertAssetPageAccess(
       parentId: schema.documents.parentId,
       path: schema.documents.path,
       accessMode: schema.documents.accessMode,
+      deletedAt: schema.documents.deletedAt,
     })
     .from(schema.documents)
-    .where(and(eq(schema.documents.id, documentId), eq(schema.documents.spaceId, space.id), isNull(schema.documents.deletedAt)))
+    .where(and(eq(schema.documents.id, documentId), eq(schema.documents.spaceId, space.id)))
     .limit(1);
-  if (!row) throw notFoundError();
+  if (!row || (row.deletedAt && action !== 'manage')) throw notFoundError();
+  if (row.deletedAt) {
+    const [documents, grants] = await Promise.all([
+      db
+        .select({
+          id: schema.documents.id,
+          spaceId: schema.documents.spaceId,
+          parentId: schema.documents.parentId,
+          path: schema.documents.path,
+          accessMode: schema.documents.accessMode,
+        })
+        .from(schema.documents)
+        .where(eq(schema.documents.spaceId, space.id)),
+      listPagePermissionsForSpace(db, space.id),
+    ]);
+    const documentsById = new Map<string, PagePermissionDocument>(documents.map((document) => [document.id, document]));
+    if (!canReadPageChain(principal, space, memberRole, row, grants, documentsById, row.path, 'manage')) throw notFoundError();
+    return;
+  }
   await assertPageAccess(db, principal, space, memberRole, row satisfies PagePermissionDocument, action, row.path);
 }
 
@@ -267,15 +296,17 @@ function assertApiKeyAssetMutationAllowed(principal: Principal, spaceId: string,
 
 /**
  * Whether `principal` may know about an asset at all. An image waiting for review is seen only by
- * the key or OAuth grant that uploaded it and by people who can approve the proposals using it.
+ * the key or OAuth grant that uploaded it and by people who can approve the proposals using it. An
+ * asset left by a permanently deleted page is seen only by space owners and admins.
  */
 async function canSeeAsset(
   db: AppDbOrTx,
   principal: Principal,
   space: SpaceRow,
   memberRole: SpaceRole | null,
-  row: Pick<AssetRow, 'id' | 'pendingOwner'>,
+  row: Pick<AssetRow, 'id' | 'pendingOwner' | 'pagePurgedAt'>,
 ): Promise<boolean> {
+  if (row.pagePurgedAt && !canManageSpace(principal, memberRole)) return false;
   if (!row.pendingOwner) return true;
   if (principal.kind === 'api_key') return submitterIdOf(principal) === row.pendingOwner;
   if (principal.kind === 'user') {
@@ -705,7 +736,12 @@ export async function authorizeAssetDelete(principal: Principal, spaceSlug: stri
   assertAssetIdShape(assetId);
 
   const [existingAsset] = await db
-    .select({ id: schema.assets.id, documentId: schema.assets.documentId, pendingOwner: schema.assets.pendingOwner })
+    .select({
+      id: schema.assets.id,
+      documentId: schema.assets.documentId,
+      pendingOwner: schema.assets.pendingOwner,
+      pagePurgedAt: schema.assets.pagePurgedAt,
+    })
     .from(schema.assets)
     .where(and(eq(schema.assets.spaceId, space.id), eq(schema.assets.id, assetId), isNull(schema.assets.deletedAt)))
     .limit(1);
@@ -808,7 +844,12 @@ export async function restoreAsset(
   assertAssetIdShape(assetId);
 
   const [existing] = await db
-    .select({ id: schema.assets.id, documentId: schema.assets.documentId, pendingOwner: schema.assets.pendingOwner })
+    .select({
+      id: schema.assets.id,
+      documentId: schema.assets.documentId,
+      pendingOwner: schema.assets.pendingOwner,
+      pagePurgedAt: schema.assets.pagePurgedAt,
+    })
     .from(schema.assets)
     .where(and(eq(schema.assets.spaceId, space.id), eq(schema.assets.id, assetId), isNotNull(schema.assets.deletedAt)))
     .limit(1);

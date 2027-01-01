@@ -59,6 +59,7 @@ export const PLATFORM_MIGRATIONS = [
   '0025_revision_participants',
   '0026_proposal_assets',
   '0027_oauth_device_codes',
+  '0028_asset_page_purged',
 ] as const;
 
 export function platformContractPayload(origin: string) {

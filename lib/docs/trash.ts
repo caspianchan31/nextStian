@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray, isNotNull } from 'drizzle-orm';
+import { settlePurgedPageAssetsTx } from '../assets/purged-page';
 import {
   canManageSpace,
   canWriteSpaceWithRole,
@@ -229,8 +230,10 @@ export async function restoreTrashItem(principal: Principal, spaceSlug: string, 
 }
 
 /**
- * Permanently removes one deleted page with its revisions, comments and search rows. Only space
- * managers may do it, and `confirmPath` must repeat the page path. There is no automatic purge.
+ * Permanently removes one deleted page with its revisions, comments and search rows. Its assets
+ * stay visible to space owners and admins only; those nothing else uses go to the asset trash
+ * (see `settlePurgedPageAssetsTx`). Only space managers may do it, and `confirmPath` must repeat
+ * the page path. There is no automatic purge.
  * A page that still has child pages, deleted ones included, cannot be purged: the children would
  * lose the parent's page restrictions.
  */
@@ -260,6 +263,13 @@ export async function purgeTrashItem(
     if (child) {
       throw new DocsError('has_children', `${item.path} still has child pages in the recycle bin; delete them permanently first`);
     }
+    const now = new Date();
+    const assets = await settlePurgedPageAssetsTx(tx, {
+      spaceId: space.id,
+      documentId: item.docId,
+      actorName: principal.actor.name,
+      now,
+    });
     const removed = await tx
       .delete(schema.documents)
       .where(
@@ -274,7 +284,6 @@ export async function purgeTrashItem(
     if (removed.length === 0) {
       throw new DocsError('version_conflict', 'The page changed while it was being deleted; reload and retry');
     }
-    const now = new Date();
     await bumpSpaceStatsTx(tx, space.id, now);
     await recordAuditEvent(tx, {
       spaceId: space.id,
@@ -282,7 +291,13 @@ export async function purgeTrashItem(
       eventType: 'page.purged',
       targetType: 'document',
       targetId: item.docId,
-      metadata: { path: item.path, title: item.title, version: item.version },
+      metadata: {
+        path: item.path,
+        title: item.title,
+        version: item.version,
+        assetsTrashed: assets.trashed,
+        assetsKept: assets.kept,
+      },
     });
   });
 

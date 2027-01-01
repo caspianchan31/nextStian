@@ -568,6 +568,11 @@ export const assets = pgTable(
      * see it. `key:<api key id>` or `oauth:<grant family id>`. Cleared when a proposal is approved.
      */
     pendingOwner: text('pending_owner'),
+    /**
+     * Set when the page the asset belonged to, or the pending proposal that used it, was deleted
+     * permanently. From then on only space owners and admins may see or manage the asset.
+     */
+    pagePurgedAt: timestamp('page_purged_at', { withTimezone: true }),
   },
   (table) => [
     index('assets_space_created_idx').on(table.spaceId, table.createdAt),
