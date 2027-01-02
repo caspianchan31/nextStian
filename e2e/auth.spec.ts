@@ -1,4 +1,4 @@
-import { OWNER, expect, expectTheme, ownerPassword, test } from './fixtures';
+import { OWNER, expect, expectHome, expectTheme, ownerPassword, test } from './fixtures';
 
 test('signs in with email and password', async ({ newGuestPage, theme }) => {
   const page = await newGuestPage();
@@ -7,7 +7,8 @@ test('signs in with email and password', async ({ newGuestPage, theme }) => {
   await page.getByPlaceholder('输入登录密码…').fill(ownerPassword());
   await page.getByRole('button', { name: '登录控制台' }).click();
 
-  await expect(page).toHaveURL(/\/keys$/);
+  await expectHome(page, theme);
+  await page.goto('/docs/main');
   await expect(page.getByRole('button', { name: `账号菜单：${OWNER.name}` })).toBeVisible();
   await expectTheme(page, theme);
 });

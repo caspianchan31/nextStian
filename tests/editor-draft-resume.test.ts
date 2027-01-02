@@ -149,9 +149,12 @@ describe('a save that gets no answer', () => {
 });
 
 describe('autosave', () => {
+  /* The source box folds the frontmatter away, so it holds only what comes after the header. */
+  const HEADER = '---\ntitle: 页面\n---\n';
   function type(text: string) {
     const area = container.querySelector<HTMLTextAreaElement>('textarea#doc-source')!;
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area, text);
+    expect(text.startsWith(HEADER)).toBe(true);
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area, text.slice(HEADER.length));
     area.dispatchEvent(new Event('input', { bubbles: true }));
   }
   const state = () => container.querySelector('[aria-label="保存状态"]')?.getAttribute('data-state');

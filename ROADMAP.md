@@ -331,6 +331,14 @@ Invitations, members and site roles move from `/keys` to their own page, `/team`
 
 A new page can start from a template. Meeting notes and proposal templates are built into the code and never written to a space. Any page under a space's `templates/` directory, except its home page, is offered as a template to people who can read it. The new page copies only the template body: it takes the title the writer typed and none of the template page's frontmatter or access settings. Attachments are not copied and keep the access of the page they belong to. Every new-page entry point opens the same form, and creation uses the existing page read and create APIs. MCP tool names and parameters are unchanged.
 
+### v2.11 — Landing, Space Import and Export, Folded Frontmatter *(In progress)*
+
+Signing in and accepting an invitation return to the page that sent the person there (`return_to`, same-site paths only), and otherwise go to the home page `/` instead of `/keys`. OAuth consent and pairing-code returns are unchanged, and first-run setup still lands on `/keys`.
+
+Markdown / MDX import and export move from `/keys` to each space's settings and act on that space only; there is no space picker any more. Who can use it is unchanged (space managers), and so are `/api/admin/import` and `/api/admin/export`. `⌘K` gains "导入导出：<space>", and old `/keys` links to the block (`#import`, `#export`, `?tab=import`, `?section=export` and similar, with `?space=`) redirect to `/spaces/<space>#import-export`.
+
+The source editor folds the frontmatter by default behind a "展开页头" bar, since the title and description fields above edit the same data. Folding only changes what the box shows: the hidden header is kept byte for byte, including CRLF, comments, quoting and extra keys. A missing, unterminated or unreadable header is never folded. Unfolded, the box shows the title and description typed above straight away, and edits to the header follow the existing rules. Autosave, conflict handling, switching between source and blocks, and real-time editing use the same draft as before.
+
 ## Planned Order
 
 Every item in the order decided on 2026-12-31 has shipped: v2.1.1 off-site database backups (a deployment change, see `docs/planning/2026-12-31-backup-restore-plan.md`) and v2.6 real-time collaboration (see `docs/planning/2027-01-01-realtime-collab-plan.md`). The next releases are not planned yet.

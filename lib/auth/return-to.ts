@@ -1,6 +1,9 @@
 /** Query parameter that carries where to go after signing in. */
 export const RETURN_TO_PARAM = 'return_to';
 
+/** Where signing in or accepting an invitation lands when no page asked to be returned to. */
+export const DEFAULT_RETURN_PATH = '/';
+
 const MAX_RETURN_PATH_LENGTH = 2048;
 const PLACEHOLDER_ORIGIN = 'http://return-to.invalid';
 /* Returning to a sign-in page or an API route would loop or show raw JSON. */

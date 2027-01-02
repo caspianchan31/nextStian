@@ -8,6 +8,7 @@ import * as betterAuthModule from '@/lib/auth/better-auth';
 import { redeemAuthorizationCode, registerOAuthClient, verifyOAuthAccessToken } from '@/lib/auth/oauth';
 import * as principalModule from '@/lib/auth/principal';
 import { createUserPrincipal } from '@/lib/auth/types';
+import { importExportHref, isLegacyImportExportLink } from '@/lib/client/import-export-links';
 import { closeDb, resetDbForTests, schema, type AppDb } from '@/lib/db';
 import { DocsError } from '@/lib/errors';
 
@@ -331,11 +332,30 @@ describe('OAuth consent page', () => {
 });
 
 describe('import and export panel', () => {
-  it('is hidden without a manageable space and says what the ZIP leaves out', () => {
-    expect(renderToStaticMarkup(createElement(ImportExportPanel, { spaces: [] }))).toBe('');
-    const html = renderToStaticMarkup(createElement(ImportExportPanel, { spaces: [{ slug: 'team', name: '产品团队' }] }));
+  it('acts on the one space it is shown for and says what the ZIP leaves out', () => {
+    const html = renderToStaticMarkup(createElement(ImportExportPanel, { space: { slug: 'team', name: '产品团队' } }));
+    expect(html).toContain('id="import-export"');
+    expect(html).toContain('只作用于本空间');
+    expect(html).toContain('<code class="lg-mono text-[var(--lg-text)]">team</code>');
+    expect(html).not.toContain('<select');
     expect(html).toContain('不能当作备份');
     expect(html).toContain('包含图片');
     expect(html).toContain('不含版本历史、页面权限和没有被页面引用的图片');
+  });
+
+  it('links to the block in space settings', () => {
+    expect(importExportHref('team')).toBe('/spaces/team#import-export');
+  });
+
+  it.each([
+    [{ hash: '#import' }, true],
+    [{ hash: '#import-export' }, true],
+    [{ tab: 'Export' }, true],
+    [{ section: 'migrate' }, true],
+    [{ hash: '#connect' }, false],
+    [{ tab: 'members' }, false],
+    [{}, false],
+  ])('treats %o as an old import and export link: %s', (link, expected) => {
+    expect(isLegacyImportExportLink(link)).toBe(expected);
   });
 });

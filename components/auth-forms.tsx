@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { authClient } from '@/lib/auth/client';
+import { DEFAULT_RETURN_PATH } from '@/lib/auth/return-to';
 import type { UserRole } from '@/lib/auth/types';
 import { apiErrorMessage, formatTime } from '@/lib/client/api';
 import { INVITE_ACCESS_TEXT } from '@/lib/client/invite-access';
@@ -358,7 +359,7 @@ export function SetupOwnerForm({
 /** Email + password sign-in form with optional GitHub/Google OAuth (no public self-signup). */
 export function SignInForm({
   oauthProviders = [],
-  callbackURL = '/keys',
+  callbackURL = DEFAULT_RETURN_PATH,
   onSuccess,
 }: {
   oauthProviders?: Array<'github' | 'google' | 'oidc'>;
@@ -584,7 +585,7 @@ const INVITE_REASON_TEXT: Record<NonNullable<InviteInspection['reason']>, string
 /** Invitation acceptance card for /invite/[token]. */
 export function AcceptInviteForm({
   token,
-  nextHref = '/keys',
+  nextHref = DEFAULT_RETURN_PATH,
   loginHref = '/login',
   onSuccess,
 }: {
@@ -671,7 +672,7 @@ export function AcceptInviteForm({
           </p>
         </div>
         <Link href={nextHref} className="lg-btn lg-btn-ink !h-9 w-full">
-          {nextHref === '/keys' ? '立即进入控制台' : '立即前往'}
+          {nextHref === DEFAULT_RETURN_PATH ? '立即进入' : '立即前往'}
         </Link>
       </motion.div>
     );

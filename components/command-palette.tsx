@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { Command } from 'cmdk';
 import { useTheme } from 'fumadocs-ui/provider/base';
 import {
+  Archive,
   Copy,
   CloudSun,
   FileDiff,
@@ -22,6 +23,7 @@ import {
 import { toast } from 'sonner';
 import { isAdminRole } from '@/lib/auth/types';
 import { copyText } from '@/lib/client/api';
+import { importExportHref } from '@/lib/client/import-export-links';
 import { usePageIcons } from '@/lib/client/page-icons';
 import { pageIconFor } from '@/lib/client/page-tree';
 import {
@@ -214,6 +216,12 @@ export function CommandPalette({
             hint: 'space',
             Icon: Settings,
             run: () => router.push(`/spaces/${encodeURIComponent(space.slug)}`),
+          },
+          {
+            label: `导入导出：${space.name}`,
+            hint: 'import',
+            Icon: Archive,
+            run: () => router.push(importExportHref(space.slug)),
           },
         ]
       : []),

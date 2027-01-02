@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Page } from '@playwright/test';
-import { OWNER, expect, expectTheme, ownerPassword, test } from './fixtures';
+import { OWNER, expect, expectHome, expectTheme, ownerPassword, test } from './fixtures';
 
 const PHONE = { width: 390, height: 844 };
 
@@ -75,11 +75,11 @@ test('a visitor on a private page signs in from the missing-page screen and come
   await expect(guest.getByRole('heading', { level: 1, name: title })).toBeVisible();
 });
 
-test('sign-in ignores a return address on another site', async ({ newGuestPage }) => {
+test('sign-in ignores a return address on another site', async ({ newGuestPage, theme }) => {
   const guest = await newGuestPage();
   await guest.goto('/login?return_to=%2F%2Fevil.example%2Fsteal');
   await signInHere(guest, OWNER.email, ownerPassword());
-  await expect(guest).toHaveURL(/127\.0\.0\.1:\d+\/keys$/);
+  await expectHome(guest, theme);
 });
 
 test('a member changes their password from the account menu and other devices are signed out', async ({
@@ -102,12 +102,12 @@ test('a member changes their password from the account menu and other devices ar
   await device.getByLabel('你的姓名').fill(name);
   await device.getByPlaceholder('设置高强度密码…').fill(oldPassword);
   await device.getByRole('button', { name: '创建账号并登录' }).click();
-  await expect(device).toHaveURL(/\/keys$/);
+  await expectHome(device, theme);
 
   const otherDevice = await newGuestPage();
   await otherDevice.goto('/login');
   await signInHere(otherDevice, email, oldPassword);
-  await expect(otherDevice).toHaveURL(/\/keys$/);
+  await expectHome(otherDevice, theme);
 
   await device.goto('/docs/main');
   await expectTheme(device, theme);
@@ -142,5 +142,5 @@ test('a member changes their password from the account menu and other devices ar
   await expect(fresh.getByRole('alert').filter({ hasText: '邮箱或密码不正确' })).toBeVisible();
   await fresh.getByPlaceholder('输入登录密码…').fill(newPassword);
   await fresh.getByRole('button', { name: '登录控制台' }).click();
-  await expect(fresh).toHaveURL(/\/keys$/);
+  await expectHome(fresh, theme);
 });

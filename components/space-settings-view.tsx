@@ -61,6 +61,7 @@ import { AccessReviewPanel } from './access-review-panel';
 import { MemberGrantControls } from './member-grant-controls';
 import { WebhooksPanel } from './webhooks-panel';
 import { AuditPanel } from './audit-panel';
+import { ImportExportPanel } from './import-export-panel';
 import { SearchIndexPanel } from './search-index-panel';
 import { CollaborationSettingsPanel } from './collab/collaboration-settings-panel';
 import { DeletedAssetsPanel } from './deleted-assets-panel';
@@ -1066,7 +1067,7 @@ export function SpaceSettingsView({
             {space.name || space.slug} · 空间设置
           </h1>
           <p className="mt-1.5 text-[13.5px] leading-relaxed text-[var(--lg-text-2)]">
-            为每个知识空间独立配置公开范围、成员角色、/llms.txt 暴露策略与 Outbound Webhooks 推送。
+            为每个知识空间独立配置公开范围、成员角色、/llms.txt 暴露策略与 Outbound Webhooks 推送，并导入导出页面。
           </p>
         </div>
 
@@ -1358,6 +1359,7 @@ export function SpaceSettingsView({
           <AuditPanel spaceSlug={space.slug} />
           <CollaborationSettingsPanel spaceSlug={space.slug} />
           <DeletedAssetsPanel spaceSlug={space.slug} />
+          <ImportExportPanel space={{ slug: space.slug, name: space.name || space.slug }} />
         </>
       ) : (
         <section className="flex items-start gap-3.5 rounded-[16px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] p-5">

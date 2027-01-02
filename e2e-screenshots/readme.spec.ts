@@ -174,7 +174,7 @@ test('README screenshots', async ({ browser, baseURL, playwright }) => {
     await guest.getByLabel('你的姓名').fill(EDITOR.name);
     await guest.getByPlaceholder('设置高强度密码…').fill(`Editor-${Date.now()}-demo`);
     await guest.getByRole('button', { name: '创建账号并登录' }).click();
-    await expect(guest).toHaveURL(/\/keys$/);
+    await expect(guest).toHaveURL(/\/docs\/main$/);
     await guest.context().storageState({ path: EDITOR_STATE });
 
     // Demo space and pages.
