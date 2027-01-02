@@ -1053,26 +1053,28 @@ async function withDirectWriteFallback<T>(run: (allowDirect: boolean) => Promise
   }
 }
 
-/** First look, outside any transaction: may this proposal-mode write go direct? */
+/** First look, outside any transaction: may this proposal-mode write go direct? Every target must be covered. */
 async function mayWriteDirectly(
   db: AppDbOrTx,
   principal: ApiKeyPrincipal,
-  target: DirectWriteTarget & { spaceId: string },
+  target: (DirectWriteTarget & { spaceId: string }) | ReadonlyArray<DirectWriteTarget & { spaceId: string }>,
   viaMcp: boolean | undefined,
   allowDirect: boolean,
 ): Promise<boolean> {
-  return allowDirect && directWriteAllowedTx(db, principal, [target], { viaMcp, lock: false });
+  const targets = Array.isArray(target) ? target : [target];
+  return allowDirect && directWriteAllowedTx(db, principal, targets, { viaMcp, lock: false });
 }
 
 /** The deciding check, inside the write transaction and after the space lock. */
 async function assertDirectWriteStillAllowedTx(
   tx: AppTx,
   principal: Principal,
-  target: DirectWriteTarget & { spaceId: string },
+  target: (DirectWriteTarget & { spaceId: string }) | ReadonlyArray<DirectWriteTarget & { spaceId: string }>,
   viaMcp: boolean | undefined,
 ): Promise<void> {
   if (!isProposeOnlyApiKey(principal)) return;
-  if (!(await directWriteAllowedTx(tx, principal, [target], { viaMcp, lock: true }))) {
+  const targets = Array.isArray(target) ? target : [target];
+  if (!(await directWriteAllowedTx(tx, principal, targets, { viaMcp, lock: true }))) {
     throw new DirectWriteLapsed();
   }
 }
@@ -1547,6 +1549,7 @@ async function createDocNow(
   }
   const pageMemberRole = await getPrincipalMemberRole(db, principal, space.id);
   let parentPath: string | null = null;
+  let parentTarget: (DirectWriteTarget & { spaceId: string }) | null = null;
   if (parentId) {
     const [parent] = await db
       .select({ id: schema.documents.id, spaceId: schema.documents.spaceId, accessMode: schema.documents.accessMode, path: schema.documents.path })
@@ -1562,6 +1565,7 @@ async function createDocNow(
     if (!parent) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     await assertPageAccess(db, principal, space, pageMemberRole, parent, 'edit', parent.path);
     parentPath = parent.path;
+    parentTarget = { spaceId: space.id, documentId: parent.id, path: parent.path };
   }
   const source = hasFrontmatter
     ? input.content
@@ -1578,11 +1582,14 @@ async function createDocNow(
     !(await mayWriteDirectly(
       db,
       principal,
-      {
-        spaceId: space.id,
-        documentId: null,
-        path: generatedPath ? await generateDocPath(db, space, parentPath, fm.title) : requestedPath,
-      },
+      [
+        {
+          spaceId: space.id,
+          documentId: null,
+          path: generatedPath ? await generateDocPath(db, space, parentPath, fm.title) : requestedPath,
+        },
+        ...(parentTarget ? [parentTarget] : []),
+      ],
       viaMcp,
       allowDirect,
     ))
@@ -1623,6 +1630,7 @@ async function createDocNow(
   const created = await runWriteTx(db, space.id, async (tx) => {
     const now = new Date();
     let lockedParentPath = parentPath;
+    let lockedParentTarget: (DirectWriteTarget & { spaceId: string }) | null = null;
     if (parentId) {
       const [parent] = await tx
         .select({ id: schema.documents.id, spaceId: schema.documents.spaceId, accessMode: schema.documents.accessMode, path: schema.documents.path })
@@ -1639,12 +1647,18 @@ async function createDocNow(
       const memberRole = await getPrincipalMemberRole(tx, principal, space.id);
       await assertPageAccess(tx, principal, space, memberRole, parent, 'edit', parent.path);
       lockedParentPath = parent.path;
+      lockedParentTarget = { spaceId: space.id, documentId: parent.id, path: parent.path };
     }
     const docPath = generatedPath
       ? await generateDocPath(tx, space, lockedParentPath, fm.title)
       : requestedPath;
     assertWithinSpacePrefixes(space, docPath, principal);
-    await assertDirectWriteStillAllowedTx(tx, principal, { spaceId: space.id, documentId: null, path: docPath }, viaMcp);
+    await assertDirectWriteStillAllowedTx(
+      tx,
+      principal,
+      [{ spaceId: space.id, documentId: null, path: docPath }, ...(lockedParentTarget ? [lockedParentTarget] : [])],
+      viaMcp,
+    );
     await assertStemFreeTx(tx, space.id, docPath);
     const storedParentId =
       parentId ?? (generatedPath ? null : await findDirectoryPageId(tx, principal, space, docPath));

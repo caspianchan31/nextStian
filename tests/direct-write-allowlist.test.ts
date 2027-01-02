@@ -166,6 +166,35 @@ describe('direct-write allowlist for a proposal-mode API key', () => {
     expect(proposed(await replace(bot, 'outside/a.mdx', await version('outside/a.mdx')))).toBe(true);
   });
 
+  it('needs the parent page inside the allowlist too when a new page names one', async () => {
+    const bot = await proposeKey();
+    await allow(bot, editor, { folder: 'docs' });
+    const outside = await docs.readDoc(siteOwner, 'other/c.mdx', 'main');
+    await expect(
+      docs.createDoc(bot, { space: 'main', path: 'docs/under-other.mdx', parentId: outside.docId, title: 'X', content: 'x' }, MCP),
+    ).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(docs.readDoc(siteOwner, 'docs/under-other.mdx', 'main')).rejects.toMatchObject({ code: 'not_found' });
+
+    const table = await docs.createDoc(siteOwner, { space: 'main', path: 'other/tasks.mdx', title: 'Tasks', content: 'Tasks\n' });
+    await updateDatabaseDefinition(siteOwner, 'main', table.docId, {
+      properties: [{ key: 'status', name: 'Status', type: 'select', options: ['open'] }],
+      expectedVersion: table.version,
+    });
+    await expect(
+      docs.createDoc(bot, { space: 'main', path: 'docs/row.mdx', parentId: table.docId, title: 'Row', content: 'r' }, MCP),
+    ).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(
+      docs.createDoc(bot, { space: 'main', parentId: table.docId, title: 'Row two', content: 'r' }, MCP),
+    ).rejects.toMatchObject({ code: 'bad_request' });
+    const rows = await db.select({ id: schema.documents.id }).from(schema.documents).where(eq(schema.documents.parentId, table.docId));
+    expect(rows).toHaveLength(0);
+
+    const inside = await docs.readDoc(siteOwner, 'docs/a.mdx', 'main');
+    expect(
+      proposed(await docs.createDoc(bot, { space: 'main', path: 'docs/child.mdx', parentId: inside.docId, title: 'C', content: 'c' }, MCP)),
+    ).toBe(false);
+  });
+
   it('writes a batch directly only when every operation is covered', async () => {
     const bot = await proposeKey();
     await allow(bot, editor, { folder: 'docs' });
@@ -289,6 +318,33 @@ describe('who may approve, and what an entry may cover', () => {
     expect(row.status).toBe('pending');
     expect(proposed(await replace(bot, 'docs/a.mdx', 1))).toBe(true);
     expect((await listDirectWrites(editor)).entries).toHaveLength(1);
+  });
+
+  it('answers the same for a page the owner cannot see as for a missing one when adding by path', async () => {
+    const bot = await proposeKey();
+    await db.insert(schema.spaces).values({ id: 'space_dw_secret', slug: 'dw-secret', name: 'Secret', visibility: 'private' });
+    await db.insert(schema.spaceMembers).values({ spaceId: 'space_dw_secret', userId: siteOwner.userId, role: 'owner' });
+    await docs.createDoc(siteOwner, { space: 'dw-secret', path: 'plans.mdx', title: 'Plans', content: 'p' });
+    const add = (space: string, path: string) =>
+      addDirectWrite(editor, { credentialType: 'api_key', credentialId: bot.keyId, space, path }).then(
+        () => 'added',
+        (error: { code?: string; message?: string }) => `${error.code}: ${error.message}`,
+      );
+    const missingSpace = await add('dw-nowhere', 'plans.mdx');
+    expect(missingSpace).toMatch(/^not_found/);
+    expect(await add('dw-secret', 'plans.mdx')).toBe(missingSpace);
+    expect(await add('dw-secret', 'nothing.mdx')).toBe(missingSpace);
+
+    const page = await docs.readDoc(siteOwner, 'other/c.mdx', 'main');
+    const [space] = await db.select().from(schema.spaces).where(eq(schema.spaces.id, DEFAULT_SPACE_ID));
+    await updatePageAccess(db, siteOwner, space!, 'owner', { id: page.docId, spaceId: DEFAULT_SPACE_ID, accessMode: 'inherit', path: page.path }, {
+      accessMode: 'restricted',
+      grants: [{ subjectType: 'user', subjectId: colleague.userId, role: 'editor' }],
+    });
+    const missingPage = await add('main', 'other/none.mdx');
+    expect(missingPage).toMatch(/^not_found/);
+    expect(await add('main', 'other/c.mdx')).toBe(missingPage);
+    expect(await add('main', 'docs/a.mdx')).toBe('added');
   });
 
   it('refuses a page the credential cannot edit and an approver without edit rights', async () => {

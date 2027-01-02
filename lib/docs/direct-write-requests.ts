@@ -23,7 +23,7 @@ import {
 } from './direct-write';
 import { assertPageAccess } from './page-permissions';
 import { normalizeFolderPath } from './paths';
-import { getMemberRole, lockSpaceForWriteTx, readDoc, resolveAuthorizedSpace } from './service';
+import { getMemberRole, lockSpaceForWriteTx, NOT_FOUND_MESSAGE, readDoc, resolveAuthorizedSpace } from './service';
 import { assertNoNul } from './validate';
 
 /** Days an approved entry may last. */
@@ -529,12 +529,7 @@ export async function addDirectWrite(
   const hasPath = typeof input.path === 'string' && input.path.trim() !== '';
   if (hasFolder === hasPath) throw new DocsError('bad_request', 'Pass exactly one of "folder" or "path"');
   const db = await ensureDbReady();
-  const [space] = await db
-    .select({ id: schema.spaces.id })
-    .from(schema.spaces)
-    .where(eq(schema.spaces.slug, input.space.trim().toLowerCase()))
-    .limit(1);
-  if (!space) throw new DocsError('not_found', 'Space not found');
+  const space = await resolveAuthorizedSpace(db, user, input.space.trim().toLowerCase(), 'write');
 
   const now = new Date();
   const row = await db.transaction(async (tx) => {
@@ -548,7 +543,13 @@ export async function addDirectWrite(
       assertNoNul(input.path as string, 'Path');
       const wanted = (input.path as string).trim().replace(/^\/+/, '');
       const [page] = await tx
-        .select({ id: schema.documents.id })
+        .select({
+          id: schema.documents.id,
+          spaceId: schema.documents.spaceId,
+          parentId: schema.documents.parentId,
+          path: schema.documents.path,
+          accessMode: schema.documents.accessMode,
+        })
         .from(schema.documents)
         .where(
           and(
@@ -562,7 +563,8 @@ export async function addDirectWrite(
           ),
         )
         .limit(1);
-      if (!page) throw new DocsError('not_found', 'Page not found');
+      if (!page) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
+      await assertPageAccess(tx, user, space, await getMemberRole(tx, space.id, user.userId), page, 'read', page.path);
       target = { documentId: page.id };
     }
     await assertEntryWithinReachTx(tx, user, principal, space.id, target);
