@@ -15,6 +15,7 @@ export const TOOL_CATALOG = [
   { name: 'update_frontmatter', scope: 'write' },
   { name: 'batch_write', scope: 'write' },
   { name: 'create_asset_upload', scope: 'write' },
+  { name: 'request_direct_write', scope: 'write' },
   { name: 'restore_revision', scope: 'admin' },
   { name: 'move_doc', scope: 'tree' },
   { name: 'reorder_tree', scope: 'tree' },

@@ -901,9 +901,9 @@ try {
     }
   });
 
-  await check('MCP exposes and executes all 20 tools (incl. batch_write), rejects same-stem .md/.mdx conflicts, and locks reorder_tree', async () => {
+  await check('MCP exposes and executes all 21 tools (incl. batch_write), rejects same-stem .md/.mdx conflicts, and locks reorder_tree', async () => {
     const { tools } = await boss.client.listTools();
-    assert.equal(tools.length, 20, `expected 20 tools, got ${tools.length}: ${tools.map((t) => t.name).join(',')}`);
+    assert.equal(tools.length, 21, `expected 21 tools, got ${tools.length}: ${tools.map((t) => t.name).join(',')}`);
     assert.ok(tools.some((t) => t.name === 'batch_write'), 'expected batch_write in tools/list');
 
     // 1. list_pages & 2. get_page

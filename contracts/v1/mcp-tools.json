@@ -618,6 +618,37 @@
     }
   },
   {
+    "name": "request_direct_write",
+    "description": "Ask the user to let this proposal-mode API key or app authorization write one folder or one page directly. Pass \"space\", then exactly one of \"folder\" (space-relative, not the whole space) or \"path\" (a page), and a short \"reason\" the user will read. The user approves it in the NextStian inbox or on /keys for 1, 7 or 30 days. Until then writes there stay proposals. Call again with the same folder or page to see its status: pending, approved (with expiresAt), or an error if it was rejected in the last 24 hours. Approval covers create_doc, replace_doc, patch_section, update_frontmatter and batch_write (every operation must be covered); moving, reordering, deleting and restoring still need a direct-write credential. It never widens what the credential may reach. Not available to apps authorized with write_mode=propose.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "space": {
+          "description": "Optional target space slug (defaults to \"main\" for single-document tools). When provided, \"path\", \"folder\", and \"pathPrefix\" are treated strictly as paths relative to this space (do NOT repeat the \"<space>/\" prefix).",
+          "type": "string"
+        },
+        "folder": {
+          "description": "Folder relative to \"space\", e.g. \"guides/api\". Subfolders are included",
+          "type": "string"
+        },
+        "path": {
+          "description": "A page path; the approval follows the page if its link changes",
+          "type": "string"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "Why direct writes help here; shown to the user as plain text"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    }
+  },
+  {
     "name": "move_doc",
     "description": "Move a document or change its link within the same space. To change only the title, use update_frontmatter instead. Pass optional parentId for a parent-page move. Use null for the space root. With parentId, the destination path is generated from the parent page plus the moved page name and its subtree follows that directory. Legacy from/to path calls remain supported; self/descendant targets return 400 and missing or unauthorized pages return 404. Pass optional beforeId or afterId (the page ID of a sibling at the destination) to set the position in the same write; to only reorder a page among its siblings, pass to equal to from plus beforeId or afterId. Old page links redirect to the new ones. A move that would let more people or API keys read the page fails with \"confirmation_required\"; ask the user, and only after they agree retry with confirmWiderAccess: true.",
     "inputSchema": {

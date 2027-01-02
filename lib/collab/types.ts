@@ -138,7 +138,8 @@ export type NotificationType =
   | 'review_decision'
   | 'proposal'
   | 'webhook_failure'
-  | 'api_key_expiry';
+  | 'api_key_expiry'
+  | 'direct_write_request';
 
 export interface NotificationItem {
   id: string;

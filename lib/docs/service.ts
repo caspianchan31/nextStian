@@ -30,7 +30,7 @@ import {
 import type { DocumentRow, FolderMetaRow, SpaceRow } from '../db/schema';
 import { DocsError } from '../errors';
 import { createProposal } from '../proposals/service';
-import { linkProposalAssetsTx } from '../assets/pending';
+import { linkProposalAssetsTx, promoteOwnPendingAssetsTx } from '../assets/pending';
 import { notifyProposalChange } from '../collab/events';
 import {
   dispatchQueuedWebhookEvents,
@@ -84,6 +84,7 @@ import {
 } from './autosave';
 import { assertRowPropertiesTx } from './database-rows';
 import { attachToDirectoryPagesTx } from './directory-pages';
+import { directWriteAllowedTx, type DirectWriteTarget } from './direct-write';
 
 export const NOT_FOUND_MESSAGE = 'Document or space not found';
 
@@ -1036,6 +1037,60 @@ function assertNotProposeOnlyKey(principal: Principal): void {
   }
 }
 
+/** A proposal-mode write whose allowlist entry stopped applying before the write could commit. */
+class DirectWriteLapsed extends Error {}
+
+/**
+ * Runs a write that may go direct through the allowlist. When the entry lapses between the first
+ * check and the write transaction, the same call runs again and files a proposal instead.
+ */
+async function withDirectWriteFallback<T>(run: (allowDirect: boolean) => Promise<T>): Promise<T> {
+  try {
+    return await run(true);
+  } catch (error) {
+    if (error instanceof DirectWriteLapsed) return run(false);
+    throw error;
+  }
+}
+
+/** First look, outside any transaction: may this proposal-mode write go direct? Every target must be covered. */
+async function mayWriteDirectly(
+  db: AppDbOrTx,
+  principal: ApiKeyPrincipal,
+  target: (DirectWriteTarget & { spaceId: string }) | ReadonlyArray<DirectWriteTarget & { spaceId: string }>,
+  viaMcp: boolean | undefined,
+  allowDirect: boolean,
+): Promise<boolean> {
+  const targets = Array.isArray(target) ? target : [target];
+  return allowDirect && directWriteAllowedTx(db, principal, targets, { viaMcp, lock: false });
+}
+
+/** The deciding check, inside the write transaction and after the space lock. */
+async function assertDirectWriteStillAllowedTx(
+  tx: AppTx,
+  principal: Principal,
+  target: (DirectWriteTarget & { spaceId: string }) | ReadonlyArray<DirectWriteTarget & { spaceId: string }>,
+  viaMcp: boolean | undefined,
+): Promise<void> {
+  if (!isProposeOnlyApiKey(principal)) return;
+  const targets = Array.isArray(target) ? target : [target];
+  if (!(await directWriteAllowedTx(tx, principal, targets, { viaMcp, lock: true }))) {
+    throw new DirectWriteLapsed();
+  }
+}
+
+/** Publishes the proposal-mode writer's own unreviewed files that a direct write uses. */
+async function promoteDirectWriteAssetsTx(
+  tx: AppTx,
+  principal: Principal,
+  space: { id: string; slug: string },
+  content: string,
+  documentId: string,
+): Promise<void> {
+  if (!isProposeOnlyApiKey(principal)) return;
+  await promoteOwnPendingAssetsTx(tx, { spaceId: space.id, spaceSlug: space.slug, principal, content, documentId });
+}
+
 export interface DocSummary {
   path: string;
   url: string;
@@ -1450,6 +1505,15 @@ export async function createDoc(
   input: CreateInput,
   options?: WriteOptions,
 ): Promise<CreateResult> {
+  return withDirectWriteFallback((allowDirect) => createDocNow(principal, input, options, allowDirect));
+}
+
+async function createDocNow(
+  principal: Principal,
+  input: CreateInput,
+  options: WriteOptions | undefined,
+  allowDirect: boolean,
+): Promise<CreateResult> {
   assertNoNul(input.path, 'Document path');
   assertNoNul(input.space, 'Space');
   assertNoNul(input.title, 'Title');
@@ -1485,6 +1549,7 @@ export async function createDoc(
   }
   const pageMemberRole = await getPrincipalMemberRole(db, principal, space.id);
   let parentPath: string | null = null;
+  let parentTarget: (DirectWriteTarget & { spaceId: string }) | null = null;
   if (parentId) {
     const [parent] = await db
       .select({ id: schema.documents.id, spaceId: schema.documents.spaceId, accessMode: schema.documents.accessMode, path: schema.documents.path })
@@ -1500,6 +1565,7 @@ export async function createDoc(
     if (!parent) throw new DocsError('not_found', NOT_FOUND_MESSAGE);
     await assertPageAccess(db, principal, space, pageMemberRole, parent, 'edit', parent.path);
     parentPath = parent.path;
+    parentTarget = { spaceId: space.id, documentId: parent.id, path: parent.path };
   }
   const source = hasFrontmatter
     ? input.content
@@ -1511,7 +1577,23 @@ export async function createDoc(
   const description = typeof fm.description === 'string' ? fm.description : '';
   const contentHash = hashContent(source);
 
-  if (isProposeOnlyApiKey(principal)) {
+  if (
+    isProposeOnlyApiKey(principal) &&
+    !(await mayWriteDirectly(
+      db,
+      principal,
+      [
+        {
+          spaceId: space.id,
+          documentId: null,
+          path: generatedPath ? await generateDocPath(db, space, parentPath, fm.title) : requestedPath,
+        },
+        ...(parentTarget ? [parentTarget] : []),
+      ],
+      viaMcp,
+      allowDirect,
+    ))
+  ) {
     if (parentId) {
       throw new DocsError('bad_request', 'Propose-mode API keys cannot create child pages yet');
     }
@@ -1548,6 +1630,7 @@ export async function createDoc(
   const created = await runWriteTx(db, space.id, async (tx) => {
     const now = new Date();
     let lockedParentPath = parentPath;
+    let lockedParentTarget: (DirectWriteTarget & { spaceId: string }) | null = null;
     if (parentId) {
       const [parent] = await tx
         .select({ id: schema.documents.id, spaceId: schema.documents.spaceId, accessMode: schema.documents.accessMode, path: schema.documents.path })
@@ -1564,11 +1647,18 @@ export async function createDoc(
       const memberRole = await getPrincipalMemberRole(tx, principal, space.id);
       await assertPageAccess(tx, principal, space, memberRole, parent, 'edit', parent.path);
       lockedParentPath = parent.path;
+      lockedParentTarget = { spaceId: space.id, documentId: parent.id, path: parent.path };
     }
     const docPath = generatedPath
       ? await generateDocPath(tx, space, lockedParentPath, fm.title)
       : requestedPath;
     assertWithinSpacePrefixes(space, docPath, principal);
+    await assertDirectWriteStillAllowedTx(
+      tx,
+      principal,
+      [{ spaceId: space.id, documentId: null, path: docPath }, ...(lockedParentTarget ? [lockedParentTarget] : [])],
+      viaMcp,
+    );
     await assertStemFreeTx(tx, space.id, docPath);
     const storedParentId =
       parentId ?? (generatedPath ? null : await findDirectoryPageId(tx, principal, space, docPath));
@@ -1645,6 +1735,7 @@ export async function createDoc(
     });
 
     await ensureListedTx(tx, space.id, docPath, now);
+    await promoteDirectWriteAssetsTx(tx, principal, space, source, docId);
     await releaseRedirectsTx(tx, space.id, [docPath]);
     await bumpSpaceStatsTx(tx, space.id, now);
 
@@ -1698,14 +1789,15 @@ export async function patchSection(
 ): Promise<DocWriteResult> {
   return withRealtimeWrite(
     (live) => roomPagesAt(principal, live, [input]),
-    () => patchSectionNow(principal, input, options),
+    () => withDirectWriteFallback((allowDirect) => patchSectionNow(principal, input, options, allowDirect)),
   );
 }
 
 async function patchSectionNow(
   principal: Principal,
   input: PatchInput,
-  options?: WriteOptions,
+  options: WriteOptions | undefined,
+  allowDirect: boolean,
 ): Promise<DocWriteResult> {
   if (!Number.isSafeInteger(input.expectedVersion)) {
     throw new DocsError('bad_request', 'patch_section requires an integer expectedVersion');
@@ -1715,15 +1807,17 @@ async function patchSectionNow(
   assertNoNul(input.content, 'Section content');
 
   const db = await ensureDbReady();
+  const viaMcp = options?.viaMcp ?? input.viaMcp;
   const { space, docPath } = await authorizeDoc(db, principal, 'write', input.path, {
     spaceSlug: input.space,
-    viaMcp: options?.viaMcp ?? input.viaMcp,
+    viaMcp,
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
   const pageMemberRole = await getPrincipalMemberRole(db, principal, space.id);
 
+  let proposeRow: DocumentRow | undefined;
   if (isProposeOnlyApiKey(principal)) {
-    const [row] = await db
+    [proposeRow] = await db
       .select()
       .from(schema.documents)
       .where(
@@ -1734,6 +1828,13 @@ async function patchSectionNow(
         ),
       )
       .limit(1);
+  }
+  if (
+    isProposeOnlyApiKey(principal) &&
+    !(proposeRow &&
+      (await mayWriteDirectly(db, principal, { spaceId: space.id, documentId: proposeRow.id, path: proposeRow.path }, viaMcp, allowDirect)))
+  ) {
+    const row = proposeRow;
 
     if (!row) {
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
@@ -1804,6 +1905,7 @@ async function patchSectionNow(
     }
     assertWithinSpacePrefixes(space, row.path, principal);
     await assertPageAccess(tx, principal, space, pageMemberRole, row, 'edit', row.path);
+    await assertDirectWriteStillAllowedTx(tx, principal, { spaceId: space.id, documentId: row.id, path: row.path }, viaMcp);
 
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
@@ -1873,6 +1975,7 @@ async function patchSectionNow(
       createdAt: now,
     });
 
+    await promoteDirectWriteAssetsTx(tx, principal, space, next, row.id);
     await bumpSpaceStatsTx(tx, space.id, now);
 
     queued = await enqueueWebhookEventsTx(tx, [{
@@ -1942,10 +2045,10 @@ export async function replaceDoc(
   options?: ReplaceOptions,
 ): Promise<DocWriteResult> {
   /* A room's own save already holds its lock; everything else is an external write. */
-  if (options?.room) return replaceDocNow(principal, input, options);
+  if (options?.room) return replaceDocNow(principal, input, options, false);
   return withRealtimeWrite(
     (live) => roomPagesAt(principal, live, [input]),
-    () => replaceDocNow(principal, input, options),
+    () => withDirectWriteFallback((allowDirect) => replaceDocNow(principal, input, options, allowDirect)),
   );
 }
 
@@ -1961,7 +2064,8 @@ async function replaceDocNow(
     editor?: 'blocks';
     autosave?: boolean;
   },
-  options?: ReplaceOptions,
+  options: ReplaceOptions | undefined,
+  allowDirect: boolean,
 ): Promise<DocWriteResult> {
   if (!Number.isSafeInteger(input.expectedVersion)) {
     throw new DocsError('bad_request', 'replace_doc requires an integer expectedVersion');
@@ -1974,9 +2078,10 @@ async function replaceDocNow(
   assertNoNul(input.summary, 'Summary');
 
   const db = await ensureDbReady();
+  const viaMcp = options?.viaMcp ?? input.viaMcp;
   const { space, docPath } = await authorizeDoc(db, principal, 'write', input.path, {
     spaceSlug: input.space,
-    viaMcp: options?.viaMcp ?? input.viaMcp,
+    viaMcp,
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
   const pageMemberRole = await getPrincipalMemberRole(db, principal, space.id);
@@ -1984,8 +2089,9 @@ async function replaceDocNow(
   const description = typeof fm.description === 'string' ? fm.description : '';
   const contentHash = hashContent(input.content);
 
+  let proposeRow: DocumentRow | undefined;
   if (isProposeOnlyApiKey(principal)) {
-    const [row] = await db
+    [proposeRow] = await db
       .select()
       .from(schema.documents)
       .where(
@@ -1996,6 +2102,13 @@ async function replaceDocNow(
         ),
       )
       .limit(1);
+  }
+  if (
+    isProposeOnlyApiKey(principal) &&
+    !(proposeRow &&
+      (await mayWriteDirectly(db, principal, { spaceId: space.id, documentId: proposeRow.id, path: proposeRow.path }, viaMcp, allowDirect)))
+  ) {
+    const row = proposeRow;
 
     if (!row) {
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
@@ -2076,6 +2189,7 @@ async function replaceDocNow(
     }
     assertWithinSpacePrefixes(space, row.path, principal);
     await assertPageAccess(tx, principal, space, pageMemberRole, row, 'edit', row.path);
+    await assertDirectWriteStillAllowedTx(tx, principal, { spaceId: space.id, documentId: row.id, path: row.path }, viaMcp);
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
     await assertRowPropertiesTx(tx, space.id, row.parentId, row.frontmatter, fm);
     const now = new Date();
@@ -2158,6 +2272,7 @@ async function replaceDocNow(
       });
     }
 
+    await promoteDirectWriteAssetsTx(tx, principal, space, input.content, saved.id);
     await bumpSpaceStatsTx(tx, space.id, now);
 
     queued = await enqueueWebhookEventsTx(
@@ -2223,29 +2338,32 @@ export async function updateFrontmatter(
 ): Promise<DocWriteResult> {
   return withRealtimeWrite(
     (live) => roomPagesAt(principal, live, [input]),
-    () => updateFrontmatterNow(principal, input, options),
+    () => withDirectWriteFallback((allowDirect) => updateFrontmatterNow(principal, input, options, allowDirect)),
   );
 }
 
 async function updateFrontmatterNow(
   principal: Principal,
   input: UpdateFrontmatterInput,
-  options?: WriteOptions,
+  options: WriteOptions | undefined,
+  allowDirect: boolean,
 ): Promise<DocWriteResult> {
   assertNoNul(input.space, 'Space');
   assertNoNul(input.set, 'Frontmatter');
   assertNoNul(input.summary, 'Summary');
   const summary = input.summary?.trim().slice(0, 120) || propertiesSummary(Object.keys(input.set));
   const db = await ensureDbReady();
+  const viaMcp = options?.viaMcp ?? input.viaMcp;
   const { space, docPath } = await authorizeDoc(db, principal, 'write', input.path, {
     spaceSlug: input.space,
-    viaMcp: options?.viaMcp ?? input.viaMcp,
+    viaMcp,
     onAuthorizedSpace: options?.onAuthorizedSpace,
   });
   const pageMemberRole = await getPrincipalMemberRole(db, principal, space.id);
 
+  let proposeRow: DocumentRow | undefined;
   if (isProposeOnlyApiKey(principal)) {
-    const [row] = await db
+    [proposeRow] = await db
       .select()
       .from(schema.documents)
       .where(
@@ -2256,6 +2374,13 @@ async function updateFrontmatterNow(
         ),
       )
       .limit(1);
+  }
+  if (
+    isProposeOnlyApiKey(principal) &&
+    !(proposeRow &&
+      (await mayWriteDirectly(db, principal, { spaceId: space.id, documentId: proposeRow.id, path: proposeRow.path }, viaMcp, allowDirect)))
+  ) {
+    const row = proposeRow;
 
     if (!row) {
       throw new DocsError('not_found', NOT_FOUND_MESSAGE);
@@ -2315,6 +2440,7 @@ async function updateFrontmatterNow(
     }
     assertWithinSpacePrefixes(space, row.path, principal);
     await assertPageAccess(tx, principal, space, pageMemberRole, row, 'edit', row.path);
+    await assertDirectWriteStillAllowedTx(tx, principal, { spaceId: space.id, documentId: row.id, path: row.path }, viaMcp);
     checkVersion(principal, input.expectedVersion, row.version, row.path, row.content);
 
     const { yaml, body } = splitFrontmatter(row.content);
@@ -2394,6 +2520,7 @@ async function updateFrontmatterNow(
       });
     }
 
+    await promoteDirectWriteAssetsTx(tx, principal, space, next, row.id);
     await bumpSpaceStatsTx(tx, space.id, now);
 
     queued = await enqueueWebhookEventsTx(
@@ -4485,8 +4612,38 @@ async function batchWriteDocsNow(
 
       const now = new Date();
 
-      // 4A. Propose-only API keys: validate ALL operations in-tx, then atomically insert N pending proposals.
+      // A proposal-mode key writes the batch directly only when every operation is in its allowlist.
+      let directTargets: Array<DirectWriteTarget & { spaceId: string }> | null = null;
       if (isProposeOnlyApiKey(principal)) {
+        directTargets = [];
+        for (const item of resolvedOps) {
+          if (item.action === 'create') {
+            directTargets.push({ spaceId: item.spaceId, documentId: null, path: item.docPath });
+            continue;
+          }
+          const [row] = await tx
+            .select({ id: schema.documents.id, path: schema.documents.path })
+            .from(schema.documents)
+            .where(
+              and(
+                eq(schema.documents.spaceId, item.spaceId),
+                sql`lower(${schema.documents.path}) = lower(${item.docPath})`,
+                isNull(schema.documents.deletedAt),
+              ),
+            )
+            .limit(1);
+          if (!row) {
+            directTargets = null;
+            break;
+          }
+          directTargets.push({ spaceId: item.spaceId, documentId: row.id, path: row.path });
+        }
+      }
+      const batchDirect =
+        directTargets !== null && (await directWriteAllowedTx(tx, principal, directTargets, { viaMcp, lock: true }));
+
+      // 4A. Propose-only API keys: validate ALL operations in-tx, then atomically insert N pending proposals.
+      if (isProposeOnlyApiKey(principal) && !batchDirect) {
         const [existingKey] = await tx
           .select({ id: schema.apiKeys.id })
           .from(schema.apiKeys)
@@ -4840,6 +4997,7 @@ async function batchWriteDocsNow(
           });
 
           await ensureListedTx(tx, space.id, item.docPath, now, lockedMeta);
+          await promoteDirectWriteAssetsTx(tx, principal, space, source, docId);
           await releaseRedirectsTx(tx, space.id, [item.docPath]);
 
           results.push({
@@ -5004,6 +5162,7 @@ async function batchWriteDocsNow(
           actor: principal.actor,
           createdAt: now,
         });
+        await promoteDirectWriteAssetsTx(tx, principal, space, nextContent, row.id);
 
         results.push({
           index: item.index,

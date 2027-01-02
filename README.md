@@ -9,7 +9,7 @@
 <p>
   <a href="https://github.com/caspianchan31/nextStian/releases"><img src="https://img.shields.io/github/v/tag/caspianchan31/nextStian?sort=semver&style=flat-square&label=version" alt="Latest version" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/github/license/caspianchan31/nextStian?style=flat-square" alt="License: AGPL-3.0" /></a>
-  <img src="https://img.shields.io/badge/MCP-20%20tools-16a34a?style=flat-square" alt="MCP server with 20 tools" />
+  <img src="https://img.shields.io/badge/MCP-21%20tools-16a34a?style=flat-square" alt="MCP server with 21 tools" />
   <img src="https://img.shields.io/badge/node-%3E%3D22.3-339933?style=flat-square" alt="Node.js 22.3 or newer" />
 </p>
 
@@ -108,7 +108,7 @@ All screenshots use made-up demo data. They are taken in CI by [`e2e-screenshots
 
 **Working with AI**
 
-- MCP server at `/api/mcp` with 20 tools, page resources and 3 prompts. See the [tool list](docs/reference/mcp-tools.md).
+- MCP server at `/api/mcp` with 21 tools, page resources and 3 prompts. See the [tool list](docs/reference/mcp-tools.md).
 - OAuth 2.1 sign-in for MCP clients, pairing codes (RFC 8628) for agents without a browser, and scoped API keys that expire after one year by default.
 - Proposal mode: AI writes go to `/proposals` for a person to approve. New API keys and OAuth grants use it by default. Direct mode writes immediately.
 - Every accepted write is a revision, and stale writes fail with `version_conflict` instead of overwriting.

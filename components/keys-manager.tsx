@@ -74,6 +74,8 @@ interface Key {
   spaceIds?: string[];
   spaceSlugs?: string[];
   writeMode?: ApiKeyWriteMode;
+  /** Folders and pages a proposal-mode key may write directly right now. */
+  directWrites?: number;
   recoverable: boolean;
   createdAt: string;
   lastUsedAt?: string;
@@ -545,6 +547,16 @@ export function KeysManager({ initialSpaces }: { initialSpaces?: SpaceNavItem[] 
                 >
                   {mode === 'propose' ? '先提案' : '直写'}
                 </span>
+              )}
+              {mode === 'propose' && (info.row.original.directWrites ?? 0) > 0 && (
+                <a
+                  href="#direct-write"
+                  className="lg-chip !px-2 !py-0.5 !text-[10.5px]"
+                  data-tone="green"
+                  title="这些目录或页面可以直接写入"
+                >
+                  白名单 {info.row.original.directWrites} 项
+                </a>
               )}
               {info.getValue().map((scope) => (
                 <span

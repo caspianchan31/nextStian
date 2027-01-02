@@ -952,7 +952,15 @@ export const notifications = pgTable(
       .notNull()
       .references(() => spaces.id, { onDelete: 'cascade' }),
     type: text('type')
-      .$type<'mention' | 'review_request' | 'review_decision' | 'proposal' | 'webhook_failure' | 'api_key_expiry'>()
+      .$type<
+        | 'mention'
+        | 'review_request'
+        | 'review_decision'
+        | 'proposal'
+        | 'webhook_failure'
+        | 'api_key_expiry'
+        | 'direct_write_request'
+      >()
       .notNull(),
     sourceId: text('source_id').notNull(),
     actorName: text('actor_name').notNull().default(''),
@@ -1074,6 +1082,46 @@ export const databaseViewPositions = pgTable(
   (table) => [primaryKey({ columns: [table.viewId, table.documentId] })],
 );
 
+/**
+ * Folders and pages where one proposal-mode API key or OAuth grant may write directly. Only changes
+ * how a write lands, never what the credential may reach. `credentialId` is the API key id or the
+ * OAuth grant family id, which stays the same when access tokens are refreshed.
+ */
+export const directWriteAllowlist = pgTable(
+  'direct_write_allowlist',
+  {
+    id: text('id').primaryKey(),
+    credentialType: text('credential_type').$type<'api_key' | 'oauth_grant'>().notNull(),
+    credentialId: text('credential_id').notNull(),
+    /** The credential owner when the entry was made; a different owner never matches it. */
+    ownerUserId: text('owner_user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    spaceId: text('space_id')
+      .notNull()
+      .references(() => spaces.id, { onDelete: 'cascade' }),
+    targetType: text('target_type').$type<'folder' | 'page'>().notNull(),
+    /** Space-relative folder, set when `targetType` is `folder`. */
+    folder: text('folder'),
+    /** Set when `targetType` is `page`. */
+    documentId: text('document_id').references(() => documents.id, { onDelete: 'cascade' }),
+    status: text('status').$type<'pending' | 'approved' | 'rejected' | 'revoked'>().notNull().default('pending'),
+    reason: text('reason').notNull().default(''),
+    requestedByName: text('requested_by_name').notNull().default(''),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    decidedAt: timestamp('decided_at', { withTimezone: true }),
+    decidedById: text('decided_by_id').references(() => user.id, { onDelete: 'set null' }),
+    decidedByName: text('decided_by_name'),
+    /** When an approved entry stops applying. */
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('direct_write_allowlist_credential_idx').on(table.credentialType, table.credentialId, table.status),
+    index('direct_write_allowlist_owner_idx').on(table.ownerUserId),
+    index('direct_write_allowlist_space_idx').on(table.spaceId),
+  ],
+);
+
 /** Table names that are views, so test truncation skips them. */
 export const VIEW_TABLE_NAMES = ['space_members', 'document_permissions'];
 
@@ -1125,6 +1173,7 @@ export const schema = {
   accessReviewItems,
   databaseViews,
   databaseViewPositions,
+  directWriteAllowlist,
 };
 
 export type Schema = typeof schema;

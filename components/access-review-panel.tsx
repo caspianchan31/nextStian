@@ -45,6 +45,13 @@ const KIND_LABELS: Record<ReviewItem['kind'], string> = {
 
 const DECISION_LABELS: Record<ReviewDecision, string> = { keep: '保留', revoke: '撤销' };
 
+/** A proposal-mode key may still write some folders or pages directly; say which. */
+export function writeModeText(item: Pick<ReviewItem, 'writeMode' | 'directWrite'>): string {
+  if (item.writeMode === 'direct') return '直接写入';
+  const allowed = item.directWrite ?? [];
+  return allowed.length > 0 ? `先提交提案，直写白名单：${allowed.join('、')}` : '先提交提案';
+}
+
 type Draft = Record<string, ReviewDecision>;
 
 export function AccessReviewPanel({
@@ -311,6 +318,7 @@ function ReviewRow({
     item.source ? GRANT_SOURCE_LABELS[item.source] : null,
     item.expiresAt ? `${isExpired(item.expiresAt) ? '已过期' : '到期'} ${formatTime(item.expiresAt)}` : '长期有效',
     item.kind === 'api_key' ? `负责人 ${item.ownerName ?? '未知'}` : null,
+    item.kind === 'api_key' && item.writeMode ? writeModeText(item) : null,
     item.kind === 'api_key' ? (item.lastUsedAt ? `最近使用 ${formatTime(item.lastUsedAt)}` : '从未使用') : null,
   ].filter(Boolean);
 

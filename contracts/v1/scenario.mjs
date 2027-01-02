@@ -300,6 +300,12 @@ export async function runContractScenario({ sdk, fetch, baseUrl, setupToken, con
     });
     assert.equal(proposedBatch.mode, 'propose');
     assert.ok((await mcp.call('list_proposals', { space })).proposals.length > 0);
+    const directWrite = await proposingMcp.call('request_direct_write', {
+      space,
+      folder: 'contract-batch',
+      reason: 'Contract check',
+    });
+    assert.equal(directWrite.status, 'pending');
 
     const history = await mcp.call('list_revisions', { space, path });
     const restored = await mcp.call('restore_revision', {

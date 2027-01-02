@@ -26,6 +26,7 @@ export const PLATFORM_CAPABILITIES = [
   'collaboration_review',
   'access_governance',
   'database_views',
+  'direct_write_allowlist',
 ] as const;
 
 export type PlatformCapability = (typeof PLATFORM_CAPABILITIES)[number];
@@ -61,6 +62,7 @@ export const PLATFORM_MIGRATIONS = [
   '0027_oauth_device_codes',
   '0028_asset_page_purged',
   '0029_api_key_expiry',
+  '0030_direct_write_allowlist',
 ] as const;
 
 export function platformContractPayload(origin: string) {

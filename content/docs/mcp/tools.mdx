@@ -1,6 +1,6 @@
 ---
-title: 20 个 MCP 工具全解（含 batch_write）
-description: 完整列出 NextStian 开放的 20 个 Streamable HTTP MCP 工具、所需权限域、propose 模式行为与 batch_write 原子事务规范。
+title: 21 个 MCP 工具全解（含 batch_write）
+description: 完整列出 NextStian 开放的 21 个 Streamable HTTP MCP 工具、所需权限域、propose 模式行为与 batch_write 原子事务规范。
 ---
 
 ## 只读工具（`read` 权限域 · 10 个）
@@ -20,7 +20,7 @@ description: 完整列出 NextStian 开放的 20 个 Streamable HTTP MCP 工具�
 | `list_proposals` | `read` | 查看授权空间与路径前缀内的 AI Proposal 列表与各状态计数 |
 | `list_assets` | `read` | 列出目标空间内已上传的光栅图片附件元数据与引用链接 |
 
-## 写入、目录、删除与回滚工具（10 个）
+## 写入、目录、删除与回滚工具（11 个）
 
 | 工具名 | 权限 | `propose` 模式行为 | 用途说明 |
 | --- | --- | --- | --- |
@@ -30,10 +30,15 @@ description: 完整列出 NextStian 开放的 20 个 Streamable HTTP MCP 工具�
 | `update_frontmatter` | `write` | 生成待审 Proposal | 设置或删除（`null`）YAML Frontmatter 字段，支持可选 `expectedVersion` |
 | `batch_write` | `write` | 整批生成待审 Proposals | 在单次原子事务内批量执行最多 20 项文档变更（v0.5 新增） ; Existing-document `patch_section`, `replace_doc`, `replace`, and `update_frontmatter` operations require `expectedVersion` |
 | `create_asset_upload` | `write` | 上传待审图片（单张 ≤ 5 MiB）或视频（单个 ≤ 视频上限，最多 3 个 / 1 GiB 待审），提案批准后随页面发布 | 签发 5 分钟有效、单次防重放的上传地址，图片 ≤ 10 MiB，MP4/WebM/MOV 视频默认 ≤ 500 MiB |
+| `request_direct_write` | `write` | 申请把一个目录或一个页面加入直写白名单，负责人批准前写入仍是提案 | 传 `space`、`folder` 或 `path` 之一和 `reason`；负责人在通知或 `/keys` 里批准 1、7 或 30 天（v2.11 新增） |
 | `move_doc` | `tree` | 返回 `403` | 同空间内事务移动或重命名文档，完整保留历史修订。可选 `beforeId` / `afterId`（目标位置一个同级页面的 ID）在同一事务里定好顺序；`to` 等于 `from` 时只调整顺序 |
 | `reorder_tree` | `tree` | 返回 `403` | 调整目录 `folder_meta` 导航顺序，支持可选 `expectedVersion` |
 | `delete_doc` | `delete` | 返回 `403` | 软删除文档，历史快照完整保留以便后续恢复 |
 | `restore_revision` | `admin` | 返回 `403` | 将任意历史版本（含已软删文档）原子恢复为新版本 |
+
+<Callout title="直写白名单（v2.11）">
+`propose` 模式的 API Key、OAuth 授权和配对码授权可以调用 `request_direct_write`，为一个目录（含子目录，不含同名前缀的相邻目录）或一个页面（按页面 ID 跟随改名）申请直写。凭据负责人批准后，`create_doc`、`patch_section`、`replace_doc`、`update_frontmatter` 在范围内经 MCP 直接写入；`batch_write` 只有每一项都在范围内才直写，否则整批转为提案。白名单不扩大凭据原有的空间、路径、权限项和页面权限；移动、排序、删除、恢复、删附件、页面权限和数据库视图仍返回 `403`。到期、删除条目、撤销或降级凭据、转交 Key 后立即失效。写入转为提案时，回执里的 `note` 说明原因。应用申请时就选了 `write_mode=propose` 的授权不能加白名单，需要重新授权。
+</Callout>
 
 <Callout type="warn" title="单空间 allow_mcp_write 熔断开关">
 当管理员在空间设置页关闭「允许 MCP 写入」（`allow_mcp_write = false`）时，所有非 `read` 权限的 API Key 操作均会被即时拦截（无论通过 MCP 还是 REST 写入接口），但只读工具与人类网页编辑不受影响。

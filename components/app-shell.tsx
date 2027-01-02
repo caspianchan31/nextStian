@@ -1305,6 +1305,8 @@ type PagePermissionGrantState = {
 
 const ACCESS_LEVELS = { none: '无法访问', viewer: '可查看', editor: '可编辑', manager: '可管理' } as const;
 
+const KEY_WRITE_MODES = { direct: '直接写入', propose: '先提交提案', allowlist: '先提交提案，本页在直写白名单内' } as const;
+
 const SELF_LOCKOUT_MESSAGE =
   '保存后你将无法访问本页。请在页面授权里加上你自己（还要继续管理权限请选“可管理”），再保存。';
 
@@ -1342,6 +1344,9 @@ function EffectiveAccessSummary({ effective }: { effective: EffectiveAccess }) {
                 <span className="text-[var(--lg-text)]">{subject.name}</span>
                 {subject.subjectType === 'api_key' ? '（API Key）' : ''}
                 <span className="block text-[11px] text-[var(--lg-text-3)]">{accessReason(subject)}</span>
+                {subject.writeMode && subject.level !== 'none' && subject.level !== 'viewer' && (
+                  <span className="block text-[11px] text-[var(--lg-text-3)]">写入方式：{KEY_WRITE_MODES[subject.writeMode]}</span>
+                )}
               </span>
               <span className="shrink-0 font-medium text-[var(--lg-text)]">{ACCESS_LEVELS[subject.level]}</span>
             </li>

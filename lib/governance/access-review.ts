@@ -5,6 +5,7 @@ import { canAssignSpaceRole, canManageSpace, type Principal } from '../auth/type
 import { ensureDbReady, schema } from '../db';
 import type { AppDbOrTx, AppTx } from '../db/types';
 import { DocsError } from '../errors';
+import { activeEntriesForKeys, clearDirectWritesTx } from '../docs/direct-write';
 import { realtimeAccessChanged } from '../realtime/hooks';
 import { isExpired } from './expiry';
 import { loadMemberRole, openManagedSpace } from './managed-space';
@@ -65,14 +66,47 @@ async function detail(db: AppDbOrTx, spaceId: string, reviewId: string) {
     .from(schema.accessReviewItems)
     .where(eq(schema.accessReviewItems.reviewId, reviewId))
     .orderBy(asc(schema.accessReviewItems.kind), asc(schema.accessReviewItems.subjectName), asc(schema.accessReviewItems.id));
+  const writing = await keyWriting(db, spaceId, items.filter((item) => item.kind === 'api_key').map((item) => item.subjectId));
   return {
     ...summary,
     items: items.map(({ reviewId: _reviewId, grantState: _grantState, expiresAt, lastUsedAt, ...item }) => ({
       ...item,
       expiresAt: iso(expiresAt),
       lastUsedAt: iso(lastUsedAt),
+      ...(item.kind === 'api_key' ? (writing.get(item.subjectId) ?? {}) : {}),
     })),
   };
+}
+
+/**
+ * How each key writes in this space right now: its write mode and, for proposal mode, the folders
+ * and pages it may still write directly. Live values, so a reviewer never sees a stale "proposal".
+ */
+async function keyWriting(db: AppDbOrTx, spaceId: string, keyIds: readonly string[]) {
+  const result = new Map<string, { writeMode: 'direct' | 'propose'; directWrite: string[] }>();
+  if (keyIds.length === 0) return result;
+  const keys = await db
+    .select({ id: schema.apiKeys.id, userId: schema.apiKeys.userId, writeMode: schema.apiKeys.writeMode })
+    .from(schema.apiKeys)
+    .where(inArray(schema.apiKeys.id, [...keyIds]));
+  const proposing = keys.filter((key) => key.writeMode === 'propose');
+  const entries = await activeEntriesForKeys(db, proposing, spaceId);
+  const pageIds = [...new Set([...entries.values()].flat().flatMap((entry) => (entry.documentId ? [entry.documentId] : [])))];
+  const pages = pageIds.length
+    ? await db
+        .select({ id: schema.documents.id, title: schema.documents.title })
+        .from(schema.documents)
+        .where(and(inArray(schema.documents.id, pageIds), isNull(schema.documents.deletedAt)))
+    : [];
+  for (const key of keys) {
+    const labels = (entries.get(key.id) ?? []).flatMap((entry) => {
+      if (entry.targetType === 'folder') return entry.folder ? [`${entry.folder}/`] : [];
+      const page = pages.find((row) => row.id === entry.documentId);
+      return page ? [`《${page.title}》`] : [];
+    });
+    result.set(key.id, { writeMode: key.writeMode === 'propose' ? 'propose' : 'direct', directWrite: labels });
+  }
+  return result;
 }
 
 export async function listAccessReviews(principal: Principal, slug: string) {
@@ -331,6 +365,7 @@ async function applyApiKey(
     .update(schema.apiKeys)
     .set({ spaceIds, pathPrefixes, ...(exhausted ? { revokedAt: new Date() } : {}) })
     .where(eq(schema.apiKeys.id, key.id));
+  await clearDirectWritesTx(tx, { type: 'api_key', id: key.id }, { spaceId, actorName: 'access review' });
   return {
     outcome: 'revoked',
     audit: { eventType: 'key.updated', targetType: 'api_key', targetId: key.id, metadata: { removedSpace: spaceId, revoked: exhausted } },

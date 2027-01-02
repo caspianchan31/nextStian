@@ -170,7 +170,7 @@ describe('contract v1', () => {
       connectMcp,
     });
     expect(covered.operations).toContain('runPageAction');
-    expect(covered.tools.size).toBe(20);
+    expect(covered.tools.size).toBe(21);
   }, 120_000);
 });
 

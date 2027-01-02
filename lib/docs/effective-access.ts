@@ -12,6 +12,7 @@ import {
 } from '../auth/types';
 import { schema } from '../db';
 import type { AppDbOrTx } from '../db/types';
+import { activeEntriesForKeys, entryCovers } from './direct-write';
 import {
   canAccessPage,
   canReadPageChain,
@@ -38,6 +39,11 @@ export interface AccessSubject {
   level: AccessLevel;
   reason: AccessReason;
   blockedBy: AccessRestriction | null;
+  /**
+   * API keys only: how a write by the key lands on this page. `allowlist` is a proposal-mode key
+   * whose direct-write allowlist covers the page.
+   */
+  writeMode?: 'direct' | 'propose' | 'allowlist';
 }
 
 export interface EffectiveAccess {
@@ -177,6 +183,11 @@ export async function describeEffectiveAccess(
         isNull(schema.user.disabledAt),
       ),
     );
+  const allowlists = await activeEntriesForKeys(
+    db,
+    keys.filter(({ key }) => key.writeMode === 'propose').map(({ key }) => key),
+    space.id,
+  );
   const keySubjects = keys.map(({ key, userRole }) => {
     const siteRole = isValidUserRole(userRole) ? userRole : 'member';
     const role = memberRoles.get(key.userId) ?? null;
@@ -190,12 +201,18 @@ export async function describeEffectiveAccess(
       spaceIds: key.spaceIds,
       writeMode: key.writeMode,
     });
-    return describe(subject, role, {
+    const covered = (allowlists.get(key.id) ?? []).some((entry) =>
+      entryCovers(entry, { documentId: document.id, path: document.path ?? '' }),
+    );
+    const described = describe(subject, role, {
       subjectType: 'api_key',
       subjectId: key.id,
       name: key.name,
       spaceRole: effectiveSpaceRole(siteRole, role),
     });
+    const writeMode: AccessSubject['writeMode'] =
+      key.writeMode !== 'propose' ? 'direct' : covered ? 'allowlist' : 'propose';
+    return { ...described, writeMode };
   });
 
   const byName = (left: AccessSubject, right: AccessSubject) =>
