@@ -55,7 +55,7 @@ for (const width of WIDTHS) {
       expect(requested).toMatchObject({ status: 'pending' });
 
       await page.goto('/inbox');
-      const notice = page.getByRole('button', { name: new RegExp(`${folder}.*等待你批准`) });
+      const notice = page.getByRole('button', { name: new RegExp(`^未读 ${keyName} 申请在目录 main/${folder}直接写入`) });
       await expect(notice).toBeVisible();
       await expectNoSideScroll(page);
       await notice.click();
