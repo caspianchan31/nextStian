@@ -24,6 +24,7 @@ import {
   usesSearchIndex,
 } from '../docs/source';
 import { assertNoNul } from '../docs/validate';
+import { proposalNote, requestDirectWrite } from '../docs/direct-write-requests';
 import * as proposals from '../proposals/service';
 import { instrumentMcpServer, instrumentSearch } from '../telemetry/instrument';
 import { citationUrl } from '../search/query';
@@ -243,6 +244,13 @@ async function resolveGetPageTarget(
 
 /** A server instance bound to one authenticated principal; built fresh for every request. */
 export function createDocsMcpServer(principal: Principal) {
+  /** A write receipt that became a proposal says why and what the user can change. */
+  const explainProposal = async <T extends object>(result: T): Promise<T | (T & { note: string })> => {
+    const proposed = (result as { proposed?: unknown }).proposed === true || (result as { mode?: unknown }).mode === 'propose';
+    if (!proposed) return result;
+    const note = await proposalNote(principal);
+    return note ? { ...result, note } : result;
+  };
   const mcp = new McpServer(
     { name: 'nextstian', version: PLATFORM_RELEASE },
     {
@@ -425,7 +433,9 @@ export function createDocsMcpServer(principal: Principal) {
       }),
     },
     async (args) =>
-      run((onSpace) => docs.createDoc(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
+      run(async (onSpace) =>
+        explainProposal(await docs.createDoc(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
+      ),
   );
   mcp.registerTool(
     'patch_section',
@@ -442,7 +452,9 @@ export function createDocsMcpServer(principal: Principal) {
       }),
     },
     async (args) =>
-      run((onSpace) => docs.patchSection(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
+      run(async (onSpace) =>
+        explainProposal(await docs.patchSection(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
+      ),
   );
   mcp.registerTool(
     'replace_doc',
@@ -457,7 +469,9 @@ export function createDocsMcpServer(principal: Principal) {
       }),
     },
     async (args) =>
-      run((onSpace) => docs.replaceDoc(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
+      run(async (onSpace) =>
+        explainProposal(await docs.replaceDoc(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
+      ),
   );
   mcp.registerTool(
     'update_frontmatter',
@@ -471,8 +485,8 @@ export function createDocsMcpServer(principal: Principal) {
       }),
     },
     async (args) =>
-      run((onSpace) =>
-        docs.updateFrontmatter(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace }),
+      run(async (onSpace) =>
+        explainProposal(await docs.updateFrontmatter(principal, args, { viaMcp: true, onAuthorizedSpace: onSpace })),
       ),
   );
   const frontmatterValue = z.union([
@@ -545,12 +559,12 @@ export function createDocsMcpServer(principal: Principal) {
           onAuthorizedSpace: onSpace,
         });
         if (result.mode === 'propose') {
-          return {
+          return explainProposal({
             mode: result.mode,
             count: result.count,
             proposalIds: result.proposalIds,
             results: result.results,
-          };
+          });
         }
         return {
           mode: result.mode,
@@ -558,6 +572,23 @@ export function createDocsMcpServer(principal: Principal) {
           results: result.results,
         };
       }),
+  );
+  mcp.registerTool(
+    'request_direct_write',
+    {
+      description:
+        'Ask the user to let this proposal-mode API key or app authorization write one folder or one page directly. Pass "space", then exactly one of "folder" (space-relative, not the whole space) or "path" (a page), and a short "reason" the user will read. The user approves it in the NextStian inbox or on /keys for 1, 7 or 30 days. Until then writes there stay proposals. Call again with the same folder or page to see its status: pending, approved (with expiresAt), or an error if it was rejected in the last 24 hours. Approval covers create_doc, replace_doc, patch_section, update_frontmatter and batch_write (every operation must be covered); moving, reordering, deleting and restoring still need a direct-write credential. It never widens what the credential may reach. Not available to apps authorized with write_mode=propose.',
+      inputSchema: z.object({
+        space: optionalSpace,
+        folder: z
+          .string()
+          .optional()
+          .describe('Folder relative to "space", e.g. "guides/api". Subfolders are included'),
+        path: path.optional().describe('A page path; the approval follows the page if its link changes'),
+        reason: z.string().min(1).max(500).describe('Why direct writes help here; shown to the user as plain text'),
+      }),
+    },
+    async (args) => run(() => requestDirectWrite(principal, args)),
   );
   mcp.registerTool(
     'move_doc',

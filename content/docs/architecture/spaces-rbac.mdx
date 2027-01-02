@@ -43,6 +43,7 @@ $$
 
 - **防越权提权**：普通 `member` 签发的 Key 永远无法获得 `admin` 域能力；当创建人被移出某私有空间或降为 `viewer` 时，其已签发的所有 Key 立刻在下次请求失去对应权限。
 - **单空间熔断**：关闭空间设置的 `allow_mcp_write` 开关后，API Key 的所有写域均被剥离，仅保留只读能力。
+- **直写白名单只改写入方式**（v2.11）：`propose` 模式凭据经负责人批准的目录或页面，只把上面交集内的 MCP 内容写入从提案改为直写，不增加任何空间、路径、权限域或页面权限；移动、排序、删除、恢复等结构操作仍被拒绝。
 
 ## 全出口统一 `404` 无侧信道隔离
 
@@ -51,4 +52,4 @@ $$
 - 网页路由：`/docs/<space>/...`、`generateMetadata`、侧边栏目录树与空间切换器；
 - AI 与检索入口：`/llms.txt`、`/llms-full.txt`、`*.md`、`Accept: text/markdown`、`/api/search`；
 - 数据与运维入口：`/api/stats`、`/api/spaces/<space>/assets/<id>`、`/api/admin/export`、`/api/admin/proposals`、`/api/admin/spaces/<space>/webhooks`；
-- MCP 入口：20 个 MCP 工具、MCP Resources（`resources/list` / `resources/read`）与 3 个内置 Prompts。
+- MCP 入口：21 个 MCP 工具、MCP Resources（`resources/list` / `resources/read`）与 3 个内置 Prompts。

@@ -9,7 +9,7 @@
 <p>
   <a href="https://github.com/caspianchan31/nextStian/releases"><img src="https://img.shields.io/github/v/tag/caspianchan31/nextStian?sort=semver&style=flat-square&label=version" alt="最新版本" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/github/license/caspianchan31/nextStian?style=flat-square" alt="开源协议 AGPL-3.0" /></a>
-  <img src="https://img.shields.io/badge/MCP-20%20tools-16a34a?style=flat-square" alt="MCP 服务，20 个工具" />
+  <img src="https://img.shields.io/badge/MCP-21%20tools-16a34a?style=flat-square" alt="MCP 服务，21 个工具" />
   <img src="https://img.shields.io/badge/node-%3E%3D22.3-339933?style=flat-square" alt="Node.js 22.3 或更高" />
 </p>
 
@@ -106,7 +106,7 @@ NextStian 是一个可以自己部署的知识库。人用类似 Notion 的块�
 
 **和 AI 一起用**
 
-- `/api/mcp` 提供 20 个 MCP 工具、页面资源和 3 个提示词，见[工具清单](docs/reference/mcp-tools.zh-CN.md)。
+- `/api/mcp` 提供 21 个 MCP 工具、页面资源和 3 个提示词，见[工具清单](docs/reference/mcp-tools.zh-CN.md)。
 - MCP 客户端用 OAuth 2.1 登录；没有浏览器的 AI 用配对码（RFC 8628）；也支持限定范围的 API Key，默认 1 年后到期。
 - 提案模式：AI 的写入进 `/proposals`，人批准后生效。新建的 API Key 和 OAuth 授权默认用它。直写模式立即生效。
 - 每次写入都记一个版本；基于旧版本的写入返回 `version_conflict`，不会覆盖别人的修改。

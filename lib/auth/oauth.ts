@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, max, notExists, or, sql, type SQL } from 'drizzle-orm';
 import { ensureDbReady, schema } from '@/lib/db';
 import type { AppDbOrTx } from '@/lib/db/types';
+import { countActiveDirectWrites } from '@/lib/docs/direct-write';
 import { normalizePathPrefix } from '@/lib/docs/paths';
 import { DocsError } from '@/lib/errors';
 import {
@@ -789,6 +790,8 @@ export interface OAuthGrantSummary {
   writeMode: ApiKeyWriteMode;
   /** Chosen directories; `[]` means every page. */
   pathPrefixes: string[];
+  /** Folders and pages a proposal-mode grant may write directly right now (grant lists only). */
+  directWrites?: number;
   /** What the user may pick when editing. */
   options: {
     scopes: Scope[];
@@ -891,7 +894,13 @@ async function loadGrantSummaries(db: AppDbOrTx, user: UserPrincipal, grantId?: 
 export async function listUserOAuthGrants(user: UserPrincipal): Promise<{ grants: OAuthGrantSummary[] }> {
   const db = await ensureDbReady();
   await backfillUserGrants(db, user.userId);
-  return { grants: await loadGrantSummaries(db, user) };
+  const grants = await loadGrantSummaries(db, user);
+  const directWrites = await countActiveDirectWrites(
+    db,
+    'oauth_grant',
+    grants.filter((grant) => grant.writeMode === 'propose' && grant.requested.writeMode !== 'propose').map((grant) => grant.id),
+  );
+  return { grants: grants.map((grant) => ({ ...grant, directWrites: directWrites.get(grant.id) ?? 0 })) };
 }
 
 function assertGrantId(id: unknown): string {

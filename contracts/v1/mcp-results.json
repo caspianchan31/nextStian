@@ -37,8 +37,25 @@
     "WriteOrProposal": {
       "anyOf": [
         { "$ref": "rest.json#/components/schemas/WriteResult" },
-        { "$ref": "rest.json#/components/schemas/ProposedWriteResult" }
+        { "$ref": "#/$defs/ProposedWriteReceipt" }
       ]
+    },
+    "ProposalNote": {
+      "type": "object",
+      "properties": {
+        "note": {
+          "type": "string",
+          "description": "Why the write became a proposal and how to write directly (switch the credential on /keys, or request_direct_write)."
+        }
+      }
+    },
+    "ProposedWriteReceipt": {
+      "allOf": [{ "$ref": "rest.json#/components/schemas/ProposedWriteResult" }, { "$ref": "#/$defs/ProposalNote" }]
+    },
+    "DirectWriteTargetPage": {
+      "type": "object",
+      "required": ["id", "path"],
+      "properties": { "id": { "type": "string" }, "path": { "type": "string" } }
     },
     "BatchAction": { "type": "string", "enum": ["create", "patch_section", "replace", "update_frontmatter"] },
     "BatchWritten": {
@@ -197,7 +214,7 @@
     "create_doc": {
       "anyOf": [
         { "$ref": "rest.json#/components/schemas/CreatedPage" },
-        { "$ref": "rest.json#/components/schemas/ProposedPage" }
+        { "allOf": [{ "$ref": "rest.json#/components/schemas/ProposedPage" }, { "$ref": "#/$defs/ProposalNote" }] }
       ]
     },
     "patch_section": { "$ref": "#/$defs/WriteOrProposal" },
@@ -221,7 +238,34 @@
             "mode": { "const": "propose" },
             "count": { "type": "integer" },
             "proposalIds": { "type": "array", "items": { "type": "string" } },
-            "results": { "type": "array", "items": { "$ref": "#/$defs/BatchProposed" } }
+            "results": { "type": "array", "items": { "$ref": "#/$defs/BatchProposed" } },
+            "note": { "type": "string", "description": "Why the batch became proposals and how to write directly." }
+          }
+        }
+      ]
+    },
+    "request_direct_write": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": ["id", "status", "space", "message"],
+          "properties": {
+            "id": { "type": "string" },
+            "status": { "type": "string", "enum": ["pending", "approved"] },
+            "space": { "type": "string" },
+            "folder": { "type": "string" },
+            "page": { "$ref": "#/$defs/DirectWriteTargetPage" },
+            "requestExpiresAt": { "type": "string", "format": "date-time", "description": "When a pending request lapses." },
+            "expiresAt": { "type": "string", "format": "date-time", "description": "When an approved entry stops applying." },
+            "message": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["status", "message"],
+          "properties": {
+            "status": { "const": "not_needed" },
+            "message": { "type": "string" }
           }
         }
       ]

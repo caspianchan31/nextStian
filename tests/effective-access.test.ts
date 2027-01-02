@@ -227,6 +227,7 @@ describe('effective page access', () => {
       level: 'editor',
       reason: 'page_grant',
       blockedBy: null,
+      writeMode: 'direct',
     });
     expect(subject(access, 'key-capped')).toMatchObject({ level: 'viewer', spaceRole: 'viewer' });
     expect(subject(access, 'key-scoped')).toMatchObject({ level: 'none', reason: 'blocked', blockedBy: null });

@@ -177,7 +177,17 @@ function GrantCard({
             {showWrite && (
               <div className="flex flex-wrap gap-x-2">
                 <dt className="text-[var(--lg-text-3)]">写入方式</dt>
-                <dd className="min-w-0">{WRITE_MODE_LABELS[grant.writeMode]}</dd>
+                <dd className="min-w-0">
+                  {WRITE_MODE_LABELS[grant.writeMode]}
+                  {grant.writeMode === 'propose' && (grant.directWrites ?? 0) > 0 && (
+                    <>
+                      {' · '}
+                      <a href="#direct-write" className="text-[var(--lg-accent)] underline-offset-2 hover:underline">
+                        白名单 {grant.directWrites} 项
+                      </a>
+                    </>
+                  )}
+                </dd>
               </div>
             )}
             <div className="flex flex-wrap gap-x-2">

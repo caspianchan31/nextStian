@@ -583,8 +583,8 @@ describe('v0.5 MCP Prompts (review_document, draft_section_patch, summarize_spac
 });
 
 describe('v0.5 20th MCP Tool: atomic batch_write (direct rollback, direct commit, propose mode, limits, HTTP /api/mcp)', () => {
-  it('registers 20 tools in TOOL_CATALOG and provides a valid Playground template for batch_write', () => {
-    expect(TOOL_CATALOG).toHaveLength(20);
+  it('registers 21 tools in TOOL_CATALOG and provides a valid Playground template for batch_write', () => {
+    expect(TOOL_CATALOG).toHaveLength(21);
     expect(TOOL_CATALOG.some((t) => t.name === 'batch_write' && t.scope === 'write')).toBe(true);
 
     const template = buildPlaygroundTemplate(

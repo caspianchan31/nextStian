@@ -4,6 +4,7 @@ import { principalAuditActor, recordAuditEvent, recordAuditEventSafe } from '../
 import { DEFAULT_SPACE_ID, ensureDbReady, schema, type AppDbOrTx } from '@/lib/db';
 import type { ApiKeyRow } from '@/lib/db/schema';
 import { normalizePathPrefix } from '../docs/paths';
+import { clearDirectWritesTx, countActiveDirectWrites } from '../docs/direct-write';
 import { DocsError } from '../errors';
 import { openKeySecret, sealKeySecret } from './key-secret';
 import {
@@ -56,6 +57,8 @@ export interface PublicKey {
   expired: boolean;
   /** Ownership changed and the new owner has not generated a secret yet. */
   pendingRotation: boolean;
+  /** Folders and pages a proposal-mode key may write directly right now (key lists only). */
+  directWrites?: number;
 }
 
 /** Marks a key without a usable secret. A stored digest is hex, so no token can match it. */
@@ -535,7 +538,15 @@ export async function listKeys(user?: UserPrincipal): Promise<PublicKey[]> {
     spaceSlugById.set(id, meta.slug);
   }
 
-  return visibleRows.map((row) => toPublicKey(row.key, row.userName ?? undefined, spaceSlugById));
+  const directWrites = await countActiveDirectWrites(
+    db,
+    'api_key',
+    visibleRows.filter((row) => row.key.writeMode === 'propose' && !row.key.revokedAt).map((row) => row.key.id),
+  );
+  return visibleRows.map((row) => ({
+    ...toPublicKey(row.key, row.userName ?? undefined, spaceSlugById),
+    directWrites: directWrites.get(row.key.id) ?? 0,
+  }));
 }
 
 export async function issueKey(
@@ -773,17 +784,22 @@ export async function transferKey(actor: UserPrincipal, id: string, userId: stri
   });
   if (!readsAll) throw new DocsError('bad_request', 'The new owner cannot read every space this key is bound to');
 
-  const [updated] = await db
-    .update(schema.apiKeys)
-    .set({
-      userId: target.id,
-      keyPrefix: 'pending',
-      keyHash: `${PENDING_HASH_PREFIX}${randomBytes(32).toString('hex')}`,
-      secretCiphertext: null,
-      lastUsedAt: null,
-    })
-    .where(and(eq(schema.apiKeys.id, id), eq(schema.apiKeys.userId, key.userId), isNull(schema.apiKeys.revokedAt)))
-    .returning();
+  // The direct-write allowlist was the previous owner's choice, so it ends with the handover.
+  const updated = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(schema.apiKeys)
+      .set({
+        userId: target.id,
+        keyPrefix: 'pending',
+        keyHash: `${PENDING_HASH_PREFIX}${randomBytes(32).toString('hex')}`,
+        secretCiphertext: null,
+        lastUsedAt: null,
+      })
+      .where(and(eq(schema.apiKeys.id, id), eq(schema.apiKeys.userId, key.userId), isNull(schema.apiKeys.revokedAt)))
+      .returning();
+    if (row) await clearDirectWritesTx(tx, { type: 'api_key', id }, { actorName: actor.name, actorId: actor.userId });
+    return row;
+  });
   if (!updated) throw new DocsError('not_found', 'Unknown key');
   await recordKeyEvent(actor, id, extractSpaceIds(key), 'key.transferred', { from: key.userId, to: target.id });
   return toPublicKey(updated, target.name, spaceSlugById);

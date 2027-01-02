@@ -56,6 +56,10 @@ export interface ReviewItem {
   lastUsedAt: string | null;
   decision: ReviewDecision | null;
   outcome: 'kept' | 'revoked' | 'changed' | 'gone' | null;
+  /** API keys only: how the key writes in this space now. */
+  writeMode?: 'direct' | 'propose';
+  /** API keys in proposal mode only: folders (`docs/`) and pages (`《Title》`) it may write directly. */
+  directWrite?: string[];
 }
 
 export interface ReviewDetail extends ReviewSummary {

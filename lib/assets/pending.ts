@@ -208,6 +208,32 @@ export async function promoteProposalAssetsTx(tx: AppDbOrTx, proposalId: string,
     );
 }
 
+/**
+ * A proposal-mode key or grant wrote a page directly through its allowlist: the submitter's own
+ * unreviewed files that the new content uses become normal attachments of that page, like an
+ * approved proposal. Call inside the write transaction.
+ */
+export async function promoteOwnPendingAssetsTx(
+  tx: AppDbOrTx,
+  input: { spaceId: string; spaceSlug: string; principal: ApiKeyPrincipal; content: string; documentId: string },
+): Promise<void> {
+  const ids = [...new Set(referencedAssetIds(input.content, input.spaceSlug))].filter((id) => id.length <= 128);
+  if (ids.length === 0) return;
+  const owner = submitterIdOf(input.principal);
+  await lockPendingOwnerTx(tx, owner);
+  await tx
+    .update(schema.assets)
+    .set({ pendingOwner: null, documentId: input.documentId, pagePurgedAt: null })
+    .where(
+      and(
+        eq(schema.assets.spaceId, input.spaceId),
+        inArray(schema.assets.id, ids),
+        eq(schema.assets.pendingOwner, owner),
+        isNull(schema.assets.deletedAt),
+      ),
+    );
+}
+
 /** Whether a pending proposal, other than `exceptProposalId`, uses the asset of the outer row. */
 function usedByPendingProposal(exceptProposalId?: string) {
   const except = exceptProposalId ? sql` and ${schema.proposals.id} <> ${exceptProposalId}` : sql``;

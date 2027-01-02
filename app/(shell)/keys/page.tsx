@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import { redirect, unstable_rethrow } from 'next/navigation';
 import { asc, eq } from 'drizzle-orm';
 import { AdminGate } from '@/components/admin-gate';
+import { DirectWritePanel } from '@/components/direct-write-panel';
 import { KeysManager } from '@/components/keys-manager';
 import { LegacyImportExportRedirect } from '@/components/legacy-import-export-redirect';
 import { LegacyTeamRedirect } from '@/components/legacy-team-redirect';
@@ -108,6 +109,7 @@ export default async function Page(props: {
       <AdminGate>
         <KeysManager initialSpaces={spaces} />
         <OAuthGrantsPanel />
+        <DirectWritePanel />
         <OAuthClientsPanel />
       </AdminGate>
     </ViewPage>

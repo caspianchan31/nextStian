@@ -29,11 +29,11 @@ const SANDBOX_PATH = 'sandbox/hello';
 const SANDBOX_DOC_PATH = `${SANDBOX_PATH}.mdx`;
 const SANDBOX_BATCH_PATH = 'sandbox/batch-demo.mdx';
 
-/** Tools that change pages or the tree. An asset upload leaves every page as it is. */
+/** Tools that change pages or the tree. An asset upload or a direct-write request leaves every page as it is. */
 const PAGE_WRITE_TOOLS = new Set<ToolName>(
-  TOOL_CATALOG.filter((item) => item.scope !== 'read' && item.name !== 'create_asset_upload').map(
-    (item) => item.name,
-  ),
+  TOOL_CATALOG.filter(
+    (item) => item.scope !== 'read' && item.name !== 'create_asset_upload' && item.name !== 'request_direct_write',
+  ).map((item) => item.name),
 );
 
 const WRITE_EFFECTS: Partial<Record<ToolName, string>> = {
@@ -233,6 +233,7 @@ export function buildPlaygroundTemplate(
     },
     delete_doc: { space, path: SANDBOX_PATH },
     create_asset_upload: { space, filename: 'diagram.png' },
+    request_direct_write: { space, folder: 'sandbox', reason: '在沙盒目录里直接修改草稿，不用每次审核' },
     list_assets: { space },
   };
   return templates[name];

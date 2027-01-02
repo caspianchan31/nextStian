@@ -98,8 +98,41 @@ async function describeSpace(
           ),
         )
     : [];
+  const directWriteIds = idsOf('direct_write_request');
+  const directWrites = directWriteIds.length
+    ? await db
+        .select({
+          id: schema.directWriteAllowlist.id,
+          status: schema.directWriteAllowlist.status,
+          createdAt: schema.directWriteAllowlist.createdAt,
+          targetType: schema.directWriteAllowlist.targetType,
+          folder: schema.directWriteAllowlist.folder,
+          documentId: schema.directWriteAllowlist.documentId,
+        })
+        .from(schema.directWriteAllowlist)
+        .where(
+          and(
+            inArray(schema.directWriteAllowlist.id, directWriteIds),
+            eq(schema.directWriteAllowlist.ownerUserId, principal.userId),
+            eq(schema.directWriteAllowlist.spaceId, space.id),
+          ),
+        )
+    : [];
 
   const describe = (row: NotificationRow): { text: string; url: string } | null => {
+    if (row.type === 'direct_write_request') {
+      // A to-do until someone decides it or it lapses after a day.
+      const entry = directWrites.find((item) => item.id === row.sourceId);
+      if (!entry || entry.status !== 'pending' || Date.now() - entry.createdAt.getTime() >= 86_400_000) return null;
+      const page = entry.documentId ? pages.live.get(entry.documentId) : undefined;
+      const target =
+        entry.targetType === 'folder' ? `目录 ${space.slug}/${entry.folder}` : page ? `页面《${page.title}》` : null;
+      if (!target) return null;
+      return {
+        text: `${row.actorName} 申请在${target}直接写入，等待你批准`,
+        url: `/keys?directWrite=${encodeURIComponent(entry.id)}#direct-write`,
+      };
+    }
     if (row.type === 'api_key_expiry') {
       // A rotation moves the expiry, so a notice about the old date quietly goes away.
       const key = keys.find((entry) => entry.id === row.sourceId);
