@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Page } from '@playwright/test';
-import { OWNER, expect, expectTheme, test } from './fixtures';
+import { OWNER, expect, expectHome, expectTheme, test } from './fixtures';
 
 const PHONE = { width: 390, height: 844 };
 
@@ -63,7 +63,8 @@ test('a member and a visitor see no team management', async ({ page, newGuestPag
   await member.getByLabel('你的姓名').fill(name);
   await member.getByPlaceholder('设置高强度密码…').fill(`Member-${randomBytes(9).toString('hex')}`);
   await member.getByRole('button', { name: '创建账号并登录' }).click();
-  await expect(member).toHaveURL(/\/keys$/);
+  await expectHome(member, theme);
+  await member.goto('/keys');
   await expectTheme(member, theme);
   await expect(member.getByRole('main').getByRole('link', { name: '团队成员' })).toHaveCount(0);
 

@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { CheckCircle2, Lock } from 'lucide-react';
-import { loginHref, returnPathFromSearch } from '@/lib/auth/return-to';
+import { DEFAULT_RETURN_PATH, loginHref, returnPathFromSearch } from '@/lib/auth/return-to';
 import { refreshSession, useSessionLoadFailed, useSessionState } from '@/lib/client/session';
 import { AcceptInviteForm, AuthPageShell, SetupOwnerForm, SignInForm } from './auth-forms';
 import { LoadError } from './load-error';
@@ -17,7 +17,7 @@ export function LoginPageView() {
   const router = useRouter();
   const session = useSessionState();
   const sessionFailed = useSessionLoadFailed();
-  const [callbackURL, setCallbackURL] = useState('/keys');
+  const [callbackURL, setCallbackURL] = useState(DEFAULT_RETURN_PATH);
 
   useEffect(() => {
     const raw = new URLSearchParams(window.location.search).get('oauth_return');
@@ -125,7 +125,7 @@ export function InvitePageView({ token }: { token: string }) {
   useEffect(() => {
     setReturnTo(returnPathFromSearch(window.location.search));
   }, []);
-  const next = returnTo ?? '/keys';
+  const next = returnTo ?? DEFAULT_RETURN_PATH;
 
   return (
     <AuthPageShell>

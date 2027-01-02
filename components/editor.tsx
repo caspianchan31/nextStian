@@ -7,6 +7,7 @@ import { useRouter } from 'next/navigation';
 import { motion } from 'motion/react';
 import {
   AlertTriangle,
+  ChevronRight,
   Copy,
   Eye,
   EyeOff,
@@ -42,6 +43,7 @@ import { BUILT_IN_TEMPLATES, referencesAssets, spaceTemplates, templateBody } fr
 import type { BlockEditorHandle } from './block-editor';
 import { mayLeaveBlocks, removedQuestion } from '@/lib/editor/leave';
 import { isSaveShortcut } from '@/lib/editor/shortcuts';
+import { foldableFrontmatter, hiddenLineCount } from '@/lib/editor/frontmatter-fold';
 import { ConflictDialog } from './collab/conflict-dialog';
 import { DiffViewer } from './diff-viewer';
 import { EditorPreview, type RenderPreview } from './editor-preview';
@@ -490,6 +492,10 @@ export function Editor({
   const templateRequest = useRef(0);
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  /* The source box can hide the frontmatter; only what it shows changes, never the draft that is saved. */
+  const [frontmatterFolded, setFrontmatterFolded] = useState(true);
+  /* What the source box holds, whole, and how many characters of it are hidden ahead of the box's text. */
+  const sourceNow = useRef({ full: '', offset: 0 });
   /* `null` until the server says. */
   const [blockSpace, setBlockSpace] = useState<boolean | null>(null);
   const [blockSpaceFailed, setBlockSpaceFailed] = useState(false);
@@ -634,17 +640,19 @@ export function Editor({
       return;
     }
 
-    const start = textarea.selectionStart ?? textarea.value.length;
-    const end = textarea.selectionEnd ?? start;
+    const { full, offset } = sourceNow.current;
+    const start = (textarea.selectionStart ?? textarea.value.length) + offset;
+    const end = (textarea.selectionEnd ?? textarea.selectionStart ?? textarea.value.length) + offset;
 
-    const { value, caret } = insertEditorMarkdown(textarea.value, markdown, start, end);
+    const { value, caret } = insertEditorMarkdown(full, markdown, start, end);
     setDraft(value);
 
     requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (!el) return;
       el.focus();
-      el.setSelectionRange(caret, caret);
+      const at = Math.max(0, caret - sourceNow.current.offset);
+      el.setSelectionRange(at, at);
     });
     toast.success('已插入光标处', { description: markdown });
   }, []);
@@ -670,8 +678,8 @@ export function Editor({
     handEdited.current = true;
     void uploadIntoSource(
       files,
-      textarea.selectionStart ?? textarea.value.length,
-      () => draftNow.current,
+      (textarea.selectionStart ?? textarea.value.length) + sourceNow.current.offset,
+      () => sourceNow.current.full,
       setDraft,
       uploadImage,
       (source, markdown, at) => insertEditorMarkdown(source, markdown, at, at),
@@ -714,6 +722,17 @@ export function Editor({
   const remoteVersion = stats?.docs.find((item) => item.path === doc?.path)?.version;
   const stale = doc !== null && remoteVersion !== undefined && remoteVersion > doc.version;
   const lines = useMemo(() => (draft ? draft.split(/\r?\n/) : ['']), [draft]);
+  /*
+   * The source box: with the frontmatter folded it shows the draft after the header, so typing there
+   * keeps every byte of the header. Unfolded it shows what will be saved, title and description included.
+   */
+  const foldableHeader = useMemo(() => foldableFrontmatter(draft), [draft]);
+  const hiddenHeader = frontmatterFolded && foldableHeader ? foldableHeader : '';
+  const sourceFull = hiddenHeader ? draft : contentForSave;
+  const sourceText = sourceFull.slice(hiddenHeader.length);
+  sourceNow.current = { full: sourceFull, offset: hiddenHeader.length };
+  const sourceLines = useMemo(() => (sourceText ? sourceText.split(/\r?\n/) : ['']), [sourceText]);
+  const firstSourceLine = hiddenLineCount(hiddenHeader) + 1;
 
   /*
    * Realtime: the block editor edits in the page's room, which saves by itself. The page's own
@@ -1906,42 +1925,65 @@ export function Editor({
           header={inRoom ? <RealtimeBar phase={room.phase} people={room.people} unsynced={room.unsynced} /> : undefined}
         />
       ) : (
-        <>
-          <div
-            ref={gutterRef}
-            aria-hidden
-            className="lg-mono hidden w-11 shrink-0 select-none overflow-hidden pb-8 pe-3 pt-4 text-end text-[11.5px] leading-[21.5px] text-[var(--lg-text-3)] sm:block"
-          >
-            {lines.map((_, idx) => (
-              <div key={idx}>{idx + 1}</div>
-            ))}
+        <div className="flex min-w-0 flex-1 flex-col">
+          {foldableHeader && (
+            <button
+              type="button"
+              aria-controls="doc-source"
+              aria-expanded={!hiddenHeader}
+              onClick={() => setFrontmatterFolded((folded) => !folded)}
+              className="flex w-full shrink-0 items-center gap-1.5 border-b border-[var(--lg-hairline)] px-4 py-1.5 text-start text-[12px] text-[var(--lg-text-2)] transition-colors hover:text-[var(--lg-text)] sm:ps-5"
+            >
+              <ChevronRight
+                aria-hidden
+                className={`h-3.5 w-3.5 shrink-0 transition-transform ${hiddenHeader ? '' : 'rotate-90'}`}
+                strokeWidth={1.9}
+              />
+              <span className="font-medium">{hiddenHeader ? '展开页头' : '收起页头'}</span>
+              <span className="min-w-0 truncate text-[var(--lg-text-3)]">
+                {hiddenHeader
+                  ? `frontmatter ${hiddenLineCount(hiddenHeader)} 行，原样保留；标题和描述在上方修改`
+                  : 'frontmatter，和上方的标题、描述是同一份'}
+              </span>
+            </button>
+          )}
+          <div className="flex min-h-0 min-w-0 flex-1">
+            <div
+              ref={gutterRef}
+              aria-hidden
+              className="lg-mono hidden w-11 shrink-0 select-none overflow-hidden pb-8 pe-3 pt-4 text-end text-[11.5px] leading-[21.5px] text-[var(--lg-text-3)] sm:block"
+            >
+              {sourceLines.map((_, idx) => (
+                <div key={idx}>{idx + firstSourceLine}</div>
+              ))}
+            </div>
+            <textarea
+              ref={textareaRef}
+              id="doc-source"
+              aria-label={inline ? 'Markdown / MDX 源码' : undefined}
+              className="lg-mono w-full flex-1 resize-none overflow-x-auto whitespace-pre-wrap break-words bg-transparent py-4 pe-5 ps-4 text-[12.5px] leading-[21.5px] text-[var(--lg-text)] outline-none sm:whitespace-pre sm:break-normal sm:ps-1"
+              spellCheck={false}
+              value={sourceText}
+              readOnly={busy || viewOnly || settling}
+              onPaste={(event) => uploadToSource(event.clipboardData, true, event)}
+              onDrop={(event) => uploadToSource(event.dataTransfer, false, event)}
+              onScroll={(event) => {
+                if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
+              }}
+              onChange={(event) => {
+                const nextDraft = hiddenHeader + event.target.value;
+                handEdited.current = true;
+                const before = parseEditorFrontmatter(sourceFull);
+                const after = parseEditorFrontmatter(nextDraft);
+                setDraft(nextDraft);
+                if (after.title !== null && after.title !== before.title) setPageTitle(after.title ?? '');
+                if (after.description !== null && after.description !== before.description) {
+                  setPageDescription(after.description ?? '');
+                }
+              }}
+            />
           </div>
-          <textarea
-            ref={textareaRef}
-            id="doc-source"
-            aria-label={inline ? 'Markdown / MDX 源码' : undefined}
-            className="lg-mono w-full flex-1 resize-none overflow-x-auto whitespace-pre-wrap break-words bg-transparent py-4 pe-5 ps-4 text-[12.5px] leading-[21.5px] text-[var(--lg-text)] outline-none sm:whitespace-pre sm:break-normal sm:ps-1"
-            spellCheck={false}
-            value={draft}
-            readOnly={busy || viewOnly || settling}
-            onPaste={(event) => uploadToSource(event.clipboardData, true, event)}
-            onDrop={(event) => uploadToSource(event.dataTransfer, false, event)}
-            onScroll={(event) => {
-              if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop;
-            }}
-            onChange={(event) => {
-              const nextDraft = event.target.value;
-              handEdited.current = true;
-              const before = parseEditorFrontmatter(draft);
-              const after = parseEditorFrontmatter(nextDraft);
-              setDraft(nextDraft);
-              if (after.title !== null && after.title !== before.title) setPageTitle(after.title ?? '');
-              if (after.description !== null && after.description !== before.description) {
-                setPageDescription(after.description ?? '');
-              }
-            }}
-          />
-        </>
+        </div>
       )}
     </div>
   );

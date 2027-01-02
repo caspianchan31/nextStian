@@ -1,12 +1,11 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertTriangle,
   Archive,
   CheckCircle2,
-  ChevronDown,
   Download,
   FileArchive,
   Upload,
@@ -14,11 +13,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { ApiError, apiErrorMessage } from '@/lib/client/api';
-import {
-  DEFAULT_SPACE_SLUG,
-  fetchSpaces,
-  useRememberedSpace,
-} from '@/lib/client/spaces';
+import { IMPORT_EXPORT_ANCHOR } from '@/lib/client/import-export-links';
 import { refreshStats, useStats } from '@/lib/client/stats';
 import {
   APPLE_SPRING,
@@ -43,10 +38,8 @@ export interface ImportApiResult {
 }
 
 export interface ImportExportPanelProps {
-  /** Target space slug (defaults to active remembered space or "main"). */
-  defaultSpaceSlug?: string;
-  /** Optional list of selectable spaces; automatically enriched from /api/admin/spaces. */
-  spaces?: Array<{ slug: string; name: string }>;
+  /** The space whose settings show the panel; import and export act on it alone. */
+  space: { slug: string; name: string };
   /** Optional callback triggered after a successful ZIP import. */
   onImported?: (result: ImportApiResult) => void;
 }
@@ -95,19 +88,8 @@ function exportErrorMessage(status: number, body: Record<string, unknown> | null
   return new ApiError(status, body ?? {}).message;
 }
 
-export function ImportExportPanel({
-  defaultSpaceSlug,
-  spaces: initialSpaces,
-  onImported,
-}: ImportExportPanelProps) {
-  const rememberedSpace = useRememberedSpace();
-  const [liveSpaces, setLiveSpaces] = useState<Array<{ slug: string; name: string }>>(
-    initialSpaces ?? [],
-  );
-  const [manualOverride, setManualOverride] = useState(false);
-  const [spaceSlug, setSpaceSlug] = useState(
-    defaultSpaceSlug || rememberedSpace || DEFAULT_SPACE_SLUG,
-  );
+export function ImportExportPanel({ space: activeSpaceMeta, onImported }: ImportExportPanelProps) {
+  const spaceSlug = activeSpaceMeta.slug;
   const [mode, setMode] = useState<ImportMode>('merge');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -118,51 +100,13 @@ export function ImportExportPanel({
   const [spaceDocCount, setSpaceDocCount] = useState<number | null>(null);
   const [result, setResult] = useState<ImportApiResult | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const sectionRef = useRef<HTMLElement | null>(null);
   const liveStats = useStats(spaceSlug);
 
+  /* The settings load after the session check, so the browser's own jump to the anchor finds nothing. */
   useEffect(() => {
-    if (initialSpaces && initialSpaces.length > 0) {
-      setLiveSpaces(initialSpaces);
-    }
-  }, [initialSpaces]);
-
-  useEffect(() => {
-    let active = true;
-    fetchSpaces()
-      .then((all) => {
-        if (!active || !Array.isArray(all) || all.length === 0) return;
-        const list = all.filter((s) => s.canManage).map((s) => ({
-          slug: s.slug,
-          name: s.name,
-        }));
-        setLiveSpaces(list);
-      })
-      .catch(() => undefined);
-    return () => {
-      active = false;
-    };
+    if (window.location.hash === `#${IMPORT_EXPORT_ANCHOR}`) sectionRef.current?.scrollIntoView({ block: 'start' });
   }, []);
-
-  // Export and import both require managing the space, so only those spaces are offered.
-  const selectableSpaces = liveSpaces;
-
-  useEffect(() => {
-    if (manualOverride) return;
-    const preferred = defaultSpaceSlug || rememberedSpace || DEFAULT_SPACE_SLUG;
-    const valid = selectableSpaces.some((item) => item.slug === preferred)
-      ? preferred
-      : selectableSpaces[0]?.slug ?? DEFAULT_SPACE_SLUG;
-    setSpaceSlug(valid);
-  }, [defaultSpaceSlug, manualOverride, rememberedSpace, selectableSpaces]);
-
-  const activeSpaceMeta = useMemo(
-    () =>
-      selectableSpaces.find((item) => item.slug === spaceSlug) ?? {
-        slug: spaceSlug,
-        name: spaceSlug,
-      },
-    [selectableSpaces, spaceSlug],
-  );
 
   useEffect(() => {
     if (!confirmReplaceOpen) return;
@@ -345,59 +289,33 @@ export function ImportExportPanel({
     void executeImport(false);
   }, [executeImport, importing, liveStats, mode, selectedFile]);
 
-  const hasMultipleSpaces = selectableSpaces.length > 1;
-  if (selectableSpaces.length === 0) return null;
   const hasErrors = Boolean(result && (result.errors.length > 0 || result.message));
 
   return (
-    <section className="flex flex-col gap-5">
-      {/* Header & Space Selector */}
+    <section
+      ref={sectionRef}
+      id={IMPORT_EXPORT_ANCHOR}
+      aria-labelledby="import-export-title"
+      className="flex scroll-mt-20 flex-col gap-5"
+    >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
           <span className="grid h-9 w-9 place-items-center rounded-[11px] border border-[var(--lg-border)] bg-[var(--lg-surface-subtle)] text-[var(--lg-text)]">
             <Archive className="h-4 w-4" strokeWidth={1.9} />
           </span>
           <div>
-            <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--lg-text)]">
+            <h2
+              id="import-export-title"
+              className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--lg-text)]"
+            >
               Markdown / MDX 导入与导出
             </h2>
             <p className="text-[12.5px] text-[var(--lg-text-2)]">
-              数据库为唯一事实来源；支持按知识空间批量导入 ZIP 与单向导出归档。
+              只作用于本空间：批量导入 ZIP，或把本空间单向导出为归档。
             </p>
           </div>
         </div>
-
-        <div className="flex items-center gap-2">
-          <span className="text-[12px] text-[var(--lg-text-3)]">目标空间</span>
-          {hasMultipleSpaces ? (
-            <div className="relative inline-flex items-center">
-              <select
-                aria-label="选择目标空间"
-                value={spaceSlug}
-                onChange={(event) => {
-                  setManualOverride(true);
-                  setSpaceSlug(event.target.value);
-                  setConfirmReplaceOpen(false);
-                  setResult(null);
-                }}
-                className="lg-input lg-mono !w-auto appearance-none !py-1.5 !pe-8 !text-[12.5px]"
-              >
-                {selectableSpaces.map((item) => (
-                  <option key={item.slug} value={item.slug}>
-                    {item.slug}
-                    {item.name && item.name !== item.slug ? ` · ${item.name}` : ''}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown
-                className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--lg-text-3)]"
-                strokeWidth={1.85}
-              />
-            </div>
-          ) : (
-            <span className="lg-chip lg-mono">{spaceSlug}</span>
-          )}
-        </div>
+        <span className="lg-chip lg-mono">{spaceSlug}</span>
       </div>
 
       {/* Main Two-Column Liquid Glass Grid */}

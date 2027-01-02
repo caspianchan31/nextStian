@@ -67,6 +67,11 @@ export async function expectTheme(page: Page, theme: Theme) {
   await expect(page.locator('html')).toHaveClass(new RegExp(`(^|\\s)${theme}(\\s|$)`));
 }
 
+/** Signing in with no page to return to lands on the home page; the default look forwards it to the docs. */
+export async function expectHome(page: Page, theme: Theme) {
+  await expect(page).toHaveURL(theme === 'sky' ? /127\.0\.0\.1:\d+\/$/ : /127\.0\.0\.1:\d+\/docs\/main$/);
+}
+
 export const docUrl = (path: string) => `/docs/main/${path.replace(/(\/index)?\.mdx$/, '')}`;
 
 /** Creates a page as the signed-in user through the public pages API. */

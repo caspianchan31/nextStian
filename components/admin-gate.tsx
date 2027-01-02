@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { Lock, LogOut, ShieldAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { isAdminRole } from '@/lib/auth/types';
-import { safeReturnPath } from '@/lib/auth/return-to';
+import { DEFAULT_RETURN_PATH, safeReturnPath } from '@/lib/auth/return-to';
 import { useCurrentPath } from '@/lib/client/current-path';
 import { refreshSession, signOut, useSessionLoadFailed, useSessionState } from '@/lib/client/session';
 import { SetupOwnerForm, SignInForm } from './auth-forms';
@@ -74,7 +74,7 @@ export function AdminGate({
       <div className="flex min-h-[460px] flex-1 items-center justify-center p-6">
         <SignInForm
           oauthProviders={session.oauthProviders}
-          callbackURL={safeReturnPath(currentPath) ?? '/keys'}
+          callbackURL={safeReturnPath(currentPath) ?? DEFAULT_RETURN_PATH}
           onSuccess={reloadPage}
         />
       </div>

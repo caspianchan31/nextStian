@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { expect, expectTheme, seedPage, sidebar, test, treeLink } from './fixtures';
+import { expect, expectHome, expectTheme, seedPage, sidebar, test, treeLink } from './fixtures';
 
 test('a read-only invitee signs up and sees no write controls', async ({ page, newGuestPage, tag, theme }) => {
   const readable = `E2E Readable ${tag}`;
@@ -19,7 +19,7 @@ test('a read-only invitee signs up and sees no write controls', async ({ page, n
   await viewer.getByLabel('你的姓名').fill(`Viewer ${tag}`);
   await viewer.getByPlaceholder('设置高强度密码…').fill(`Viewer-${randomBytes(9).toString('hex')}`);
   await viewer.getByRole('button', { name: '创建账号并登录' }).click();
-  await expect(viewer).toHaveURL(/\/keys$/);
+  await expectHome(viewer, theme);
 
   await viewer.goto(readableUrl);
   await expectTheme(viewer, theme);

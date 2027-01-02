@@ -17,7 +17,7 @@ test('the owner invites a second editor, who signs up', async ({ page, browser, 
   await guest.getByLabel('你的姓名').fill(EDITOR.name);
   await guest.getByPlaceholder('设置高强度密码…').fill(`Editor-${randomBytes(9).toString('hex')}`);
   await guest.getByRole('button', { name: '创建账号并登录' }).click();
-  await expect(guest).toHaveURL(/\/keys$/);
+  await expect(guest).toHaveURL(/\/docs\/main$/);
   await context.storageState({ path: EDITOR_STATE });
   await context.close();
 });
